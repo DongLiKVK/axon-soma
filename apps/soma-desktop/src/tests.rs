@@ -554,9 +554,32 @@ fn app_window_spec_builds_expected_args() {
     assert!(args.contains(&"--app=http://127.0.0.1:4780".to_string()));
     assert!(args.contains(&"--window-size=1440,920".to_string()));
     assert!(args.contains(&"--disable-background-mode".to_string()));
+    assert!(args.contains(&"--disable-extensions".to_string()));
+    assert!(args.contains(&"--disable-component-extensions-with-background-pages".to_string()));
+    assert!(args.contains(&"--disable-default-apps".to_string()));
+    assert!(args.contains(&"--disable-sync".to_string()));
     assert!(
         args.iter()
             .any(|a| a.starts_with("--user-data-dir=") && a.contains("axon-profile"))
+    );
+
+    // Relative profile_dir must normalize to an absolute path so Edge/Chrome never falls back
+    // to the user's main browser profile.
+    let rel_spec = AppWindowSpec {
+        url: "http://127.0.0.1:4780".to_string(),
+        profile_dir: PathBuf::from(".soma/webview-profile"),
+        width: 1440,
+        height: 920,
+    };
+    let rel_args = rel_spec.build_args();
+    let user_data_arg = rel_args
+        .iter()
+        .find(|a| a.starts_with("--user-data-dir="))
+        .expect("missing --user-data-dir");
+    let dir_part = user_data_arg.trim_start_matches("--user-data-dir=");
+    assert!(
+        std::path::Path::new(dir_part).is_absolute(),
+        "expected absolute --user-data-dir, got: {dir_part}"
     );
 }
 

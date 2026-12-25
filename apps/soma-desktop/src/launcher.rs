@@ -19,16 +19,39 @@ impl AppWindowSpec {
     /// Builds command-line arguments for launching Edge or Chrome in app-window mode.
     #[must_use]
     pub fn build_args(&self) -> Vec<String> {
+        let profile = normalize_profile_dir(&self.profile_dir);
         vec![
             format!("--app={}", self.url),
             format!("--window-size={},{}", self.width, self.height),
-            format!("--user-data-dir={}", self.profile_dir.display()),
+            format!("--user-data-dir={}", profile.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
-            "--disable-features=Translate".to_string(),
+            "--disable-extensions".to_string(),
+            "--disable-component-extensions-with-background-pages".to_string(),
+            "--disable-default-apps".to_string(),
+            "--disable-sync".to_string(),
+            "--disable-features=Translate,msEdgeSidebarV2".to_string(),
             "--disable-background-mode".to_string(),
         ]
     }
+}
+
+fn normalize_profile_dir(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    #[cfg(windows)]
+    {
+        let raw = abs.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    abs
 }
 
 /// Detects an installed Edge or Chromium executable suitable for `--app=` window mode.
@@ -101,7 +124,8 @@ pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), 
             "no Edge/Chrome app-window runtime detected; re-run with --no-launch and open the URL manually".to_string(),
         )
     })?;
-    std::fs::create_dir_all(&spec.profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
+    let profile_dir = normalize_profile_dir(&spec.profile_dir);
+    std::fs::create_dir_all(&profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
     let child = Command::new(&exe)
         .args(spec.build_args())
         .stdin(Stdio::null())
