@@ -1,3 +1,4 @@
+use axon_protocol::UsageProvenance;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -7,7 +8,7 @@ use soma_core::{ExtensionHealth, McpRuntimeStatus};
 
 use crate::{
     AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel,
-    render_diff_lines_with_annotations, view_mode_label,
+    render_diff_lines_with_annotations, usage_provenance_badge, view_mode_label,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -110,6 +111,16 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if !state.staged_attachments.is_empty() {
+        spans.push(Span::raw("  │  "));
+        spans.push(Span::styled(
+            format!("ATT: {}", state.staged_attachments.len()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     spans.push(Span::raw("  │  "));
     spans.push(Span::styled(
         format!(
@@ -157,6 +168,7 @@ fn render_right_panel(frame: &mut Frame, area: Rect, state: &AppState) {
         (SidebarPanel::Approvals, "2:Appr"),
         (SidebarPanel::Jobs, "3:Jobs"),
         (SidebarPanel::Extensions, "4:Ext"),
+        (SidebarPanel::Usage, "5:Use"),
     ];
     let mut tab_spans = Vec::with_capacity(tabs.len() * 2);
     for (idx, (panel, label)) in tabs.iter().enumerate() {
@@ -180,6 +192,7 @@ fn render_right_panel(frame: &mut Frame, area: Rect, state: &AppState) {
         SidebarPanel::Approvals => render_approvals_panel(frame, layout[1], state),
         SidebarPanel::Jobs => render_jobs_panel(frame, layout[1], state),
         SidebarPanel::Extensions => render_extensions_panel(frame, layout[1], state),
+        SidebarPanel::Usage => render_usage_panel(frame, layout[1], state),
     }
 }
 
@@ -512,6 +525,146 @@ fn render_extensions_panel(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(ext_box, area);
 }
 
+fn render_usage_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let show_summary = area.height >= 10;
+    let list_area = if show_summary {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Min(4)])
+            .split(area);
+
+        let summary_lines = if let Some(bd) = &state.usage_breakdown {
+            let hit = bd
+                .real_cache_hit_rate_pct
+                .or(bd.overall_cache_hit_rate_pct)
+                .map_or_else(|| "n/a".to_string(), |p| format!("{p:.1}%"));
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("calls:{} ", bd.total_calls),
+                        Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("R:{} ", bd.real_billed_calls), Style::default().fg(OK)),
+                    Span::styled(format!("S:{}", bd.simulated_calls), Style::default().fg(WARN)),
+                ]),
+                Line::from(format!(
+                    "in:{} c:{} out:{}",
+                    bd.total_input_tokens, bd.total_cached_input_tokens, bd.total_output_tokens
+                )),
+                Line::from(format!(
+                    "reas:{} hit:{hit}",
+                    bd.total_reasoning_tokens
+                )),
+            ]
+        } else {
+            let real = state
+                .usage_calls
+                .iter()
+                .filter(|c| c.provenance == UsageProvenance::RealProviderReceipt)
+                .count();
+            let sim = state
+                .usage_calls
+                .iter()
+                .filter(|c| c.provenance == UsageProvenance::SimulatedMockServer)
+                .count();
+            let total_in: u64 = state
+                .usage_calls
+                .iter()
+                .map(|c| c.input_tokens.unwrap_or(0))
+                .sum();
+            let total_out: u64 = state
+                .usage_calls
+                .iter()
+                .map(|c| c.output_tokens.unwrap_or(0))
+                .sum();
+            let total_reas: u64 = state
+                .usage_calls
+                .iter()
+                .map(|c| c.reasoning_tokens.unwrap_or(0))
+                .sum();
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("calls:{} ", state.usage_calls.len()),
+                        Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("R:{real} "), Style::default().fg(OK)),
+                    Span::styled(format!("S:{sim}"), Style::default().fg(WARN)),
+                ]),
+                Line::from(format!("in:{total_in} out:{total_out}")),
+                Line::from(format!("reas:{total_reas}")),
+            ]
+        };
+        let summary_box = Paragraph::new(summary_lines).block(
+            Block::default()
+                .title(" Usage Summary ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(MUTED)),
+        );
+        frame.render_widget(summary_box, chunks[0]);
+        chunks[1]
+    } else {
+        area
+    };
+
+    let items: Vec<ListItem> = if state.usage_calls.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no usage calls yet; run /usage)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        let mut rows = Vec::new();
+        for rec in state.usage_calls.iter().rev().take(12) {
+            let badge = usage_provenance_badge(rec.provenance);
+            let badge_color = match rec.provenance {
+                UsageProvenance::RealProviderReceipt => OK,
+                UsageProvenance::SimulatedMockServer => WARN,
+                UsageProvenance::EstimatedUnavailable => MUTED,
+            };
+            let short_model: String = rec.model_id.chars().take(18).collect();
+            rows.push(ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{short_model} "),
+                    Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{badge}]"),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])));
+            let in_t = rec
+                .input_tokens
+                .map_or_else(|| "-".to_string(), |v| v.to_string());
+            let c_t = rec
+                .cached_input_tokens
+                .map_or_else(|| "-".to_string(), |v| v.to_string());
+            let out_t = rec
+                .output_tokens
+                .map_or_else(|| "-".to_string(), |v| v.to_string());
+            let r_t = rec
+                .reasoning_tokens
+                .map_or_else(|| "-".to_string(), |v| v.to_string());
+            rows.push(ListItem::new(Line::styled(
+                format!("  i:{in_t} c:{c_t} o:{out_t} r:{r_t} {}ms", rec.latency_ms),
+                Style::default().fg(MUTED),
+            )));
+        }
+        rows
+    };
+
+    let calls_box = List::new(items).block(
+        Block::default()
+            .title(format!(" Usage Calls ({}) ", state.usage_calls.len()))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    frame.render_widget(calls_box, list_area);
+}
+
 fn render_feed(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppState) {
     let mut lines = Vec::new();
     for entry in &state.feed {
@@ -619,7 +772,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send Tab:@file !cmd /doctor Ctrl+B:Panel Alt+1-4 Alt+[/] Ctrl+T:Mode Esc:Quit",
+        " Enter:Send Tab:@file !cmd /doctor Ctrl+B:Panel Alt+1-5 Alt+[/] Ctrl+T:Mode Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

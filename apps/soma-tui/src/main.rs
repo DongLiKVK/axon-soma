@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axon_budget::BudgetLimits;
@@ -17,15 +17,17 @@ use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineConfig, BridgeConfig, BridgeEvent,
-    BridgeServerConfig, BridgeServerHandle, CreateSessionRequest, DEFAULT_AXON_ENGINE_URL,
-    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, InvokeToolRequest, PermissionMode,
-    ResolveApprovalRequest, SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest,
+    BridgeServerConfig, BridgeServerHandle, ConfigureGatewayRequest, CreateSessionRequest,
+    DEFAULT_AXON_ENGINE_URL, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, ForkSessionRequest,
+    GatewayApiFormat, InvokeToolRequest, PermissionMode, ResolveApprovalRequest,
+    RewindSessionRequest, SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest,
     start_bridge_server,
 };
 use soma_tui::{
     AppState, BridgeHttpClient, FeedKind, MAX_AT_REF_BYTES, MAX_AT_REFS_PER_TURN, SidebarPanel,
-    SlashCommand, extract_trailing_at_fragment, format_doctor_report, parse_at_file_refs,
-    parse_engine_jobs, render, truncate_utf8_bytes,
+    SlashCommand, extract_trailing_at_fragment, format_doctor_report_v3, parse_at_file_refs,
+    parse_engine_jobs, prepare_image_attachment, render, truncate_utf8_bytes,
+    usage_provenance_badge,
 };
 use tokio::sync::mpsc;
 
@@ -158,6 +160,10 @@ async fn bootstrap_session(
     if let Ok(ov) = client.list_extensions().await {
         state.apply_extensions_overview(ov);
     }
+    state.custom_commands = client.list_commands().await.unwrap_or_default();
+    if let Ok(usage) = client.usage_calls(session_id).await {
+        state.apply_usage_calls(usage);
+    }
     Ok(())
 }
 
@@ -287,6 +293,14 @@ async fn run_interactive_loop(
                         state.apply_extensions_overview(ov);
                     }
                 }
+                (KeyModifiers::ALT, KeyCode::Char('5')) => {
+                    state.set_panel(SidebarPanel::Usage);
+                    if let Some(id) = state.active_session.as_ref().map(|s| s.session_id.clone())
+                        && let Ok(usage) = client.usage_calls(&id).await
+                    {
+                        state.apply_usage_calls(usage);
+                    }
+                }
                 (_, KeyCode::Tab) => {
                     if extract_trailing_at_fragment(&state.input).is_some() {
                         if state.workspace_files_cache.is_none() {
@@ -303,7 +317,24 @@ async fn run_interactive_loop(
                     if let Some(perm_cmd) = parse_perm_command(&raw) {
                         execute_perm_command(client, state, perm_cmd).await;
                     } else if let Some(cmd) = SlashCommand::parse(&raw) {
-                        let switched = execute_command(client, state, cmd).await;
+                        let resolved_cmd = if matches!(cmd, SlashCommand::Help)
+                            && !raw.trim().eq_ignore_ascii_case("/help")
+                            && let Some((custom_name, expanded)) = state.expand_custom_slash(&raw)
+                        {
+                            state.push_feed(
+                                FeedKind::System,
+                                format!("CUSTOM COMMAND · /{custom_name}"),
+                                expanded.clone(),
+                            );
+                            if state.gateway_status.as_ref().is_some_and(|g| g.configured) {
+                                SlashCommand::LiveTurn(expanded)
+                            } else {
+                                SlashCommand::SendTurn(expanded)
+                            }
+                        } else {
+                            cmd
+                        };
+                        let switched = execute_command(client, state, resolved_cmd).await;
                         if switched {
                             if let Some(old) = sse_task.take() {
                                 old.abort();
@@ -454,7 +485,7 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|swarm|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
+                "/new <id> | /switch <id> | /fork <new_id> | /rewind [cp_id|turn] [--preview] | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|swarm|ext|usage> | /doctor | /usage | /skills | /rules | /bg [stop <proc_id>] | /attach <image_path> | /model <id> | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
             );
             false
         }
@@ -488,6 +519,10 @@ async fn execute_command(
                 && let Ok(ov) = client.list_extensions().await
             {
                 state.apply_extensions_overview(ov);
+            } else if panel == SidebarPanel::Usage
+                && let Ok(usage) = client.usage_calls(&session_id).await
+            {
+                state.apply_usage_calls(usage);
             }
             false
         }
@@ -497,6 +532,8 @@ async fn execute_command(
             let gateway = client.gateway_status().await;
             let tools = client.tools_overview().await;
             let extensions = client.list_extensions().await;
+            let config = client.get_config().await;
+            let skills = client.list_skills().await;
 
             if let Ok(st) = &engine {
                 state.engine_status = Some(st.clone());
@@ -513,8 +550,10 @@ async fn execute_command(
             let g_err = gateway.as_ref().err().map(ToString::to_string);
             let t_err = tools.as_ref().err().map(ToString::to_string);
             let x_err = extensions.as_ref().err().map(ToString::to_string);
+            let c_err = config.as_ref().err().map(ToString::to_string);
+            let s_err = skills.as_ref().err().map(ToString::to_string);
 
-            let report = format_doctor_report(
+            let report = format_doctor_report_v3(
                 health.as_ref().map_err(|_| h_err.as_deref().unwrap_or("")),
                 engine.as_ref().map_err(|_| e_err.as_deref().unwrap_or("")),
                 gateway.as_ref().map_err(|_| g_err.as_deref().unwrap_or("")),
@@ -522,6 +561,10 @@ async fn execute_command(
                 extensions
                     .as_ref()
                     .map_err(|_| x_err.as_deref().unwrap_or("")),
+                config.as_ref().map_err(|_| c_err.as_deref().unwrap_or("")),
+                skills
+                    .as_deref()
+                    .map_err(|_| s_err.as_deref().unwrap_or("")),
             );
             state.push_feed(FeedKind::System, "DOCTOR REPORT", report);
             false
@@ -765,6 +808,7 @@ async fn execute_command(
         SlashCommand::LiveTurn(content) => {
             state.push_feed(FeedKind::User, "YOU (LIVE)", content.clone());
             let expanded = expand_at_file_refs(client, state, &session_id, &content).await;
+            let attachment_ids = state.take_staged_attachment_ids();
             state.is_turn_running = true;
             match client
                 .submit_turn(
@@ -777,7 +821,7 @@ async fn execute_command(
                         stream: true,
                         timestamp_ms: now_ms(),
                         max_tool_rounds: None,
-                        attachment_ids: Vec::new(),
+                        attachment_ids,
                     },
                 )
                 .await
@@ -1308,9 +1352,381 @@ async fn execute_command(
             }
             false
         }
+        SlashCommand::Rewind { target, preview } => {
+            match client.list_checkpoints(&session_id).await {
+                Ok(checkpoints) => {
+                    let Some(target_raw) = target else {
+                        let body = if checkpoints.is_empty() {
+                            "(no checkpoints recorded for this session)".to_string()
+                        } else {
+                            checkpoints
+                                .iter()
+                                .map(|cp| {
+                                    format!(
+                                        "{} | turn #{} | {} | files={}",
+                                        cp.checkpoint_id,
+                                        cp.turn_index,
+                                        cp.label,
+                                        cp.files.len()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        state.push_feed(FeedKind::System, "CHECKPOINTS", body);
+                        return false;
+                    };
+
+                    let resolved_id = if let Ok(turn_num) = target_raw.parse::<u64>() {
+                        checkpoints
+                            .iter()
+                            .rev()
+                            .find(|cp| cp.turn_index == turn_num)
+                            .map(|cp| cp.checkpoint_id.clone())
+                            .unwrap_or(target_raw)
+                    } else {
+                        target_raw
+                    };
+
+                    match client
+                        .rewind_session(
+                            &session_id,
+                            &RewindSessionRequest {
+                                checkpoint_id: resolved_id.clone(),
+                                preview,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let body = if let Some(prev) = res.restore_preview {
+                                if prev.files.is_empty() {
+                                    format!("preview {}: (no file changes)", prev.checkpoint_id)
+                                } else {
+                                    prev.files
+                                        .iter()
+                                        .map(|f| {
+                                            format!(
+                                                "[{}] {} ({})",
+                                                f.action, f.rel_path, f.diff_summary
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                }
+                            } else if let Some(rep) = res.restore_report {
+                                format!(
+                                    "restored={} deleted={} unchanged={}",
+                                    rep.restored_files.len(),
+                                    rep.deleted_files.len(),
+                                    rep.unchanged_files.len()
+                                )
+                            } else {
+                                format!("checkpoint {} processed (preview={})", res.checkpoint_id, res.preview)
+                            };
+                            let title = if res.preview {
+                                format!("REWIND PREVIEW · {}", res.checkpoint_id)
+                            } else {
+                                format!("REWIND APPLIED · {}", res.checkpoint_id)
+                            };
+                            state.push_feed(FeedKind::System, title, body);
+                        }
+                        Err(err) => {
+                            state.push_feed(FeedKind::Error, "REWIND ERROR", err.to_string())
+                        }
+                    }
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "CHECKPOINTS ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Fork(new_session_id) => {
+            let target_turn = state.active_session.as_ref().map_or(0, |s| s.turn_count);
+            match client
+                .fork_session(
+                    &session_id,
+                    &ForkSessionRequest {
+                        target_turn,
+                        new_session_id: new_session_id.clone(),
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(forked) => match client
+                    .attach_client(
+                        &forked.session_id,
+                        &AttachClientRequest {
+                            client_id: state.client_id.clone(),
+                            surface: ViewMode::NativeTui,
+                            attached_at_ms: now_ms(),
+                            switch_view_mode: false,
+                        },
+                    )
+                    .await
+                {
+                    Ok(detail) => {
+                        state.apply_session_detail(detail);
+                        state.sessions = client.list_sessions().await.unwrap_or_default();
+                        state.push_feed(
+                            FeedKind::System,
+                            "FORKED SESSION",
+                            format!(
+                                "Forked {session_id} @ turn #{target_turn} -> {} (switched)",
+                                forked.session_id
+                            ),
+                        );
+                        true
+                    }
+                    Err(err) => {
+                        state.push_feed(
+                            FeedKind::System,
+                            "FORKED SESSION",
+                            format!(
+                                "Forked {session_id} -> {} (attach failed: {err})",
+                                forked.session_id
+                            ),
+                        );
+                        false
+                    }
+                },
+                Err(err) => {
+                    state.push_feed(FeedKind::Error, "FORK ERROR", err.to_string());
+                    false
+                }
+            }
+        }
+        SlashCommand::Usage => {
+            match client.usage_calls(&session_id).await {
+                Ok(resp) => {
+                    let bd = &resp.breakdown;
+                    let mut lines = vec![format!(
+                        "total={} (real={} sim={} est={}) | in={} cached={} out={} reas={}",
+                        bd.total_calls,
+                        bd.real_billed_calls,
+                        bd.simulated_calls,
+                        bd.estimated_calls,
+                        bd.total_input_tokens,
+                        bd.total_cached_input_tokens,
+                        bd.total_output_tokens,
+                        bd.total_reasoning_tokens
+                    )];
+                    if let Some(hit) = bd.real_cache_hit_rate_pct.or(bd.overall_cache_hit_rate_pct)
+                    {
+                        lines.push(format!("cache_hit_rate={hit:.1}%"));
+                    }
+                    for m in &bd.by_model {
+                        lines.push(format!(
+                            "  model={} calls={} in={} cached={} out={} reas={}",
+                            m.model_id,
+                            m.calls,
+                            m.input_tokens,
+                            m.cached_input_tokens,
+                            m.output_tokens,
+                            m.reasoning_tokens
+                        ));
+                    }
+                    for rec in resp.calls.iter().rev().take(8) {
+                        lines.push(format!(
+                            "  #{} {} [{}] in={:?} c={:?} out={:?} r={:?} {}ms",
+                            rec.turn_index,
+                            rec.model_id,
+                            usage_provenance_badge(rec.provenance),
+                            rec.input_tokens,
+                            rec.cached_input_tokens,
+                            rec.output_tokens,
+                            rec.reasoning_tokens,
+                            rec.latency_ms
+                        ));
+                    }
+                    state.apply_usage_calls(resp);
+                    state.push_feed(FeedKind::System, "USAGE CALLS", lines.join("\n"));
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "USAGE ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Skills => {
+            match client.list_skills().await {
+                Ok(skills) => {
+                    let body = if skills.is_empty() {
+                        "(no SKILL.md skills discovered)".to_string()
+                    } else {
+                        skills
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{} [{}] — {} ({})",
+                                    s.name,
+                                    s.scope,
+                                    s.description,
+                                    s.path.display()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.push_feed(
+                        FeedKind::System,
+                        format!("SKILLS ({})", skills.len()),
+                        body,
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "SKILLS ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Rules => {
+            match client.get_permission_rules().await {
+                Ok(rules) => {
+                    let body = if rules.is_empty() {
+                        "(no workspace permission rules configured)".to_string()
+                    } else {
+                        [
+                            format!("allow_tools: {:?}", rules.allow_tools),
+                            format!("deny_tools: {:?}", rules.deny_tools),
+                            format!("allow_command_prefixes: {:?}", rules.allow_command_prefixes),
+                            format!("deny_command_prefixes: {:?}", rules.deny_command_prefixes),
+                            format!("allow_write_globs: {:?}", rules.allow_write_globs),
+                            format!("deny_write_globs: {:?}", rules.deny_write_globs),
+                        ]
+                        .join("\n")
+                    };
+                    state.push_feed(FeedKind::System, "PERMISSION RULES", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "RULES ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::BgList => {
+            match client.list_bg_processes(&session_id).await {
+                Ok(procs) => {
+                    let body = if procs.is_empty() {
+                        "(no background processes)".to_string()
+                    } else {
+                        procs
+                            .iter()
+                            .map(|p| {
+                                let status = if p.running {
+                                    "running".to_string()
+                                } else {
+                                    format!("exited({:?})", p.exit_code)
+                                };
+                                format!(
+                                    "{} [{status}] pid={} sbox={} | {}",
+                                    p.proc_id, p.pid, p.sandbox_report.backend, p.command
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.background_processes = procs;
+                    state.push_feed(FeedKind::System, "BG PROCESSES", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "BG ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::BgStop(proc_id) => {
+            match client.stop_bg_process(&session_id, &proc_id).await {
+                Ok(info) => {
+                    state.push_feed(
+                        FeedKind::System,
+                        "BG STOPPED",
+                        format!(
+                            "{} running={} exit={:?}",
+                            info.proc_id, info.running, info.exit_code
+                        ),
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "BG STOP ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Attach(image_path) => {
+            match prepare_image_attachment(Path::new(&image_path)) {
+                Ok(req) => match client.upload_attachment(&req).await {
+                    Ok(meta) => {
+                        state.status_line = format!(
+                            "Staged attachment {} ({}B)",
+                            meta.filename, meta.byte_len
+                        );
+                        state.push_feed(
+                            FeedKind::System,
+                            "ATTACHMENT STAGED",
+                            format!(
+                                "id={} file={} type={} bytes={} (will attach to next turn)",
+                                meta.id, meta.filename, meta.media_type, meta.byte_len
+                            ),
+                        );
+                        state.staged_attachments.push(meta);
+                    }
+                    Err(err) => {
+                        state.push_feed(FeedKind::Error, "ATTACH UPLOAD ERROR", err.to_string())
+                    }
+                },
+                Err(err) => state.push_feed(FeedKind::Error, "ATTACH ERROR", err),
+            }
+            false
+        }
+        SlashCommand::Model(model_id) => {
+            let mut updated_notes = Vec::new();
+            if let Ok(mut cfg_view) = client.get_config().await
+                && let Some(gw_cfg) = cfg_view.config.gateway.as_mut()
+            {
+                gw_cfg.default_model = model_id.clone();
+                match client.save_config(&cfg_view.config).await {
+                    Ok(_) => updated_notes.push(format!("persisted config model={model_id}")),
+                    Err(err) => {
+                        state.push_feed(FeedKind::Error, "MODEL CONFIG ERROR", err.to_string());
+                    }
+                }
+            }
+            if let Ok(gw) = client.gateway_status().await
+                && gw.configured
+                && !gw.has_auth
+                && let (Some(provider_id), Some(endpoint_url)) = (gw.provider_id, gw.endpoint_url)
+            {
+                let req = ConfigureGatewayRequest {
+                    clear: false,
+                    provider_id: Some(provider_id),
+                    endpoint_url: Some(endpoint_url),
+                    default_model: Some(model_id.clone()),
+                    api_format: gw.api_format.unwrap_or(GatewayApiFormat::OpenaiCompat),
+                    api_key: None,
+                    timeout_ms: None,
+                    expected_provenance: gw.expected_provenance,
+                    reasoning_effort: gw.reasoning_effort,
+                    thinking_budget_tokens: gw.thinking_budget_tokens,
+                };
+                match client.configure_gateway(&req).await {
+                    Ok(next_gw) => {
+                        state.gateway_status = Some(next_gw);
+                        updated_notes.push(format!("runtime gateway model={model_id}"));
+                    }
+                    Err(err) => {
+                        state.push_feed(FeedKind::Error, "MODEL GATEWAY ERROR", err.to_string());
+                    }
+                }
+            }
+            if updated_notes.is_empty() {
+                state.push_feed(
+                    FeedKind::System,
+                    "MODEL",
+                    format!(
+                        "No unauthenticated runtime gateway or persisted gateway config found to update to '{model_id}'. Configure gateway first or set api_key_env in config.json."
+                    ),
+                );
+            } else {
+                state.status_line = format!("Model -> {model_id}");
+                state.push_feed(FeedKind::System, "MODEL UPDATED", updated_notes.join(" | "));
+            }
+            false
+        }
         SlashCommand::SendTurn(content) => {
             state.push_feed(FeedKind::User, "YOU", content.clone());
             let expanded = expand_at_file_refs(client, state, &session_id, &content).await;
+            let attachment_ids = state.take_staged_attachment_ids();
             match client
                 .submit_turn(
                     &session_id,
@@ -1322,7 +1738,7 @@ async fn execute_command(
                         stream: false,
                         timestamp_ms: now_ms(),
                         max_tool_rounds: None,
-                        attachment_ids: Vec::new(),
+                        attachment_ids,
                     },
                 )
                 .await

@@ -195,6 +195,8 @@
         <div class="composer-wrap studio-only" id="composer-wrap">
           <div class="composer-dock">
             <form class="composer-form" id="studio-composer-form">
+              <div class="composer-attachments is-hidden" id="composer-attachments" aria-label="已附加图片"></div>
+              <input type="file" id="composer-attachment-input" class="is-hidden" accept="image/png,image/jpeg,image/webp" multiple aria-label="上传图片附件">
               <label for="studio-input" class="visually-hidden">输入消息</label>
               <textarea id="studio-input" rows="1" placeholder="问问 Axon Soma"></textarea>
               <div class="composer-bar">
@@ -203,6 +205,13 @@
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                       <line x1="12" y1="5" x2="12" y2="19"/>
                       <line x1="5" y1="12" x2="19" y2="12"/>
+                    </svg>
+                  </button>
+                  <button type="button" class="composer-icon-btn" id="btn-composer-attach" title="附加图片 (PNG/JPEG/WebP，支持粘贴)" aria-label="附加图片">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="5" width="18" height="14" rx="2"/>
+                      <circle cx="8.5" cy="10.5" r="1.5"/>
+                      <path d="m21 15-5-5L5 21"/>
                     </svg>
                   </button>
                   <button type="button" class="composer-pill-btn" id="btn-composer-workspace" title="查看或切换当前工作区">
@@ -272,6 +281,9 @@
 
         <div class="drawer-tabs" id="drawer-tabs">
           <button type="button" class="drawer-tab" data-drawer-tab="tools">工作区</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="tokens">用量</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="checkpoints">快照</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="harness">治理</button>
           <button type="button" class="drawer-tab" data-drawer-tab="extensions">扩展</button>
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
           <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
@@ -329,6 +341,44 @@
               <span class="launcher-text">
                 <span class="launcher-title">扩展中心</span>
                 <span class="launcher-desc">隔离插件包、能力协商与清单管理</span>
+              </span>
+            </button>
+            <button type="button" class="launcher-card" data-panel-launch="tokens">
+              <span class="launcher-icon tone-cyan">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="20" x2="18" y2="10"/>
+                  <line x1="12" y1="20" x2="12" y2="4"/>
+                  <line x1="6" y1="20" x2="6" y2="14"/>
+                </svg>
+              </span>
+              <span class="launcher-text">
+                <span class="launcher-title">Token Calls 用量</span>
+                <span class="launcher-desc">单次明细、缓存命中率与来源徽章</span>
+              </span>
+            </button>
+            <button type="button" class="launcher-card" data-panel-launch="checkpoints">
+              <span class="launcher-icon tone-violet">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                  <path d="M3 3v5h5"/>
+                  <path d="M12 7v5l3 2"/>
+                </svg>
+              </span>
+              <span class="launcher-text">
+                <span class="launcher-title">Checkpoints / Fork</span>
+                <span class="launcher-desc">按轮次预览回滚 Diff 与分叉会话</span>
+              </span>
+            </button>
+            <button type="button" class="launcher-card" data-panel-launch="harness">
+              <span class="launcher-icon tone-emerald">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
+                  <path d="m9 12 2 2 4-4"/>
+                </svg>
+              </span>
+              <span class="launcher-text">
+                <span class="launcher-title">Skills · Rules · BG</span>
+                <span class="launcher-desc">指令发现、权限规则与后台进程</span>
               </span>
             </button>
             <button type="button" class="launcher-card" data-panel-launch="audit">
@@ -576,6 +626,132 @@
           </form>
         </div>
 
+        <!-- Token Calls Tab (Harness v3) -->
+        <div class="drawer-pane" id="pane-tokens">
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>Token Calls 汇总</h3>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-usage-calls">刷新</button>
+            </div>
+            <div class="engine-grid" id="usage-summary-grid">
+              <div class="metric-card">
+                <span class="metric-label">总调用 / 真实计费</span>
+                <span class="metric-value mono" id="usage-total-calls">0 / 0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">缓存命中率 (总 / 真实)</span>
+                <span class="metric-value mono" id="usage-cache-hit">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">输入 / 命中缓存</span>
+                <span class="metric-value mono" id="usage-in-cached">0 / 0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">输出 / 推理 Token</span>
+                <span class="metric-value mono" id="usage-out-reason">0 / 0</span>
+              </div>
+            </div>
+            <div class="subhead">按模型汇总</div>
+            <div class="usage-agg-list" id="usage-by-model">
+              <div class="empty-hint">暂无模型调用记录。</div>
+            </div>
+            <div class="subhead">按用途汇总</div>
+            <div class="usage-agg-list" id="usage-by-purpose">
+              <div class="empty-hint">暂无用途分类记录。</div>
+            </div>
+          </div>
+
+          <div class="inspector-card">
+            <h3>单次调用明细</h3>
+            <div class="usage-calls-list" id="usage-calls-list">
+              <div class="empty-hint">尚无 Token 调用记录。</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Checkpoints & Rewind / Fork Tab (Harness v3) -->
+        <div class="drawer-pane" id="pane-checkpoints">
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>Checkpoints &amp; Rewind</h3>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-checkpoints">刷新</button>
+            </div>
+            <div class="honesty-note">回滚前先点击“预览 Diff”核对变更，再确认恢复。</div>
+            <div class="checkpoints-list" id="checkpoints-list">
+              <div class="empty-hint">当前会话暂无 Checkpoint 快照。</div>
+            </div>
+            <div class="rewind-preview-wrap is-hidden" id="rewind-preview-wrap">
+              <div class="card-head-inline">
+                <span class="subhead" id="rewind-preview-title">Rewind 预览</span>
+                <button type="button" class="btn btn-primary btn-xs" id="btn-confirm-rewind">确认恢复</button>
+              </div>
+              <pre class="code-box" id="rewind-preview-box"></pre>
+            </div>
+          </div>
+
+          <form class="inspector-card" id="fork-session-form">
+            <h3>Fork Session（分叉会话）</h3>
+            <div class="form-row-2">
+              <input type="number" id="fork-target-turn" min="0" value="0" placeholder="目标轮次 (target_turn)" required>
+              <input type="text" id="fork-new-session-id" placeholder="新会话 ID" required>
+            </div>
+            <button type="submit" class="btn btn-primary btn-xs full-width" id="btn-fork-session">创建分叉会话</button>
+          </form>
+        </div>
+
+        <!-- Skills / Rules / BG Processes Tab (Harness v3) -->
+        <div class="drawer-pane" id="pane-harness">
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>配置来源 &amp; 沙箱诊断</h3>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-harness">刷新</button>
+            </div>
+            <div class="harness-diag-list" id="config-source-report">
+              <div class="empty-hint">加载配置与 AGENTS.md 发现结果…</div>
+            </div>
+            <div class="subhead">Sandbox 探针</div>
+            <div class="harness-diag-list" id="sandbox-probe-box">
+              <div class="empty-hint">检测沙箱能力…</div>
+            </div>
+          </div>
+
+          <div class="inspector-card">
+            <h3>Skills &amp; Commands</h3>
+            <div class="subhead">SKILL.md 发现列表</div>
+            <div class="skills-list" id="skills-list">
+              <div class="empty-hint">未发现本地 SKILL.md。</div>
+            </div>
+            <div class="subhead">自定义斜杠命令</div>
+            <div class="commands-list" id="commands-list">
+              <div class="empty-hint">未发现自定义命令。</div>
+            </div>
+          </div>
+
+          <form class="inspector-card" id="permission-rules-form">
+            <h3>权限规则 (Allow / Deny)</h3>
+            <label class="field-label" for="rule-allow-tools">允许工具 (allow_tools，逗号分隔)</label>
+            <input type="text" id="rule-allow-tools" placeholder="例如：read_file, list_files">
+            <label class="field-label" for="rule-deny-tools">拒绝工具 (deny_tools，逗号分隔)</label>
+            <input type="text" id="rule-deny-tools" placeholder="例如：run_command">
+            <label class="field-label" for="rule-allow-cmd">允许命令前缀 (allow_command_prefixes)</label>
+            <input type="text" id="rule-allow-cmd" placeholder="例如：cargo test, git status">
+            <label class="field-label" for="rule-deny-cmd">拒绝命令前缀 (deny_command_prefixes)</label>
+            <input type="text" id="rule-deny-cmd" placeholder="例如：rm -rf, git push">
+            <label class="field-label" for="rule-allow-globs">允许写入 Glob (allow_write_globs)</label>
+            <input type="text" id="rule-allow-globs" placeholder="例如：src/**, tests/**">
+            <label class="field-label" for="rule-deny-globs">拒绝写入 Glob (deny_write_globs)</label>
+            <input type="text" id="rule-deny-globs" placeholder="例如：.env*, Cargo.lock">
+            <button type="submit" class="btn btn-primary btn-xs full-width" id="btn-save-rules">保存权限规则</button>
+          </form>
+
+          <div class="inspector-card">
+            <h3>后台进程 (BG Processes)</h3>
+            <div class="bg-processes-list" id="bg-processes-list">
+              <div class="empty-hint">当前会话无后台进程。</div>
+            </div>
+          </div>
+        </div>
+
         <!-- Audit Tab -->
         <div class="drawer-pane" id="pane-audit">
           <div class="inspector-card">
@@ -672,6 +848,27 @@
           <rect x="9" y="9" width="6" height="6"/>
         </svg>
         <span class="popover-item-label">算力池与任务</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-tokens">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>
+        </svg>
+        <span class="popover-item-label">Token Calls 用量</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-checkpoints">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+        </svg>
+        <span class="popover-item-label">Checkpoints / Fork</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-harness">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
+        </svg>
+        <span class="popover-item-label">Skills · 规则 · 后台进程</span>
         <span class="menu-chevron">›</span>
       </button>
       <button type="button" class="popover-item" id="menu-open-audit">

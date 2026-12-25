@@ -830,3 +830,190 @@ async fn v2_review_heartbeat_and_swarm_endpoints_and_ui_markers() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let (st, _, html_bytes) = send_http(addr, Method::GET, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let html_str = String::from_utf8_lossy(&html_bytes);
+
+    let (st, _, api_bytes) = send_http(addr, Method::GET, "/api.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let api_str = String::from_utf8_lossy(&api_bytes);
+
+    let (st, _, app_bytes) = send_http(addr, Method::GET, "/app.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let app_str = String::from_utf8_lossy(&app_bytes);
+
+    // Strict pure-DOM invariant: ZERO innerHTML / outerHTML / document.write across all UI assets.
+    for (name, content) in [
+        ("index.html", html_str.as_ref()),
+        ("api.js", api_str.as_ref()),
+        ("app.js", app_str.as_ref()),
+    ] {
+        assert!(
+            !content.contains("innerHTML"),
+            "{name} must not contain innerHTML"
+        );
+        assert!(
+            !content.contains("outerHTML"),
+            "{name} must not contain outerHTML"
+        );
+        assert!(
+            !content.contains("document.write"),
+            "{name} must not contain document.write"
+        );
+    }
+
+    // Verify all S14 UI markers across index.html, api.js, and app.js.
+    for marker in [
+        "pane-tokens",
+        "usage-calls-list",
+        "pane-checkpoints",
+        "checkpoints-list",
+        "btn-confirm-rewind",
+        "fork-session-form",
+        "pane-harness",
+        "skills-list",
+        "permission-rules-form",
+        "bg-processes-list",
+        "composer-attachment-input",
+        "btn-composer-attach",
+        "composer-attachments",
+    ] {
+        assert!(
+            html_str.contains(marker),
+            "index.html missing S14 marker: {marker}"
+        );
+    }
+
+    for api_fn in [
+        "getConfig",
+        "saveConfig",
+        "getPermissionRules",
+        "savePermissionRules",
+        "listSkills",
+        "listCommands",
+        "listAttachments",
+        "uploadAttachment",
+        "getAttachment",
+        "getUsageCalls",
+        "listCheckpoints",
+        "rewindSession",
+        "forkSession",
+        "listBgProcesses",
+        "stopBgProcess",
+        "attachment_ids",
+    ] {
+        assert!(
+            api_str.contains(api_fn),
+            "api.js missing S14 wrapper: {api_fn}"
+        );
+    }
+
+    for app_marker in [
+        "RealProviderReceipt",
+        "SimulatedMockServer",
+        "EstimatedUnavailable",
+        "refreshUsageCalls",
+        "refreshCheckpoints",
+        "refreshHarnessPanel",
+        "uploadImageFile",
+        "attachment_ids",
+    ] {
+        assert!(
+            app_str.contains(app_marker),
+            "app.js missing S14 marker: {app_marker}"
+        );
+    }
+
+    // Embedded mode roundtrip for Phase 2 /v1/* routes.
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "s14-demo".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 100,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, cfg_bytes) = send_http(addr, Method::GET, "/v1/config", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).expect("parse config");
+    assert!(cfg_json.get("config").is_some());
+    assert!(cfg_json.get("source_report").is_some());
+    assert!(cfg_json.get("sandbox_probe").is_some());
+
+    let (st, _, rules_bytes) = send_http(addr, Method::GET, "/v1/permissions/rules", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rules_json: serde_json::Value = serde_json::from_slice(&rules_bytes).expect("parse rules");
+    assert!(rules_json.get("allow_tools").is_some());
+
+    let updated_rules = serde_json::json!({
+        "allow_tools": ["read_file", "list_files"],
+        "deny_tools": ["run_command"],
+        "allow_command_prefixes": ["cargo test"],
+        "deny_command_prefixes": ["rm -rf"],
+        "allow_write_globs": ["src/**"],
+        "deny_write_globs": [".env*"]
+    });
+    let (st, _, saved_rules_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/permissions/rules",
+        Some(updated_rules),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let saved_rules: serde_json::Value =
+        serde_json::from_slice(&saved_rules_bytes).expect("parse saved rules");
+    assert_eq!(saved_rules["allow_tools"], serde_json::json!(["read_file", "list_files"]));
+
+    let (st, _, skills_bytes) = send_http(addr, Method::GET, "/v1/skills", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let skills_json: serde_json::Value =
+        serde_json::from_slice(&skills_bytes).expect("parse skills");
+    assert!(skills_json.is_array());
+
+    let (st, _, usage_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/s14-demo/usage-calls", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let usage_json: serde_json::Value =
+        serde_json::from_slice(&usage_bytes).expect("parse usage-calls");
+    assert_eq!(usage_json["session_id"], "s14-demo");
+    assert!(usage_json["calls"].is_array());
+    assert!(usage_json["breakdown"].is_object());
+
+    let (st, _, cp_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/s14-demo/checkpoints", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cp_json: serde_json::Value =
+        serde_json::from_slice(&cp_bytes).expect("parse checkpoints");
+    assert!(cp_json.is_array());
+
+    let (st, _, bg_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/s14-demo/bg-processes", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bg_json: serde_json::Value =
+        serde_json::from_slice(&bg_bytes).expect("parse bg-processes");
+    assert!(bg_json.is_array());
+
+    handle.shutdown();
+}

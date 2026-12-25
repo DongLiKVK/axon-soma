@@ -69,6 +69,8 @@
     hasConversation: false,
     activeThemeTokens: {},
     activeRoutingHints: [],
+    stagedAttachments: [],
+    pendingRewindCheckpointId: null,
     engineTimer: null,
     toastTimer: null,
   };
@@ -480,6 +482,9 @@
 
   const PANEL_LABELS = {
     tools: "工作区",
+    tokens: "用量",
+    checkpoints: "快照",
+    harness: "治理",
     extensions: "扩展",
     dispatch: "算力",
     memory: "记忆",
@@ -516,6 +521,9 @@
 
     if (view === "dispatch") refreshEngine();
     if (view === "extensions" && typeof refreshExtensions === "function") refreshExtensions();
+    if (view === "tokens") refreshUsageCalls();
+    if (view === "checkpoints") refreshCheckpoints();
+    if (view === "harness") refreshHarnessPanel();
   }
 
   function setInspectorOpen(open, tabName) {
@@ -830,6 +838,9 @@
         state.toolOutputCard = null;
         setTurnRunning(false);
         refreshActiveDetail();
+        if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
+          refreshUsageCalls();
+        }
         break;
       case "turn_failed":
         hidePrefillHeartbeat();
@@ -1070,6 +1081,15 @@
     }
     await refreshSessions();
     await refreshAnnotations();
+    if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
+      refreshUsageCalls();
+    }
+    if ($("pane-checkpoints") && $("pane-checkpoints").classList.contains("is-active")) {
+      refreshCheckpoints();
+    }
+    if ($("pane-harness") && $("pane-harness").classList.contains("is-active")) {
+      refreshHarnessPanel();
+    }
     connectSse(sessionId);
   }
 
@@ -1661,7 +1681,10 @@
       openGatewayDialog();
       return;
     }
-    appendFeed("user", "你", content.trim(), [], false, false);
+    const attachmentIds = state.stagedAttachments.map((a) => a.id);
+    const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
+    appendFeed("user", "你", content.trim(), attMeta, false, false);
+    clearStagedAttachments();
     setTurnRunning(true);
     try {
       await API.submitTurn(state.activeSessionId, {
@@ -1671,6 +1694,7 @@
         dry_run: false,
         stream: true,
         timestamp_ms: Date.now(),
+        attachment_ids: attachmentIds,
       });
       await refreshActiveDetail();
     } finally {
@@ -1680,7 +1704,10 @@
 
   async function runDryTurn(content) {
     if (!state.activeSessionId || !content.trim()) return;
-    appendFeed("user", "你", content.trim(), [], false, false);
+    const attachmentIds = state.stagedAttachments.map((a) => a.id);
+    const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
+    appendFeed("user", "你", content.trim(), attMeta, false, false);
+    clearStagedAttachments();
     const outcome = await API.submitTurn(state.activeSessionId, {
       content: content.trim(),
       requested_tool_names: [],
@@ -1688,6 +1715,7 @@
       dry_run: true,
       stream: false,
       timestamp_ms: Date.now(),
+      attachment_ids: attachmentIds,
     });
     appendFeed(
       "plan",
@@ -1959,6 +1987,483 @@
     }
   }
 
+  const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+  function clearStagedAttachments() {
+    state.stagedAttachments = [];
+    renderStagedAttachments();
+  }
+
+  function renderStagedAttachments() {
+    const strip = $("composer-attachments");
+    if (!strip) return;
+    strip.replaceChildren();
+    if (!state.stagedAttachments.length) {
+      strip.classList.add("is-hidden");
+      return;
+    }
+    strip.classList.remove("is-hidden");
+    for (const att of state.stagedAttachments) {
+      const thumb = document.createElement("img");
+      thumb.className = "attachment-thumb";
+      thumb.setAttribute("src", att.data_url || "");
+      thumb.setAttribute("alt", att.filename || "attachment");
+      const removeBtn = el("button", {
+        type: "button",
+        className: "attachment-remove",
+        text: "×",
+      });
+      removeBtn.setAttribute("aria-label", `移除 ${att.filename || "附件"}`);
+      removeBtn.addEventListener("click", () => {
+        state.stagedAttachments = state.stagedAttachments.filter((item) => item.id !== att.id);
+        renderStagedAttachments();
+      });
+      strip.appendChild(
+        el("div", { className: "attachment-chip" }, [
+          thumb,
+          el("span", { className: "attachment-name", text: att.filename || att.id }),
+          removeBtn,
+        ])
+      );
+    }
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadImageFile(file) {
+    if (!file) return;
+    const mediaType = file.type || "image/png";
+    if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
+      showToast(`不支持的图片格式: ${mediaType}（仅支持 PNG/JPEG/WebP）`, true);
+      return;
+    }
+    try {
+      const localDataUrl = await readFileAsDataUrl(file);
+      const commaIdx = localDataUrl.indexOf(",");
+      const dataBase64 = commaIdx >= 0 ? localDataUrl.slice(commaIdx + 1) : localDataUrl;
+      const filename =
+        file.name && file.name.trim()
+          ? file.name.trim()
+          : `paste-${Date.now()}.${mediaType.split("/")[1] || "png"}`;
+      const meta = await API.uploadAttachment({
+        filename,
+        media_type: mediaType,
+        data_base64: dataBase64,
+      });
+      let dataUrl = localDataUrl;
+      try {
+        const detail = await API.getAttachment(meta.id);
+        if (detail && detail.data_url) dataUrl = detail.data_url;
+      } catch {
+        // Fallback to local data URL if detail fetch fails.
+      }
+      state.stagedAttachments.push({
+        id: meta.id,
+        filename: meta.filename || filename,
+        media_type: meta.media_type || mediaType,
+        data_url: dataUrl,
+      });
+      renderStagedAttachments();
+      showToast(`已附加图片：${meta.filename || filename}`);
+    } catch (err) {
+      showToast(`上传图片失败: ${err.message}`, true);
+    }
+  }
+
+  function provenanceBadgeInfo(prov) {
+    const raw = String(prov || "EstimatedUnavailable");
+    const norm = raw.toLowerCase();
+    if (norm.includes("real")) {
+      return { text: "RealProviderReceipt", cls: "badge-emerald" };
+    }
+    if (norm.includes("simulated") || norm.includes("mock")) {
+      return { text: "SimulatedMockServer", cls: "badge-amber" };
+    }
+    return { text: "EstimatedUnavailable", cls: "badge-subtle" };
+  }
+
+  function fmtPct(val) {
+    if (typeof val !== "number" || Number.isNaN(val)) return "—";
+    return `${val.toFixed(1)}%`;
+  }
+
+  async function refreshUsageCalls() {
+    if (!state.activeSessionId) return;
+    const callsBox = $("usage-calls-list");
+    const byModelBox = $("usage-by-model");
+    const byPurposeBox = $("usage-by-purpose");
+    try {
+      const data = await API.getUsageCalls(state.activeSessionId);
+      const b = (data && data.breakdown) || {};
+      const calls = Array.isArray(data && data.calls) ? data.calls : [];
+
+      if ($("usage-total-calls")) {
+        $("usage-total-calls").textContent = `${b.total_calls || 0} / ${b.real_billed_calls || 0}`;
+      }
+      if ($("usage-cache-hit")) {
+        $("usage-cache-hit").textContent = `${fmtPct(b.overall_cache_hit_rate_pct)} / ${fmtPct(b.real_cache_hit_rate_pct)}`;
+      }
+      if ($("usage-in-cached")) {
+        $("usage-in-cached").textContent = `${b.total_input_tokens || 0} / ${b.total_cached_input_tokens || 0}`;
+      }
+      if ($("usage-out-reason")) {
+        $("usage-out-reason").textContent = `${b.total_output_tokens || 0} / ${b.total_reasoning_tokens || 0}`;
+      }
+
+      if (byModelBox) {
+        byModelBox.replaceChildren();
+        const byModel = Array.isArray(b.by_model) ? b.by_model : [];
+        if (!byModel.length) {
+          byModelBox.appendChild(el("div", { className: "empty-hint", text: "暂无模型调用记录。" }));
+        } else {
+          for (const m of byModel) {
+            byModelBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { className: "mono truncate", text: `${m.model_id} (${m.calls}x)` }),
+                el("span", {
+                  className: "mono",
+                  text: `in:${m.input_tokens || 0} cached:${m.cached_input_tokens || 0} out:${m.output_tokens || 0}`,
+                }),
+              ])
+            );
+          }
+        }
+      }
+
+      if (byPurposeBox) {
+        byPurposeBox.replaceChildren();
+        const byPurpose = Array.isArray(b.by_purpose) ? b.by_purpose : [];
+        if (!byPurpose.length) {
+          byPurposeBox.appendChild(el("div", { className: "empty-hint", text: "暂无用途分类记录。" }));
+        } else {
+          for (const p of byPurpose) {
+            byPurposeBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { className: "mono truncate", text: `${p.purpose} (${p.calls}x)` }),
+                el("span", {
+                  className: "mono",
+                  text: `in:${p.input_tokens || 0} out:${p.output_tokens || 0} rsn:${p.reasoning_tokens || 0}`,
+                }),
+              ])
+            );
+          }
+        }
+      }
+
+      if (callsBox) {
+        callsBox.replaceChildren();
+        if (!calls.length) {
+          callsBox.appendChild(el("div", { className: "empty-hint", text: "尚无 Token 调用记录。" }));
+        } else {
+          for (const c of calls.slice().reverse()) {
+            const pBadge = provenanceBadgeInfo(c.provenance);
+            callsBox.appendChild(
+              el("article", { className: "usage-call-card" }, [
+                el("div", { className: "card-head-inline" }, [
+                  el("span", { className: "mono truncate", text: `${c.model_id || "model"} · ${c.purpose || "turn"}` }),
+                  el("span", { className: `badge ${pBadge.cls}`, text: pBadge.text }),
+                ]),
+                el("div", {
+                  className: "mono usage-call-meta",
+                  text: `in:${c.input_tokens ?? "-"} · cached:${c.cached_input_tokens ?? 0} · out:${c.output_tokens ?? "-"} · rsn:${c.reasoning_tokens ?? 0} · ${c.latency_ms ?? 0}ms`,
+                }),
+              ])
+            );
+          }
+        }
+      }
+    } catch (err) {
+      if (callsBox) {
+        callsBox.replaceChildren(
+          el("div", { className: "empty-hint", text: `加载用量失败: ${err.message}` })
+        );
+      }
+    }
+  }
+
+  async function refreshCheckpoints() {
+    if (!state.activeSessionId) return;
+    const list = $("checkpoints-list");
+    if (!list) return;
+    try {
+      const items = await API.listCheckpoints(state.activeSessionId);
+      const checkpoints = Array.isArray(items) ? items : [];
+      list.replaceChildren();
+      if (!checkpoints.length) {
+        list.appendChild(el("div", { className: "empty-hint", text: "当前会话暂无 Checkpoint 快照。" }));
+        return;
+      }
+      for (const cp of checkpoints) {
+        const filesCount = Array.isArray(cp.files) ? cp.files.length : 0;
+        const previewBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "预览 Diff",
+        });
+        previewBtn.addEventListener("click", async () => {
+          try {
+            const res = await API.rewindSession(state.activeSessionId, {
+              checkpoint_id: cp.checkpoint_id,
+              preview: true,
+            });
+            state.pendingRewindCheckpointId = cp.checkpoint_id;
+            const wrap = $("rewind-preview-wrap");
+            const title = $("rewind-preview-title");
+            const box = $("rewind-preview-box");
+            if (title) title.textContent = `Rewind 预览 · ${cp.checkpoint_id} (Turn #${cp.turn_index})`;
+            if (box) box.textContent = JSON.stringify(res.restore_preview || res, null, 2);
+            if (wrap) wrap.classList.remove("is-hidden");
+            showToast(`已生成 ${cp.checkpoint_id} 恢复预览`);
+          } catch (err) {
+            showToast(`预览失败: ${err.message}`, true);
+          }
+        });
+
+        const forkHereBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "设为分叉点",
+        });
+        forkHereBtn.addEventListener("click", () => {
+          if ($("fork-target-turn")) $("fork-target-turn").value = String(cp.turn_index ?? 0);
+          if ($("fork-new-session-id") && !$("fork-new-session-id").value.trim()) {
+            $("fork-new-session-id").value = `${state.activeSessionId}-fork-t${cp.turn_index ?? 0}`;
+          }
+          showToast(`已填入分叉轮次 #${cp.turn_index ?? 0}`);
+        });
+
+        list.appendChild(
+          el("article", { className: "checkpoint-card" }, [
+            el("div", { className: "card-head-inline" }, [
+              el("span", { className: "mono truncate", text: `Turn #${cp.turn_index} · ${cp.label || cp.checkpoint_id}` }),
+              el("span", { className: "badge badge-subtle", text: `${filesCount} files` }),
+            ]),
+            el("div", { className: "ext-desc mono", text: `id=${cp.checkpoint_id}` }),
+            el("div", { className: "ext-actions" }, [forkHereBtn, previewBtn]),
+          ])
+        );
+      }
+    } catch (err) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: `加载 Checkpoints 失败: ${err.message}` })
+      );
+    }
+  }
+
+  function parseRuleListInput(raw) {
+    return String(raw || "")
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function renderConfigAndSandbox(cfgView) {
+    const srcBox = $("config-source-report");
+    const sbBox = $("sandbox-probe-box");
+    if (srcBox) {
+      srcBox.replaceChildren();
+      const rep = cfgView && cfgView.source_report;
+      if (!rep) {
+        srcBox.appendChild(el("div", { className: "empty-hint", text: "无配置来源信息。" }));
+      } else {
+        const sources = Array.isArray(rep.loaded_sources)
+          ? rep.loaded_sources
+          : Array.isArray(rep.sources)
+            ? rep.sources
+            : [];
+        const agents = Array.isArray(rep.instruction_files)
+          ? rep.instruction_files
+          : Array.isArray(rep.agents_files)
+            ? rep.agents_files
+            : [];
+        if (sources.length) {
+          for (const s of sources) {
+            srcBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { text: "Config" }),
+                el("span", { className: "mono truncate", text: typeof s === "string" ? s : JSON.stringify(s) }),
+              ])
+            );
+          }
+        }
+        if (agents.length) {
+          for (const a of agents) {
+            srcBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { text: "AGENTS.md" }),
+                el("span", { className: "mono truncate", text: typeof a === "string" ? a : JSON.stringify(a) }),
+              ])
+            );
+          }
+        }
+        if (!sources.length && !agents.length) {
+          srcBox.appendChild(
+            el("div", { className: "audit-row" }, [
+              el("span", { text: "Source Report" }),
+              el("span", { className: "mono truncate", text: JSON.stringify(rep) }),
+            ])
+          );
+        }
+      }
+    }
+    if (sbBox) {
+      sbBox.replaceChildren();
+      const sb = cfgView && cfgView.sandbox_probe;
+      if (!sb) {
+        sbBox.appendChild(el("div", { className: "empty-hint", text: "无沙箱诊断信息。" }));
+      } else {
+        sbBox.appendChild(
+          el("div", { className: "audit-row" }, [
+            el("span", { text: "Profile (requested / active)" }),
+            el("span", { className: "mono", text: `${sb.requested || "off"} / ${sb.active || "off"}` }),
+          ])
+        );
+        sbBox.appendChild(
+          el("div", { className: "audit-row" }, [
+            el("span", { text: "Backend" }),
+            el("span", { className: "mono", text: String(sb.backend || "none") }),
+          ])
+        );
+        if (sb.degraded_reason) {
+          sbBox.appendChild(el("div", { className: "ext-diag", text: sb.degraded_reason }));
+        }
+      }
+    }
+  }
+
+  function renderSkillsAndCommands(skills, commands) {
+    const skillsBox = $("skills-list");
+    if (skillsBox) {
+      skillsBox.replaceChildren();
+      const arr = Array.isArray(skills) ? skills : [];
+      if (!arr.length) {
+        skillsBox.appendChild(el("div", { className: "empty-hint", text: "未发现本地 SKILL.md。" }));
+      } else {
+        for (const sk of arr) {
+          skillsBox.appendChild(
+            el("div", { className: "harness-item" }, [
+              el("div", { className: "card-head-inline" }, [
+                el("span", { className: "mono truncate", text: sk.name || "skill" }),
+                el("span", { className: "badge badge-cyan", text: sk.scope || "local" }),
+              ]),
+              sk.description ? el("div", { className: "ext-desc", text: sk.description }) : null,
+              sk.path ? el("div", { className: "ext-desc mono", text: sk.path }) : null,
+            ])
+          );
+        }
+      }
+    }
+
+    const cmdsBox = $("commands-list");
+    if (cmdsBox) {
+      cmdsBox.replaceChildren();
+      const arr = Array.isArray(commands) ? commands : [];
+      if (!arr.length) {
+        cmdsBox.appendChild(el("div", { className: "empty-hint", text: "未发现自定义命令。" }));
+      } else {
+        for (const cmd of arr) {
+          cmdsBox.appendChild(
+            el("div", { className: "harness-item" }, [
+              el("div", { className: "card-head-inline" }, [
+                el("span", { className: "mono truncate", text: `/${cmd.name || "cmd"}` }),
+                el("span", { className: "badge badge-subtle", text: cmd.scope || "local" }),
+              ]),
+              cmd.description ? el("div", { className: "ext-desc", text: cmd.description }) : null,
+            ])
+          );
+        }
+      }
+    }
+  }
+
+  function populatePermissionRulesForm(rules) {
+    if (!rules) return;
+    if ($("rule-allow-tools")) $("rule-allow-tools").value = (rules.allow_tools || []).join(", ");
+    if ($("rule-deny-tools")) $("rule-deny-tools").value = (rules.deny_tools || []).join(", ");
+    if ($("rule-allow-cmd")) $("rule-allow-cmd").value = (rules.allow_command_prefixes || []).join(", ");
+    if ($("rule-deny-cmd")) $("rule-deny-cmd").value = (rules.deny_command_prefixes || []).join(", ");
+    if ($("rule-allow-globs")) $("rule-allow-globs").value = (rules.allow_write_globs || []).join(", ");
+    if ($("rule-deny-globs")) $("rule-deny-globs").value = (rules.deny_write_globs || []).join(", ");
+  }
+
+  function renderBgProcesses(procs) {
+    const box = $("bg-processes-list");
+    if (!box) return;
+    box.replaceChildren();
+    const arr = Array.isArray(procs) ? procs : [];
+    if (!arr.length) {
+      box.appendChild(el("div", { className: "empty-hint", text: "当前会话无后台进程。" }));
+      return;
+    }
+    for (const p of arr) {
+      const running = Boolean(p.running);
+      const statusBadge = el("span", {
+        className: `badge ${running ? "badge-cyan" : "badge-subtle"}`,
+        text: running ? "running" : `exited (${p.exit_code ?? "-"})`,
+      });
+      const actions = [];
+      if (running) {
+        const stopBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "Stop",
+        });
+        stopBtn.addEventListener("click", async () => {
+          stopBtn.disabled = true;
+          try {
+            await API.stopBgProcess(state.activeSessionId, p.proc_id);
+            showToast(`已停止后台进程 ${p.proc_id}`);
+            await refreshHarnessPanel();
+          } catch (err) {
+            showToast(`停止失败: ${err.message}`, true);
+            stopBtn.disabled = false;
+          }
+        });
+        actions.push(stopBtn);
+      }
+      box.appendChild(
+        el("article", { className: "harness-item" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono truncate", text: `${p.proc_id} · pid:${p.pid ?? "-"}` }),
+            statusBadge,
+          ]),
+          el("div", { className: "ext-desc mono", text: p.command || "" }),
+          p.sandbox_report
+            ? el("div", {
+                className: "ext-desc mono",
+                text: `sandbox: ${p.sandbox_report.active || "off"} (${p.sandbox_report.backend || "none"})`,
+              })
+            : null,
+          actions.length ? el("div", { className: "ext-actions" }, actions) : null,
+        ])
+      );
+    }
+  }
+
+  async function refreshHarnessPanel() {
+    const [cfgRes, skillsRes, cmdsRes, rulesRes, procsRes] = await Promise.allSettled([
+      API.getConfig(),
+      API.listSkills(),
+      API.listCommands(),
+      API.getPermissionRules(),
+      state.activeSessionId ? API.listBgProcesses(state.activeSessionId) : Promise.resolve([]),
+    ]);
+    if (cfgRes.status === "fulfilled") renderConfigAndSandbox(cfgRes.value);
+    renderSkillsAndCommands(
+      skillsRes.status === "fulfilled" ? skillsRes.value : [],
+      cmdsRes.status === "fulfilled" ? cmdsRes.value : []
+    );
+    if (rulesRes.status === "fulfilled") populatePermissionRulesForm(rulesRes.value);
+    renderBgProcesses(procsRes.status === "fulfilled" ? procsRes.value : []);
+  }
+
   function renderRecallHits(hits) {
     const box = $("recall-results");
     box.replaceChildren();
@@ -2048,8 +2553,119 @@
     if (menuMemory) menuMemory.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "memory"); });
     const menuDispatch = $("menu-open-dispatch");
     if (menuDispatch) menuDispatch.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "dispatch"); });
+    const menuTokens = $("menu-open-tokens");
+    if (menuTokens) menuTokens.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "tokens"); });
+    const menuCheckpoints = $("menu-open-checkpoints");
+    if (menuCheckpoints) menuCheckpoints.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "checkpoints"); });
+    const menuHarness = $("menu-open-harness");
+    if (menuHarness) menuHarness.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "harness"); });
     const menuAudit = $("menu-open-audit");
     if (menuAudit) menuAudit.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "audit"); });
+
+    const attachBtn = $("btn-composer-attach");
+    const attachInput = $("composer-attachment-input");
+    if (attachBtn && attachInput) {
+      attachBtn.addEventListener("click", () => attachInput.click());
+      attachInput.addEventListener("change", async () => {
+        const files = Array.from(attachInput.files || []);
+        attachInput.value = "";
+        for (const file of files) {
+          await uploadImageFile(file);
+        }
+      });
+    }
+
+    const studioInputEl = $("studio-input");
+    if (studioInputEl) {
+      studioInputEl.addEventListener("paste", async (e) => {
+        const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+        const imageItems = items.filter((item) => item.kind === "file" && ALLOWED_IMAGE_TYPES.has(item.type));
+        if (!imageItems.length) return;
+        e.preventDefault();
+        for (const item of imageItems) {
+          const file = item.getAsFile();
+          if (file) await uploadImageFile(file);
+        }
+      });
+    }
+
+    const refreshUsageBtn = $("btn-refresh-usage-calls");
+    if (refreshUsageBtn) refreshUsageBtn.addEventListener("click", () => refreshUsageCalls());
+
+    const refreshCpBtn = $("btn-refresh-checkpoints");
+    if (refreshCpBtn) refreshCpBtn.addEventListener("click", () => refreshCheckpoints());
+
+    const confirmRewindBtn = $("btn-confirm-rewind");
+    if (confirmRewindBtn) {
+      confirmRewindBtn.addEventListener("click", async () => {
+        if (!state.activeSessionId || !state.pendingRewindCheckpointId) return;
+        confirmRewindBtn.disabled = true;
+        try {
+          const res = await API.rewindSession(state.activeSessionId, {
+            checkpoint_id: state.pendingRewindCheckpointId,
+            preview: false,
+          });
+          const box = $("rewind-preview-box");
+          if (box) box.textContent = JSON.stringify(res.restore_report || res, null, 2);
+          showToast(`已恢复到 ${state.pendingRewindCheckpointId}`);
+          state.pendingRewindCheckpointId = null;
+          await refreshCheckpoints();
+          await refreshActiveDetail();
+        } catch (err) {
+          showToast(`恢复失败: ${err.message}`, true);
+        } finally {
+          confirmRewindBtn.disabled = false;
+        }
+      });
+    }
+
+    const forkForm = $("fork-session-form");
+    if (forkForm) {
+      forkForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!state.activeSessionId) return;
+        const targetTurn = Number($("fork-target-turn").value || 0);
+        const newSessionId = $("fork-new-session-id").value.trim();
+        if (!newSessionId) return;
+        try {
+          const summary = await API.forkSession(state.activeSessionId, {
+            target_turn: targetTurn,
+            new_session_id: newSessionId,
+            timestamp_ms: Date.now(),
+          });
+          $("fork-new-session-id").value = "";
+          await refreshSessions();
+          await selectSession(summary.session_id || newSessionId);
+          showToast(`已分叉会话：${summary.session_id || newSessionId}`);
+        } catch (err) {
+          showToast(`分叉失败: ${err.message}`, true);
+        }
+      });
+    }
+
+    const refreshHarnessBtn = $("btn-refresh-harness");
+    if (refreshHarnessBtn) refreshHarnessBtn.addEventListener("click", () => refreshHarnessPanel());
+
+    const rulesForm = $("permission-rules-form");
+    if (rulesForm) {
+      rulesForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const saved = await API.savePermissionRules({
+            allow_tools: parseRuleListInput($("rule-allow-tools").value),
+            deny_tools: parseRuleListInput($("rule-deny-tools").value),
+            allow_command_prefixes: parseRuleListInput($("rule-allow-cmd").value),
+            deny_command_prefixes: parseRuleListInput($("rule-deny-cmd").value),
+            allow_write_globs: parseRuleListInput($("rule-allow-globs").value),
+            deny_write_globs: parseRuleListInput($("rule-deny-globs").value),
+          });
+          populatePermissionRulesForm(saved);
+          showToast("已保存权限规则");
+        } catch (err) {
+          showToast(`保存规则失败: ${err.message}`, true);
+        }
+      });
+    }
 
     const gatewayDialog = $("gateway-dialog");
     const closeGatewayBtn = $("btn-close-gateway-dialog");

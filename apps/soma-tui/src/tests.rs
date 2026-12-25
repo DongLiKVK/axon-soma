@@ -1110,3 +1110,83 @@ fn v2_review_and_delivery_slash_commands_parse() {
         Some(crate::SidebarPanel::Jobs)
     );
 }
+
+#[test]
+fn v3_slash_commands_usage_panel_and_custom_expansion() {
+    assert_eq!(
+        SlashCommand::parse("/rewind cp_123"),
+        Some(SlashCommand::Rewind {
+            target: Some("cp_123".to_string()),
+            preview: false,
+        })
+    );
+    assert_eq!(
+        SlashCommand::parse("/fork branch-a"),
+        Some(SlashCommand::Fork("branch-a".to_string()))
+    );
+    assert_eq!(SlashCommand::parse("/usage"), Some(SlashCommand::Usage));
+    assert_eq!(SlashCommand::parse("/skills"), Some(SlashCommand::Skills));
+    assert_eq!(SlashCommand::parse("/rules"), Some(SlashCommand::Rules));
+    assert_eq!(SlashCommand::parse("/bg"), Some(SlashCommand::BgList));
+    assert_eq!(
+        SlashCommand::parse("/bg stop proc-9"),
+        Some(SlashCommand::BgStop("proc-9".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/attach shot.png"),
+        Some(SlashCommand::Attach("shot.png".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/model gpt-4o-mini"),
+        Some(SlashCommand::Model("gpt-4o-mini".to_string()))
+    );
+    assert_eq!(
+        crate::SidebarPanel::parse("usage"),
+        Some(crate::SidebarPanel::Usage)
+    );
+
+    let mut state = AppState::new("http://127.0.0.1:4780".to_string(), "s1".to_string());
+    state.custom_commands = vec![soma_core::CustomCommandEntry {
+        name: "review".to_string(),
+        description: "Quick review".to_string(),
+        scope: "workspace".to_string(),
+        template: "Review this: $ARGUMENTS".to_string(),
+        source_path: std::path::PathBuf::from(".soma/commands/review.md"),
+    }];
+    let expanded = state.expand_custom_slash("/review src/lib.rs");
+    assert_eq!(
+        expanded,
+        Some(("review".to_string(), "Review this: src/lib.rs".to_string()))
+    );
+
+    state.apply_bridge_event(BridgeEvent::CallUsageRecorded {
+        session_id: "s1".to_string(),
+        record: soma_core::CallUsageRecord {
+            call_id: "c1".to_string(),
+            session_id: "s1".to_string(),
+            turn_index: 1,
+            round_index: 0,
+            purpose: soma_core::CallUsagePurpose::Turn,
+            provider_id: "mock".to_string(),
+            model_id: "m-test".to_string(),
+            api_format: "OpenaiCompat".to_string(),
+            input_tokens: Some(100),
+            cached_input_tokens: Some(40),
+            cache_creation_tokens: None,
+            output_tokens: Some(20),
+            reasoning_tokens: Some(5),
+            latency_ms: 42,
+            provenance: axon_protocol::UsageProvenance::SimulatedMockServer,
+            estimated_cost_usd: None,
+            timestamp_ms: 1000,
+        },
+    });
+    assert_eq!(state.usage_calls.len(), 1);
+    state.active_panel = crate::SidebarPanel::Usage;
+
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| crate::ui::render(frame, &state))
+        .expect("render usage panel");
+}

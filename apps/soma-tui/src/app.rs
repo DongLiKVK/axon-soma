@@ -1,14 +1,21 @@
+use std::path::Path;
 use std::time::Instant;
 
 use axon_observability::PrefillHeartbeat;
-use axon_protocol::UsageProvenance;
+use axon_protocol::{UsageProvenance, base64_encode};
+use soma_core::skills_discovery::expand_custom_command;
 use soma_core::{
-    AxonEngineStatus, BridgeEvent, DiffAnnotation, ExtensionRecordView, ExtensionsOverview,
-    GatewayStatusView, PendingToolApproval, SessionDetail, SessionSummary, SwarmProjection,
-    ViewMode,
+    AttachmentMetaView, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent, CallUsageRecord,
+    ConfigResponseView, CustomCommandEntry, DiffAnnotation, ExtensionHealth, ExtensionRecordView,
+    ExtensionsOverview, GatewayStatusView, McpRuntimeStatus, PendingToolApproval, SessionDetail,
+    SessionSummary, SkillIndexEntry, SwarmProjection, ToolsOverview, UploadAttachmentRequest,
+    UsageBreakdown, UsageCallsResponse, ViewMode,
 };
 
-use crate::{extract_trailing_at_fragment, filter_workspace_completions};
+use crate::{extract_trailing_at_fragment, filter_workspace_completions, format_doctor_report};
+
+/// Maximum image attachment size accepted by `/attach` (8 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum feed entries retained in memory for O(1) TUI footprint.
 pub const MAX_FEED_ENTRIES: usize = 200;
@@ -31,6 +38,7 @@ pub enum SidebarPanel {
     Approvals,
     Jobs,
     Extensions,
+    Usage,
 }
 
 impl SidebarPanel {
@@ -42,6 +50,7 @@ impl SidebarPanel {
             Self::Approvals => "Appr",
             Self::Jobs => "Jobs",
             Self::Extensions => "Ext",
+            Self::Usage => "Usage",
         }
     }
 
@@ -53,6 +62,7 @@ impl SidebarPanel {
             "approvals" | "approval" | "appr" | "2" => Some(Self::Approvals),
             "jobs" | "engine" | "swarm" | "4771" | "3" => Some(Self::Jobs),
             "ext" | "extensions" | "extension" | "4" => Some(Self::Extensions),
+            "usage" | "calls" | "tokens" | "cost" | "5" => Some(Self::Usage),
             _ => None,
         }
     }
@@ -250,6 +260,18 @@ pub enum SlashCommand {
     },
     PrDraft(Option<String>),
     SwarmRefresh,
+    Rewind {
+        target: Option<String>,
+        preview: bool,
+    },
+    Fork(String),
+    Usage,
+    Skills,
+    Rules,
+    BgList,
+    BgStop(String),
+    Attach(String),
+    Model(String),
     Help,
     Quit,
     SendTurn(String),
@@ -374,6 +396,14 @@ impl SlashCommand {
                 Some(rest.to_string())
             })),
             "/swarm" => Some(Self::SwarmRefresh),
+            "/rewind" => Some(parse_rewind_slash(rest)),
+            "/fork" if !rest.is_empty() => Some(Self::Fork(rest.to_string())),
+            "/usage" => Some(Self::Usage),
+            "/skills" => Some(Self::Skills),
+            "/rules" => Some(Self::Rules),
+            "/bg" => parse_bg_slash(rest).or(Some(Self::Help)),
+            "/attach" if !rest.is_empty() => Some(Self::Attach(rest.to_string())),
+            "/model" if !rest.is_empty() => Some(Self::Model(rest.to_string())),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),
         }
@@ -395,6 +425,11 @@ pub struct AppState {
     pub pending_approvals: Vec<PendingToolApproval>,
     pub extensions: Vec<ExtensionRecordView>,
     pub extensions_dirty: bool,
+    pub usage_calls: Vec<CallUsageRecord>,
+    pub usage_breakdown: Option<UsageBreakdown>,
+    pub custom_commands: Vec<CustomCommandEntry>,
+    pub staged_attachments: Vec<AttachmentMetaView>,
+    pub background_processes: Vec<BackgroundProcessInfo>,
     pub telemetry: TelemetryState,
     pub workspace_files_cache: Option<Vec<String>>,
     pub feed: Vec<FeedEntry>,
@@ -431,6 +466,11 @@ impl AppState {
             pending_approvals: Vec::new(),
             extensions: Vec::new(),
             extensions_dirty: false,
+            usage_calls: Vec::new(),
+            usage_breakdown: None,
+            custom_commands: Vec::new(),
+            staged_attachments: Vec::new(),
+            background_processes: Vec::new(),
             telemetry: TelemetryState::default(),
             workspace_files_cache: None,
             feed: vec![FeedEntry {
@@ -470,6 +510,44 @@ impl AppState {
     pub fn apply_extensions_overview(&mut self, ov: ExtensionsOverview) {
         self.extensions = ov.extensions;
         self.extensions_dirty = false;
+    }
+
+    /// Replaces per-call usage history and breakdown from `GET /v1/sessions/{id}/usage-calls`.
+    pub fn apply_usage_calls(&mut self, resp: UsageCallsResponse) {
+        self.usage_calls = resp.calls;
+        if self.usage_calls.len() > MAX_FEED_ENTRIES {
+            let drain = self.usage_calls.len() - MAX_FEED_ENTRIES;
+            self.usage_calls.drain(0..drain);
+        }
+        self.usage_breakdown = Some(resp.breakdown);
+    }
+
+    /// Expands a discovered custom `/command [args]` template when `input` matches a loaded
+    /// [`CustomCommandEntry`]. Returns `(command_name, expanded_prompt)`.
+    #[must_use]
+    pub fn expand_custom_slash(&self, input: &str) -> Option<(String, String)> {
+        let trimmed = input.trim();
+        let after_slash = trimmed.strip_prefix('/')?;
+        let (name, args) = match after_slash.split_once(char::is_whitespace) {
+            Some((n, a)) => (n.trim(), a.trim()),
+            None => (after_slash.trim(), ""),
+        };
+        if name.is_empty() {
+            return None;
+        }
+        let entry = self
+            .custom_commands
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))?;
+        Some((entry.name.clone(), expand_custom_command(entry, args)))
+    }
+
+    /// Drains all staged attachment IDs to include in the next `SubmitTurnRequest`.
+    pub fn take_staged_attachment_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.staged_attachments)
+            .into_iter()
+            .map(|a| a.id)
+            .collect()
     }
 
     /// Adjusts the right workspace panel width, clamped to `24..=48` columns.
@@ -921,10 +999,18 @@ impl AppState {
                 self.swarm_projection = Some(projection);
             }
             BridgeEvent::CallUsageRecorded { record, .. } => {
+                let prov_badge = usage_provenance_badge(record.provenance);
+                let in_tok = record
+                    .input_tokens
+                    .map_or_else(|| "-".to_string(), |v| v.to_string());
+                let out_tok = record
+                    .output_tokens
+                    .map_or_else(|| "-".to_string(), |v| v.to_string());
                 self.status_line = format!(
-                    "Call {} · {} ({:?})",
-                    record.model_id, record.latency_ms, record.provenance
+                    "Call {} · {in_tok}/{out_tok} tok · {}ms ({prov_badge})",
+                    record.model_id, record.latency_ms
                 );
+                self.record_usage_call(record);
             }
             BridgeEvent::CheckpointCreated {
                 checkpoint_id,
@@ -932,8 +1018,14 @@ impl AppState {
                 ..
             } => {
                 self.status_line = format!("Checkpoint {checkpoint_id} @ turn {turn_index}");
+                self.push_feed(
+                    FeedKind::System,
+                    "CHECKPOINT CREATED",
+                    format!("{checkpoint_id} (turn #{turn_index})"),
+                );
             }
             BridgeEvent::SessionRewound { checkpoint_id, .. } => {
+                self.status_line = format!("Rewound to {checkpoint_id}");
                 self.push_feed(
                     FeedKind::System,
                     "SESSION REWOUND",
@@ -944,6 +1036,18 @@ impl AppState {
                 proc_id, status, ..
             } => {
                 self.status_line = format!("BG {proc_id}: {status}");
+                if let Some(proc_info) = self
+                    .background_processes
+                    .iter_mut()
+                    .find(|p| p.proc_id == proc_id)
+                {
+                    proc_info.running = status.eq_ignore_ascii_case("running");
+                }
+                self.push_feed(
+                    FeedKind::System,
+                    "BG PROCESS",
+                    format!("{proc_id}: {status}"),
+                );
             }
         }
     }
@@ -1011,6 +1115,206 @@ impl AppState {
             self.sessions.push(summary);
         }
     }
+
+    fn record_usage_call(&mut self, record: CallUsageRecord) {
+        if let Some(bd) = self.usage_breakdown.as_mut() {
+            bd.total_calls = bd.total_calls.saturating_add(1);
+            match record.provenance {
+                UsageProvenance::RealProviderReceipt => {
+                    bd.real_billed_calls = bd.real_billed_calls.saturating_add(1);
+                }
+                UsageProvenance::SimulatedMockServer => {
+                    bd.simulated_calls = bd.simulated_calls.saturating_add(1);
+                }
+                UsageProvenance::EstimatedUnavailable => {
+                    bd.estimated_calls = bd.estimated_calls.saturating_add(1);
+                }
+            }
+            bd.total_input_tokens = bd
+                .total_input_tokens
+                .saturating_add(record.input_tokens.unwrap_or(0));
+            bd.total_cached_input_tokens = bd
+                .total_cached_input_tokens
+                .saturating_add(record.cached_input_tokens.unwrap_or(0));
+            bd.total_cache_creation_tokens = bd
+                .total_cache_creation_tokens
+                .saturating_add(record.cache_creation_tokens.unwrap_or(0));
+            bd.total_output_tokens = bd
+                .total_output_tokens
+                .saturating_add(record.output_tokens.unwrap_or(0));
+            bd.total_reasoning_tokens = bd
+                .total_reasoning_tokens
+                .saturating_add(record.reasoning_tokens.unwrap_or(0));
+            if let Some(cost) = record.estimated_cost_usd {
+                bd.total_estimated_cost_usd = Some(bd.total_estimated_cost_usd.unwrap_or(0.0) + cost);
+            }
+        }
+        self.usage_calls.push(record);
+        if self.usage_calls.len() > MAX_FEED_ENTRIES {
+            let drain = self.usage_calls.len() - MAX_FEED_ENTRIES;
+            self.usage_calls.drain(0..drain);
+        }
+    }
+}
+
+/// Short provenance label distinguishing real provider receipts from simulated/estimated calls.
+#[must_use]
+pub const fn usage_provenance_badge(provenance: UsageProvenance) -> &'static str {
+    match provenance {
+        UsageProvenance::RealProviderReceipt => "REAL",
+        UsageProvenance::SimulatedMockServer => "SIM",
+        UsageProvenance::EstimatedUnavailable => "EST",
+    }
+}
+
+/// Reads a local image file (`png`/`jpg`/`jpeg`/`webp`, <= 8 MiB) and prepares an
+/// [`UploadAttachmentRequest`] encoded with `axon_protocol::base64_encode`.
+pub fn prepare_image_attachment(path: &Path) -> Result<UploadAttachmentRequest, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let media_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        other => {
+            return Err(format!(
+                "unsupported image extension '.{other}'; expected png, jpg, jpeg, or webp"
+            ));
+        }
+    };
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    if meta.len() == 0 {
+        return Err(format!("image file '{}' is empty", path.display()));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format!(
+            "image '{}' is {} bytes; max allowed is {} bytes (8 MiB)",
+            path.display(),
+            meta.len(),
+            MAX_ATTACHMENT_BYTES
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    Ok(UploadAttachmentRequest {
+        filename,
+        media_type: media_type.to_string(),
+        data_base64: base64_encode(&bytes),
+    })
+}
+
+/// Formats an expanded Harness v3 `/doctor` report including config source, OS sandbox probe,
+/// discovered `SKILL.md` count, and HTTP MCP / extension status.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn format_doctor_report_v3(
+    health: Result<&serde_json::Value, &str>,
+    engine: Result<&AxonEngineStatus, &str>,
+    gateway: Result<&GatewayStatusView, &str>,
+    tools: Result<&ToolsOverview, &str>,
+    extensions: Result<&ExtensionsOverview, &str>,
+    config: Result<&ConfigResponseView, &str>,
+    skills: Result<&[SkillIndexEntry], &str>,
+) -> String {
+    let mut lines = vec![format_doctor_report(
+        health, engine, gateway, tools, extensions,
+    )];
+
+    match config {
+        Ok(cfg) => {
+            let sr = &cfg.source_report;
+            let files = if sr.loaded_files.is_empty() {
+                "none".to_string()
+            } else {
+                sr.loaded_files.join(", ")
+            };
+            let env_ov = if sr.env_overrides_applied.is_empty() {
+                "none".to_string()
+            } else {
+                sr.env_overrides_applied.join(", ")
+            };
+            let auto_prov = sr.auto_detected_provider.as_deref().unwrap_or("none");
+            lines.push(format!(
+                "Config:   files=[{files}] | env_overrides=[{env_ov}] | auto_provider={auto_prov}"
+            ));
+
+            let sp = &cfg.sandbox_probe;
+            let degraded = sp
+                .degraded_reason
+                .as_deref()
+                .map(|r| format!(" | degraded={r}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "OS Sbox:  backend={} | active={} (req={}){degraded}",
+                sp.backend,
+                sp.active.as_str(),
+                sp.requested.as_str()
+            ));
+        }
+        Err(err) => {
+            lines.push(format!("Config:   ERR ({err})"));
+            lines.push(format!("OS Sbox:  ERR ({err})"));
+        }
+    }
+
+    match skills {
+        Ok(list) => {
+            let ws_count = list.iter().filter(|s| s.scope == "workspace").count();
+            let global_count = list.len().saturating_sub(ws_count);
+            lines.push(format!(
+                "Skills:   discovered={} (workspace={ws_count}, global={global_count})",
+                list.len()
+            ));
+        }
+        Err(err) => lines.push(format!("Skills:   ERR ({err})")),
+    }
+
+    match extensions {
+        Ok(ov) => {
+            let mcp_exts: Vec<&ExtensionRecordView> = ov
+                .extensions
+                .iter()
+                .filter(|e| e.mcp_servers_count > 0)
+                .collect();
+            let running = mcp_exts
+                .iter()
+                .filter(|e| e.mcp_runtime_status == Some(McpRuntimeStatus::Running))
+                .count();
+            let degraded = mcp_exts
+                .iter()
+                .filter(|e| {
+                    e.mcp_runtime_status == Some(McpRuntimeStatus::Degraded)
+                        || matches!(e.health, ExtensionHealth::Degraded)
+                })
+                .count();
+            let total_mcp_tools: usize = mcp_exts.iter().map(|e| e.mcp_tools_count).sum();
+            let http_mcp_tools = tools
+                .ok()
+                .map(|t| {
+                    t.tool_sources
+                        .iter()
+                        .filter(|s| s.source_kind.to_ascii_lowercase().contains("http"))
+                        .count()
+                })
+                .unwrap_or(0);
+            lines.push(format!(
+                "MCP/HTTP: servers={} (running={running}, degraded={degraded}) | ext_tools={total_mcp_tools} | http_tools={http_mcp_tools}",
+                mcp_exts.len()
+            ));
+        }
+        Err(err) => lines.push(format!("MCP/HTTP: ERR ({err})")),
+    }
+
+    lines.join("\n")
 }
 
 /// Parses `active` and `recent` jobs from `GET /v1/engine/jobs` (capped at 6 items).
@@ -1121,4 +1425,30 @@ fn parse_commit_slash(rest: &str) -> Option<SlashCommand> {
         return None;
     }
     Some(SlashCommand::Commit { message, confirmed })
+}
+
+fn parse_rewind_slash(rest: &str) -> SlashCommand {
+    let mut preview = false;
+    let mut target: Option<String> = None;
+    for tok in rest.split_whitespace() {
+        if tok == "--preview" || tok == "-p" {
+            preview = true;
+        } else if target.is_none() {
+            target = Some(tok.to_string());
+        }
+    }
+    SlashCommand::Rewind { target, preview }
+}
+
+fn parse_bg_slash(rest: &str) -> Option<SlashCommand> {
+    if rest.is_empty() {
+        return Some(SlashCommand::BgList);
+    }
+    let (action, proc_id) = rest.split_once(char::is_whitespace)?;
+    let proc_id = proc_id.trim();
+    if action.eq_ignore_ascii_case("stop") && !proc_id.is_empty() {
+        Some(SlashCommand::BgStop(proc_id.to_string()))
+    } else {
+        None
+    }
 }

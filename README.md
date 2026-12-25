@@ -64,3 +64,17 @@ On `x86_64-pc-windows-gnu` (MinGW-w64 without MSVC `cl.exe`), `soma-desktop` use
    - Sandboxed `LocalWorkspaceOps` (`crates/soma-core/src/workspace_ops.rs`): 5 built-in tools (`list_files`, `read_file`, `search_text`, `write_file`, `run_command`) implementing all 6 `axon-ops-adapter` traits, strict canonicalized path confinement, automatic `>4 KiB` output offloading to `ResultStore`, and pure-Rust unified diff preview (`build_unified_diff`).
    - Explicit Approval Gate: `Mutating` calls (`write_file`, `run_command`, including live OpenAI `tool_calls`) queue in `pending_approvals` and emit `ApprovalRequested` with unified diff — never mutating disk until explicitly approved (`POST /v1/sessions/{id}/approvals/{approval_id}`) (21 `soma-core` tests).
    - Dual-Surface Tool & Approval Flow: Studio **Tools** drawer + amber inline **Approval Cards** (`Approve & Execute` / `Reject`) and `soma-tui` header `PEND: N` badge + `/tools`, `/ls`, `/read`, `/grep`, `/approve`, `/reject` (9 `soma-tui` tests).
+6. **Harness v3 Foundation & Full Parity (Done)**:
+   - **Gateway Resilience & Multimodal**: Retry with exponential backoff + `Retry-After` (429/502/503/504, pre-delta only, `CancelToken`-aware), `reasoning_effort` / Anthropic `thinking.budget_tokens`, pure-Rust RFC 4648 base64 + redacted inline image blocks (max 8 MiB), plus `OpenaiResponses` (`/v1/responses`) and `GeminiNative` (`streamGenerateContent?alt=sse`) streaming adapters.
+   - **Config, Rules & Per-Call Ledger**: Layered `.soma/config.json` (`env > workspace > user > default`) with `api_key_env` secret-leak guard and env auto-detection; `.soma/permissions.json` (`WorkspacePermissionRules`) with subcommand-split dangerous chaining interception; bounded 500-entry `CallUsageRecord` ledger + `UsageBreakdown` with honest `RealProviderReceipt` vs `SimulatedMockServer` separation.
+   - **Checkpoints, Fork & Progressive Skills**: SHA-256 content-addressed `WorkspaceCheckpointStore` (`/rewind` with diff preview + `/fork`); multi-level `AGENTS.md`/`CLAUDE.md`, `SKILL.md` lightweight catalog + `load_skill`, and custom `.soma/commands/*.md` with `$ARGUMENTS` expansion.
+   - **Remote HTTP MCP, Web Fetch & Sandbox**: Streamable HTTP/SSE `mcp.http.v1` client (`Mcp-Session-Id`), SSRF-hardened read-only `web_fetch` (256 KiB cap + HTML cleaner), `BackgroundProcessManager` (128 KiB ring buffers, process-tree stop, `Drop` cleanup), and honest OS sandbox probe (`windows_process_confined` with explicit `degraded_reason` on Windows).
+   - **Headless Bench CLI & Stage-2 Seam**: `soma-core run` (`-p`, `--prompt-file`, `--output-format text|json|jsonl`, exit codes `0/2/3/4/5`, documented in `docs/headless-bench-adapter.md`) and strongly typed Stage-2 `AxonMissionRequest` / `AxonPoolRaceHints` DTOs in `crates/soma-core/src/engine.rs`.
+   - **Dual Surfaces**: `soma-tui` (`/rewind`, `/fork`, `/usage`, `/skills`, `/rules`, `/bg`, `/attach`, `/model`, Usage Calls panel, expanded `/doctor`) and `soma-desktop` (zero-`innerHTML` pure DOM Token Calls, Checkpoints/Rewind/Fork, Skills/Rules/BG Processes panels, and image picker/paste).
+
+## Headless Runner Quick Start
+
+```bash
+cargo run --locked --offline -p soma-core -- run -p "dry check" --output-format json --permission-mode plan_only
+cargo test --test harness_v3_e2e --locked --offline
+```

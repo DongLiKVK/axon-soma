@@ -11,14 +11,18 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
-    AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AxonDispatchParams,
-    AxonEngineStatus, BridgeEvent, CreateSessionRequest, DiffAnnotation, ExtensionRecordView,
-    ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse, GatewayStatusView,
-    GitCommitRequest, InvokeToolRequest, InvokeToolResponse, PendingToolApproval, PermissionMode,
-    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, RolloutPage, SessionDetail,
-    SessionSummary, SubmitTurnRequest, SwarmProjection, SwitchPermissionModeRequest,
-    SwitchViewModeRequest, ToggleExtensionRequest, ToolsOverview, TurnOutcome, ViewMode,
-    WorkspaceActionResponse, WorkspaceGitStatus, WriteMemoryRequest,
+    AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AttachmentDetailView,
+    AttachmentMetaView, AxonDispatchParams, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent,
+    ConfigResponseView, ConfigureGatewayRequest, CreateSessionRequest, CustomCommandEntry,
+    DiffAnnotation, ExtensionRecordView, ExtensionsOverview, FeedAnnotationsRequest,
+    FeedAnnotationsResponse, ForkSessionRequest, GatewayStatusView, GitCommitRequest,
+    InvokeToolRequest, InvokeToolResponse, PendingToolApproval, PermissionMode, PrDraftRequest,
+    PrDraftResponse, ResolveApprovalRequest, RewindSessionRequest, RewindSessionResponse,
+    RolloutPage, SessionDetail, SessionSummary, SkillIndexEntry, SomaConfigV1, SubmitTurnRequest,
+    SwarmProjection, SwitchPermissionModeRequest, SwitchViewModeRequest, ToggleExtensionRequest,
+    ToolsOverview, TurnOutcome, UploadAttachmentRequest, UsageCallsResponse, ViewMode,
+    WorkspaceActionResponse, WorkspaceCheckpoint, WorkspaceGitStatus, WorkspacePermissionRules,
+    WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -80,6 +84,106 @@ impl BridgeHttpClient {
 
     pub async fn gateway_status(&self) -> Result<GatewayStatusView, TuiError> {
         self.get_json("/v1/gateway").await
+    }
+
+    pub async fn configure_gateway(
+        &self,
+        req: &ConfigureGatewayRequest,
+    ) -> Result<GatewayStatusView, TuiError> {
+        self.post_json("/v1/gateway", req).await
+    }
+
+    pub async fn get_config(&self) -> Result<ConfigResponseView, TuiError> {
+        self.get_json("/v1/config").await
+    }
+
+    pub async fn save_config(&self, config: &SomaConfigV1) -> Result<ConfigResponseView, TuiError> {
+        self.post_json("/v1/config", config).await
+    }
+
+    pub async fn get_permission_rules(&self) -> Result<WorkspacePermissionRules, TuiError> {
+        self.get_json("/v1/permissions/rules").await
+    }
+
+    pub async fn save_permission_rules(
+        &self,
+        rules: &WorkspacePermissionRules,
+    ) -> Result<WorkspacePermissionRules, TuiError> {
+        self.post_json("/v1/permissions/rules", rules).await
+    }
+
+    pub async fn list_skills(&self) -> Result<Vec<SkillIndexEntry>, TuiError> {
+        self.get_json("/v1/skills").await
+    }
+
+    pub async fn list_commands(&self) -> Result<Vec<CustomCommandEntry>, TuiError> {
+        self.get_json("/v1/commands").await
+    }
+
+    pub async fn list_attachments(&self) -> Result<Vec<AttachmentMetaView>, TuiError> {
+        self.get_json("/v1/attachments").await
+    }
+
+    pub async fn upload_attachment(
+        &self,
+        req: &UploadAttachmentRequest,
+    ) -> Result<AttachmentMetaView, TuiError> {
+        self.post_json("/v1/attachments", req).await
+    }
+
+    pub async fn get_attachment(&self, id: &str) -> Result<AttachmentDetailView, TuiError> {
+        self.get_json(&format!("/v1/attachments/{id}")).await
+    }
+
+    pub async fn usage_calls(&self, session_id: &str) -> Result<UsageCallsResponse, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/usage-calls"))
+            .await
+    }
+
+    pub async fn list_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<WorkspaceCheckpoint>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/checkpoints"))
+            .await
+    }
+
+    pub async fn rewind_session(
+        &self,
+        session_id: &str,
+        req: &RewindSessionRequest,
+    ) -> Result<RewindSessionResponse, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/rewind"), req)
+            .await
+    }
+
+    pub async fn fork_session(
+        &self,
+        session_id: &str,
+        req: &ForkSessionRequest,
+    ) -> Result<SessionSummary, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/fork"), req)
+            .await
+    }
+
+    pub async fn list_bg_processes(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<BackgroundProcessInfo>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/bg-processes"))
+            .await
+    }
+
+    pub async fn stop_bg_process(
+        &self,
+        session_id: &str,
+        proc_id: &str,
+    ) -> Result<BackgroundProcessInfo, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/bg-processes/{proc_id}/stop"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
     pub async fn list_records_page(

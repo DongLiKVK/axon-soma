@@ -41,6 +41,15 @@
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
 
     getTools: () => requestJson("GET", "/v1/tools"),
+    getConfig: () => requestJson("GET", "/v1/config"),
+    saveConfig: (payload) => requestJson("POST", "/v1/config", payload),
+    getPermissionRules: () => requestJson("GET", "/v1/permissions/rules"),
+    savePermissionRules: (payload) => requestJson("POST", "/v1/permissions/rules", payload),
+    listSkills: () => requestJson("GET", "/v1/skills"),
+    listCommands: () => requestJson("GET", "/v1/commands"),
+    listAttachments: () => requestJson("GET", "/v1/attachments"),
+    uploadAttachment: (payload) => requestJson("POST", "/v1/attachments", payload),
+    getAttachment: (id) => requestJson("GET", `/v1/attachments/${encodeURIComponent(id)}`),
     setWorkspace: (workspaceRoot) =>
       requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
     getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/diff"),
@@ -94,12 +103,34 @@
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/permission-mode`, {
         permission_mode: permissionMode,
       }),
-    submitTurn: (sessionId, payload) =>
-      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/turns`, payload),
+    submitTurn: (sessionId, payload) => {
+      const body = payload ? { ...payload } : {};
+      if (Array.isArray(body.attachment_ids) && body.attachment_ids.length === 0) {
+        delete body.attachment_ids;
+      }
+      return requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/turns`, body);
+    },
     cancelTurn: (sessionId) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, {}),
     dispatchToEngine: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/dispatch`, payload),
+
+    getUsageCalls: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/usage-calls`),
+    listCheckpoints: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/checkpoints`),
+    rewindSession: (sessionId, payload) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/rewind`, payload),
+    forkSession: (sessionId, payload) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/fork`, payload),
+    listBgProcesses: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/bg-processes`),
+    stopBgProcess: (sessionId, procId) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/bg-processes/${encodeURIComponent(procId)}/stop`,
+        {}
+      ),
 
     writeMemory: (payload) => requestJson("POST", "/v1/memory", payload),
     recallMemory: (payload) => requestJson("POST", "/v1/memory/recall", payload),
