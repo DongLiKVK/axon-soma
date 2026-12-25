@@ -399,7 +399,7 @@ html[data-mode="geek_tui"] .session-item.is-active {
 
 .engine-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -411,15 +411,20 @@ html[data-mode="geek_tui"] .session-item.is-active {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .metric-label {
   font-size: 10px;
   color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .metric-value {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -433,16 +438,131 @@ html[data-mode="geek_tui"] .session-item.is-active {
   border: 1px solid var(--border);
   font-size: 11px;
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
-/* Center Stage */
+.job-item .mono {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-item .badge {
+  flex-shrink: 0;
+}
+
+.stream-paging {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: rgba(15, 20, 31, 0.5);
+  border-bottom: 1px solid var(--border);
+}
+
+.paging-info {
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+/* Rich Markdown, Code & Diff Rendering */
+.rich-p {
+  margin: 0 0 6px;
+}
+.rich-p:last-child { margin-bottom: 0; }
+
+.rich-heading {
+  margin: 6px 0 4px;
+  font-weight: 700;
+  color: var(--cyan);
+}
+
+.rich-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--cyan);
+}
+
+.code-block-wrap {
+  margin: 6px 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.code-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  background: rgba(148, 163, 184, 0.08);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.code-block-pre {
+  margin: 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.diff-line {
+  display: block;
+  padding: 0 4px;
+  white-space: pre;
+}
+.diff-add { background: rgba(52, 211, 153, 0.14); color: var(--emerald); }
+.diff-del { background: rgba(251, 113, 133, 0.14); color: var(--rose); }
+.diff-hunk { background: rgba(56, 189, 248, 0.12); color: var(--cyan); }
+
+.feed-card.is-streaming .feed-body::after {
+  content: "▋";
+  margin-left: 2px;
+  color: var(--cyan);
+  animation: soma-blink 0.9s steps(1) infinite;
+}
+
+@keyframes soma-blink {
+  50% { opacity: 0; }
+}
+
+input[type="password"] {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Center stage needs explicit row slot when paging bar is present */
 .center-stage {
-  display: grid;
-  grid-template-rows: auto 1fr auto;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   overflow: hidden;
+}
+
+.stream-container {
+  flex: 1;
 }
 
 .telemetry-ribbon {
@@ -701,7 +821,7 @@ html[data-mode="geek_tui"] .feed-meta {
 
 .drawer-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   border-bottom: 1px solid var(--border);
 }
 
@@ -956,10 +1076,36 @@ html[data-mode="geek_tui"] .statusbar {
   .kbd-hint { display: none; }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
+  .topbar {
+    gap: 6px;
+    padding: 0 8px;
+    overflow: hidden;
+  }
+  .topbar-left, .topbar-center, .topbar-right { gap: 5px; }
+  .brand-meta,
+  .session-pill .badge,
+  .session-pill .pill-sep { display: none; }
+  .session-pill { max-width: 110px; padding: 3px 7px; }
+  .mode-btn { padding: 4px 8px; font-size: 11px; }
+  .status-chip { padding: 3px 6px; font-size: 10px; }
+  #btn-open-tui { padding: 4px 7px; font-size: 11px; }
   .workbench,
   html[data-mode="geek_tui"] .workbench {
-    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-columns: 210px minmax(0, 1fr);
   }
   .right-drawer { display: none; }
+  .metric-value { font-size: 10.5px; }
+  .engine-grid { gap: 4px; }
+  .metric-card { padding: 5px 6px; }
+  .statusbar {
+    padding: 0 8px;
+    overflow: hidden;
+  }
+  .status-right span:nth-child(n+2),
+  #status-shell-info { display: none; }
+}
+
+@media (max-width: 960px) {
+  .left-rail .panel-section { padding: 8px; }
 }

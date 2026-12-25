@@ -165,6 +165,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: true,
+                stream: false,
                 timestamp_ms: 1001,
             },
         )
@@ -181,6 +182,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: false,
+                stream: false,
                 timestamp_ms: 1002,
             },
         )
@@ -239,6 +241,7 @@ async fn hot_handoff_native_tui_to_studio_shares_watermark_and_prefix() {
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: false,
+                stream: false,
                 timestamp_ms: 3,
             },
         )
@@ -291,6 +294,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
                     requested_tool_names: Vec::new(),
                     memory_query: None,
                     dry_run: false,
+                    stream: false,
                     timestamp_ms: 11,
                 },
             )
@@ -582,6 +586,7 @@ async fn live_turn_without_gateway_config_returns_invalid_request() {
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: false,
+                stream: false,
                 timestamp_ms: 2,
             },
         )
@@ -866,4 +871,223 @@ async fn unconfigured_engine_returns_invalid_request() {
     assert!(!bridge.has_engine());
     let err = bridge.engine_status().await.unwrap_err();
     assert!(matches!(err, SomaError::InvalidRequest(_)));
+}
+
+#[tokio::test]
+async fn runtime_gateway_configure_streams_openai_deltas_over_sse_and_redacts_secrets() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(req.uri().path(), "/v1/chat/completions");
+                    let sse = concat!(
+                        "data: {\"model\":\"oai-mock\",\"choices\":[{\"delta\":{\"content\":\"Stream \"}}]}\n\n",
+                        "data: {\"model\":\"oai-mock\",\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"model\":\"oai-mock\",\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .unwrap(),
+                    )
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let mut rx = bridge.subscribe();
+
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    let cfg_req = serde_json::json!({
+        "provider_id": "mock-oai",
+        "endpoint_url": format!("http://{mock_addr}"),
+        "default_model": "oai-mock",
+        "api_format": "openai_compat",
+        "api_key": "ephemeral-secret-test-value",
+        "expected_provenance": "simulated_mock_server"
+    });
+    let dbg_req: crate::ConfigureGatewayRequest = serde_json::from_value(cfg_req.clone()).unwrap();
+    assert!(!format!("{dbg_req:?}").contains("ephemeral-secret-test-value"));
+
+    let (st, post_body) = http_call(addr, Method::POST, "/v1/gateway", Some(cfg_req)).await;
+    assert_eq!(st, StatusCode::OK);
+    let post_text = String::from_utf8_lossy(&post_body);
+    assert!(!post_text.contains("ephemeral-secret-test-value"));
+    assert!(post_text.contains("\"has_auth\":true"));
+
+    let (st, get_body) = http_call(addr, Method::GET, "/v1/gateway", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&get_body).contains("ephemeral-secret-test-value"));
+
+    let create = serde_json::json!({
+        "session_id": "stream-oai",
+        "model_id": "axon-default",
+        "provider_id": "axon-local",
+        "timestamp_ms": 100
+    });
+    let (st, _) = http_call(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let turn = serde_json::json!({
+        "content": "ping stream",
+        "dry_run": false,
+        "stream": true,
+        "timestamp_ms": 101
+    });
+    let (st, turn_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions/stream-oai/turns",
+        Some(turn),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&turn_body).contains("Stream OK"));
+
+    let mut deltas = Vec::new();
+    let mut saw_completed = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            BridgeEvent::TurnDelta { delta, .. } => deltas.push(delta),
+            BridgeEvent::TurnCompleted { output_text, .. } => {
+                assert_eq!(output_text, "Stream OK");
+                saw_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(deltas, vec!["Stream ", "OK"]);
+    assert!(saw_completed);
+
+    handle.shutdown();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn paginated_records_endpoint_returns_bounded_windows_and_has_more() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    let create = serde_json::json!({
+        "session_id": "page-1",
+        "model_id": "m",
+        "provider_id": "p",
+        "timestamp_ms": 1
+    });
+    http_call(addr, Method::POST, "/v1/sessions", Some(create)).await;
+
+    for i in 1..=5u64 {
+        let turn = serde_json::json!({
+            "content": format!("msg {i}"),
+            "dry_run": true,
+            "timestamp_ms": 10 + i
+        });
+        let (st, _) = http_call(addr, Method::POST, "/v1/sessions/page-1/turns", Some(turn)).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, body1) = http_call(
+        addr,
+        Method::GET,
+        "/v1/sessions/page-1/records?limit=2",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page1: crate::RolloutPage = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(page1.total_records, 6);
+    assert_eq!(page1.records.len(), 2);
+    assert!(page1.has_more);
+    let before = page1.oldest_seq.unwrap();
+
+    let (st, body2) = http_call(
+        addr,
+        Method::GET,
+        &format!("/v1/sessions/page-1/records?before_seq={before}&limit=2"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page2: crate::RolloutPage = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(page2.records.len(), 2);
+    assert!(page2.records.iter().all(|r| r.seq < before));
+    assert!(page2.has_more);
+
+    handle.shutdown();
+}
+
+#[test]
+fn gateway_clear_resets_runtime_gateway_status() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    assert!(!bridge.gateway_status().configured);
+
+    let set = bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("local".to_string()),
+            endpoint_url: Some("http://127.0.0.1:11434".to_string()),
+            default_model: Some("qwen3:8b".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(set.configured);
+    assert!(!set.has_auth);
+
+    let cleared = bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            clear: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!cleared.configured);
 }

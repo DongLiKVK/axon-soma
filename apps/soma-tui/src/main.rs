@@ -21,7 +21,7 @@ use soma_core::{
     DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, SessionBridge, SubmitTurnRequest, ViewMode,
     WriteMemoryRequest, start_bridge_server,
 };
-use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand, render};
+use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand, parse_engine_jobs, render};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -139,6 +139,13 @@ async fn bootstrap_session(
     state.apply_session_detail(detail);
     state.sessions = client.list_sessions().await.unwrap_or_default();
     state.engine_status = client.engine_status().await.ok();
+    state.engine_jobs = client
+        .engine_jobs()
+        .await
+        .ok()
+        .map(|v| parse_engine_jobs(&v))
+        .unwrap_or_default();
+    state.gateway_status = client.gateway_status().await.ok();
     Ok(())
 }
 
@@ -268,8 +275,98 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /mode <studio|geek|tui> | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
             );
+            false
+        }
+        SlashCommand::JobsRefresh => {
+            match client.engine_jobs().await {
+                Ok(val) => {
+                    let jobs = parse_engine_jobs(&val);
+                    let body = if jobs.is_empty() {
+                        "(no jobs)".to_string()
+                    } else {
+                        jobs.iter()
+                            .map(|j| format!("{} [{}] ({})", j.job_id, j.status, j.role))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.engine_jobs = jobs;
+                    state.push_feed(FeedKind::Engine, "4771 JOBS", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "JOBS ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::GatewayInfo => {
+            match client.gateway_status().await {
+                Ok(gw) => {
+                    let body = if gw.configured {
+                        format!(
+                            "{:?} · {} @ {} ({})",
+                            gw.api_format,
+                            gw.provider_id.as_deref().unwrap_or("-"),
+                            gw.endpoint_url.as_deref().unwrap_or("-"),
+                            gw.default_model.as_deref().unwrap_or("-")
+                        )
+                    } else {
+                        "Not configured (use Studio Gateway drawer or POST /v1/gateway)".to_string()
+                    };
+                    state.gateway_status = Some(gw);
+                    state.push_feed(FeedKind::System, "GATEWAY", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "GATEWAY ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::SwitchSession(id) => {
+            match client
+                .attach_client(
+                    &id,
+                    &AttachClientRequest {
+                        client_id: state.client_id.clone(),
+                        surface: ViewMode::NativeTui,
+                        attached_at_ms: now_ms(),
+                        switch_view_mode: false,
+                    },
+                )
+                .await
+            {
+                Ok(detail) => {
+                    state.apply_session_detail(detail);
+                    state.push_feed(FeedKind::System, "SWITCHED SESSION", id);
+                    true
+                }
+                Err(err) => {
+                    state.push_feed(FeedKind::Error, "SWITCH ERROR", err.to_string());
+                    false
+                }
+            }
+        }
+        SlashCommand::LiveTurn(content) => {
+            state.push_feed(FeedKind::User, "YOU (LIVE)", content.clone());
+            match client
+                .submit_turn(
+                    &session_id,
+                    &SubmitTurnRequest {
+                        content,
+                        requested_tool_names: Vec::new(),
+                        memory_query: None,
+                        dry_run: false,
+                        stream: true,
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(out) => {
+                    let body = out.output_text.unwrap_or_default();
+                    if !body.is_empty() {
+                        state.status_line = format!("Live turn #{} completed", out.turn_index);
+                    }
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "LIVE ERROR", err.to_string()),
+            }
             false
         }
         SlashCommand::EngineRefresh => {
@@ -286,6 +383,9 @@ async fn execute_command(
                     state.engine_status = Some(st);
                 }
                 Err(err) => state.push_feed(FeedKind::Error, "ENGINE ERROR", err.to_string()),
+            }
+            if let Ok(val) = client.engine_jobs().await {
+                state.engine_jobs = parse_engine_jobs(&val);
             }
             false
         }
@@ -427,6 +527,7 @@ async fn execute_command(
                         requested_tool_names: Vec::new(),
                         memory_query: None,
                         dry_run: true,
+                        stream: false,
                         timestamp_ms: now_ms(),
                     },
                 )

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axon_budget::{BudgetLedger, BudgetLimits};
 use axon_client_context::{ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore};
-use axon_gateway::{GatewayClient, GatewayConfig};
+use axon_gateway::{GatewayClient, GatewayConfig, ProviderAuth};
 use axon_memory::{
     JsonlMemoryStore, MemoryEntry, MemoryProvenance, MemoryQuery, MemoryRecallHit, MemoryStore,
 };
@@ -14,8 +14,8 @@ use axon_observability::{
 };
 use axon_ops_adapter::MockOpsProvider;
 use axon_protocol::{
-    AttributedFragment, ConfirmedWatermark, GatewayRequest, ProtocolVersion, SegmentKind,
-    TrustTier, UsageProvenance,
+    AttributedFragment, CanonicalSegment, ConfirmedWatermark, GatewayRequest, ProtocolVersion,
+    SegmentKind, TrustTier, UsageProvenance,
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
@@ -24,8 +24,9 @@ use uuid::Uuid;
 
 use crate::{
     AttachClientRequest, AttachedClient, AxonDispatchParams, AxonEngineClient, AxonEngineConfig,
-    AxonEngineHealth, AxonEngineStatus, BridgeEvent, CreateSessionRequest, SessionDetail,
-    SessionSummary, SomaError, SubmitTurnRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
+    AxonEngineHealth, AxonEngineStatus, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest,
+    GatewayApiFormat, GatewayStatusView, RolloutPage, SessionDetail, SessionSummary, SomaError,
+    SubmitTurnRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
@@ -107,6 +108,27 @@ impl ActiveSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RuntimeGateway {
+    client: GatewayClient,
+    api_format: GatewayApiFormat,
+}
+
+impl RuntimeGateway {
+    fn status_view(&self) -> GatewayStatusView {
+        let cfg = self.client.config();
+        GatewayStatusView {
+            configured: true,
+            provider_id: Some(cfg.provider_id.clone()),
+            endpoint_url: Some(cfg.endpoint_url.clone()),
+            default_model: Some(cfg.default_model.clone()),
+            api_format: Some(self.api_format),
+            has_auth: !matches!(cfg.auth, ProviderAuth::None),
+            expected_provenance: Some(cfg.expected_provenance),
+        }
+    }
+}
+
 /// Shared local owner of session ledgers, memory, attachments, traces, and hot-handoff events.
 #[derive(Debug)]
 pub struct SessionBridge {
@@ -118,7 +140,7 @@ pub struct SessionBridge {
     attachments: FileAttachmentStore,
     ops: MockOpsProvider,
     orchestrator: ContextOrchestrator,
-    gateway: Option<GatewayClient>,
+    gateway: RwLock<Option<RuntimeGateway>>,
     engine: Option<AxonEngineClient>,
     events: broadcast::Sender<BridgeEvent>,
 }
@@ -143,7 +165,10 @@ impl SessionBridge {
         let attachments = FileAttachmentStore::open_or_create(&attachments_dir)
             .map_err(|err| SomaError::Context(err.to_string()))?;
         let gateway = match &config.gateway {
-            Some(gw_cfg) => Some(GatewayClient::new(gw_cfg.clone())?),
+            Some(gw_cfg) => Some(RuntimeGateway {
+                client: GatewayClient::new(gw_cfg.clone())?,
+                api_format: GatewayApiFormat::AxonProtocol,
+            }),
             None => None,
         };
         let engine = match &config.engine {
@@ -161,9 +186,103 @@ impl SessionBridge {
             attachments,
             ops: MockOpsProvider::default(),
             orchestrator: ContextOrchestrator::default(),
-            gateway,
+            gateway: RwLock::new(gateway),
             engine,
             events,
+        })
+    }
+
+    /// Returns the redacted status of the active in-memory LLM gateway.
+    #[must_use]
+    pub fn gateway_status(&self) -> GatewayStatusView {
+        self.gateway.read().as_ref().map_or(
+            GatewayStatusView {
+                configured: false,
+                provider_id: None,
+                endpoint_url: None,
+                default_model: None,
+                api_format: None,
+                has_auth: false,
+                expected_provenance: None,
+            },
+            RuntimeGateway::status_view,
+        )
+    }
+
+    /// Configures or clears the in-memory runtime LLM gateway without persisting credentials.
+    pub fn configure_gateway(
+        &self,
+        req: ConfigureGatewayRequest,
+    ) -> Result<GatewayStatusView, SomaError> {
+        if req.clear {
+            *self.gateway.write() = None;
+            return Ok(self.gateway_status());
+        }
+
+        let provider_id = req
+            .provider_id
+            .ok_or_else(|| SomaError::InvalidRequest("provider_id is required".to_string()))?;
+        let endpoint_url = req
+            .endpoint_url
+            .ok_or_else(|| SomaError::InvalidRequest("endpoint_url is required".to_string()))?;
+        let default_model = req
+            .default_model
+            .ok_or_else(|| SomaError::InvalidRequest("default_model is required".to_string()))?;
+        let auth = match req.api_key {
+            Some(ref key) if !key.trim().is_empty() => ProviderAuth::Bearer(key.trim().to_string()),
+            _ => ProviderAuth::None,
+        };
+        let cfg = GatewayConfig {
+            provider_id,
+            endpoint_url,
+            default_model,
+            auth,
+            timeout_ms: req.timeout_ms.unwrap_or(60_000),
+            expected_provenance: req
+                .expected_provenance
+                .unwrap_or(UsageProvenance::RealProviderReceipt),
+        };
+        let client = GatewayClient::new(cfg)?;
+        let runtime = RuntimeGateway {
+            client,
+            api_format: req.api_format,
+        };
+        let view = runtime.status_view();
+        *self.gateway.write() = Some(runtime);
+        Ok(view)
+    }
+
+    /// Returns a bounded chronological window of rollout records for thin-view UI paging.
+    pub fn list_records_page(
+        &self,
+        session_id: &str,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<RolloutPage, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let clamped_limit = limit.clamp(1, 200);
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        let all = active.ledger.records();
+        let total_records = all.len();
+        let eligible: Vec<_> = all
+            .iter()
+            .filter(|rec| before_seq.is_none_or(|b| rec.seq < b))
+            .cloned()
+            .collect();
+        let start = eligible.len().saturating_sub(clamped_limit);
+        let has_more = start > 0;
+        let records = eligible[start..].to_vec();
+        let oldest_seq = records.first().map(|r| r.seq);
+        Ok(RolloutPage {
+            session_id: session_id.to_string(),
+            total_records,
+            has_more,
+            oldest_seq,
+            records,
         })
     }
 
@@ -406,11 +525,18 @@ impl SessionBridge {
     ) -> Result<TurnOutcome, SomaError> {
         validate_session_id(session_id)?;
         require_non_empty("content", &req.content)?;
-        if !req.dry_run && self.gateway.is_none() {
-            return Err(SomaError::InvalidRequest(
-                "gateway is not configured; pass dry_run=true for offline planning".to_string(),
-            ));
-        }
+        let active_gateway = if req.dry_run {
+            None
+        } else {
+            let guard = self.gateway.read().clone();
+            if guard.is_none() {
+                return Err(SomaError::InvalidRequest(
+                    "gateway is not configured; pass dry_run=true or configure /v1/gateway"
+                        .to_string(),
+                ));
+            }
+            guard
+        };
 
         let (_, _) = self.ensure_loaded(session_id)?;
         let (turn_index, assembly, gw_req_model) = {
@@ -420,6 +546,16 @@ impl SessionBridge {
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
             let snap = active.ledger.snapshot().clone();
             let turn_index = active.turn_count() + 1;
+            let model_for_gw = active_gateway
+                .as_ref()
+                .map(|gw| {
+                    if snap.model_id == "axon-default" || snap.model_id == "unconfigured" {
+                        gw.client.config().default_model.clone()
+                    } else {
+                        snap.model_id.clone()
+                    }
+                })
+                .unwrap_or_else(|| snap.model_id.clone());
             let mut fragments = active.history_fragments();
             fragments.push(AttributedFragment {
                 id: format!("user-t{turn_index}"),
@@ -432,7 +568,7 @@ impl SessionBridge {
             let assemble_req = ContextAssemblyRequest {
                 session_id: snap.session_id.clone(),
                 session_mode: snap.mode,
-                model_id: snap.model_id.clone(),
+                model_id: model_for_gw.clone(),
                 provider_id: snap.provider_id.clone(),
                 turn_index,
                 fragments,
@@ -467,7 +603,7 @@ impl SessionBridge {
                 },
             )?;
             active.last_plan_id = Some(outcome.plan.plan_id);
-            (turn_index, outcome, snap.model_id)
+            (turn_index, outcome, model_for_gw)
         };
 
         self.emit(BridgeEvent::PromptPlanned {
@@ -493,21 +629,47 @@ impl SessionBridge {
             });
         }
 
-        let gw_client = self
-            .gateway
-            .as_ref()
+        let gw = active_gateway
             .ok_or_else(|| SomaError::InvalidRequest("gateway not configured".to_string()))?;
         let gw_req = GatewayRequest {
             protocol_version: ProtocolVersion::CURRENT,
             request_id: Uuid::new_v4(),
             model: gw_req_model,
             plan: assembly.plan.clone(),
-            stream: false,
+            stream: req.stream || gw.api_format == GatewayApiFormat::OpenaiCompat,
             max_output_tokens: None,
             temperature: None,
         };
 
-        let resp = match gw_client.send_request(&gw_req).await {
+        let delta_tx = self.events.clone();
+        let delta_session = session_id.to_string();
+        let gw_res = match gw.api_format {
+            GatewayApiFormat::OpenaiCompat => {
+                gw.client
+                    .send_openai_chat_stream(&gw_req, |chunk| {
+                        let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                            session_id: delta_session.clone(),
+                            turn_index,
+                            delta: chunk.to_string(),
+                        });
+                    })
+                    .await
+            }
+            GatewayApiFormat::AxonProtocol if req.stream => {
+                gw.client
+                    .send_stream_with_callback(&gw_req, |chunk| {
+                        let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                            session_id: delta_session.clone(),
+                            turn_index,
+                            delta: chunk.to_string(),
+                        });
+                    })
+                    .await
+            }
+            GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
+        };
+
+        let resp = match gw_res {
             Ok(resp) => resp,
             Err(err) => {
                 self.emit(BridgeEvent::TurnFailed {
@@ -538,12 +700,29 @@ impl SessionBridge {
                 TraceLevel::Info,
                 req.timestamp_ms,
                 TraceEventKind::UsageObserved {
-                    provider_id: gw_client.config().provider_id.clone(),
+                    provider_id: gw.client.config().provider_id.clone(),
                     model_id: resp.model.clone(),
                     request_id: resp.request_id,
                     receipt: resp.usage.clone(),
                 },
             )?;
+            if !resp.output_text.trim().is_empty() {
+                let assistant_seg = CanonicalSegment::new(
+                    format!("assistant-t{turn_index}"),
+                    SegmentKind::AssistantMessage,
+                    TrustTier::Agent,
+                    false,
+                    resp.output_text.clone(),
+                    Vec::new(),
+                );
+                active.ledger.append_event(
+                    req.timestamp_ms,
+                    RolloutEvent::TurnAppended {
+                        turn_index,
+                        segments: vec![assistant_seg],
+                    },
+                )?;
+            }
             active.ledger.append_event(
                 req.timestamp_ms,
                 RolloutEvent::UsageRecorded {

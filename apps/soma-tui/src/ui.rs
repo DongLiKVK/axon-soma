@@ -63,6 +63,11 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         None => ("4771 OFFLINE".to_string(), MUTED),
     };
 
+    let (gw_label, gw_color) = match &state.gateway_status {
+        Some(gw) if gw.configured => ("GW: live", OK),
+        _ => ("GW: dry-run", MUTED),
+    };
+
     let line = Line::from(vec![
         Span::styled(
             " AXON SOMA ",
@@ -84,6 +89,8 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ),
         Span::raw("  │  "),
         Span::styled(eng_label, Style::default().fg(eng_color)),
+        Span::raw("  │  "),
+        Span::styled(gw_label, Style::default().fg(gw_color)),
         Span::raw("  │  "),
         Span::styled(wm_txt, Style::default().fg(ACCENT)),
         Span::raw("  │  "),
@@ -122,9 +129,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(5),
-            Constraint::Length(6),
+            Constraint::Min(4),
             Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(7),
         ])
         .split(area);
 
@@ -210,6 +218,40 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .border_style(Style::default().fg(MUTED)),
     );
     frame.render_widget(eng_box, chunks[2]);
+
+    let job_items: Vec<ListItem> = if state.engine_jobs.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no jobs)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        state
+            .engine_jobs
+            .iter()
+            .take(5)
+            .map(|j| {
+                let short_id = j.job_id.get(..14).unwrap_or(&j.job_id);
+                let color = match j.status.as_str() {
+                    "completed" => OK,
+                    "running" => ACCENT,
+                    "failed" => ERR,
+                    _ => WARN,
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw(format!("{short_id} ")),
+                    Span::styled(j.status.clone(), Style::default().fg(color)),
+                ]))
+            })
+            .collect()
+    };
+    let jobs_box = List::new(job_items).block(
+        Block::default()
+            .title(" 4771 Jobs ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    frame.render_widget(jobs_box, chunks[3]);
 }
 
 fn render_feed(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -264,7 +306,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send  Ctrl+T:Switch ViewMode  Ctrl+B:Sidebar  PgUp/PgDn:Scroll  /dispatch /engine /recall /audit /help  Esc:Quit",
+        " Enter:Send Ctrl+T:Mode Ctrl+B:Sidebar PgUp/PgDn:Scroll /switch /live /jobs /gateway /engine /help Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

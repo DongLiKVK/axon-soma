@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
-    SessionDetail, SessionSummary, SubmitTurnRequest, SwitchViewModeRequest, TurnOutcome, ViewMode,
-    WriteMemoryRequest,
+    GatewayStatusView, RolloutPage, SessionDetail, SessionSummary, SubmitTurnRequest,
+    SwitchViewModeRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -67,6 +67,23 @@ impl BridgeHttpClient {
 
     pub async fn engine_status(&self) -> Result<AxonEngineStatus, TuiError> {
         self.get_json("/v1/engine/status").await
+    }
+
+    pub async fn engine_jobs(&self) -> Result<serde_json::Value, TuiError> {
+        self.get_json("/v1/engine/jobs").await
+    }
+
+    pub async fn gateway_status(&self) -> Result<GatewayStatusView, TuiError> {
+        self.get_json("/v1/gateway").await
+    }
+
+    pub async fn list_records_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<RolloutPage, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/records?limit={limit}"))
+            .await
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, TuiError> {

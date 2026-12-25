@@ -497,3 +497,116 @@ async fn send_request_tracked_isolates_simulated_receipts_and_blocks_legacy_tool
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn openai_chat_stream_emits_incremental_deltas_and_cached_usage() {
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(req.uri().path(), "/v1/chat/completions");
+        let sse = concat!(
+            "data: {\"model\":\"gpt-test\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"model\":\"gpt-test\",\"choices\":[{\"delta\":{\"content\":\"Axon!\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"model\":\"gpt-test\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let mut deltas = Vec::new();
+    let resp = client
+        .send_openai_chat_stream(&req, |d| deltas.push(d.to_string()))
+        .await
+        .expect("openai stream ok");
+
+    assert_eq!(deltas, vec!["Hello ", "Axon!"]);
+    assert_eq!(resp.output_text, "Hello Axon!");
+    assert_eq!(resp.model, "gpt-test");
+    assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(resp.usage.total_input_tokens, Some(100));
+    assert_eq!(resp.usage.cached_input_tokens, Some(64));
+    assert_eq!(resp.usage.uncached_input_tokens, Some(36));
+    assert_eq!(resp.usage.output_tokens, Some(12));
+    assert_eq!(resp.usage.provenance, UsageProvenance::SimulatedMockServer);
+    server.abort();
+}
+
+#[tokio::test]
+async fn axon_stream_with_callback_invokes_delta_handler_and_checks_provenance() {
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(req.uri().path(), "/v1/stream");
+        let req_id = Uuid::new_v4();
+        let ev1 = GatewayStreamEvent {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: req_id,
+            sequence: 0,
+            payload: GatewayStreamPayload::TextDelta {
+                delta: "foo ".to_string(),
+            },
+        };
+        let ev2 = GatewayStreamEvent {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: req_id,
+            sequence: 1,
+            payload: GatewayStreamPayload::TextDelta {
+                delta: "bar".to_string(),
+            },
+        };
+        let ev3 = GatewayStreamEvent {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: req_id,
+            sequence: 2,
+            payload: GatewayStreamPayload::Usage {
+                receipt: sample_usage(UsageProvenance::SimulatedMockServer),
+            },
+        };
+        let ev4 = GatewayStreamEvent {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: req_id,
+            sequence: 3,
+            payload: GatewayStreamPayload::Completed {
+                finish_reason: Some("stop".to_string()),
+            },
+        };
+        let mut body = String::new();
+        for ev in [ev1, ev2, ev3, ev4] {
+            body.push_str("data: ");
+            body.push_str(&serde_json::to_string(&ev).expect("json"));
+            body.push_str("\n\n");
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("x-axon-protocol-version", "1.0.0")
+            .body(Full::new(Bytes::from(body)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let mut deltas = Vec::new();
+    let resp = client
+        .send_stream_with_callback(&req, |d| deltas.push(d.to_string()))
+        .await
+        .expect("stream callback ok");
+
+    assert_eq!(deltas, vec!["foo ", "bar"]);
+    assert_eq!(resp.output_text, "foo bar");
+    assert_eq!(resp.usage.total_input_tokens, Some(120));
+    assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    server.abort();
+}

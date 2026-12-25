@@ -15,7 +15,10 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::{AppState, BridgeHttpClient, FeedKind, SlashCommand, TuiError, render};
+use crate::{
+    AppState, BridgeHttpClient, FeedKind, MAX_FEED_ENTRIES, SlashCommand, TuiError,
+    parse_engine_jobs, render,
+};
 
 fn sample_buffer_text(width: u16, height: u16, state: &AppState) -> String {
     let backend = TestBackend::new(width, height);
@@ -263,6 +266,7 @@ async fn client_roundtrip_and_live_sse_against_soma_core() {
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: true,
+                stream: false,
                 timestamp_ms: 3,
             },
         )
@@ -304,4 +308,99 @@ async fn client_roundtrip_and_live_sse_against_soma_core() {
 
     sse.abort();
     handle.shutdown();
+}
+
+#[test]
+fn turn_delta_coalesces_into_single_streaming_entry_and_respects_feed_cap() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    state.apply_bridge_event(BridgeEvent::TurnDelta {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        delta: "Hello ".to_string(),
+    });
+    state.apply_bridge_event(BridgeEvent::TurnDelta {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        delta: "streaming!".to_string(),
+    });
+    let stream_entries: Vec<_> = state
+        .feed
+        .iter()
+        .filter(|e| e.kind == FeedKind::Assistant)
+        .collect();
+    assert_eq!(stream_entries.len(), 1);
+    assert_eq!(stream_entries[0].body, "Hello streaming!");
+
+    state.apply_bridge_event(BridgeEvent::TurnCompleted {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        output_text: "Hello streaming!".to_string(),
+        usage: axon_protocol::ProviderUsageReceipt {
+            total_input_tokens: None,
+            cached_input_tokens: None,
+            uncached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            output_tokens: None,
+            provenance: axon_protocol::UsageProvenance::SimulatedMockServer,
+            raw_source: None,
+        },
+        confirmed_watermark: ConfirmedWatermark {
+            turn_index: 1,
+            prefix_sha256: "abcdef01".to_string(),
+            confirmed_segment_count: 1,
+        },
+    });
+    assert_eq!(
+        state
+            .feed
+            .iter()
+            .filter(|e| e.kind == FeedKind::Assistant)
+            .count(),
+        1
+    );
+
+    for i in 0..(MAX_FEED_ENTRIES + 25) {
+        state.push_feed(FeedKind::System, format!("T{i}"), "line");
+    }
+    assert_eq!(state.feed.len(), MAX_FEED_ENTRIES);
+}
+
+#[test]
+fn slash_commands_parse_switch_live_jobs_and_gateway() {
+    assert_eq!(
+        SlashCommand::parse("/switch s2"),
+        Some(SlashCommand::SwitchSession("s2".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/live explain cache"),
+        Some(SlashCommand::LiveTurn("explain cache".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/jobs"),
+        Some(SlashCommand::JobsRefresh)
+    );
+    assert_eq!(
+        SlashCommand::parse("/gateway"),
+        Some(SlashCommand::GatewayInfo)
+    );
+}
+
+#[test]
+fn parse_engine_jobs_reads_active_and_recent_and_renders_in_sidebar() {
+    let payload = serde_json::json!({
+        "active": [{ "jobId": "job_active_001", "status": "running", "role": "writer" }],
+        "recent": [{ "jobId": "job_recent_002", "status": "completed", "role": "readonly" }]
+    });
+    let jobs = parse_engine_jobs(&payload);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].job_id, "job_active_001");
+    assert_eq!(jobs[1].status, "completed");
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    state.engine_jobs = jobs;
+    let rendered = sample_buffer_text(120, 36, &state);
+    assert!(rendered.contains("4771 Jobs"));
+    assert!(rendered.contains("job_active_001"));
+    assert!(rendered.contains("running"));
+    assert!(rendered.contains("completed"));
 }

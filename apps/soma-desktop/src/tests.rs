@@ -203,6 +203,10 @@ async fn serves_embedded_ui_assets() {
     assert!(app_js_str.contains("runningJobs"));
     assert!(app_js_str.contains("queuedJobs"));
     assert!(app_js_str.contains("jobsPayload.recent"));
+    assert!(app_js_str.contains("listSessionRecords"));
+    assert!(app_js_str.contains("turn_delta"));
+    assert!(app_js_str.contains("MAX_DOM_CARDS"));
+    assert!(app_js_str.contains("configureGateway"));
 
     let (st, ct, svg) = send_http(addr, Method::GET, "/favicon.svg", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -292,6 +296,7 @@ async fn embedded_mode_full_roundtrip_and_sse() {
         requested_tool_names: Vec::new(),
         memory_query: None,
         dry_run: true,
+        stream: false,
         timestamp_ms: 105,
     })
     .expect("serialize turn");
@@ -335,6 +340,20 @@ async fn embedded_mode_full_roundtrip_and_sse() {
         send_http(addr, Method::GET, "/v1/sessions/demo-1/audit", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&audit_bytes).contains("export_sha256"));
+
+    let (st, _, gw_bytes) = send_http(addr, Method::GET, "/v1/gateway", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&gw_bytes).contains("\"configured\":false"));
+
+    let (st, _, rec_bytes) = send_http(
+        addr,
+        Method::GET,
+        "/v1/sessions/demo-1/records?limit=10",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&rec_bytes).contains("\"records\""));
 
     handle.shutdown();
 }
@@ -409,6 +428,20 @@ async fn attached_mode_proxies_rest_and_streaming_sse() {
     let sse_chunk = sse_task.await.expect("proxied SSE task");
     assert!(sse_chunk.contains("event: bridge"));
     assert!(sse_chunk.contains("native_tui"));
+
+    let (st, _, gw_bytes) = send_http(addr, Method::GET, "/v1/gateway", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&gw_bytes).contains("\"configured\":false"));
+
+    let (st, _, rec_bytes) = send_http(
+        addr,
+        Method::GET,
+        "/v1/sessions/proxy-1/records?limit=5",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&rec_bytes).contains("\"records\""));
 
     desktop.shutdown();
     upstream.shutdown();

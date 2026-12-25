@@ -18,6 +18,7 @@ use axon_memory::{MemoryError, MemoryQuery, MemoryScope};
 use axon_observability::ObservabilityError;
 use axon_protocol::{
     ConfirmedWatermark, PromptPlan, ProtocolError, ProviderUsageReceipt, SessionMode, TrustTier,
+    UsageProvenance,
 };
 use axon_session::{RolloutRecord, SessionError};
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,11 @@ pub enum BridgeEvent {
         usage: ProviderUsageReceipt,
         confirmed_watermark: ConfirmedWatermark,
     },
+    TurnDelta {
+        session_id: String,
+        turn_index: u64,
+        delta: String,
+    },
     TurnFailed {
         session_id: String,
         turn_index: u64,
@@ -182,6 +188,7 @@ impl BridgeEvent {
             | Self::ViewModeSwitched { session_id, .. }
             | Self::PromptPlanned { session_id, .. }
             | Self::TurnCompleted { session_id, .. }
+            | Self::TurnDelta { session_id, .. }
             | Self::TurnFailed { session_id, .. }
             | Self::EngineDispatched { session_id, .. } => session_id,
         }
@@ -223,7 +230,84 @@ pub struct SubmitTurnRequest {
     pub memory_query: Option<MemoryQuery>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub stream: bool,
     pub timestamp_ms: u64,
+}
+
+/// Wire format spoken by the configured runtime LLM gateway.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayApiFormat {
+    AxonProtocol,
+    #[default]
+    OpenaiCompat,
+}
+
+/// Runtime gateway configuration request (`POST /v1/gateway`).
+///
+/// Stored strictly in memory and never persisted to disk.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigureGatewayRequest {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub api_format: GatewayApiFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_provenance: Option<UsageProvenance>,
+}
+
+impl std::fmt::Debug for ConfigureGatewayRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigureGatewayRequest")
+            .field("clear", &self.clear)
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("default_model", &self.default_model)
+            .field("api_format", &self.api_format)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("expected_provenance", &self.expected_provenance)
+            .finish()
+    }
+}
+
+/// Public redacted status of the active runtime gateway (`GET /v1/gateway`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayStatusView {
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_format: Option<GatewayApiFormat>,
+    pub has_auth: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_provenance: Option<UsageProvenance>,
+}
+
+/// Bounded chronological window of session rollout records (`GET /v1/sessions/{id}/records`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RolloutPage {
+    pub session_id: String,
+    pub total_records: usize,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_seq: Option<u64>,
+    pub records: Vec<RolloutRecord>,
 }
 
 /// Result returned from executing or dry-running a session turn.

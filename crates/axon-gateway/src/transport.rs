@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use axon_budget::BudgetLedger;
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
 use axon_protocol::{
-    GatewayRequest, GatewayResponse, GatewayStreamEvent, ProtocolVersion, ProviderCapabilities,
+    GatewayRequest, GatewayResponse, GatewayStreamEvent, GatewayStreamPayload, ProtocolVersion,
+    ProviderCapabilities, ProviderUsageReceipt,
 };
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
@@ -30,8 +31,8 @@ const PROTOCOL_VERSION_HEADER: &str = "x-axon-protocol-version";
 /// and 6-probe capability discovery.
 #[derive(Debug, Clone)]
 pub struct GatewayClient {
-    config: GatewayConfig,
-    base_url: Url,
+    pub(crate) config: GatewayConfig,
+    pub(crate) base_url: Url,
     tls_config: Arc<ClientConfig>,
 }
 
@@ -206,6 +207,111 @@ impl GatewayClient {
         Ok(events)
     }
 
+    /// Sends a streaming request (`POST <base>/v1/stream`), invokes `on_delta` for each
+    /// [`GatewayStreamPayload::TextDelta`], enforces usage provenance, and returns a unified
+    /// [`GatewayResponse`].
+    pub async fn send_stream_with_callback<F>(
+        &self,
+        req: &GatewayRequest,
+        mut on_delta: F,
+    ) -> Result<GatewayResponse, GatewayError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        req.plan.validate_tools()?;
+
+        let body = serde_json::to_vec(req)
+            .map_err(|err| GatewayError::Decode(format!("failed to serialize request: {err}")))?;
+        let url = self.endpoint_url("/v1/stream", None)?;
+        let http_req = self.build_http_request(
+            Method::POST,
+            &url,
+            req.protocol_version,
+            Some("application/json"),
+            Some("text/event-stream"),
+            Bytes::from(body),
+        )?;
+
+        let resp = self.execute_http(http_req).await?;
+        let status = resp.status();
+        let header_version = parse_version_header(&resp)?;
+        if !status.is_success() {
+            let bytes = self.collect_body(resp.into_body()).await?;
+            return Err(http_status_error(status, &bytes));
+        }
+        if let Some(server_ver) = header_version {
+            ProtocolVersion::negotiate(req.protocol_version, server_ver)?;
+        }
+
+        let mut body_stream = resp.into_body();
+        let mut decoder = SseDecoder::new();
+        let mut output_text = String::new();
+        let mut tool_calls = Vec::new();
+        let mut usage: Option<ProviderUsageReceipt> = None;
+        let mut finish_reason: Option<String> = None;
+        let deadline = Duration::from_millis(self.config.timeout_ms);
+
+        while let Some(frame_res) = timeout(deadline, body_stream.frame())
+            .await
+            .map_err(|_| GatewayError::Transport("timed out reading SSE stream frame".into()))?
+        {
+            let frame = frame_res
+                .map_err(|err| GatewayError::Transport(format!("SSE body read error: {err}")))?;
+            if let Ok(data) = frame.into_data() {
+                for sse in decoder.feed(&data)? {
+                    let mut batch = Vec::new();
+                    push_stream_event(&mut batch, sse, req.protocol_version)?;
+                    for ev in batch {
+                        apply_axon_stream_event(
+                            ev,
+                            self.config.expected_provenance,
+                            &mut output_text,
+                            &mut tool_calls,
+                            &mut usage,
+                            &mut finish_reason,
+                            &mut on_delta,
+                        )?;
+                    }
+                }
+            }
+        }
+        if let Some(sse) = decoder.finish()? {
+            let mut batch = Vec::new();
+            push_stream_event(&mut batch, sse, req.protocol_version)?;
+            for ev in batch {
+                apply_axon_stream_event(
+                    ev,
+                    self.config.expected_provenance,
+                    &mut output_text,
+                    &mut tool_calls,
+                    &mut usage,
+                    &mut finish_reason,
+                    &mut on_delta,
+                )?;
+            }
+        }
+
+        let usage = usage.unwrap_or(ProviderUsageReceipt {
+            total_input_tokens: None,
+            cached_input_tokens: None,
+            uncached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            output_tokens: None,
+            provenance: self.config.expected_provenance,
+            raw_source: Some(format!("axon_stream:{}", self.config.provider_id)),
+        });
+
+        Ok(GatewayResponse {
+            protocol_version: req.protocol_version,
+            request_id: req.request_id,
+            model: req.model.clone(),
+            output_text,
+            tool_calls,
+            usage,
+            finish_reason,
+        })
+    }
+
     /// Queries the 6-probe capability matrix (`GET <base>/v1/capabilities?model=<model>`),
     /// preserving `None` (unknown) vs `Some(false)` (unsupported) and `probe_evidence`.
     pub async fn probe_capabilities(
@@ -246,7 +352,11 @@ impl GatewayClient {
         })
     }
 
-    fn endpoint_url(&self, suffix: &str, query: Option<(&str, &str)>) -> Result<Url, GatewayError> {
+    pub(crate) fn endpoint_url(
+        &self,
+        suffix: &str,
+        query: Option<(&str, &str)>,
+    ) -> Result<Url, GatewayError> {
         let mut url = self.base_url.clone();
         let base_path = url.path().trim_end_matches('/');
         let joined = format!("{base_path}{suffix}");
@@ -258,7 +368,7 @@ impl GatewayClient {
         Ok(url)
     }
 
-    fn build_http_request(
+    pub(crate) fn build_http_request(
         &self,
         method: Method,
         url: &Url,
@@ -305,7 +415,7 @@ impl GatewayClient {
             .map_err(|err| GatewayError::Transport(format!("failed to build HTTP request: {err}")))
     }
 
-    async fn execute_http(
+    pub(crate) async fn execute_http(
         &self,
         request: Request<Full<Bytes>>,
     ) -> Result<Response<Incoming>, GatewayError> {
@@ -351,7 +461,7 @@ impl GatewayClient {
         })?
     }
 
-    async fn collect_body(&self, body: Incoming) -> Result<Bytes, GatewayError> {
+    pub(crate) async fn collect_body(&self, body: Incoming) -> Result<Bytes, GatewayError> {
         let deadline = Duration::from_millis(self.config.timeout_ms);
         let collected = timeout(deadline, body.collect())
             .await
@@ -405,10 +515,57 @@ fn parse_version_header(
     Ok(Some(ProtocolVersion::parse(text.trim())?))
 }
 
-fn http_status_error(status: StatusCode, body: &[u8]) -> GatewayError {
+pub(crate) fn http_status_error(status: StatusCode, body: &[u8]) -> GatewayError {
     GatewayError::HttpStatus {
         status: status.as_u16(),
         body: String::from_utf8_lossy(body).into_owned(),
+    }
+}
+
+fn apply_axon_stream_event<F>(
+    ev: GatewayStreamEvent,
+    expected_provenance: axon_protocol::UsageProvenance,
+    output_text: &mut String,
+    tool_calls: &mut Vec<axon_protocol::ToolCallRequest>,
+    usage_slot: &mut Option<ProviderUsageReceipt>,
+    finish_reason: &mut Option<String>,
+    on_delta: &mut F,
+) -> Result<(), GatewayError>
+where
+    F: FnMut(&str),
+{
+    match ev.payload {
+        GatewayStreamPayload::TextDelta { delta } => {
+            if !delta.is_empty() {
+                output_text.push_str(&delta);
+                on_delta(&delta);
+            }
+            Ok(())
+        }
+        GatewayStreamPayload::ToolCallDelta { .. } => Ok(()),
+        GatewayStreamPayload::ToolCallReady { request } => {
+            tool_calls.push(request);
+            Ok(())
+        }
+        GatewayStreamPayload::Usage { receipt } => {
+            if receipt.provenance != expected_provenance {
+                return Err(GatewayError::Decode(format!(
+                    "usage provenance mismatch: expected {expected_provenance:?}, got {:?}",
+                    receipt.provenance
+                )));
+            }
+            *usage_slot = Some(receipt);
+            Ok(())
+        }
+        GatewayStreamPayload::Completed {
+            finish_reason: reason,
+        } => {
+            *finish_reason = reason;
+            Ok(())
+        }
+        GatewayStreamPayload::Error { code, message } => Err(GatewayError::Transport(format!(
+            "stream error [{code}]: {message}"
+        ))),
     }
 }
 

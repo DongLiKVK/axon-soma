@@ -3,9 +3,11 @@
 
   const API = window.SomaAPI;
   const CLIENT_ID = "soma-desktop-ui";
+  const MAX_DOM_CARDS = 80;
 
   const state = {
     meta: null,
+    gateway: null,
     sessions: [],
     activeSessionId: null,
     activeDetail: null,
@@ -14,6 +16,10 @@
     sse: null,
     lastAuditJson: "",
     feedItems: [],
+    oldestSeq: null,
+    hasMore: false,
+    totalRecords: 0,
+    streamingCard: null,
     engineTimer: null,
     toastTimer: null,
   };
@@ -61,53 +67,222 @@
     }, 4500);
   }
 
-  function appendFeed(kind, title, body, metaItems) {
-    state.feedItems.push({ kind, title, body, metaItems: metaItems || [], time: nowTime() });
-    if (state.feedItems.length > 250) state.feedItems.shift();
-    renderFeedItem(state.feedItems[state.feedItems.length - 1]);
+  function updateDomCap() {
+    const cap = $("status-dom-cap");
+    if (!cap) return;
+    const count = $("event-stream").children.length;
+    cap.textContent = `DOM: ${count}/${MAX_DOM_CARDS} · O(1)`;
   }
 
-  function renderFeedItem(item) {
-    const stream = $("event-stream");
-    const metaNodes = item.metaItems.map((m) => el("span", { text: m }));
-    const card = el("article", { className: `feed-card kind-${item.kind}` }, [
+  function appendInlineRich(target, text) {
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = pattern.exec(text)) !== null) {
+      if (m.index > lastIdx) {
+        target.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+      }
+      const token = m[0];
+      if (token.startsWith("`")) {
+        target.appendChild(el("code", { className: "rich-inline-code", text: token.slice(1, -1) }));
+      } else {
+        target.appendChild(el("strong", { text: token.slice(2, -2) }));
+      }
+      lastIdx = pattern.lastIndex;
+    }
+    if (lastIdx < text.length) {
+      target.appendChild(document.createTextNode(text.slice(lastIdx)));
+    }
+  }
+
+  function buildCodeBlock(lang, codeText) {
+    const copyBtn = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "Copy" });
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(codeText);
+        showToast("已复制代码块");
+      } catch {
+        showToast("复制失败", true);
+      }
+    });
+    const isDiff =
+      lang.toLowerCase() === "diff" ||
+      codeText.split("\n").some((l) => l.startsWith("@@ ") || l.startsWith("+++ ") || l.startsWith("--- "));
+    const pre = el("pre", { className: "code-block-pre" });
+    if (isDiff) {
+      for (const line of codeText.split("\n")) {
+        const cls = line.startsWith("+")
+          ? "diff-line diff-add"
+          : line.startsWith("-")
+            ? "diff-line diff-del"
+            : line.startsWith("@@")
+              ? "diff-line diff-hunk"
+              : "diff-line";
+        pre.appendChild(el("span", { className: cls, text: line }));
+      }
+    } else {
+      pre.textContent = codeText;
+    }
+    return el("div", { className: "code-block-wrap" }, [
+      el("div", { className: "code-block-head" }, [
+        el("span", { text: lang || (isDiff ? "diff" : "code") }),
+        copyBtn,
+      ]),
+      pre,
+    ]);
+  }
+
+  function renderRichText(container, text) {
+    container.replaceChildren();
+    const raw = String(text || "");
+    const fence = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    let last = 0;
+    let m;
+    while ((m = fence.exec(raw)) !== null) {
+      if (m.index > last) renderPlainBlocks(container, raw.slice(last, m.index));
+      container.appendChild(buildCodeBlock(m[1] || "", m[2].replace(/\n$/, "")));
+      last = fence.lastIndex;
+    }
+    if (last < raw.length) renderPlainBlocks(container, raw.slice(last));
+  }
+
+  function renderPlainBlocks(container, text) {
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      if (line.startsWith("#")) {
+        const cleaned = line.replace(/^#+\s*/, "");
+        container.appendChild(el("div", { className: "rich-heading", text: cleaned }));
+      } else {
+        const p = el("p", { className: "rich-p" });
+        appendInlineRich(p, line);
+        container.appendChild(p);
+      }
+    }
+  }
+
+  function buildFeedCard(item) {
+    const metaNodes = (item.metaItems || []).map((m) => el("span", { text: m }));
+    const bodyNode = el("div", { className: "feed-body" });
+    if (item.rich !== false && state.viewMode !== "geek_tui") {
+      renderRichText(bodyNode, item.body);
+    } else {
+      bodyNode.textContent = String(item.body || "");
+    }
+    return el("article", { className: `feed-card kind-${item.kind}` }, [
       el("div", { className: "feed-head" }, [
         el("span", { className: "feed-title", text: item.title }),
         el("span", { className: "feed-time", text: item.time }),
       ]),
-      el("div", { className: "feed-body", text: item.body }),
+      bodyNode,
       metaNodes.length ? el("div", { className: "feed-meta" }, metaNodes) : null,
     ]);
-    stream.appendChild(card);
-    stream.scrollTop = stream.scrollHeight;
   }
 
-  function resetFeed(detail) {
+  function appendFeed(kind, title, body, metaItems, rich) {
+    const item = { kind, title, body, metaItems: metaItems || [], time: nowTime(), rich: rich !== false };
+    state.feedItems.push(item);
+    const stream = $("event-stream");
+    const card = buildFeedCard(item);
+    stream.appendChild(card);
+    while (stream.children.length > MAX_DOM_CARDS) {
+      stream.removeChild(stream.firstElementChild);
+      if (state.feedItems.length > MAX_DOM_CARDS) state.feedItems.shift();
+    }
+    stream.scrollTop = stream.scrollHeight;
+    updateDomCap();
+    return card;
+  }
+
+  function updatePagingBar() {
+    const bar = $("stream-paging-bar");
+    const info = $("paging-info");
+    if (!bar || !info) return;
+    if (state.hasMore) {
+      bar.classList.remove("is-hidden");
+      info.textContent = `total=${state.totalRecords} · oldest_seq=${state.oldestSeq ?? "-"}`;
+    } else {
+      bar.classList.add("is-hidden");
+      info.textContent = "";
+    }
+  }
+
+  function recordToFeedItem(rec) {
+    const ev = rec.event || {};
+    if (ev.type === "turn_appended") {
+      const segText = (ev.segments || []).map((s) => `[${s.kind}] ${s.content}`).join("\n");
+      return {
+        kind: "turn",
+        title: `SEQ ${rec.seq} · TURN #${ev.turn_index}`,
+        body: segText,
+        metaItems: [`sha256=${shortHash(rec.record_sha256)}`],
+        time: nowTime(),
+        rich: true,
+      };
+    }
+    if (ev.type === "watermark_confirmed" && ev.watermark) {
+      return {
+        kind: "plan",
+        title: `SEQ ${rec.seq} · WATERMARK`,
+        body: `Confirmed watermark at turn #${ev.watermark.turn_index}`,
+        metaItems: [`prefix=${shortHash(ev.watermark.prefix_sha256)}`],
+        time: nowTime(),
+        rich: false,
+      };
+    }
+    return null;
+  }
+
+  function resetFeed(detail, page) {
     state.feedItems = [];
+    state.streamingCard = null;
     $("event-stream").replaceChildren();
-    if (!detail) return;
+    if (!detail) {
+      updateDomCap();
+      return;
+    }
     appendFeed(
       "system",
       "SESSION READY",
       `Connected to session '${detail.summary.session_id}' (${detail.summary.model_id} · ${detail.summary.provider_id}).`,
-      [`mode=${detail.summary.mode}`, `seq=${detail.summary.last_seq}`, `turns=${detail.summary.turn_count}`]
+      [`mode=${detail.summary.mode}`, `seq=${detail.summary.last_seq}`, `turns=${detail.summary.turn_count}`],
+      false
     );
-    const records = Array.isArray(detail.records) ? detail.records : [];
-    for (const rec of records.slice(-20)) {
-      const ev = rec.event || {};
-      if (ev.type === "turn_appended") {
-        const segText = (ev.segments || []).map((s) => `[${s.kind}] ${s.content}`).join("\n");
-        appendFeed("turn", `SEQ ${rec.seq} · TURN #${ev.turn_index}`, segText, [
-          `sha256=${shortHash(rec.record_sha256)}`,
-        ]);
-      } else if (ev.type === "watermark_confirmed" && ev.watermark) {
-        appendFeed(
-          "plan",
-          `SEQ ${rec.seq} · WATERMARK`,
-          `Confirmed watermark at turn #${ev.watermark.turn_index}`,
-          [`prefix=${shortHash(ev.watermark.prefix_sha256)}`]
-        );
+    const records = page && Array.isArray(page.records) ? page.records : [];
+    state.hasMore = Boolean(page && page.has_more);
+    state.oldestSeq = page ? page.oldest_seq : null;
+    state.totalRecords = page ? page.total_records : records.length;
+    updatePagingBar();
+    for (const rec of records) {
+      const item = recordToFeedItem(rec);
+      if (item) appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich);
+    }
+  }
+
+  async function loadOlderRecords() {
+    if (!state.activeSessionId || !state.hasMore || state.oldestSeq === null) return;
+    try {
+      const page = await API.listSessionRecords(state.activeSessionId, {
+        beforeSeq: state.oldestSeq,
+        limit: 50,
+      });
+      state.hasMore = Boolean(page.has_more);
+      state.oldestSeq = page.oldest_seq;
+      state.totalRecords = page.total_records;
+      updatePagingBar();
+      const stream = $("event-stream");
+      const anchor = stream.firstElementChild;
+      for (const rec of page.records || []) {
+        const item = recordToFeedItem(rec);
+        if (!item) continue;
+        const card = buildFeedCard(item);
+        stream.insertBefore(card, anchor);
       }
+      while (stream.children.length > MAX_DOM_CARDS) {
+        stream.removeChild(stream.lastElementChild);
+      }
+      updateDomCap();
+    } catch (err) {
+      showToast(`加载历史失败: ${err.message}`, true);
     }
   }
 
@@ -269,13 +444,43 @@
           $("ribbon-live-cut").textContent = `Compacted (${ev.folded_segments})`;
         }
         break;
+      case "turn_delta": {
+        if (!state.streamingCard || state.streamingCard.turnIndex !== ev.turn_index) {
+          const card = appendFeed("turn", `STREAMING · TURN #${ev.turn_index}`, ev.delta || "", ["streaming=true"], false);
+          card.classList.add("is-streaming");
+          state.streamingCard = { turnIndex: ev.turn_index, card, text: ev.delta || "" };
+        } else {
+          state.streamingCard.text += ev.delta || "";
+          const bodyNode = state.streamingCard.card.querySelector(".feed-body");
+          if (bodyNode) bodyNode.textContent = state.streamingCard.text;
+          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+        }
+        break;
+      }
       case "turn_completed":
-        appendFeed("turn", `TURN COMPLETED #${ev.turn_index}`, ev.output_text || "(empty)", [
-          `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
-        ]);
+        if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+          const card = state.streamingCard.card;
+          card.classList.remove("is-streaming");
+          const titleNode = card.querySelector(".feed-title");
+          if (titleNode) titleNode.textContent = `TURN COMPLETED #${ev.turn_index}`;
+          const bodyNode = card.querySelector(".feed-body");
+          if (bodyNode) {
+            if (state.viewMode !== "geek_tui") renderRichText(bodyNode, ev.output_text || "");
+            else bodyNode.textContent = ev.output_text || "";
+          }
+          state.streamingCard = null;
+        } else {
+          appendFeed("turn", `TURN COMPLETED #${ev.turn_index}`, ev.output_text || "(empty)", [
+            `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
+          ]);
+        }
         refreshActiveDetail();
         break;
       case "turn_failed":
+        if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+          state.streamingCard.card.classList.remove("is-streaming");
+          state.streamingCard = null;
+        }
         appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
         break;
       case "engine_dispatched":
@@ -321,7 +526,13 @@
     });
     state.activeDetail = detail;
     renderHeaderAndRibbon(detail);
-    resetFeed(detail);
+    let page = null;
+    try {
+      page = await API.listSessionRecords(sessionId, { limit: 50 });
+    } catch {
+      page = { records: (detail.records || []).slice(-50), has_more: false, oldest_seq: null, total_records: (detail.records || []).length };
+    }
+    resetFeed(detail, page);
     if (detail.summary.view_mode === "studio" || detail.summary.view_mode === "geek_tui") {
       applyViewMode(detail.summary.view_mode, true);
     }
@@ -389,6 +600,47 @@
     }
   }
 
+  async function refreshGatewayStatus() {
+    try {
+      const gw = await API.getGateway();
+      state.gateway = gw;
+      const badge = $("gw-status-badge");
+      if (gw.configured) {
+        badge.textContent = `Live · ${gw.provider_id}`;
+        badge.className = "badge badge-emerald";
+        $("gw-api-format").value = gw.api_format || "openai_compat";
+        $("gw-provider-id").value = gw.provider_id || "";
+        $("gw-endpoint-url").value = gw.endpoint_url || "";
+        $("gw-model").value = gw.default_model || "";
+      } else {
+        badge.textContent = "Not Configured";
+        badge.className = "badge badge-subtle";
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  async function runLiveTurn(content) {
+    if (!state.activeSessionId || !content.trim()) return;
+    if (!state.gateway || !state.gateway.configured) {
+      showToast("请先在 Gateway 标签配置模型端点", true);
+      const tabBtn = document.querySelector('[data-drawer-tab="gateway"]');
+      if (tabBtn) tabBtn.click();
+      return;
+    }
+    appendFeed("system", "YOU", content.trim(), ["live=true"], true);
+    await API.submitTurn(state.activeSessionId, {
+      content: content.trim(),
+      requested_tool_names: [],
+      memory_query: null,
+      dry_run: false,
+      stream: true,
+      timestamp_ms: Date.now(),
+    });
+    await refreshActiveDetail();
+  }
+
   async function runDryTurn(content) {
     if (!state.activeSessionId || !content.trim()) return;
     const outcome = await API.submitTurn(state.activeSessionId, {
@@ -396,6 +648,7 @@
       requested_tool_names: [],
       memory_query: null,
       dry_run: true,
+      stream: false,
       timestamp_ms: Date.now(),
     });
     appendFeed(
@@ -497,8 +750,26 @@
           appendFeed(
             "system",
             "SLASH COMMANDS",
-            "/new <id> · /mode <studio|geek_tui|native_tui> · /dispatch <prompt> · /engine · /mem <topic> <text> · /recall <query> · /audit · /tui · /help"
+            "/new <id> · /mode <studio|geek_tui|native_tui> · /live <msg> · /gateway · /dispatch <prompt> · /engine · /mem <topic> <text> · /recall <query> · /audit · /tui · /help",
+            [],
+            false
           );
+          break;
+        case "/gateway":
+          await refreshGatewayStatus();
+          appendFeed(
+            "system",
+            "GATEWAY STATUS",
+            state.gateway && state.gateway.configured
+              ? `${state.gateway.api_format} · ${state.gateway.provider_id} @ ${state.gateway.endpoint_url} (${state.gateway.default_model})`
+              : "Not configured. Open the Gateway tab in Studio mode to set endpoint/key.",
+            [],
+            false
+          );
+          break;
+        case "/live":
+          if (!rest) throw new Error("用法: /live <prompt>");
+          await runLiveTurn(rest);
           break;
         case "/engine":
           await refreshEngine();
@@ -603,6 +874,59 @@
     $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
     $("btn-open-tui").addEventListener("click", runOpenNativeTui);
     $("btn-refresh-engine").addEventListener("click", refreshEngine);
+    $("btn-load-older").addEventListener("click", loadOlderRecords);
+
+    document.querySelectorAll("[data-gw-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = btn.dataset.gwPreset;
+        if (p === "openai") {
+          $("gw-api-format").value = "openai_compat";
+          $("gw-provider-id").value = "openai";
+          $("gw-endpoint-url").value = "https://api.openai.com";
+          $("gw-model").value = "gpt-4o-mini";
+        } else if (p === "ollama") {
+          $("gw-api-format").value = "openai_compat";
+          $("gw-provider-id").value = "ollama";
+          $("gw-endpoint-url").value = "http://127.0.0.1:11434";
+          $("gw-model").value = "qwen3:8b";
+        } else {
+          $("gw-api-format").value = "axon_protocol";
+          $("gw-provider-id").value = "axon-gateway";
+          $("gw-endpoint-url").value = "http://127.0.0.1:4790";
+          $("gw-model").value = "axon-default";
+        }
+      });
+    });
+
+    $("gateway-config-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const apiKey = $("gw-api-key").value.trim();
+        await API.configureGateway({
+          clear: false,
+          api_format: $("gw-api-format").value,
+          provider_id: $("gw-provider-id").value.trim(),
+          endpoint_url: $("gw-endpoint-url").value.trim(),
+          default_model: $("gw-model").value.trim(),
+          api_key: apiKey || null,
+        });
+        $("gw-api-key").value = "";
+        await refreshGatewayStatus();
+        showToast("已保存内存网关配置");
+      } catch (err) {
+        showToast(`网关配置失败: ${err.message}`, true);
+      }
+    });
+
+    $("btn-gw-clear").addEventListener("click", async () => {
+      try {
+        await API.configureGateway({ clear: true });
+        await refreshGatewayStatus();
+        showToast("已清空网关配置");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
 
     $("btn-toggle-new-session").addEventListener("click", () => {
       $("new-session-form").classList.toggle("is-hidden");
@@ -640,12 +964,15 @@
         if (state.composerTab === "turn") {
           send.textContent = "执行规划";
           input.placeholder = "输入对话内容（Dry-Run 将生成真实 PromptPlan / 前缀 SHA-256 指纹与水位校验）…";
+        } else if (state.composerTab === "live") {
+          send.textContent = "流式发送";
+          input.placeholder = "输入消息并通过已配置的 /v1/gateway 进行流式对话…";
         } else if (state.composerTab === "dispatch") {
           send.textContent = "派发 4771";
           input.placeholder = "输入要派发给 axon-rs 4771 (free_pool, readonly) 的任务…";
         } else {
           send.textContent = "执行命令";
-          input.placeholder = "输入斜杠命令，如 /engine、/audit、/recall <词>、/mode geek_tui…";
+          input.placeholder = "输入斜杠命令，如 /engine、/gateway、/audit、/live <词>、/mode geek_tui…";
         }
       });
     });
@@ -662,6 +989,8 @@
       try {
         if (state.composerTab === "slash" || text.trim().startsWith("/")) {
           await executeSlashCommand(text);
+        } else if (state.composerTab === "live") {
+          await runLiveTurn(text);
         } else if (state.composerTab === "dispatch") {
           await runDispatch(text, "readonly", null);
         } else {
@@ -823,6 +1152,7 @@
       showToast(`初始化失败: ${err.message}`, true);
     }
 
+    await refreshGatewayStatus();
     await refreshEngine();
     state.engineTimer = setInterval(refreshEngine, 10000);
   }

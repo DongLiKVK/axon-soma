@@ -1,4 +1,17 @@
-use soma_core::{AxonEngineStatus, BridgeEvent, SessionDetail, SessionSummary, ViewMode};
+use soma_core::{
+    AxonEngineStatus, BridgeEvent, GatewayStatusView, SessionDetail, SessionSummary, ViewMode,
+};
+
+/// Maximum feed entries retained in memory for O(1) TUI footprint.
+pub const MAX_FEED_ENTRIES: usize = 200;
+
+/// Compact summary of a job reported by `axon-rs :4771`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineJobSummary {
+    pub job_id: String,
+    pub status: String,
+    pub role: String,
+}
 
 /// Visual category of an item rendered in the TUI conversation/event feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +37,13 @@ pub struct FeedEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     NewSession(String),
+    SwitchSession(String),
     SwitchMode(ViewMode),
+    LiveTurn(String),
     Dispatch(String),
     EngineRefresh,
+    JobsRefresh,
+    GatewayInfo,
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
@@ -52,14 +69,18 @@ impl SlashCommand {
         };
         match cmd {
             "/new" if !rest.is_empty() => Some(Self::NewSession(rest.to_string())),
+            "/switch" if !rest.is_empty() => Some(Self::SwitchSession(rest.to_string())),
             "/mode" => match rest {
                 "studio" => Some(Self::SwitchMode(ViewMode::Studio)),
                 "geek" | "geek_tui" => Some(Self::SwitchMode(ViewMode::GeekTui)),
                 "tui" | "native_tui" => Some(Self::SwitchMode(ViewMode::NativeTui)),
                 _ => Some(Self::Help),
             },
+            "/live" if !rest.is_empty() => Some(Self::LiveTurn(rest.to_string())),
             "/dispatch" if !rest.is_empty() => Some(Self::Dispatch(rest.to_string())),
             "/engine" => Some(Self::EngineRefresh),
+            "/jobs" => Some(Self::JobsRefresh),
+            "/gateway" => Some(Self::GatewayInfo),
             "/mem" => {
                 if let Some((topic, content)) = rest.split_once(' ') {
                     let topic = topic.trim();
@@ -89,6 +110,8 @@ pub struct AppState {
     pub active_session: Option<SessionSummary>,
     pub sessions: Vec<SessionSummary>,
     pub engine_status: Option<AxonEngineStatus>,
+    pub engine_jobs: Vec<EngineJobSummary>,
+    pub gateway_status: Option<GatewayStatusView>,
     pub feed: Vec<FeedEntry>,
     pub input: String,
     pub scroll: u16,
@@ -97,6 +120,7 @@ pub struct AppState {
     pub real_billed_receipts: u64,
     pub simulated_receipts: u64,
     pub should_quit: bool,
+    streaming_turn_index: Option<u64>,
 }
 
 impl AppState {
@@ -109,6 +133,8 @@ impl AppState {
             active_session: None,
             sessions: Vec::new(),
             engine_status: None,
+            engine_jobs: Vec::new(),
+            gateway_status: None,
             feed: vec![FeedEntry {
                 kind: FeedKind::System,
                 title: "AXON SOMA READY".to_string(),
@@ -122,6 +148,7 @@ impl AppState {
             real_billed_receipts: 0,
             simulated_receipts: 0,
             should_quit: false,
+            streaming_turn_index: None,
         }
     }
 
@@ -223,7 +250,24 @@ impl AppState {
                     format!("prefix={short_hash} bytes={prefix_bytes}{comp}"),
                 );
             }
+            BridgeEvent::TurnDelta {
+                turn_index, delta, ..
+            } => {
+                if self.streaming_turn_index == Some(turn_index)
+                    && let Some(last) = self.feed.last_mut()
+                {
+                    last.body.push_str(&delta);
+                } else {
+                    self.streaming_turn_index = Some(turn_index);
+                    self.push_feed(
+                        FeedKind::Assistant,
+                        format!("STREAMING · TURN {turn_index}"),
+                        delta,
+                    );
+                }
+            }
             BridgeEvent::TurnCompleted {
+                turn_index,
                 output_text,
                 confirmed_watermark,
                 ..
@@ -232,11 +276,24 @@ impl AppState {
                     active.turn_count = confirmed_watermark.turn_index;
                     active.confirmed_watermark = Some(confirmed_watermark);
                 }
-                self.push_feed(FeedKind::Assistant, "ASSISTANT", output_text);
+                if self.streaming_turn_index == Some(turn_index)
+                    && let Some(last) = self.feed.last_mut()
+                {
+                    last.title = format!("ASSISTANT · TURN {turn_index}");
+                    last.body = output_text;
+                } else {
+                    self.push_feed(
+                        FeedKind::Assistant,
+                        format!("ASSISTANT · TURN {turn_index}"),
+                        output_text,
+                    );
+                }
+                self.streaming_turn_index = None;
             }
             BridgeEvent::TurnFailed {
                 turn_index, error, ..
             } => {
+                self.streaming_turn_index = None;
                 self.push_feed(FeedKind::Error, format!("TURN {turn_index} FAILED"), error);
             }
             BridgeEvent::EngineDispatched {
@@ -260,6 +317,10 @@ impl AppState {
             title: title.into(),
             body: body.into(),
         });
+        if self.feed.len() > MAX_FEED_ENTRIES {
+            let drain = self.feed.len() - MAX_FEED_ENTRIES;
+            self.feed.drain(0..drain);
+        }
     }
 
     #[must_use]
@@ -294,6 +355,45 @@ impl AppState {
             self.sessions.push(summary);
         }
     }
+}
+
+/// Parses `active` and `recent` jobs from `GET /v1/engine/jobs` (capped at 6 items).
+#[must_use]
+pub fn parse_engine_jobs(payload: &serde_json::Value) -> Vec<EngineJobSummary> {
+    let mut out = Vec::new();
+    for key in ["active", "recent", "jobs"] {
+        if let Some(arr) = payload.get(key).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                let job_id = item
+                    .get("jobId")
+                    .or_else(|| item.get("job_id"))
+                    .or_else(|| item.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("job")
+                    .to_string();
+                let status = item
+                    .get("status")
+                    .or_else(|| item.get("state"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let role = item
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("-")
+                    .to_string();
+                out.push(EngineJobSummary {
+                    job_id,
+                    status,
+                    role,
+                });
+                if out.len() >= 6 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Human-readable short badge for a [`ViewMode`].

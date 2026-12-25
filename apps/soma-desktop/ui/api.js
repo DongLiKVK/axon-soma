@@ -36,10 +36,25 @@
     getEngineStatus: () => requestJson("GET", "/v1/engine/status"),
     getEngineJobs: () => requestJson("GET", "/v1/engine/jobs"),
 
+    getGateway: () => requestJson("GET", "/v1/gateway"),
+    configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
+
     listSessions: () => requestJson("GET", "/v1/sessions"),
     createSession: (payload) => requestJson("POST", "/v1/sessions", payload),
     resumeSession: (sessionId) =>
       requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}`),
+    listSessionRecords: (sessionId, opts) => {
+      const params = new URLSearchParams();
+      if (opts && opts.limit) params.set("limit", String(opts.limit));
+      if (opts && opts.beforeSeq !== null && opts.beforeSeq !== undefined) {
+        params.set("before_seq", String(opts.beforeSeq));
+      }
+      const qs = params.toString();
+      return requestJson(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/records${qs ? `?${qs}` : ""}`
+      );
+    },
     attachClient: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/attach`, payload),
     switchViewMode: (sessionId, viewMode) =>

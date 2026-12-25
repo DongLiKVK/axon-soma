@@ -149,20 +149,27 @@
           </div>
         </div>
 
+        <div class="stream-paging is-hidden" id="stream-paging-bar">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-load-older">Load Older History</button>
+          <span class="mono paging-info" id="paging-info"></span>
+        </div>
+
         <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
 
         <!-- Composer Dock (Studio Mode) -->
         <div class="composer-dock studio-only">
           <div class="composer-tabs">
-            <button type="button" class="tab-btn is-active" data-composer-tab="turn">Plan Turn (Dry-Run)</button>
-            <button type="button" class="tab-btn" data-composer-tab="dispatch">Dispatch 4771 (free_pool)</button>
-            <button type="button" class="tab-btn" data-composer-tab="slash">Slash Command</button>
+            <button type="button" class="tab-btn is-active" data-composer-tab="turn">Plan (Dry-Run)</button>
+            <button type="button" class="tab-btn" data-composer-tab="live">Live Stream</button>
+            <button type="button" class="tab-btn" data-composer-tab="dispatch">Dispatch 4771</button>
+            <button type="button" class="tab-btn" data-composer-tab="slash">Slash</button>
           </div>
           <form class="composer-form" id="studio-composer-form">
             <textarea id="studio-input" rows="2" placeholder="输入对话内容（Dry-Run 将生成真实 PromptPlan / 前缀 SHA-256 指纹与水位校验）…"></textarea>
             <div class="composer-footer">
               <div class="quick-chips">
                 <button type="button" class="chip-btn" data-quick="/engine">/engine</button>
+                <button type="button" class="chip-btn" data-quick="/gateway">/gateway</button>
                 <button type="button" class="chip-btn" data-quick="/audit">/audit</button>
                 <button type="button" class="chip-btn" data-quick="/help">/help</button>
                 <button type="button" class="chip-btn" data-quick="/mode geek_tui">Geek TUI</button>
@@ -189,6 +196,7 @@
           <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">Memory</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">Audit</button>
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">Dispatch</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="gateway">Gateway</button>
         </div>
 
         <!-- Memory Tab -->
@@ -261,6 +269,34 @@
             <pre class="code-box" id="dispatch-result-box">尚未派发任务。</pre>
           </div>
         </div>
+
+        <!-- Gateway Tab -->
+        <div class="drawer-pane" id="pane-gateway">
+          <form class="inspector-card" id="gateway-config-form">
+            <div class="card-head-inline">
+              <h3>Live LLM Gateway</h3>
+              <span class="badge badge-subtle" id="gw-status-badge">Not Configured</span>
+            </div>
+            <div class="quick-chips">
+              <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI Compat</button>
+              <button type="button" class="chip-btn" data-gw-preset="ollama">Ollama Local</button>
+              <button type="button" class="chip-btn" data-gw-preset="axon">Axon Protocol</button>
+            </div>
+            <select id="gw-api-format" aria-label="API Format">
+              <option value="openai_compat">openai_compat</option>
+              <option value="axon_protocol">axon_protocol</option>
+            </select>
+            <input type="text" id="gw-provider-id" placeholder="provider_id (e.g. openai)" required>
+            <input type="text" id="gw-endpoint-url" placeholder="http(s)://api.openai.com" required>
+            <input type="text" id="gw-model" placeholder="default_model (e.g. gpt-4o-mini)" required>
+            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，绝不落盘）">
+            <div class="honesty-note">密钥仅保存在 <code>soma-core</code> 进程内存中，不会写入 JSONL 或日志。</div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">Clear</button>
+              <button type="submit" class="btn btn-primary btn-sm">Save Gateway</button>
+            </div>
+          </form>
+        </div>
       </aside>
     </div>
 
@@ -273,6 +309,8 @@
       </div>
       <div class="status-center" id="toast-bar"></div>
       <div class="status-right mono">
+        <span id="status-dom-cap" title="薄前端有界 DOM 窗口，保持 O(1) 内存">DOM: 0/80 · O(1)</span>
+        <span>·</span>
         <span>Ctrl+Shift+T: Switch View</span>
         <span>·</span>
         <span>AGPL-3.0-only</span>

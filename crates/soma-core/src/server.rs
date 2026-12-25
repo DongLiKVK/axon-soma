@@ -20,8 +20,9 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::{
-    AttachClientRequest, AxonDispatchParams, CreateSessionRequest, SOMA_CORE_VERSION,
-    SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest, WriteMemoryRequest,
+    AttachClientRequest, AxonDispatchParams, ConfigureGatewayRequest, CreateSessionRequest,
+    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest,
+    WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -183,6 +184,7 @@ pub async fn route_bridge_request(
 ) -> Response<BridgeBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query_str = req.uri().query().unwrap_or("").to_string();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, parts.as_slice()) {
@@ -251,10 +253,27 @@ pub async fn route_bridge_request(
                 .body(spawn_sse_body((*id).to_string(), rx))
                 .expect("build SSE response")
         }
+        (Method::GET, ["v1", "sessions", id, "records"]) => {
+            let (before_seq, limit) = parse_records_query(&query_str);
+            match bridge.list_records_page(id, before_seq, limit) {
+                Ok(page) => json_response(StatusCode::OK, &page),
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "sessions", id, "audit"]) => match bridge.export_audit(id) {
             Ok(audit) => json_response(StatusCode::OK, &audit),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "gateway"]) => json_response(StatusCode::OK, &bridge.gateway_status()),
+        (Method::POST, ["v1", "gateway"]) => {
+            match read_json::<ConfigureGatewayRequest>(req).await {
+                Ok(body) => match bridge.configure_gateway(body) {
+                    Ok(status) => json_response(StatusCode::OK, &status),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::POST, ["v1", "memory"]) => match read_json::<WriteMemoryRequest>(req).await {
             Ok(body) => match bridge.write_memory(body) {
                 Ok(entry) => json_response(StatusCode::CREATED, &entry),
@@ -301,6 +320,25 @@ pub async fn route_bridge_request(
             "route not found: {path}"
         ))),
     }
+}
+
+fn parse_records_query(query: &str) -> (Option<u64>, usize) {
+    let mut before_seq = None;
+    let mut limit = 50usize;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "before_seq" => before_seq = v.parse::<u64>().ok(),
+                "limit" => {
+                    if let Ok(parsed) = v.parse::<usize>() {
+                        limit = parsed;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (before_seq, limit)
 }
 
 async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {
