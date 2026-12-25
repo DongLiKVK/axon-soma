@@ -2,12 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use axon_ops_adapter::{
-    BatchCallItem, BatchCallOutcome, BatchCallStatus, BatchExecutor, BatchOutcome, BatchRequest,
     CapabilityProbe, DisabledOpsProvider, ExecutorPolicy, LoadedToolSchema, MockOpsProvider,
     OPS_PROTOCOL_VERSION, OpsCapabilities, OpsError, OpsJsonRpcRequest, OpsProcessSpec,
-    OpsProviderRegistry, OpsTransportKind, PINNED_DSH_OPS_COMMIT, PINNED_DSH_OPS_VERSION,
-    PinnedCompatibilityReport, ResultHandle, ResultStore, RuleBasedExecutorPolicy, SchemaLoader,
-    ToolDirectory, ToolDirectoryEntry, reject_legacy_ops_api,
+    OpsProviderRegistry, OpsTransportKind, ResultHandle, ResultStore, RuleBasedExecutorPolicy,
+    SchemaLoader, ToolDirectory, ToolDirectoryEntry, reject_legacy_ops_api,
 };
 use axon_protocol::{ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema};
 use parking_lot::RwLock;
@@ -137,87 +135,14 @@ impl ResultStore for CustomReplacementProvider {
     }
 }
 
-impl BatchExecutor for CustomReplacementProvider {
-    fn execute_batch(
-        &self,
-        req: BatchRequest,
-        policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError> {
-        let mut execution_order = Vec::with_capacity(req.calls.len());
-        let mut outcomes = Vec::with_capacity(req.calls.len());
-        for item in req.calls {
-            reject_legacy_ops_api(&item.call.tool_name)?;
-            execution_order.push(item.call.call_id.clone());
-            let decision = policy.evaluate(&item.call);
-            match &decision {
-                ExecDecision::Allow { .. } => outcomes.push(BatchCallOutcome {
-                    call_id: item.call.call_id,
-                    tool_name: item.call.tool_name,
-                    status: BatchCallStatus::Succeeded,
-                    decision,
-                    inline_output: Some("custom-ok".to_string()),
-                    offloaded_result: None,
-                    error: None,
-                }),
-                ExecDecision::PromptUser { reason, .. } => outcomes.push(BatchCallOutcome {
-                    call_id: item.call.call_id,
-                    tool_name: item.call.tool_name,
-                    status: BatchCallStatus::PromptRequired,
-                    decision: decision.clone(),
-                    inline_output: None,
-                    offloaded_result: None,
-                    error: Some(reason.clone()),
-                }),
-                ExecDecision::Deny { reason } => outcomes.push(BatchCallOutcome {
-                    call_id: item.call.call_id,
-                    tool_name: item.call.tool_name,
-                    status: BatchCallStatus::Denied,
-                    decision: decision.clone(),
-                    inline_output: None,
-                    offloaded_result: None,
-                    error: Some(reason.clone()),
-                }),
-            }
-        }
-        Ok(BatchOutcome {
-            batch_id: req.batch_id,
-            execution_order,
-            effective_max_concurrency: req.max_concurrency.min(2),
-            outcomes,
-        })
-    }
-}
-
 impl CapabilityProbe for CustomReplacementProvider {
     fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError> {
         Ok(OpsCapabilities {
             provider_name: "custom-replacement".to_string(),
             transport: OpsTransportKind::ExternalProcessStdio,
             protocol_version: ProtocolVersion::new(1, 2, 0),
-            dsh_ops_version: PINNED_DSH_OPS_VERSION.to_string(),
-            dsh_ops_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-            supports_batch: true,
             supports_result_offload: true,
             max_concurrency: 2,
-        })
-    }
-
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
-        let expected = ProtocolVersion::parse(OPS_PROTOCOL_VERSION).expect("valid const");
-        let observed = ProtocolVersion::new(1, 2, 0);
-        let negotiated = ProtocolVersion::negotiate(expected, observed).map_err(|_| {
-            OpsError::IncompatibleProtocol {
-                expected: expected.to_string(),
-                actual: observed.to_string(),
-            }
-        })?;
-        Ok(PinnedCompatibilityReport {
-            compatible: true,
-            negotiated_protocol: negotiated,
-            expected_version: PINNED_DSH_OPS_VERSION.to_string(),
-            observed_version: PINNED_DSH_OPS_VERSION.to_string(),
-            expected_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-            observed_commit: PINNED_DSH_OPS_COMMIT.to_string(),
         })
     }
 }
@@ -229,105 +154,52 @@ impl ExecutorPolicy for CustomReplacementProvider {
 }
 
 #[test]
-fn version_and_capability_negotiation_compatibility() {
-    // Compatible newer minor version (1.4.2) negotiates cleanly down to 1.0.0.
-    let minor_ahead = MockOpsProvider::new("minor-ahead").with_version_info(
-        ProtocolVersion::new(1, 4, 2),
-        PINNED_DSH_OPS_VERSION,
-        PINNED_DSH_OPS_COMMIT,
-    );
+fn capability_probe_reports_transport_and_version() {
+    let expected = ProtocolVersion::parse(OPS_PROTOCOL_VERSION).expect("valid const");
+
+    // Mock provider reports InProcessMock transport and overridden protocol version.
+    let minor_ahead =
+        MockOpsProvider::new("minor-ahead").with_protocol_version(ProtocolVersion::new(1, 4, 2));
     let caps = minor_ahead.probe_capabilities().expect("probe succeeds");
+    assert_eq!(caps.provider_name, "minor-ahead");
     assert_eq!(caps.protocol_version, ProtocolVersion::new(1, 4, 2));
     assert_eq!(caps.transport, OpsTransportKind::InProcessMock);
-    assert!(caps.supports_batch);
     assert!(caps.supports_result_offload);
     assert!(caps.max_concurrency >= 1);
+    assert_eq!(
+        ProtocolVersion::negotiate(expected, caps.protocol_version).expect("compatible minor"),
+        expected
+    );
 
-    let report = minor_ahead
-        .verify_pinned_compatibility()
-        .expect("minor version ahead must be compatible");
-    assert!(report.compatible);
-    assert_eq!(report.negotiated_protocol, ProtocolVersion::new(1, 0, 0));
+    // Custom replacement reports ExternalProcessStdio transport and its advertised version.
+    let custom = CustomReplacementProvider::new();
+    let custom_caps = custom.probe_capabilities().expect("custom probe");
+    assert_eq!(
+        custom_caps.transport,
+        OpsTransportKind::ExternalProcessStdio
+    );
+    assert_eq!(custom_caps.protocol_version, ProtocolVersion::new(1, 2, 0));
+    assert!(custom_caps.supports_result_offload);
+    assert_eq!(custom_caps.max_concurrency, 2);
 
-    // Incompatible major versions (0.9.0 and 2.0.0) must be rejected.
-    for bad_ver in [ProtocolVersion::new(0, 9, 0), ProtocolVersion::new(2, 0, 0)] {
-        let bad_provider = MockOpsProvider::new("bad-major").with_version_info(
-            bad_ver,
-            PINNED_DSH_OPS_VERSION,
-            PINNED_DSH_OPS_COMMIT,
-        );
-        let err = bad_provider
-            .verify_pinned_compatibility()
-            .expect_err("major mismatch must fail");
-        assert_eq!(
-            err,
-            OpsError::IncompatibleProtocol {
-                expected: OPS_PROTOCOL_VERSION.to_string(),
-                actual: bad_ver.to_string(),
-            }
-        );
-    }
-
-    // Disabled provider advertises Disabled transport and rejects compatibility verification.
+    // Disabled provider advertises Disabled transport with zero concurrency.
     let disabled = DisabledOpsProvider;
     let disabled_caps = disabled.probe_capabilities().expect("disabled probe");
     assert_eq!(disabled_caps.transport, OpsTransportKind::Disabled);
-    assert!(!disabled_caps.supports_batch);
+    assert_eq!(disabled_caps.protocol_version, ProtocolVersion::CURRENT);
     assert!(!disabled_caps.supports_result_offload);
     assert_eq!(disabled_caps.max_concurrency, 0);
-    assert_eq!(
-        disabled.verify_pinned_compatibility(),
-        Err(OpsError::ProviderDisabled)
-    );
-}
 
-#[test]
-fn pinned_dsh_ops_pass_and_mismatch_rejection() {
-    assert_eq!(PINNED_DSH_OPS_VERSION, "0.5.11");
-    assert_eq!(
-        PINNED_DSH_OPS_COMMIT,
-        "cf918fdebcc257ce77e09c0170d4c78740a92540"
+    // LocalWorkspace transport variant is distinct from mock/disabled/stdio.
+    assert_ne!(
+        OpsTransportKind::LocalWorkspace,
+        OpsTransportKind::InProcessMock
     );
-
-    // Exact pinned version + commit passes.
-    let pinned = MockOpsProvider::new("pinned-ok");
-    let report = pinned
-        .verify_pinned_compatibility()
-        .expect("pinned dsh-ops must pass");
-    assert!(report.compatible);
-    assert_eq!(report.expected_version, "0.5.11");
-    assert_eq!(report.observed_version, "0.5.11");
-    assert_eq!(
-        report.expected_commit,
-        "cf918fdebcc257ce77e09c0170d4c78740a92540"
+    assert_ne!(OpsTransportKind::LocalWorkspace, OpsTransportKind::Disabled);
+    assert_ne!(
+        OpsTransportKind::LocalWorkspace,
+        OpsTransportKind::ExternalProcessStdio
     );
-    assert_eq!(report.observed_commit, report.expected_commit);
-
-    // Semantic version mismatch rejected.
-    let wrong_version = MockOpsProvider::new("wrong-ver").with_version_info(
-        ProtocolVersion::CURRENT,
-        "0.5.12",
-        PINNED_DSH_OPS_COMMIT,
-    );
-    assert!(matches!(
-        wrong_version.verify_pinned_compatibility(),
-        Err(OpsError::PinnedVersionMismatch { expected, actual })
-            if expected == format!("{PINNED_DSH_OPS_VERSION}@{PINNED_DSH_OPS_COMMIT}")
-            && actual == format!("0.5.12@{PINNED_DSH_OPS_COMMIT}")
-    ));
-
-    // Commit hash mismatch rejected.
-    let wrong_commit = MockOpsProvider::new("wrong-commit").with_version_info(
-        ProtocolVersion::CURRENT,
-        PINNED_DSH_OPS_VERSION,
-        "0000000000000000000000000000000000000000",
-    );
-    assert!(matches!(
-        wrong_commit.verify_pinned_compatibility(),
-        Err(OpsError::PinnedVersionMismatch { expected, actual })
-            if expected == format!("{PINNED_DSH_OPS_VERSION}@{PINNED_DSH_OPS_COMMIT}")
-            && actual == "0.5.11@0000000000000000000000000000000000000000"
-    ));
 }
 
 #[test]
@@ -385,13 +257,6 @@ fn provider_registry_hot_swap_mock_custom_and_disabled() {
     assert_eq!(
         registry.active().list_directory().expect("dir")[0].name,
         "custom_inspect"
-    );
-    assert!(
-        registry
-            .active()
-            .verify_pinned_compatibility()
-            .expect("custom compat")
-            .compatible
     );
 
     // custom -> disabled
@@ -453,23 +318,7 @@ fn negative_legacy_api_rejection_across_all_surfaces() {
             "load_schemas failed for {name}"
         );
 
-        // 4. BatchExecutor surface.
-        let batch = BatchRequest {
-            batch_id: format!("batch-{name}"),
-            max_concurrency: 1,
-            inline_byte_budget: 256,
-            calls: vec![BatchCallItem {
-                call: make_call("c1", name, ToolAccessMode::ReadOnly),
-                depends_on: vec![],
-            }],
-        };
-        assert_eq!(
-            mock.execute_batch(batch, &policy),
-            Err(OpsError::LegacyApiForbidden(name.to_string())),
-            "execute_batch failed for {name}"
-        );
-
-        // 5. JSON-RPC method and nested tool_name surfaces.
+        // 4. JSON-RPC method and nested tool_name surfaces.
         assert_eq!(
             OpsJsonRpcRequest::new(json!(1), name, json!({})),
             Err(OpsError::LegacyApiForbidden(name.to_string())),
@@ -492,7 +341,7 @@ fn negative_legacy_api_rejection_across_all_surfaces() {
             "JSON-RPC validate failed for {name}"
         );
 
-        // 6. ExecutorPolicy denies legacy tools.
+        // 5. ExecutorPolicy denies legacy tools.
         assert!(matches!(
             policy.evaluate(&make_call("c-pol", name, ToolAccessMode::ReadOnly)),
             ExecDecision::Deny { reason } if reason.contains("forbidden legacy ops API")
@@ -540,62 +389,6 @@ fn executor_policy_allow_prompt_user_and_deny() {
         permissive.evaluate(&make_call("c5", "write_file", ToolAccessMode::Mutating)),
         ExecDecision::Allow { .. }
     ));
-
-    // Verify end-to-end enforcement inside BatchExecutor including dependency skip.
-    let mock = MockOpsProvider::new("policy-batch");
-    mock.register_tool(
-        make_schema("read_file", ToolAccessMode::ReadOnly, "read"),
-        vec![],
-        "ok-read",
-    )
-    .expect("reg");
-    mock.register_tool(
-        make_schema("write_file", ToolAccessMode::Mutating, "write"),
-        vec![],
-        "ok-write",
-    )
-    .expect("reg");
-    mock.register_tool(
-        make_schema("delete_repo", ToolAccessMode::Mutating, "delete"),
-        vec![],
-        "never",
-    )
-    .expect("reg");
-
-    let batch = BatchRequest {
-        batch_id: "policy-b1".to_string(),
-        max_concurrency: 2,
-        inline_byte_budget: 128,
-        calls: vec![
-            BatchCallItem {
-                call: make_call("c_allow", "read_file", ToolAccessMode::ReadOnly),
-                depends_on: vec![],
-            },
-            BatchCallItem {
-                call: make_call("c_prompt", "write_file", ToolAccessMode::Mutating),
-                depends_on: vec!["c_allow".to_string()],
-            },
-            BatchCallItem {
-                call: make_call("c_deny", "delete_repo", ToolAccessMode::Mutating),
-                depends_on: vec![],
-            },
-            BatchCallItem {
-                call: make_call("c_skip", "read_file", ToolAccessMode::ReadOnly),
-                depends_on: vec!["c_deny".to_string()],
-            },
-        ],
-    };
-
-    let outcome = mock.execute_batch(batch, &policy).expect("batch runs");
-    let by_id: HashMap<&str, &BatchCallOutcome> = outcome
-        .outcomes
-        .iter()
-        .map(|o| (o.call_id.as_str(), o))
-        .collect();
-    assert_eq!(by_id["c_allow"].status, BatchCallStatus::Succeeded);
-    assert_eq!(by_id["c_prompt"].status, BatchCallStatus::PromptRequired);
-    assert_eq!(by_id["c_deny"].status, BatchCallStatus::Denied);
-    assert_eq!(by_id["c_skip"].status, BatchCallStatus::SkippedDependency);
 }
 
 #[test]
@@ -643,170 +436,5 @@ fn result_store_range_read_and_utf8_byte_budget_preview() {
     assert_eq!(
         mock.preview(&missing, 8),
         Err(OpsError::ResultNotFound("res_missing".to_string()))
-    );
-}
-
-#[test]
-fn offline_tool_efficiency_benchmark_vs_naive_sequential() {
-    let mock = MockOpsProvider::new("bench-provider");
-    let mut all_schemas = Vec::with_capacity(20);
-    let large_output = "line=diagnostic_event status=ok module=axon_ops_adapter payload=deterministic_offline_record\n"
-        .repeat(48); // 4,416 bytes per tool output
-
-    for idx in 0..20 {
-        let name = format!("tool_{idx:02}");
-        let schema = ToolSchema {
-            name: name.clone(),
-            description: format!(
-                "Deterministic offline benchmark tool {idx:02} for inspecting workspace module metadata and diagnostics"
-            ),
-            access_mode: ToolAccessMode::ReadOnly,
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workspace_path": {
-                        "type": "string",
-                        "description": "Relative path inside the isolated workspace to inspect"
-                    },
-                    "include_metadata": {
-                        "type": "boolean",
-                        "description": "Include structured SHA-256 checksums and dependency edges"
-                    },
-                    "max_entries": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 500,
-                        "description": "Maximum records returned before pagination"
-                    },
-                    "filter_pattern": {
-                        "type": "string",
-                        "description": "Optional deterministic substring filter applied before formatting"
-                    }
-                },
-                "required": ["workspace_path"],
-                "additionalProperties": false
-            }),
-            idempotent: true,
-        };
-        mock.register_tool(
-            schema.clone(),
-            vec![
-                if idx < 3 {
-                    "target".to_string()
-                } else {
-                    "aux".to_string()
-                },
-                "bench".to_string(),
-            ],
-            large_output.clone(),
-        )
-        .expect("register benchmark tool");
-        all_schemas.push(schema);
-    }
-
-    // --- Baseline: Naive sequential full-schema calls ---
-    // 20 full schemas inline, 6 sequential tool turns, full outputs inline every turn.
-    let naive_rounds: usize = 6;
-    let naive_schema_bytes: usize = serde_json::to_vec(&all_schemas)
-        .expect("serialize all schemas")
-        .len();
-    let naive_payload_bytes: usize = large_output.len() * naive_rounds;
-
-    // --- Adapter: Progressive ToolDirectory + on-demand SchemaLoader + BatchExecutor/PTC + ResultStore previews ---
-    // Round 1: progressive directory search + on-demand schema load for only the 3 target tools.
-    let directory_hits = mock.search_tools("target").expect("directory search");
-    assert_eq!(directory_hits.len(), 3);
-    let target_names: Vec<String> = directory_hits.iter().map(|e| e.name.clone()).collect();
-    let loaded_schemas = mock
-        .load_schemas(&target_names)
-        .expect("on-demand schema load");
-    assert_eq!(loaded_schemas.len(), 3);
-
-    // Round 2: single dependency-ordered batch executing all 6 calls with offload byte budget.
-    let batch_calls: Vec<BatchCallItem> = (0..6)
-        .map(|i| {
-            let tool_name = &target_names[i % target_names.len()];
-            let depends_on = if i >= 3 {
-                vec![format!("call_{}", i - 3)]
-            } else {
-                vec![]
-            };
-            BatchCallItem {
-                call: make_call(&format!("call_{i}"), tool_name, ToolAccessMode::ReadOnly),
-                depends_on,
-            }
-        })
-        .collect();
-    let outcome = mock
-        .execute_batch(
-            BatchRequest {
-                batch_id: "bench-batch-1".to_string(),
-                calls: batch_calls,
-                max_concurrency: 3,
-                inline_byte_budget: 256,
-            },
-            &RuleBasedExecutorPolicy::default(),
-        )
-        .expect("batch execution succeeds");
-    assert_eq!(outcome.outcomes.len(), 6);
-
-    let mut adapter_payload_bytes: usize = 0;
-    for call_outcome in &outcome.outcomes {
-        assert_eq!(call_outcome.status, BatchCallStatus::Succeeded);
-        assert!(call_outcome.inline_output.is_none());
-        let handle = call_outcome
-            .offloaded_result
-            .as_ref()
-            .expect("large output offloaded");
-        let preview = mock.preview(handle, 180).expect("byte-budget preview");
-        assert!(preview.len() <= 180);
-        adapter_payload_bytes += serde_json::to_vec(handle).expect("handle json").len();
-        adapter_payload_bytes += preview.len();
-    }
-
-    let adapter_rounds: usize = 2; // 1 progressive discovery/schema round + 1 batched execution round
-    let adapter_schema_bytes: usize = serde_json::to_vec(&directory_hits).expect("dir json").len()
-        + serde_json::to_vec(&loaded_schemas)
-            .expect("loaded schemas json")
-            .len();
-
-    let rounds_reduction_pct =
-        ((naive_rounds - adapter_rounds) as f64 / naive_rounds as f64) * 100.0;
-    let schema_reduction_pct =
-        ((naive_schema_bytes - adapter_schema_bytes) as f64 / naive_schema_bytes as f64) * 100.0;
-    let payload_reduction_pct =
-        ((naive_payload_bytes - adapter_payload_bytes) as f64 / naive_payload_bytes as f64) * 100.0;
-
-    let summary = json!({
-        "benchmark": "axon_ops_adapter_offline_efficiency",
-        "naive": {
-            "rounds": naive_rounds,
-            "schema_bytes": naive_schema_bytes,
-            "payload_bytes": naive_payload_bytes
-        },
-        "adapter": {
-            "rounds": adapter_rounds,
-            "schema_bytes": adapter_schema_bytes,
-            "payload_bytes": adapter_payload_bytes
-        },
-        "reduction_pct": {
-            "rounds": (rounds_reduction_pct * 100.0).round() / 100.0,
-            "schema_bytes": (schema_reduction_pct * 100.0).round() / 100.0,
-            "payload_bytes": (payload_reduction_pct * 100.0).round() / 100.0
-        }
-    });
-    eprintln!("{summary}");
-
-    assert!(
-        rounds_reduction_pct >= 50.0,
-        "expected rounds reduction >= 50%, got {rounds_reduction_pct:.2}%"
-    );
-    assert!(
-        schema_reduction_pct >= 60.0,
-        "expected schema bytes reduction >= 60%, got {schema_reduction_pct:.2}%"
-    );
-    assert!(
-        payload_reduction_pct >= 70.0,
-        "expected payload bytes reduction >= 70%, got {payload_reduction_pct:.2}%"
     );
 }

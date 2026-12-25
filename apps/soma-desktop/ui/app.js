@@ -584,21 +584,25 @@
   }
 
   function applyViewMode(mode, silent) {
-    const normalized = mode === "geek_tui" ? "geek_tui" : "studio";
+    const normalized = "studio";
     const doUpdate = () => {
       state.viewMode = normalized;
       document.documentElement.setAttribute("data-mode", normalized);
-      $("btn-mode-studio").classList.toggle("is-active", normalized === "studio");
-      $("btn-mode-geek").classList.toggle("is-active", normalized === "geek_tui");
-      $("ribbon-view-mode").textContent = mode;
-      $("status-mode-badge").textContent = `[${normalized.toUpperCase()}]`;
+      const btnStudio = $("btn-mode-studio");
+      if (btnStudio) btnStudio.classList.toggle("is-active", true);
+      const btnGeek = $("btn-mode-geek");
+      if (btnGeek) btnGeek.classList.toggle("is-active", false);
+      const ribbonMode = $("ribbon-view-mode");
+      if (ribbonMode) ribbonMode.textContent = normalized;
+      const statusBadge = $("status-mode-badge");
+      if (statusBadge) statusBadge.textContent = `[${normalized.toUpperCase()}]`;
       applyExtensionThemeTokens();
       syncWelcomeVisibility();
     };
     const routeFocus = () => {
       if (silent) return;
-      if (normalized === "geek_tui") $("geek-input").focus();
-      else $("studio-input").focus();
+      const studioInput = $("studio-input");
+      if (studioInput) studioInput.focus();
     };
     if (!silent && document.startViewTransition) {
       const tx = document.startViewTransition(doUpdate);
@@ -668,7 +672,8 @@
     $("pill-session-id").textContent = s.session_id;
     $("pill-model-id").textContent = s.model_id;
     $("pill-session-mode").textContent = s.mode;
-    $("geek-prompt-prefix").textContent = `axon-soma [${s.session_id}] >`;
+    const geekPrefix = $("geek-prompt-prefix");
+    if (geekPrefix) geekPrefix.textContent = `axon-soma [${s.session_id}] >`;
     $("ribbon-watermark").textContent = s.confirmed_watermark
       ? `#${s.confirmed_watermark.turn_index} · ${shortHash(s.confirmed_watermark.prefix_sha256)}`
       : "none";
@@ -1712,7 +1717,7 @@
     const navDispatch = $("nav-dispatch");
     if (navDispatch) navDispatch.addEventListener("click", () => setInspectorOpen(true, "dispatch"));
     const navGeek = $("nav-geek");
-    if (navGeek) navGeek.addEventListener("click", () => switchViewModeRemote("geek_tui"));
+    if (navGeek) navGeek.addEventListener("click", () => switchViewModeRemote("studio"));
 
     const composerAdd = $("btn-composer-add");
     if (composerAdd) composerAdd.addEventListener("click", () => setInspectorOpen(true, "tools"));
@@ -1771,7 +1776,7 @@
     if (drawerGeekBtn) {
       drawerGeekBtn.addEventListener("click", () => {
         closeSettingsPopover();
-        switchViewModeRemote("geek_tui");
+        switchViewModeRemote("studio");
       });
     }
 
@@ -1798,8 +1803,10 @@
       });
     });
 
-    $("btn-mode-studio").addEventListener("click", () => switchViewModeRemote("studio"));
-    $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
+    const btnModeStudio = $("btn-mode-studio");
+    if (btnModeStudio) btnModeStudio.addEventListener("click", () => switchViewModeRemote("studio"));
+    const btnModeGeek = $("btn-mode-geek");
+    if (btnModeGeek) btnModeGeek.addEventListener("click", () => switchViewModeRemote("studio"));
     const openTuiBtn = $("btn-open-tui");
     if (openTuiBtn) {
       openTuiBtn.addEventListener("click", () => {
@@ -1927,11 +1934,6 @@
           $("gw-provider-id").value = "ollama";
           $("gw-endpoint-url").value = "http://127.0.0.1:11434";
           $("gw-model").value = "qwen3:8b";
-        } else {
-          $("gw-api-format").value = "axon_protocol";
-          $("gw-provider-id").value = "axon-gateway";
-          $("gw-endpoint-url").value = "http://127.0.0.1:4790";
-          $("gw-model").value = "axon-default";
         }
       });
     });
@@ -2048,18 +2050,23 @@
       }
     });
 
-    $("geek-prompt-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const text = $("geek-input").value;
-      if (!text.trim()) return;
-      $("geek-input").value = "";
-      try {
-        if (text.trim().startsWith("/")) await executeSlashCommand(text);
-        else await runDryTurn(text);
-      } catch (err) {
-        appendFeed("error", "ERR", err.message);
-      }
-    });
+    const geekPromptForm = $("geek-prompt-form");
+    if (geekPromptForm) {
+      geekPromptForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const geekInput = $("geek-input");
+        if (!geekInput) return;
+        const text = geekInput.value;
+        if (!text.trim()) return;
+        geekInput.value = "";
+        try {
+          if (text.trim().startsWith("/")) await executeSlashCommand(text);
+          else await runDryTurn(text);
+        } catch (err) {
+          appendFeed("error", "ERR", err.message);
+        }
+      });
+    }
 
     const filterBtn = $("btn-filter-sessions");
     const filterInput = $("session-filter-input");
@@ -2097,10 +2104,9 @@
     document.querySelectorAll("[data-panel-launch]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = btn.dataset.panelLaunch;
-        if (target === "geek") switchViewModeRemote("geek_tui");
-        else if (target === "tui") runOpenNativeTui();
+        if (target === "tui") runOpenNativeTui();
         else if (target === "gateway") openGatewayDialog();
-        else setDrawerView(target);
+        else if (target !== "geek") setDrawerView(target);
       });
     });
 
@@ -2203,13 +2209,10 @@
           return;
         }
       }
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
+      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        switchViewModeRemote(state.viewMode === "studio" ? "geek_tui" : "studio");
-      } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (state.viewMode === "geek_tui") $("geek-input").focus();
-        else $("studio-input").focus();
+        const studioInput = $("studio-input");
+        if (studioInput) studioInput.focus();
       } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         toggleSidebar();

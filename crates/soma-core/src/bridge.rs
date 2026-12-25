@@ -13,9 +13,8 @@ use axon_observability::{
     JsonlTraceSink, RolloutAuditExport, TraceEventKind, TraceLevel, TraceSink,
 };
 use axon_ops_adapter::{
-    BatchExecutor, BatchOutcome, BatchRequest, CapabilityProbe, ExecutorPolicy, LoadedToolSchema,
-    OpsCapabilities, OpsError, PinnedCompatibilityReport, ResultHandle, ResultStore, SchemaLoader,
-    ToolDirectory, ToolDirectoryEntry,
+    CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, ResultHandle,
+    ResultStore, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
 };
 use axon_protocol::{
     AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision, GatewayRequest,
@@ -222,7 +221,7 @@ impl SessionBridge {
         let gateway = match &config.gateway {
             Some(gw_cfg) => Some(RuntimeGateway {
                 client: GatewayClient::new(gw_cfg.clone())?,
-                api_format: GatewayApiFormat::AxonProtocol,
+                api_format: GatewayApiFormat::OpenaiCompat,
             }),
             None => None,
         };
@@ -816,6 +815,7 @@ impl SessionBridge {
                     })
                     .await
             }
+            #[allow(deprecated)]
             GatewayApiFormat::AxonProtocol if stream => {
                 gw.client
                     .send_stream_with_callback(&gw_req, |chunk| {
@@ -827,6 +827,7 @@ impl SessionBridge {
                     })
                     .await
             }
+            #[allow(deprecated)]
             GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
         };
 
@@ -1829,20 +1830,6 @@ impl ResultStore for BridgeOpsView<'_> {
 impl CapabilityProbe for BridgeOpsView<'_> {
     fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError> {
         self.workspace.probe_capabilities()
-    }
-
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
-        self.workspace.verify_pinned_compatibility()
-    }
-}
-
-impl BatchExecutor for BridgeOpsView<'_> {
-    fn execute_batch(
-        &self,
-        req: BatchRequest,
-        policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError> {
-        self.workspace.execute_batch(req, policy)
     }
 }
 

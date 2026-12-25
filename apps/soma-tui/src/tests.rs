@@ -106,7 +106,13 @@ fn app_state_applies_live_bridge_events_and_cycles_view_mode() {
         state.active_session.as_ref().unwrap().view_mode,
         ViewMode::Studio
     );
-    assert_eq!(state.next_view_mode(), ViewMode::GeekTui);
+    assert_eq!(state.next_view_mode(), ViewMode::NativeTui);
+
+    state.apply_bridge_event(BridgeEvent::ViewModeSwitched {
+        session_id: "s1".to_string(),
+        view_mode: ViewMode::NativeTui,
+    });
+    assert_eq!(state.next_view_mode(), ViewMode::Studio);
 
     state.apply_bridge_event(BridgeEvent::PromptPlanned {
         session_id: "s1".to_string(),

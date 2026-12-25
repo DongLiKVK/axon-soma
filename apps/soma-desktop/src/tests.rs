@@ -182,7 +182,8 @@ async fn serves_embedded_ui_assets() {
     assert!(ct.contains("text/html"));
     assert!(html_str.contains("Axon Soma"));
     assert!(html_str.contains("data-mode=\"studio\""));
-    assert!(html_str.contains("Ctrl+Shift+T"));
+    assert!(!html_str.contains("data-gw-preset=\"axon\""));
+    assert!(html_str.contains("btn-open-tui"));
 
     let (st, ct, css) = send_http(addr, Method::GET, "/styles.css", None).await;
     assert_eq!(st, StatusCode::OK);

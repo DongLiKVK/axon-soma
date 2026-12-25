@@ -56,6 +56,9 @@ impl GatewayClient {
 
     /// Sends a unary completion request (`POST <base>/v1/completions`) with pre-I/O
     /// tool validation, protocol version negotiation, and usage provenance verification.
+    #[deprecated(
+        note = "frozen: AxonProtocol wire format and remote 6-probe negotiation are frozen; prefer OpenAI/Anthropic standard protocols"
+    )]
     pub async fn send_request(
         &self,
         req: &GatewayRequest,
@@ -103,6 +106,10 @@ impl GatewayClient {
 
     /// Executes [`Self::send_request`] while recording latency and usage provenance into
     /// optional [`BudgetLedger`] and [`TraceSink`] observers.
+    #[deprecated(
+        note = "frozen: AxonProtocol wire format and remote 6-probe negotiation are frozen; prefer OpenAI/Anthropic standard protocols"
+    )]
+    #[allow(deprecated)]
     pub async fn send_request_tracked(
         &self,
         req: &GatewayRequest,
@@ -154,6 +161,9 @@ impl GatewayClient {
 
     /// Sends a streaming request (`POST <base>/v1/stream`) and incrementally decodes
     /// SSE frames into negotiated [`GatewayStreamEvent`] records.
+    #[deprecated(
+        note = "frozen: AxonProtocol wire format and remote 6-probe negotiation are frozen; prefer OpenAI/Anthropic standard protocols"
+    )]
     pub async fn send_stream(
         &self,
         req: &GatewayRequest,
@@ -210,6 +220,9 @@ impl GatewayClient {
     /// Sends a streaming request (`POST <base>/v1/stream`), invokes `on_delta` for each
     /// [`GatewayStreamPayload::TextDelta`], enforces usage provenance, and returns a unified
     /// [`GatewayResponse`].
+    #[deprecated(
+        note = "frozen: AxonProtocol wire format and remote 6-probe negotiation are frozen; prefer OpenAI/Anthropic standard protocols"
+    )]
     pub async fn send_stream_with_callback<F>(
         &self,
         req: &GatewayRequest,
@@ -314,6 +327,9 @@ impl GatewayClient {
 
     /// Queries the 6-probe capability matrix (`GET <base>/v1/capabilities?model=<model>`),
     /// preserving `None` (unknown) vs `Some(false)` (unsupported) and `probe_evidence`.
+    #[deprecated(
+        note = "frozen: AxonProtocol wire format and remote 6-probe negotiation are frozen; prefer OpenAI/Anthropic standard protocols"
+    )]
     pub async fn probe_capabilities(
         &self,
         model: &str,

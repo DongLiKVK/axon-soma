@@ -7,10 +7,7 @@ use std::time::Duration;
 use axon_budget::BudgetLimits;
 use axon_gateway::{GatewayConfig, ProviderAuth};
 use axon_memory::{MemoryQuery, MemoryScope};
-use axon_protocol::{
-    GatewayRequest, GatewayResponse, ProtocolVersion, ProviderUsageReceipt, SegmentKind,
-    SessionMode, TrustTier, UsageProvenance,
-};
+use axon_protocol::{SegmentKind, SessionMode, TrustTier, UsageProvenance};
 use http::header::{CONTENT_TYPE, HOST};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -51,32 +48,19 @@ impl LoopbackMockGateway {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let hits_inner = Arc::clone(&hits_req);
                         async move {
+                            assert_eq!(req.uri().path(), "/v1/chat/completions");
                             hits_inner.fetch_add(1, Ordering::SeqCst);
-                            let body = req.into_body().collect().await.unwrap().to_bytes();
-                            let parsed: GatewayRequest = serde_json::from_slice(&body).unwrap();
-                            let resp = GatewayResponse {
-                                protocol_version: ProtocolVersion::CURRENT,
-                                request_id: parsed.request_id,
-                                model: parsed.model,
-                                output_text: "mock-soma-reply".to_string(),
-                                tool_calls: Vec::new(),
-                                usage: ProviderUsageReceipt {
-                                    total_input_tokens: Some(100),
-                                    cached_input_tokens: Some(60),
-                                    uncached_input_tokens: Some(40),
-                                    cache_creation_input_tokens: None,
-                                    output_tokens: Some(20),
-                                    provenance: UsageProvenance::SimulatedMockServer,
-                                    raw_source: Some("soma-loopback-mock".to_string()),
-                                },
-                                finish_reason: Some("stop".to_string()),
-                            };
-                            let json = serde_json::to_vec(&resp).unwrap();
+                            let _body = req.into_body().collect().await.unwrap().to_bytes();
+                            let sse = concat!(
+                                "data: {\"model\":\"mock-model\",\"choices\":[{\"delta\":{\"content\":\"mock-soma-reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: {\"model\":\"mock-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+                                "data: [DONE]\n\n"
+                            );
                             Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(StatusCode::OK)
-                                    .header(CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(json)))
+                                    .header(CONTENT_TYPE, "text/event-stream")
+                                    .body(Full::new(Bytes::from(sse)))
                                     .unwrap(),
                             )
                         }
@@ -3099,18 +3083,10 @@ async fn mcp_security_env_isolation_theme_tokens_and_routing_hints() {
     assert!(!has_ci(&undeclared_var));
     assert!(!has_ci("AXON_MCP_TOKEN"));
 
-    // Routing hints stay advisory and clamp cost tier to free_pool; gateway unchanged.
+    // Routing hints and theme tokens are frozen in Phase 1; gateway unchanged.
     let ov = bridge.extensions_overview();
-    assert_eq!(
-        ov.active_theme_tokens.get("--accent").map(String::as_str),
-        Some("#d97706")
-    );
-    assert_eq!(ov.active_routing_hints.len(), 1);
-    assert!(ov.active_routing_hints[0].advisory_only);
-    assert_eq!(
-        ov.active_routing_hints[0].preferred_cost_tier.as_deref(),
-        Some("free_pool")
-    );
+    assert!(ov.active_theme_tokens.is_empty());
+    assert!(ov.active_routing_hints.is_empty());
     let gw = bridge.gateway_status();
     assert_eq!(gw.default_model.as_deref(), Some("user-model"));
 

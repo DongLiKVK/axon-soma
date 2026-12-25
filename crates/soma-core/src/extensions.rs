@@ -13,12 +13,10 @@ use crate::SomaError;
 pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
 
 /// Capabilities guaranteed by this Axon Soma runtime under Contract v1.
-pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &[
-    "skills.v1",
-    "mcp.stdio.v1",
-    "presets.routing.v1",
-    "ui.theme.v1",
-];
+pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &["skills.v1", "mcp.stdio.v1"];
+
+/// Frozen Contract v1 capabilities accepted in manifests for compatibility but currently inactive.
+pub const FROZEN_EXTENSION_CAPABILITIES: &[&str] = &["presets.routing.v1", "ui.theme.v1"];
 
 /// Allowlisted CSS custom property keys that `ui.theme.v1` extensions may customize.
 pub const ALLOWED_THEME_TOKEN_KEYS: &[&str] = &[
@@ -308,61 +306,16 @@ impl ExtensionRegistry {
         }
     }
 
-    /// Returns advisory routing hints from active extensions, clamping cost tiers to `free_pool`.
+    /// Returns advisory routing hints from active extensions (frozen; currently returns empty).
     #[must_use]
     pub fn active_routing_hints(&self) -> Vec<ActiveRoutingHint> {
-        let mut hints = Vec::new();
-        for (ext_id, loaded) in &self.records {
-            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
-                continue;
-            }
-            let Some(manifest) = &loaded.manifest else {
-                continue;
-            };
-            let Some(policy) = &manifest.policy_hints else {
-                continue;
-            };
-            let preferred_model = policy
-                .preferred_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let preferred_cost_tier = policy
-                .preferred_cost_tier
-                .as_deref()
-                .map(|_| "free_pool".to_string());
-            if preferred_model.is_some() || preferred_cost_tier.is_some() {
-                hints.push(ActiveRoutingHint {
-                    extension_id: ext_id.clone(),
-                    preferred_model,
-                    preferred_cost_tier,
-                    advisory_only: true,
-                });
-            }
-        }
-        hints
+        Vec::new()
     }
 
-    /// Returns allowlisted `ui.theme.v1` tokens deterministically merged across active extensions.
+    /// Returns allowlisted `ui.theme.v1` tokens across active extensions (frozen; currently returns empty).
     #[must_use]
     pub fn active_theme_tokens(&self) -> BTreeMap<String, String> {
-        let mut merged = BTreeMap::new();
-        for loaded in self.records.values() {
-            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
-                continue;
-            }
-            let Some(manifest) = &loaded.manifest else {
-                continue;
-            };
-            if validate_theme_tokens(&manifest.theme_tokens).is_err() {
-                continue;
-            }
-            for (k, v) in &manifest.theme_tokens {
-                merged.insert(k.clone(), v.trim().to_string());
-            }
-        }
-        merged
+        BTreeMap::new()
     }
 
     pub(crate) fn active_mcp_specs(&self) -> Vec<ActiveMcpExtensionSpec> {
@@ -727,7 +680,9 @@ pub fn validate_manifest_v1(
                 ),
             ));
         }
-        if !SUPPORTED_EXTENSION_CAPABILITIES.contains(&cap.as_str()) {
+        if !SUPPORTED_EXTENSION_CAPABILITIES.contains(&cap.as_str())
+            && !FROZEN_EXTENSION_CAPABILITIES.contains(&cap.as_str())
+        {
             return Err((
                 ExtensionHealth::Incompatible,
                 format!(

@@ -18,8 +18,8 @@ use axon_memory::{
 };
 use axon_observability::{JsonlTraceSink, RolloutAuditExport, TraceSink};
 use axon_ops_adapter::{
-    BatchCallItem, BatchCallStatus, BatchRequest, ExecutorPolicy, MockOpsProvider, OpsError,
-    OpsJsonRpcRequest, OpsProviderRegistry, RuleBasedExecutorPolicy, reject_legacy_ops_api,
+    ExecutorPolicy, MockOpsProvider, OpsError, OpsJsonRpcRequest, OpsProviderRegistry,
+    RuleBasedExecutorPolicy, reject_legacy_ops_api,
 };
 use axon_protocol::{
     AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision, GatewayRequest,
@@ -86,6 +86,7 @@ fn make_gateway_request(plan: PromptPlan, stream: bool) -> GatewayRequest {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn cold_warm_resumed_session_full_pipeline() {
     let dir = tempdir().expect("tempdir");
     let ledger_path = dir.path().join("session.jsonl");
@@ -314,6 +315,7 @@ async fn cold_warm_resumed_session_full_pipeline() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn live_cut_compaction_preserves_confirmed_watermark_and_calls_gateway() {
     let server = MockProviderServer::start(MockServerState {
         completion_text: "compacted turn accepted".to_string(),
@@ -469,6 +471,7 @@ async fn live_cut_compaction_preserves_confirmed_watermark_and_calls_gateway() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn streaming_sse_tool_call_ops_policy_batch_and_preview_reingestion() {
     let stream_req_id = Uuid::new_v4();
     let streamed_tool_call = ToolCallRequest {
@@ -659,42 +662,10 @@ async fn streaming_sse_tool_call_ops_policy_batch_and_preview_reingestion() {
         ExecDecision::Deny { .. }
     ));
 
-    let batch = BatchRequest {
-        batch_id: "batch-stream-1".to_string(),
-        calls: vec![
-            BatchCallItem {
-                call: ready_call,
-                depends_on: Vec::new(),
-            },
-            BatchCallItem {
-                call: mutating_call,
-                depends_on: Vec::new(),
-            },
-            BatchCallItem {
-                call: denied_call,
-                depends_on: Vec::new(),
-            },
-        ],
-        max_concurrency: 2,
-        inline_byte_budget: 64,
-    };
-
-    let batch_outcome = active_ops
-        .execute_batch(batch, &policy)
-        .expect("execute batch");
-    assert_eq!(batch_outcome.outcomes.len(), 3);
-    assert_eq!(batch_outcome.outcomes[0].status, BatchCallStatus::Succeeded);
-    assert!(batch_outcome.outcomes[0].inline_output.is_none());
-    let handle = batch_outcome.outcomes[0]
-        .offloaded_result
-        .clone()
-        .expect("offloaded ResultHandle");
+    let handle = active_ops
+        .put(large_log_output.clone())
+        .expect("offload ResultHandle");
     assert_eq!(handle.byte_len, large_log_output.len());
-    assert_eq!(
-        batch_outcome.outcomes[1].status,
-        BatchCallStatus::PromptRequired
-    );
-    assert_eq!(batch_outcome.outcomes[2].status, BatchCallStatus::Denied);
 
     let turn2 = orchestrator
         .assemble(
@@ -741,6 +712,7 @@ async fn streaming_sse_tool_call_ops_policy_batch_and_preview_reingestion() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn provenance_honesty_end_to_end_audit_export() {
     let dir = tempdir().expect("tempdir");
     let trace_path = dir.path().join("audit-trace.jsonl");
@@ -829,6 +801,7 @@ async fn provenance_honesty_end_to_end_audit_export() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn capability_probe_distinguishes_unknown_vs_unsupported_for_cache_planner() {
     let caps = ProviderCapabilities {
         supports_prefix_cache: Some(false),
@@ -897,6 +870,7 @@ async fn capability_probe_distinguishes_unknown_vs_unsupported_for_cache_planner
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn cross_layer_security_legacy_rejection_and_no_memory_trust_promotion() {
     let dir = tempdir().expect("tempdir");
     let memory_path = dir.path().join("security-memory.jsonl");

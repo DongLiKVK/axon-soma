@@ -756,8 +756,7 @@ impl AppState {
     pub fn next_view_mode(&self) -> ViewMode {
         match self.active_session.as_ref().map(|s| s.view_mode) {
             Some(ViewMode::NativeTui) | None => ViewMode::Studio,
-            Some(ViewMode::Studio) => ViewMode::GeekTui,
-            Some(ViewMode::GeekTui) => ViewMode::NativeTui,
+            Some(ViewMode::Studio) | Some(ViewMode::GeekTui) => ViewMode::NativeTui,
         }
     }
 

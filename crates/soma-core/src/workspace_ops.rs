@@ -5,11 +5,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use axon_ops_adapter::{
-    BatchCallOutcome, BatchCallStatus, BatchExecutor, BatchOutcome, BatchRequest, CapabilityProbe,
-    ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, OpsTransportKind,
-    PINNED_DSH_OPS_COMMIT, PINNED_DSH_OPS_VERSION, PinnedCompatibilityReport, ResultHandle,
-    ResultStore, RuleBasedExecutorPolicy, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
-    reject_legacy_ops_api,
+    CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, OpsTransportKind,
+    ResultHandle, ResultStore, RuleBasedExecutorPolicy, SchemaLoader, ToolDirectory,
+    ToolDirectoryEntry, reject_legacy_ops_api,
 };
 use axon_protocol::{
     ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema, sha256_hex,
@@ -286,90 +284,10 @@ impl CapabilityProbe for LocalWorkspaceOps {
     fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError> {
         Ok(OpsCapabilities {
             provider_name: "local-workspace-ops".to_string(),
-            transport: OpsTransportKind::InProcessMock,
+            transport: OpsTransportKind::LocalWorkspace,
             protocol_version: ProtocolVersion::CURRENT,
-            dsh_ops_version: PINNED_DSH_OPS_VERSION.to_string(),
-            dsh_ops_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-            supports_batch: true,
             supports_result_offload: true,
             max_concurrency: 1,
-        })
-    }
-
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
-        Ok(PinnedCompatibilityReport {
-            compatible: true,
-            negotiated_protocol: ProtocolVersion::CURRENT,
-            expected_version: PINNED_DSH_OPS_VERSION.to_string(),
-            observed_version: PINNED_DSH_OPS_VERSION.to_string(),
-            expected_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-            observed_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-        })
-    }
-}
-
-impl BatchExecutor for LocalWorkspaceOps {
-    fn execute_batch(
-        &self,
-        req: BatchRequest,
-        policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError> {
-        let mut execution_order = Vec::with_capacity(req.calls.len());
-        let mut outcomes = Vec::with_capacity(req.calls.len());
-
-        for item in req.calls {
-            reject_legacy_ops_api(&item.call.tool_name)?;
-            execution_order.push(item.call.call_id.clone());
-            let decision = policy.evaluate(&item.call);
-            match &decision {
-                ExecDecision::Deny { reason } => {
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id,
-                        tool_name: item.call.tool_name,
-                        status: BatchCallStatus::Denied,
-                        decision: decision.clone(),
-                        inline_output: None,
-                        offloaded_result: None,
-                        error: Some(reason.clone()),
-                    });
-                }
-                ExecDecision::PromptUser { .. } => {
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id,
-                        tool_name: item.call.tool_name,
-                        status: BatchCallStatus::PromptRequired,
-                        decision,
-                        inline_output: None,
-                        offloaded_result: None,
-                        error: None,
-                    });
-                }
-                ExecDecision::Allow { .. } => {
-                    let res = self
-                        .execute_single_approved(&item.call, req.inline_byte_budget)
-                        .map_err(|err| OpsError::InvalidBatch(err.to_string()))?;
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id,
-                        tool_name: item.call.tool_name,
-                        status: if res.ok {
-                            BatchCallStatus::Succeeded
-                        } else {
-                            BatchCallStatus::Failed
-                        },
-                        decision,
-                        inline_output: Some(res.output_preview),
-                        offloaded_result: res.offloaded_handle,
-                        error: res.error,
-                    });
-                }
-            }
-        }
-
-        Ok(BatchOutcome {
-            batch_id: req.batch_id,
-            execution_order,
-            effective_max_concurrency: req.max_concurrency.max(1),
-            outcomes,
         })
     }
 }

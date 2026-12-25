@@ -2,9 +2,9 @@
 //!
 //! Defines sync capability/execution traits, legacy API rejection, JSON-RPC
 //! transport contracts, deterministic mock/disabled providers, and runtime
-//! provider hot-swapping so external ops backends (`dsh-ops`) stay replaceable.
+//! provider hot-swapping so external ops backends stay replaceable.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,10 +16,6 @@ use thiserror::Error;
 
 /// Canonical ops-adapter wire protocol version.
 pub const OPS_PROTOCOL_VERSION: &str = "1.0.0";
-/// Pinned upstream `dsh-ops` semantic version.
-pub const PINNED_DSH_OPS_VERSION: &str = "0.5.11";
-/// Pinned upstream `dsh-ops` commit hash.
-pub const PINNED_DSH_OPS_COMMIT: &str = "cf918fdebcc257ce77e09c0170d4c78740a92540";
 
 /// Errors returned by `axon-ops-adapter` traits and contracts.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -28,8 +24,6 @@ pub enum OpsError {
     LegacyApiForbidden(String),
     #[error("incompatible ops protocol: expected {expected}, got {actual}")]
     IncompatibleProtocol { expected: String, actual: String },
-    #[error("pinned dsh-ops version mismatch: expected {expected}, got {actual}")]
-    PinnedVersionMismatch { expected: String, actual: String },
     #[error("execution policy denied tool '{tool}': {reason}")]
     PolicyDenied { tool: String, reason: String },
     #[error("ops provider is disabled")]
@@ -38,8 +32,8 @@ pub enum OpsError {
     ResultNotFound(String),
     #[error("unknown tool: '{0}'")]
     UnknownTool(String),
-    #[error("invalid batch request: {0}")]
-    InvalidBatch(String),
+    #[error("invalid ops request: {0}")]
+    InvalidRequest(String),
 }
 
 /// Rejects forbidden legacy ops APIs: `FastCtx` (case-insensitive), `background`, and `ops_job_*`.
@@ -97,7 +91,7 @@ impl LoadedToolSchema {
     pub fn from_schema(schema: ToolSchema) -> Result<Self, OpsError> {
         reject_legacy_ops_api(&schema.name)?;
         let raw = serde_json::to_vec(&schema)
-            .map_err(|e| OpsError::InvalidBatch(format!("schema serialization failed: {e}")))?;
+            .map_err(|e| OpsError::InvalidRequest(format!("schema serialization failed: {e}")))?;
         Ok(Self {
             schema,
             schema_sha256: sha256_hex(&raw),
@@ -113,63 +107,12 @@ pub struct ResultHandle {
     pub sha256: String,
 }
 
-/// Single call item within a [`BatchRequest`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BatchCallItem {
-    pub call: ToolCallRequest,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-}
-
-/// Batch execution request with dependency ordering, concurrency cap, and offload budget.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BatchRequest {
-    pub batch_id: String,
-    pub calls: Vec<BatchCallItem>,
-    pub max_concurrency: usize,
-    pub inline_byte_budget: usize,
-}
-
-/// Execution status of a single call inside a batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BatchCallStatus {
-    Succeeded,
-    Denied,
-    PromptRequired,
-    SkippedDependency,
-    Failed,
-}
-
-/// Structured per-call outcome inside a [`BatchOutcome`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchCallOutcome {
-    pub call_id: String,
-    pub tool_name: String,
-    pub status: BatchCallStatus,
-    pub decision: ExecDecision,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_output: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offloaded_result: Option<ResultHandle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-/// Aggregate result of executing a [`BatchRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchOutcome {
-    pub batch_id: String,
-    pub execution_order: Vec<String>,
-    pub effective_max_concurrency: usize,
-    pub outcomes: Vec<BatchCallOutcome>,
-}
-
 /// Transport mode used to talk to an ops provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpsTransportKind {
     InProcessMock,
+    LocalWorkspace,
     Disabled,
     ExternalProcessStdio,
 }
@@ -249,22 +192,8 @@ pub struct OpsCapabilities {
     pub provider_name: String,
     pub transport: OpsTransportKind,
     pub protocol_version: ProtocolVersion,
-    pub dsh_ops_version: String,
-    pub dsh_ops_commit: String,
-    pub supports_batch: bool,
     pub supports_result_offload: bool,
     pub max_concurrency: usize,
-}
-
-/// Compatibility verification report against the pinned `dsh-ops` contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PinnedCompatibilityReport {
-    pub compatible: bool,
-    pub negotiated_protocol: ProtocolVersion,
-    pub expected_version: String,
-    pub observed_version: String,
-    pub expected_commit: String,
-    pub observed_commit: String,
 }
 
 /// 1. Compact tool directory discovery without loading full schemas.
@@ -278,16 +207,7 @@ pub trait SchemaLoader: Send + Sync {
     fn load_schemas(&self, names: &[String]) -> Result<Vec<LoadedToolSchema>, OpsError>;
 }
 
-/// 3. Dependency-ordered, policy-checked batch tool executor.
-pub trait BatchExecutor: Send + Sync {
-    fn execute_batch(
-        &self,
-        req: BatchRequest,
-        policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError>;
-}
-
-/// 4. Out-of-band result store for offloading large tool outputs.
+/// 3. Out-of-band result store for offloading large tool outputs.
 pub trait ResultStore: Send + Sync {
     fn put(&self, payload: String) -> Result<ResultHandle, OpsError>;
     fn read_range(
@@ -299,13 +219,12 @@ pub trait ResultStore: Send + Sync {
     fn preview(&self, handle: &ResultHandle, max_bytes: usize) -> Result<String, OpsError>;
 }
 
-/// 5. Provider capability and pinned-version compatibility probe.
+/// 4. Provider capability probe.
 pub trait CapabilityProbe: Send + Sync {
     fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError>;
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError>;
 }
 
-/// 6. Execution policy evaluated before every tool invocation.
+/// 5. Execution policy evaluated before every tool invocation.
 pub trait ExecutorPolicy: Send + Sync {
     fn evaluate(&self, call: &ToolCallRequest) -> ExecDecision;
 }
@@ -314,7 +233,6 @@ pub trait ExecutorPolicy: Send + Sync {
 pub trait OpsProvider:
     ToolDirectory
     + SchemaLoader
-    + BatchExecutor
     + ResultStore
     + CapabilityProbe
     + ExecutorPolicy
@@ -327,7 +245,6 @@ pub trait OpsProvider:
 impl<T> OpsProvider for T where
     T: ToolDirectory
         + SchemaLoader
-        + BatchExecutor
         + ResultStore
         + CapabilityProbe
         + ExecutorPolicy
@@ -391,16 +308,13 @@ impl ExecutorPolicy for RuleBasedExecutorPolicy {
 struct MockToolEntry {
     entry: ToolDirectoryEntry,
     schema: LoadedToolSchema,
-    output_template: String,
 }
 
-/// Deterministic in-process mock provider implementing all 6 traits.
+/// Deterministic in-process mock provider implementing all 5 traits.
 #[derive(Debug)]
 pub struct MockOpsProvider {
     provider_name: String,
     protocol_version: ProtocolVersion,
-    dsh_ops_version: String,
-    dsh_ops_commit: String,
     max_concurrency: usize,
     policy: RuleBasedExecutorPolicy,
     tools: RwLock<BTreeMap<String, MockToolEntry>>,
@@ -414,14 +328,12 @@ impl Default for MockOpsProvider {
 }
 
 impl MockOpsProvider {
-    /// Creates a deterministic mock provider pinned to [`PINNED_DSH_OPS_VERSION`].
+    /// Creates a deterministic in-process mock provider using [`ProtocolVersion::CURRENT`].
     #[must_use]
     pub fn new(provider_name: impl Into<String>) -> Self {
         Self {
             provider_name: provider_name.into(),
             protocol_version: ProtocolVersion::CURRENT,
-            dsh_ops_version: PINNED_DSH_OPS_VERSION.to_string(),
-            dsh_ops_commit: PINNED_DSH_OPS_COMMIT.to_string(),
             max_concurrency: 4,
             policy: RuleBasedExecutorPolicy::default(),
             tools: RwLock::new(BTreeMap::new()),
@@ -429,26 +341,19 @@ impl MockOpsProvider {
         }
     }
 
-    /// Overrides the advertised protocol/version/commit (useful for compatibility testing).
+    /// Overrides the advertised protocol version (useful for capability testing).
     #[must_use]
-    pub fn with_version_info(
-        mut self,
-        protocol_version: ProtocolVersion,
-        dsh_ops_version: impl Into<String>,
-        dsh_ops_commit: impl Into<String>,
-    ) -> Self {
+    pub fn with_protocol_version(mut self, protocol_version: ProtocolVersion) -> Self {
         self.protocol_version = protocol_version;
-        self.dsh_ops_version = dsh_ops_version.into();
-        self.dsh_ops_commit = dsh_ops_commit.into();
         self
     }
 
-    /// Registers a mock tool with deterministic output. Rejects forbidden legacy names.
+    /// Registers a mock tool. Rejects forbidden legacy names.
     pub fn register_tool(
         &self,
         schema: ToolSchema,
         tags: Vec<String>,
-        output_template: impl Into<String>,
+        _output_template: impl Into<String>,
     ) -> Result<(), OpsError> {
         let loaded = LoadedToolSchema::from_schema(schema.clone())?;
         let entry = ToolDirectoryEntry {
@@ -462,7 +367,6 @@ impl MockOpsProvider {
             MockToolEntry {
                 entry,
                 schema: loaded,
-                output_template: output_template.into(),
             },
         );
         Ok(())
@@ -550,212 +454,14 @@ impl ResultStore for MockOpsProvider {
     }
 }
 
-impl BatchExecutor for MockOpsProvider {
-    fn execute_batch(
-        &self,
-        req: BatchRequest,
-        policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError> {
-        if req.max_concurrency == 0 {
-            return Err(OpsError::InvalidBatch(
-                "max_concurrency must be >= 1".to_string(),
-            ));
-        }
-
-        let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(req.calls.len());
-        for (idx, item) in req.calls.iter().enumerate() {
-            reject_legacy_ops_api(&item.call.tool_name)?;
-            if by_id.insert(item.call.call_id.as_str(), idx).is_some() {
-                return Err(OpsError::InvalidBatch(format!(
-                    "duplicate call_id '{}'",
-                    item.call.call_id
-                )));
-            }
-        }
-
-        let mut indegree = vec![0usize; req.calls.len()];
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); req.calls.len()];
-        for (idx, item) in req.calls.iter().enumerate() {
-            for dep in &item.depends_on {
-                let &dep_idx = by_id.get(dep.as_str()).ok_or_else(|| {
-                    OpsError::InvalidBatch(format!(
-                        "call '{}' depends on unknown call '{dep}'",
-                        item.call.call_id
-                    ))
-                })?;
-                indegree[idx] += 1;
-                dependents[dep_idx].push(idx);
-            }
-        }
-
-        let mut ready: VecDeque<usize> = indegree
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &deg)| (deg == 0).then_some(i))
-            .collect();
-        let mut order = Vec::with_capacity(req.calls.len());
-        while let Some(idx) = ready.pop_front() {
-            order.push(idx);
-            for &next in &dependents[idx] {
-                indegree[next] -= 1;
-                if indegree[next] == 0 {
-                    ready.push_back(next);
-                }
-            }
-        }
-        if order.len() != req.calls.len() {
-            return Err(OpsError::InvalidBatch(
-                "cyclic dependency detected in batch".to_string(),
-            ));
-        }
-
-        let mut succeeded: HashMap<String, bool> = HashMap::with_capacity(req.calls.len());
-        let mut execution_order = Vec::with_capacity(req.calls.len());
-        let mut outcomes = Vec::with_capacity(req.calls.len());
-
-        for idx in order {
-            let item = &req.calls[idx];
-            execution_order.push(item.call.call_id.clone());
-            let dep_failed = item
-                .depends_on
-                .iter()
-                .any(|d| !succeeded.get(d).copied().unwrap_or(false));
-            if dep_failed {
-                succeeded.insert(item.call.call_id.clone(), false);
-                outcomes.push(BatchCallOutcome {
-                    call_id: item.call.call_id.clone(),
-                    tool_name: item.call.tool_name.clone(),
-                    status: BatchCallStatus::SkippedDependency,
-                    decision: ExecDecision::Deny {
-                        reason: "upstream dependency did not succeed".to_string(),
-                    },
-                    inline_output: None,
-                    offloaded_result: None,
-                    error: Some("skipped due to failed dependency".to_string()),
-                });
-                continue;
-            }
-
-            let decision = policy.evaluate(&item.call);
-            match &decision {
-                ExecDecision::Deny { reason } => {
-                    succeeded.insert(item.call.call_id.clone(), false);
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id.clone(),
-                        tool_name: item.call.tool_name.clone(),
-                        status: BatchCallStatus::Denied,
-                        decision: decision.clone(),
-                        inline_output: None,
-                        offloaded_result: None,
-                        error: Some(reason.clone()),
-                    });
-                }
-                ExecDecision::PromptUser { reason, .. } => {
-                    succeeded.insert(item.call.call_id.clone(), false);
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id.clone(),
-                        tool_name: item.call.tool_name.clone(),
-                        status: BatchCallStatus::PromptRequired,
-                        decision: decision.clone(),
-                        inline_output: None,
-                        offloaded_result: None,
-                        error: Some(reason.clone()),
-                    });
-                }
-                ExecDecision::Allow { .. } => {
-                    let output = {
-                        let tools = self.tools.read();
-                        tools
-                            .get(&item.call.tool_name)
-                            .map(|t| t.output_template.clone())
-                    };
-                    let Some(payload) = output else {
-                        succeeded.insert(item.call.call_id.clone(), false);
-                        outcomes.push(BatchCallOutcome {
-                            call_id: item.call.call_id.clone(),
-                            tool_name: item.call.tool_name.clone(),
-                            status: BatchCallStatus::Failed,
-                            decision,
-                            inline_output: None,
-                            offloaded_result: None,
-                            error: Some(
-                                OpsError::UnknownTool(item.call.tool_name.clone()).to_string(),
-                            ),
-                        });
-                        continue;
-                    };
-
-                    succeeded.insert(item.call.call_id.clone(), true);
-                    let (inline_output, offloaded_result) =
-                        if payload.len() > req.inline_byte_budget {
-                            let handle = self.put(payload)?;
-                            (None, Some(handle))
-                        } else {
-                            (Some(payload), None)
-                        };
-                    outcomes.push(BatchCallOutcome {
-                        call_id: item.call.call_id.clone(),
-                        tool_name: item.call.tool_name.clone(),
-                        status: BatchCallStatus::Succeeded,
-                        decision,
-                        inline_output,
-                        offloaded_result,
-                        error: None,
-                    });
-                }
-            }
-        }
-
-        Ok(BatchOutcome {
-            batch_id: req.batch_id,
-            execution_order,
-            effective_max_concurrency: req.max_concurrency.min(self.max_concurrency),
-            outcomes,
-        })
-    }
-}
-
 impl CapabilityProbe for MockOpsProvider {
     fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError> {
         Ok(OpsCapabilities {
             provider_name: self.provider_name.clone(),
             transport: OpsTransportKind::InProcessMock,
             protocol_version: self.protocol_version,
-            dsh_ops_version: self.dsh_ops_version.clone(),
-            dsh_ops_commit: self.dsh_ops_commit.clone(),
-            supports_batch: true,
             supports_result_offload: true,
             max_concurrency: self.max_concurrency,
-        })
-    }
-
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
-        let expected_proto = ProtocolVersion::parse(OPS_PROTOCOL_VERSION).map_err(|_| {
-            OpsError::IncompatibleProtocol {
-                expected: OPS_PROTOCOL_VERSION.to_string(),
-                actual: self.protocol_version.to_string(),
-            }
-        })?;
-        let negotiated = ProtocolVersion::negotiate(expected_proto, self.protocol_version)
-            .map_err(|_| OpsError::IncompatibleProtocol {
-                expected: expected_proto.to_string(),
-                actual: self.protocol_version.to_string(),
-            })?;
-        if self.dsh_ops_version != PINNED_DSH_OPS_VERSION
-            || self.dsh_ops_commit != PINNED_DSH_OPS_COMMIT
-        {
-            return Err(OpsError::PinnedVersionMismatch {
-                expected: format!("{PINNED_DSH_OPS_VERSION}@{PINNED_DSH_OPS_COMMIT}"),
-                actual: format!("{}@{}", self.dsh_ops_version, self.dsh_ops_commit),
-            });
-        }
-        Ok(PinnedCompatibilityReport {
-            compatible: true,
-            negotiated_protocol: negotiated,
-            expected_version: PINNED_DSH_OPS_VERSION.to_string(),
-            observed_version: self.dsh_ops_version.clone(),
-            expected_commit: PINNED_DSH_OPS_COMMIT.to_string(),
-            observed_commit: self.dsh_ops_commit.clone(),
         })
     }
 }
@@ -785,16 +491,6 @@ impl SchemaLoader for DisabledOpsProvider {
     }
 }
 
-impl BatchExecutor for DisabledOpsProvider {
-    fn execute_batch(
-        &self,
-        _req: BatchRequest,
-        _policy: &dyn ExecutorPolicy,
-    ) -> Result<BatchOutcome, OpsError> {
-        Err(OpsError::ProviderDisabled)
-    }
-}
-
 impl ResultStore for DisabledOpsProvider {
     fn put(&self, _payload: String) -> Result<ResultHandle, OpsError> {
         Err(OpsError::ProviderDisabled)
@@ -818,15 +514,9 @@ impl CapabilityProbe for DisabledOpsProvider {
             provider_name: "disabled".to_string(),
             transport: OpsTransportKind::Disabled,
             protocol_version: ProtocolVersion::CURRENT,
-            dsh_ops_version: "disabled".to_string(),
-            dsh_ops_commit: "none".to_string(),
-            supports_batch: false,
             supports_result_offload: false,
             max_concurrency: 0,
         })
-    }
-    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
-        Err(OpsError::ProviderDisabled)
     }
 }
 
@@ -944,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_provider_directory_schema_batch_offload_and_compat() {
+    fn mock_provider_directory_schema_offload_policy_and_caps() {
         let mock = MockOpsProvider::new("mock-a");
         mock.register_tool(
             sample_schema("read_file", ToolAccessMode::ReadOnly),
@@ -964,56 +654,45 @@ mod tests {
         let schemas = mock.load_schemas(&["read_file".to_string()]).unwrap();
         assert_eq!(schemas[0].schema_sha256.len(), 64);
 
-        let batch = BatchRequest {
-            batch_id: "b1".to_string(),
-            max_concurrency: 2,
-            inline_byte_budget: 10,
-            calls: vec![
-                BatchCallItem {
-                    call: ToolCallRequest {
-                        call_id: "c2".to_string(),
-                        tool_name: "write_file".to_string(),
-                        arguments: json!({}),
-                        access_mode: ToolAccessMode::Mutating,
-                        timeout_ms: None,
-                    },
-                    depends_on: vec!["c1".to_string()],
-                },
-                BatchCallItem {
-                    call: ToolCallRequest {
-                        call_id: "c1".to_string(),
-                        tool_name: "read_file".to_string(),
-                        arguments: json!({}),
-                        access_mode: ToolAccessMode::ReadOnly,
-                        timeout_ms: None,
-                    },
-                    depends_on: vec![],
-                },
-            ],
+        let handle = mock.put("0123456789abcdefghij".to_string()).unwrap();
+        assert_eq!(mock.preview(&handle, 5).unwrap(), "01234");
+        assert_eq!(mock.read_range(&handle, 5, 5).unwrap(), "56789");
+
+        let read_call = ToolCallRequest {
+            call_id: "c1".to_string(),
+            tool_name: "read_file".to_string(),
+            arguments: json!({}),
+            access_mode: ToolAccessMode::ReadOnly,
+            timeout_ms: None,
         };
-        let outcome = mock
-            .execute_batch(batch, &RuleBasedExecutorPolicy::default())
-            .unwrap();
-        assert_eq!(outcome.execution_order, vec!["c1", "c2"]);
-        assert_eq!(outcome.outcomes[0].status, BatchCallStatus::Succeeded);
-        let handle = outcome.outcomes[0].offloaded_result.as_ref().unwrap();
-        assert_eq!(mock.preview(handle, 5).unwrap(), "01234");
-        assert_eq!(mock.read_range(handle, 5, 5).unwrap(), "56789");
-        assert_eq!(outcome.outcomes[1].status, BatchCallStatus::PromptRequired);
-
-        let compat = mock.verify_pinned_compatibility().unwrap();
-        assert!(compat.compatible);
-        assert_eq!(compat.expected_commit, PINNED_DSH_OPS_COMMIT);
-
-        let bad_mock = MockOpsProvider::new("bad").with_version_info(
-            ProtocolVersion::new(2, 0, 0),
-            "0.5.11",
-            PINNED_DSH_OPS_COMMIT,
-        );
+        let write_call = ToolCallRequest {
+            call_id: "c2".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments: json!({}),
+            access_mode: ToolAccessMode::Mutating,
+            timeout_ms: None,
+        };
         assert!(matches!(
-            bad_mock.verify_pinned_compatibility(),
-            Err(OpsError::IncompatibleProtocol { .. })
+            mock.evaluate(&read_call),
+            ExecDecision::Allow { .. }
         ));
+        assert!(matches!(
+            mock.evaluate(&write_call),
+            ExecDecision::PromptUser { .. }
+        ));
+
+        let caps = mock.probe_capabilities().unwrap();
+        assert_eq!(caps.provider_name, "mock-a");
+        assert_eq!(caps.transport, OpsTransportKind::InProcessMock);
+        assert_eq!(caps.protocol_version, ProtocolVersion::CURRENT);
+        assert!(caps.supports_result_offload);
+
+        let custom_ver =
+            MockOpsProvider::new("custom-ver").with_protocol_version(ProtocolVersion::new(1, 3, 0));
+        assert_eq!(
+            custom_ver.probe_capabilities().unwrap().protocol_version,
+            ProtocolVersion::new(1, 3, 0)
+        );
     }
 
     #[test]

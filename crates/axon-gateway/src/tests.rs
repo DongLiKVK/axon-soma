@@ -219,6 +219,7 @@ fn rustls_client_config_builds_offline_with_webpki_roots() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn send_request_roundtrip_negotiates_version_and_rejects_major_mismatch() {
     let req = sample_request(&["read_file"]);
     let req_id = req.request_id;
@@ -296,6 +297,7 @@ async fn send_request_roundtrip_negotiates_version_and_rejects_major_mismatch() 
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn send_stream_decodes_text_tool_usage_and_completed_events() {
     let mut req = sample_request(&["read_file"]);
     req.stream = true;
@@ -371,6 +373,7 @@ async fn send_stream_decodes_text_tool_usage_and_completed_events() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn probe_capabilities_preserves_unknown_none_vs_verified_false() {
     let expected = ProviderCapabilities {
         supports_prefix_cache: Some(true),
@@ -426,6 +429,7 @@ async fn probe_capabilities_preserves_unknown_none_vs_verified_false() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn send_request_tracked_isolates_simulated_receipts_and_blocks_legacy_tool_pre_io() {
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_srv = Arc::clone(&hits);
@@ -541,6 +545,7 @@ async fn openai_chat_stream_emits_incremental_deltas_and_cached_usage() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn axon_stream_with_callback_invokes_delta_handler_and_checks_provenance() {
     let (base_url, server) = spawn_mock_server(move |req| {
         assert_eq!(req.uri().path(), "/v1/stream");
