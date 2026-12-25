@@ -920,6 +920,31 @@ impl AppState {
             BridgeEvent::SwarmProjected { projection, .. } => {
                 self.swarm_projection = Some(projection);
             }
+            BridgeEvent::CallUsageRecorded { record, .. } => {
+                self.status_line = format!(
+                    "Call {} · {} ({:?})",
+                    record.model_id, record.latency_ms, record.provenance
+                );
+            }
+            BridgeEvent::CheckpointCreated {
+                checkpoint_id,
+                turn_index,
+                ..
+            } => {
+                self.status_line = format!("Checkpoint {checkpoint_id} @ turn {turn_index}");
+            }
+            BridgeEvent::SessionRewound { checkpoint_id, .. } => {
+                self.push_feed(
+                    FeedKind::System,
+                    "SESSION REWOUND",
+                    format!("restored checkpoint {checkpoint_id}"),
+                );
+            }
+            BridgeEvent::BackgroundProcessUpdated {
+                proc_id, status, ..
+            } => {
+                self.status_line = format!("BG {proc_id}: {status}");
+            }
         }
     }
 

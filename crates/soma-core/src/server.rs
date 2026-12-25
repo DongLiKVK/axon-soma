@@ -287,10 +287,89 @@ pub async fn route_bridge_request(
         (Method::POST, ["v1", "sessions", id, "compact"]) => {
             let id = (*id).to_string();
             match read_json::<CompactSessionRequest>(req).await {
-                Ok(body) => match bridge.compact_session(&id, body) {
+                Ok(body) => match bridge.compact_session_with_gateway(&id, body).await {
                     Ok(res) => json_response(StatusCode::OK, &res),
                     Err(err) => error_response(err),
                 },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "config"]) => json_response(StatusCode::OK, &bridge.config_view()),
+        (Method::POST, ["v1", "config"]) => {
+            match read_json::<crate::SomaConfigV1>(req).await {
+                Ok(body) => match bridge.save_config(body) {
+                    Ok(view) => json_response(StatusCode::OK, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "permissions", "rules"]) => {
+            json_response(StatusCode::OK, &bridge.permission_rules())
+        }
+        (Method::POST, ["v1", "permissions", "rules"]) => {
+            match read_json::<crate::WorkspacePermissionRules>(req).await {
+                Ok(body) => match bridge.save_permission_rules(body) {
+                    Ok(rules) => json_response(StatusCode::OK, &rules),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "skills"]) => json_response(StatusCode::OK, &bridge.list_skills()),
+        (Method::GET, ["v1", "commands"]) => json_response(StatusCode::OK, &bridge.list_commands()),
+        (Method::GET, ["v1", "attachments"]) => {
+            json_response(StatusCode::OK, &bridge.list_attachments())
+        }
+        (Method::POST, ["v1", "attachments"]) => {
+            match read_json::<crate::UploadAttachmentRequest>(req).await {
+                Ok(body) => match bridge.upload_attachment(body) {
+                    Ok(meta) => json_response(StatusCode::CREATED, &meta),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "attachments", id]) => match bridge.get_attachment(id) {
+            Ok(detail) => json_response(StatusCode::OK, &detail),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "sessions", id, "usage-calls"]) => match bridge.usage_calls(id) {
+            Ok(res) => json_response(StatusCode::OK, &res),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "sessions", id, "checkpoints"]) => {
+            match bridge.list_checkpoints(id) {
+                Ok(list) => json_response(StatusCode::OK, &list),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "rewind"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::RewindSessionRequest>(req).await {
+                Ok(body) => match bridge.rewind_session(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "fork"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::ForkSessionRequest>(req).await {
+                Ok(body) => match bridge.fork_session(&id, body) {
+                    Ok(summary) => json_response(StatusCode::CREATED, &summary),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "bg-processes"]) => {
+            json_response(StatusCode::OK, &bridge.list_bg_processes(id))
+        }
+        (Method::POST, ["v1", "sessions", id, "bg-processes", proc_id, "stop"]) => {
+            match bridge.stop_bg_process(id, proc_id) {
+                Ok(info) => json_response(StatusCode::OK, &info),
                 Err(err) => error_response(err),
             }
         }

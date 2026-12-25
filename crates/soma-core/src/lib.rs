@@ -22,14 +22,31 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
-pub use axon_ops_adapter::PermissionMode;
+pub use axon_budget::{
+    CallUsagePurpose, CallUsageRecord, ModelUsageSummary, PurposeUsageSummary, UsageBreakdown,
+};
+pub use axon_ops_adapter::{PermissionMode, WorkspacePermissionRules};
+pub use axon_session::{
+    FileSnapshotEntry, RestoreFilePreview, RestorePreview, RestoreReport, WorkspaceCheckpoint,
+    WorkspaceCheckpointStore,
+};
 pub use bridge::*;
+pub use config::{
+    ConfigSourceReport, PersistedGatewayConfig, ResolvedConfig, SomaConfigV1,
+};
 pub use engine::*;
 pub use extensions::*;
 pub use hooks_runtime::*;
+pub use mcp_http::McpHttpConfig;
 pub use mcp_runtime::*;
+pub use process_manager::{BackgroundProcessInfo, BackgroundProcessStatus};
+pub use sandbox::{SandboxProbeReport, SandboxProfile};
 pub use server::*;
+pub use skills_discovery::{
+    CustomCommandEntry, SkillIndexEntry, WorkspaceInstructionEntry, WorkspaceInstructionsReport,
+};
 pub use text_match::*;
+pub use web_fetch::WebFetchResult;
 pub use workspace_ops::*;
 
 use axon_gateway::GatewayError;
@@ -302,6 +319,24 @@ pub enum BridgeEvent {
         session_id: String,
         projection: SwarmProjection,
     },
+    CallUsageRecorded {
+        session_id: String,
+        record: CallUsageRecord,
+    },
+    CheckpointCreated {
+        session_id: String,
+        checkpoint_id: String,
+        turn_index: u64,
+    },
+    SessionRewound {
+        session_id: String,
+        checkpoint_id: String,
+    },
+    BackgroundProcessUpdated {
+        session_id: String,
+        proc_id: String,
+        status: String,
+    },
 }
 
 impl BridgeEvent {
@@ -335,7 +370,11 @@ impl BridgeEvent {
             | Self::CompactionStarted { session_id, .. }
             | Self::CompactionFinished { session_id, .. }
             | Self::DiffAnnotationsUpdated { session_id, .. }
-            | Self::SwarmProjected { session_id, .. } => session_id,
+            | Self::SwarmProjected { session_id, .. }
+            | Self::CallUsageRecorded { session_id, .. }
+            | Self::CheckpointCreated { session_id, .. }
+            | Self::SessionRewound { session_id, .. }
+            | Self::BackgroundProcessUpdated { session_id, .. } => session_id,
         }
     }
 }
@@ -385,6 +424,8 @@ pub struct SubmitTurnRequest {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
     pub timestamp_ms: u64,
 }
 
@@ -396,6 +437,8 @@ pub enum GatewayApiFormat {
     #[default]
     OpenaiCompat,
     AnthropicMessages,
+    OpenaiResponses,
+    GeminiNative,
 }
 
 /// Runtime gateway configuration request (`POST /v1/gateway`).
@@ -419,6 +462,10 @@ pub struct ConfigureGatewayRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_provenance: Option<UsageProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
 }
 
 impl std::fmt::Debug for ConfigureGatewayRequest {
@@ -432,6 +479,8 @@ impl std::fmt::Debug for ConfigureGatewayRequest {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("timeout_ms", &self.timeout_ms)
             .field("expected_provenance", &self.expected_provenance)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("thinking_budget_tokens", &self.thinking_budget_tokens)
             .finish()
     }
 }
@@ -451,6 +500,98 @@ pub struct GatewayStatusView {
     pub has_auth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_provenance: Option<UsageProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
+}
+
+/// Response returned by `GET /v1/config` and `POST /v1/config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigResponseView {
+    pub config: SomaConfigV1,
+    pub source_report: ConfigSourceReport,
+    pub sandbox_probe: SandboxProbeReport,
+}
+
+/// Request payload for `POST /v1/attachments`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadAttachmentRequest {
+    pub filename: String,
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+impl std::fmt::Debug for UploadAttachmentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadAttachmentRequest")
+            .field("filename", &self.filename)
+            .field("media_type", &self.media_type)
+            .field("data_base64", &format!("[REDACTED {} chars]", self.data_base64.len()))
+            .finish()
+    }
+}
+
+/// Stored attachment metadata exposed by `GET /v1/attachments` and `POST /v1/attachments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMetaView {
+    pub id: String,
+    pub filename: String,
+    pub media_type: String,
+    pub sha256: String,
+    pub byte_len: u64,
+}
+
+/// Detailed attachment response returned by `GET /v1/attachments/{id}` (includes data URL).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDetailView {
+    pub meta: AttachmentMetaView,
+    pub data_url: String,
+}
+
+impl std::fmt::Debug for AttachmentDetailView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachmentDetailView")
+            .field("meta", &self.meta)
+            .field("data_url", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response returned by `GET /v1/sessions/{id}/usage-calls`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageCallsResponse {
+    pub session_id: String,
+    pub calls: Vec<CallUsageRecord>,
+    pub breakdown: UsageBreakdown,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindSessionRequest {
+    pub checkpoint_id: String,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+/// Response payload for `POST /v1/sessions/{id}/rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindSessionResponse {
+    pub checkpoint_id: String,
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_preview: Option<RestorePreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_report: Option<RestoreReport>,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSessionRequest {
+    pub target_turn: u64,
+    pub new_session_id: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
 }
 
 /// Bounded chronological window of session rollout records (`GET /v1/sessions/{id}/records`).

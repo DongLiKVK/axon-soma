@@ -153,6 +153,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 stream: false,
                 max_tool_rounds: None,
                 timestamp_ms: 1001,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -171,6 +172,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 stream: false,
                 max_tool_rounds: None,
                 timestamp_ms: 1002,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -232,6 +234,7 @@ async fn hot_handoff_native_tui_to_studio_shares_watermark_and_prefix() {
                 stream: false,
                 max_tool_rounds: None,
                 timestamp_ms: 3,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -287,6 +290,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
                     stream: false,
                     max_tool_rounds: None,
                     timestamp_ms: 11,
+                                    attachment_ids: Vec::new(),
                 },
             )
             .await
@@ -586,6 +590,7 @@ async fn live_turn_without_gateway_config_returns_invalid_request() {
                 stream: false,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -1389,6 +1394,7 @@ async fn live_openai_tool_call_queues_approval_without_silent_mutation() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -1565,6 +1571,7 @@ async fn auto_readonly_tool_loop_feeds_result_back_to_llm() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -1686,6 +1693,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -1738,6 +1746,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 4,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -1875,6 +1884,7 @@ async fn infinite_tool_loop_stops_at_max_auto_rounds() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -2497,6 +2507,7 @@ async fn mcp_stdio_readonly_auto_tool_loop_and_offload() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 3,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -2657,6 +2668,7 @@ async fn mcp_stdio_mutating_requires_approval_before_subprocess_call() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 3,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -3644,6 +3656,7 @@ async fn multi_turn_native_openai_tool_calling_and_doom_loop_guard() {
                 stream: true,
                 max_tool_rounds: Some(10),
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -3765,6 +3778,7 @@ async fn multi_turn_native_openai_tool_calling_and_doom_loop_guard() {
                 stream: true,
                 max_tool_rounds: Some(30),
                 timestamp_ms: 11,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -3863,6 +3877,7 @@ async fn concurrent_readonly_tools_preserve_deterministic_order() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -4094,6 +4109,7 @@ async fn manual_compact_folds_context_persists_replay_and_recalls_index() {
                         stream: false,
                         max_tool_rounds: None,
                         timestamp_ms: 100 + i,
+                                            attachment_ids: Vec::new(),
                     },
                 )
                 .await
@@ -4220,6 +4236,7 @@ async fn cache_economics_excludes_simulated_receipts_and_tracks_real_pairs() {
                 stream: false,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -4979,6 +4996,7 @@ async fn anthropic_messages_gateway_turn_streams_deltas_tools_and_cache_receipts
                 stream: true,
                 max_tool_rounds: Some(4),
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -5098,6 +5116,7 @@ async fn prefill_heartbeat_fires_when_silent_and_stops_on_first_token() {
                 stream: true,
                 max_tool_rounds: None,
                 timestamp_ms: 2,
+                            attachment_ids: Vec::new(),
             },
         )
         .await
@@ -5163,6 +5182,7 @@ async fn compaction_stop_closes_ledger_releases_lock_and_never_trips_breaker() {
                     stream: false,
                     max_tool_rounds: None,
                     timestamp_ms: 10 + i,
+                                    attachment_ids: Vec::new(),
                 },
             )
             .await

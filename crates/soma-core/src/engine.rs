@@ -455,6 +455,103 @@ fn default_true() -> bool {
     true
 }
 
+/// Stage-2 mission lifecycle action supported by the `axon-rs` daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxonMissionAction {
+    Run,
+    Steer,
+    Pause,
+    Resume,
+    Rework,
+    Undo,
+    Cancel,
+}
+
+/// Steering mode applied when updating an active Stage-2 mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxonSteerMode {
+    Amend,
+    Restart,
+}
+
+/// Optional compute-pool racing, hedging, and verification hints for Stage-2 dispatches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxonPoolRaceHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedge_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+}
+
+/// Strongly typed Stage-2 mission control request for `POST /api/mission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxonMissionRequest {
+    pub action: AxonMissionAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_mode: Option<AxonSteerMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_hints: Option<AxonPoolRaceHints>,
+}
+
+impl AxonMissionRequest {
+    /// Validates required fields for the requested [`AxonMissionAction`].
+    pub fn validate(&self) -> Result<(), SomaError> {
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        match self.action {
+            AxonMissionAction::Run => {
+                if !non_empty(&self.goal) {
+                    return Err(SomaError::InvalidRequest(
+                        "mission action 'run' requires a non-empty goal".to_string(),
+                    ));
+                }
+            }
+            AxonMissionAction::Steer => {
+                if !non_empty(&self.mission_id) {
+                    return Err(SomaError::InvalidRequest(
+                        "mission action 'steer' requires a non-empty mission_id".to_string(),
+                    ));
+                }
+                if !non_empty(&self.instruction) {
+                    return Err(SomaError::InvalidRequest(
+                        "mission action 'steer' requires a non-empty instruction".to_string(),
+                    ));
+                }
+            }
+            AxonMissionAction::Pause
+            | AxonMissionAction::Resume
+            | AxonMissionAction::Rework
+            | AxonMissionAction::Undo
+            | AxonMissionAction::Cancel => {
+                if !non_empty(&self.mission_id) {
+                    return Err(SomaError::InvalidRequest(format!(
+                        "mission action '{:?}' requires a non-empty mission_id",
+                        self.action
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Parameters forwarded to `axon_dispatch` over `POST /mcp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxonDispatchParams {
@@ -473,6 +570,14 @@ pub struct AxonDispatchParams {
     pub isolation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hedge_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
 }
 
 impl Default for AxonDispatchParams {
@@ -486,6 +591,10 @@ impl Default for AxonDispatchParams {
             async_mode: true,
             isolation: None,
             keep_worktree: None,
+            race: None,
+            hedge_after_ms: None,
+            context_symbols: Vec::new(),
+            verify_command: None,
         }
     }
 }
@@ -632,6 +741,18 @@ impl AxonEngineClient {
                 args["keepWorktree"] = serde_json::Value::Bool(keep_worktree);
             }
         }
+        if let Some(race) = params.race {
+            args["race"] = serde_json::json!(race);
+        }
+        if let Some(hedge_after_ms) = params.hedge_after_ms {
+            args["hedgeAfterMs"] = serde_json::json!(hedge_after_ms);
+        }
+        if !params.context_symbols.is_empty() {
+            args["contextSymbols"] = serde_json::json!(params.context_symbols);
+        }
+        if let Some(verify_command) = params.verify_command.filter(|s| !s.trim().is_empty()) {
+            args["verifyCommand"] = serde_json::Value::String(verify_command);
+        }
         self.call_mcp_tool("axon_dispatch", args).await
     }
 
@@ -680,6 +801,38 @@ impl AxonEngineClient {
             }),
         )
         .await
+    }
+
+    /// Sends a strongly typed Stage-2 mission control request to `POST /api/mission`.
+    pub async fn mission(
+        &self,
+        req: &AxonMissionRequest,
+    ) -> Result<serde_json::Value, SomaError> {
+        req.validate()?;
+        let body = serde_json::to_vec(req)
+            .map_err(|err| SomaError::Serialization(err.to_string()))?;
+        let (status, bytes) = self
+            .http_request(Method::POST, "/api/mission", Some(body))
+            .await?;
+        decode_json_response(status, &bytes, "axon-rs /api/mission")
+    }
+
+    /// Watches a Stage-2 mission snapshot via `GET /api/mission/{mission_id}`.
+    pub async fn mission_watch(&self, mission_id: &str) -> Result<serde_json::Value, SomaError> {
+        let trimmed = mission_id.trim();
+        if trimmed.is_empty() {
+            return Err(SomaError::InvalidRequest(
+                "mission_id must not be empty".to_string(),
+            ));
+        }
+        if trimmed.contains(['/', '\\', '?', '#', '\0']) || trimmed.contains("..") {
+            return Err(SomaError::InvalidRequest(
+                "mission_id contains invalid path characters".to_string(),
+            ));
+        }
+        let path = format!("/api/mission/{trimmed}");
+        let (status, bytes) = self.http_request(Method::GET, &path, None).await?;
+        decode_json_response(status, &bytes, "axon-rs /api/mission/{id}")
     }
 
     async fn http_request(
@@ -862,5 +1015,183 @@ mod tests {
         assert_eq!(view.workers[4].state, SwarmWorkerState::Running);
         let fallback = project_swarm_state(&status, &json!([]), 43);
         assert_eq!(fallback.workers.len(), 2);
+    }
+
+    #[test]
+    fn stage2_mission_dtos_serde_and_validation() {
+        let req = AxonMissionRequest {
+            action: AxonMissionAction::Run,
+            mission_id: None,
+            goal: Some("ship harness v3".to_string()),
+            instruction: None,
+            steer_mode: Some(AxonSteerMode::Amend),
+            workspace_key: Some("d:/repo".to_string()),
+            max_cost_tier: Some("free_pool".to_string()),
+            pool_hints: Some(AxonPoolRaceHints {
+                race: Some(2),
+                hedge_after_ms: Some(90_000),
+                context_symbols: vec!["SessionBridge".to_string()],
+                verify_command: Some("cargo test".to_string()),
+            }),
+        };
+        req.validate().expect("valid run mission");
+        let serialized = serde_json::to_string(&req).expect("serialize");
+        let decoded: AxonMissionRequest = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(decoded, req);
+
+        // Missing goal on Run rejected.
+        let bad_run = AxonMissionRequest {
+            action: AxonMissionAction::Run,
+            mission_id: None,
+            goal: Some("  ".to_string()),
+            instruction: None,
+            steer_mode: None,
+            workspace_key: None,
+            max_cost_tier: None,
+            pool_hints: None,
+        };
+        assert!(bad_run.validate().is_err());
+
+        // Steer requires both mission_id and instruction.
+        let bad_steer = AxonMissionRequest {
+            action: AxonMissionAction::Steer,
+            mission_id: Some("m-1".to_string()),
+            goal: None,
+            instruction: None,
+            steer_mode: Some(AxonSteerMode::Restart),
+            workspace_key: None,
+            max_cost_tier: None,
+            pool_hints: None,
+        };
+        assert!(bad_steer.validate().is_err());
+
+        // Dispatch params omit empty optional Stage-2 hints.
+        let minimal = AxonDispatchParams {
+            prompt: "hi".to_string(),
+            ..AxonDispatchParams::default()
+        };
+        let min_json = serde_json::to_value(&minimal).expect("min json");
+        assert!(min_json.get("race").is_none());
+        assert!(min_json.get("hedge_after_ms").is_none());
+        assert!(min_json.get("context_symbols").is_none());
+        assert!(min_json.get("verify_command").is_none());
+    }
+
+    #[tokio::test]
+    async fn stage2_mission_and_dispatch_hints_loopback_mock() {
+        use http::Response;
+        use http_body_util::Full;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use std::convert::Infallible;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let method = req.method().to_string();
+                            let path = req.uri().path().to_string();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("body")
+                                .to_bytes();
+                            let json_body: Value =
+                                serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            cap.lock().expect("lock").push((method, path.clone(), json_body));
+                            let resp = if path == "/mcp" {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": { "structuredContent": { "ok": true, "jobId": "job_stage2" } }
+                                })
+                            } else {
+                                json!({ "ok": true, "missionId": "m-42", "state": "running" })
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = AxonEngineClient::new(AxonEngineConfig {
+            base_url: format!("http://{addr}"),
+            mcp_token: None,
+            timeout_ms: 5_000,
+        })
+        .expect("client");
+
+        let m_res = client
+            .mission(&AxonMissionRequest {
+                action: AxonMissionAction::Run,
+                mission_id: None,
+                goal: Some("verify seam".to_string()),
+                instruction: None,
+                steer_mode: None,
+                workspace_key: Some("d:/repo".to_string()),
+                max_cost_tier: Some("free_pool".to_string()),
+                pool_hints: Some(AxonPoolRaceHints {
+                    race: Some(2),
+                    hedge_after_ms: Some(45_000),
+                    context_symbols: vec!["BridgeEvent".to_string()],
+                    verify_command: Some("cargo test".to_string()),
+                }),
+            })
+            .await
+            .expect("mission");
+        assert_eq!(m_res["missionId"], "m-42");
+
+        let w_res = client.mission_watch("m-42").await.expect("watch");
+        assert_eq!(w_res["state"], "running");
+
+        let d_res = client
+            .dispatch(AxonDispatchParams {
+                prompt: "check".to_string(),
+                race: Some(2),
+                hedge_after_ms: Some(90_000),
+                context_symbols: vec!["Foo".to_string()],
+                verify_command: Some("cargo check".to_string()),
+                ..AxonDispatchParams::default()
+            })
+            .await
+            .expect("dispatch");
+        assert_eq!(d_res["jobId"], "job_stage2");
+
+        let log = captured.lock().expect("log");
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().any(|(m, p, b)| m == "POST"
+            && p == "/api/mission"
+            && b["action"] == "run"
+            && b["poolHints"]["race"] == 2));
+        assert!(log.iter().any(|(m, p, _)| m == "GET" && p == "/api/mission/m-42"));
+        assert!(log.iter().any(|(m, p, b)| m == "POST"
+            && p == "/mcp"
+            && b["params"]["arguments"]["race"] == 2
+            && b["params"]["arguments"]["hedgeAfterMs"] == 90_000));
+
+        task.abort();
     }
 }

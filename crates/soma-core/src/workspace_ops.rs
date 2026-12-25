@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use axon_ops_adapter::{
     CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, OpsTransportKind,
     PermissionMode, ResultHandle, ResultStore, RuleBasedExecutorPolicy, SchemaLoader,
-    ToolDirectory, ToolDirectoryEntry, reject_legacy_ops_api,
+    ToolDirectory, ToolDirectoryEntry, WorkspacePermissionRules, reject_legacy_ops_api,
 };
 use axon_protocol::{
     ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema, sha256_hex,
@@ -119,7 +119,7 @@ pub struct PrDraftResponse {
 #[derive(Debug)]
 pub struct LocalWorkspaceOps {
     workspace_root: RwLock<PathBuf>,
-    policy: RuleBasedExecutorPolicy,
+    policy: RwLock<RuleBasedExecutorPolicy>,
     tools: BTreeMap<String, LoadedToolSchema>,
     directory: Vec<ToolDirectoryEntry>,
     store: RwLock<HashMap<String, String>>,
@@ -134,11 +134,22 @@ impl LocalWorkspaceOps {
         let (tools, directory) = build_builtin_tools();
         Ok(Self {
             workspace_root: RwLock::new(canonical),
-            policy: RuleBasedExecutorPolicy::default(),
+            policy: RwLock::new(RuleBasedExecutorPolicy::default()),
             tools,
             directory,
             store: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// Replaces the active workspace permission rules on the policy evaluator.
+    pub fn apply_workspace_rules(&self, rules: WorkspacePermissionRules) {
+        self.policy.write().apply_workspace_rules(rules);
+    }
+
+    /// Returns a clone of the active workspace permission rules.
+    #[must_use]
+    pub fn workspace_rules(&self) -> WorkspacePermissionRules {
+        self.policy.read().workspace_rules().clone()
     }
 
     /// Returns the canonical active workspace root path.
@@ -182,7 +193,7 @@ impl LocalWorkspaceOps {
     /// Evaluates a tool call under the given session permission mode.
     #[must_use]
     pub fn evaluate_with_mode(&self, call: &ToolCallRequest, mode: PermissionMode) -> ExecDecision {
-        self.policy.evaluate_with_mode(call, mode)
+        self.policy.read().evaluate_with_mode(call, mode)
     }
 
     /// Computes a human-reviewable preview (unified diff or command block) prior to execution.
@@ -267,7 +278,15 @@ impl LocalWorkspaceOps {
                 Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
-            name @ ("delegate_subagent" | "subagent_status") => (
+            name @ (
+                "delegate_subagent"
+                | "subagent_status"
+                | "load_skill"
+                | "web_fetch"
+                | "start_background_command"
+                | "background_command_status"
+                | "stop_background_command"
+            ) => (
                 false,
                 String::new(),
                 None,
@@ -582,7 +601,7 @@ impl SchemaLoader for LocalWorkspaceOps {
 
 impl ExecutorPolicy for LocalWorkspaceOps {
     fn evaluate(&self, call: &ToolCallRequest) -> ExecDecision {
-        self.policy.evaluate(call)
+        self.policy.read().evaluate(call)
     }
 }
 
@@ -832,6 +851,90 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 idempotent: false,
             },
             vec!["exec".to_string(), "shell".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "load_skill".to_string(),
+                description: "Load the full body of a discovered SKILL.md skill by name.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "max_bytes": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["skills".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "web_fetch".to_string(),
+                description: "Fetch a public HTTP/HTTPS URL as cleaned text with SSRF protection (blocks private/loopback/link-local addresses).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "max_bytes": { "type": "integer" },
+                        "timeout_ms": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["web".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "start_background_command".to_string(),
+                description: "Start a persistent/long-running command in the workspace under the configured sandbox profile (requires approval).".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["exec".to_string(), "process".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "background_command_status".to_string(),
+                description: "Poll status and bounded log tail for a running or finished background command.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["proc_id"],
+                    "properties": {
+                        "proc_id": { "type": "string" },
+                        "tail_lines": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["exec".to_string(), "process".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "stop_background_command".to_string(),
+                description: "Terminate a background command and its process tree.".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["proc_id"],
+                    "properties": {
+                        "proc_id": { "type": "string" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["exec".to_string(), "process".to_string()],
         ),
         (
             ToolSchema {

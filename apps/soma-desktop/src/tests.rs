@@ -303,6 +303,7 @@ async fn embedded_mode_full_roundtrip_and_sse() {
         stream: false,
         timestamp_ms: 105,
         max_tool_rounds: None,
+        attachment_ids: Vec::new(),
     })
     .expect("serialize turn");
     let (st, _, turn_bytes) =

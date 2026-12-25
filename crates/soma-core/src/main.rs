@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use axon_budget::BudgetLimits;
 use axon_protocol::PROTOCOL_VERSION;
 use clap::{Parser, Subcommand};
+use soma_core::headless::{
+    HeadlessOutputFormat, HeadlessRunArgs, execute_headless_run, format_report,
+};
 use soma_core::{
     AxonEngineClient, AxonEngineConfig, BridgeConfig, BridgeServerConfig, DEFAULT_AXON_ENGINE_URL,
     DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, SOMA_CORE_VERSION, SessionBridge,
@@ -40,14 +44,40 @@ enum Command {
         #[arg(long, default_value = DEFAULT_AXON_ENGINE_URL)]
         engine_url: String,
     },
+    /// Execute a single non-interactive headless turn for benchmarks or CI.
+    Run(HeadlessRunArgs),
     /// Print build, protocol, and license identity as JSON.
     Version,
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match run_cli().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("soma-core error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_cli() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Run(args) => {
+            let format = args.output_format;
+            let report = execute_headless_run(args).await;
+            let formatted = format_report(&report, format);
+            println!("{formatted}");
+            if !report.ok
+                && let Some(ref err) = report.error
+                && format != HeadlessOutputFormat::Text
+            {
+                eprintln!("soma-core run failed (exit {}): {err}", report.exit_code);
+            }
+            let code = u8::try_from(report.exit_code).unwrap_or(1);
+            Ok(ExitCode::from(code))
+        }
         Command::Version => {
             let payload = serde_json::json!({
                 "name": "axon-soma",
@@ -56,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "license": "AGPL-3.0-only",
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::EngineStatus { engine_url } => {
             let client = AxonEngineClient::new(AxonEngineConfig {
@@ -80,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "queued_jobs": status.queued_jobs,
             });
             println!("{}", serde_json::to_string_pretty(&summary)?);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Serve {
             host,
@@ -123,7 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut buf = String::new();
             let _ = std::io::stdin().read_line(&mut buf);
             handle.shutdown();
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

@@ -777,6 +777,7 @@ async fn execute_command(
                         stream: true,
                         timestamp_ms: now_ms(),
                         max_tool_rounds: None,
+                        attachment_ids: Vec::new(),
                     },
                 )
                 .await
@@ -1321,6 +1322,7 @@ async fn execute_command(
                         stream: false,
                         timestamp_ms: now_ms(),
                         max_tool_rounds: None,
+                        attachment_ids: Vec::new(),
                     },
                 )
                 .await

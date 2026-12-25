@@ -32,6 +32,11 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "edit_file",
     "write_file",
     "run_command",
+    "load_skill",
+    "web_fetch",
+    "start_background_command",
+    "background_command_status",
+    "stop_background_command",
     "context_recall",
     "compact_context",
     "delegate_subagent",
@@ -384,6 +389,7 @@ impl RegisteredMcpTool {
 struct RunningMcpExtension {
     scope_id: Uuid,
     servers: BTreeMap<String, Arc<Mutex<McpServerProcess>>>,
+    http_servers: BTreeMap<String, Arc<crate::mcp_http::McpHttpClient>>,
     tools: Vec<RegisteredMcpTool>,
 }
 
@@ -581,6 +587,51 @@ impl McpRuntime {
         }
     }
 
+    /// Async tool dispatcher handling both `mcp.stdio.v1` and `mcp.http.v1` extension tools.
+    pub async fn call_tool_async(
+        &self,
+        namespaced_tool: &str,
+        arguments: &Value,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<McpCallOutput, McpCallError> {
+        let http_target = {
+            let state = self.state.read();
+            let tool = state
+                .tools
+                .get(namespaced_tool)
+                .ok_or_else(|| McpCallError::NotFound(namespaced_tool.to_string()))?;
+            let ext = state
+                .extensions
+                .get(&tool.extension_id)
+                .ok_or_else(|| McpCallError::NotFound(namespaced_tool.to_string()))?;
+            ext.http_servers.get(&tool.server_name).cloned().map(|c| {
+                (
+                    tool.extension_id.clone(),
+                    tool.remote_tool_name.clone(),
+                    c,
+                )
+            })
+        };
+        if let Some((ext_id, remote_tool_name, client)) = http_target {
+            match client.call_tool(&remote_tool_name, arguments.clone()).await {
+                Ok(mut out) => {
+                    out.output_text = redact_mcp_output(&out.output_text);
+                    out.error = out.error.map(|e| redact_mcp_output(&e));
+                    return Ok(out);
+                }
+                Err(McpCallError::Degraded { diagnostic, .. }) => {
+                    self.shutdown_extension(&ext_id);
+                    return Err(McpCallError::Degraded {
+                        extension_id: ext_id,
+                        diagnostic,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.call_tool(namespaced_tool, arguments, timeout_override_ms)
+    }
+
     /// Terminates and removes all MCP subprocesses and tools owned by `ext_id`.
     pub fn shutdown_extension(&self, ext_id: &str) {
         let removed = {
@@ -771,9 +822,120 @@ fn start_extension_servers(spec: &ActiveMcpExtensionSpec) -> Result<RunningMcpEx
         servers.insert(server.name.clone(), Arc::new(Mutex::new(proc)));
     }
 
+    let mut http_servers = BTreeMap::new();
+    for http_cfg in &spec.http_servers {
+        let client = match crate::mcp_http::McpHttpClient::new(http_cfg.clone()) {
+            Ok(c) => Arc::new(c),
+            Err(err) => {
+                terminate_server_map(&servers);
+                return Err(format!(
+                    "HTTP MCP server '{}' config failed: {err}",
+                    http_cfg.name
+                ));
+            }
+        };
+        let init_client = Arc::clone(&client);
+        let init_res = std::thread::spawn(move || -> Result<Vec<ToolSchema>, String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("build runtime failed: {err}"))?;
+            rt.block_on(async move {
+                init_client.initialize().await.map_err(|err| err.to_string())?;
+                init_client.list_tools().await.map_err(|err| err.to_string())
+            })
+        })
+        .join()
+        .map_err(|_| format!("HTTP MCP server '{}' init thread panicked", http_cfg.name));
+
+        let listed_tools = match init_res {
+            Ok(Ok(items)) => items,
+            Ok(Err(err)) | Err(err) => {
+                terminate_server_map(&servers);
+                return Err(format!(
+                    "HTTP MCP server '{}' initialize/list_tools failed: {err}",
+                    http_cfg.name
+                ));
+            }
+        };
+
+        for raw_schema in listed_tools {
+            let namespaced = format!("ext.{}.{}.{}", spec.extension_id, http_cfg.name, raw_schema.name);
+            if BUILTIN_TOOL_NAMES.contains(&namespaced.as_str()) {
+                terminate_server_map(&servers);
+                return Err(format!(
+                    "HTTP MCP tool '{namespaced}' collides with built-in tool"
+                ));
+            }
+            if let Err(err) = validate_tool_identifier(&namespaced) {
+                terminate_server_map(&servers);
+                return Err(err.to_string());
+            }
+            if let Err(err) = reject_legacy_ops_api(&namespaced) {
+                terminate_server_map(&servers);
+                return Err(err.to_string());
+            }
+            let access_mode = if http_cfg.read_only_hint
+                && raw_schema.access_mode == ToolAccessMode::ReadOnly
+            {
+                ToolAccessMode::ReadOnly
+            } else {
+                raw_schema.access_mode
+            };
+            let schema = ToolSchema {
+                name: namespaced.clone(),
+                description: raw_schema.description.clone(),
+                access_mode,
+                input_schema: raw_schema.input_schema.clone(),
+                idempotent: access_mode == ToolAccessMode::ReadOnly,
+            };
+            let loaded = match LoadedToolSchema::from_schema(schema) {
+                Ok(l) => l,
+                Err(err) => {
+                    terminate_server_map(&servers);
+                    return Err(err.to_string());
+                }
+            };
+            let entry = ToolDirectoryEntry {
+                name: namespaced.clone(),
+                summary: if raw_schema.description.is_empty() {
+                    format!(
+                        "HTTP MCP tool {} from {}/{}",
+                        raw_schema.name, spec.extension_id, http_cfg.name
+                    )
+                } else {
+                    raw_schema.description
+                },
+                access_mode,
+                tags: vec![
+                    "mcp".to_string(),
+                    "mcp_http".to_string(),
+                    format!("ext:{}", spec.extension_id),
+                    format!("server:{}", http_cfg.name),
+                ],
+            };
+            if !local_names.insert(namespaced.clone()) {
+                terminate_server_map(&servers);
+                return Err(format!(
+                    "duplicate MCP tool name '{namespaced}' declared by extension '{}'",
+                    spec.extension_id
+                ));
+            }
+            tools.push(RegisteredMcpTool {
+                extension_id: spec.extension_id.clone(),
+                server_name: http_cfg.name.clone(),
+                remote_tool_name: raw_schema.name,
+                loaded,
+                entry,
+            });
+        }
+        http_servers.insert(http_cfg.name.clone(), client);
+    }
+
     Ok(RunningMcpExtension {
         scope_id: spec.scope_id,
         servers,
+        http_servers,
         tools,
     })
 }

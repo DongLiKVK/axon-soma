@@ -4,10 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axon_budget::{
-    BudgetLedger, BudgetLimits, CalibrationInvalidationReason, PrefixUsageCalibrator,
+    BudgetLedger, BudgetLimits, CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord,
+    PrefixUsageCalibrator,
 };
 use axon_cache::CacheBreakpointPolicy;
-use axon_client_context::{ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore};
+use axon_client_context::{
+    AttachmentStore, ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore,
+};
 use axon_gateway::{
     CancelToken, GatewayClient, GatewayConfig, GatewayError, OpenAiStreamDelta, ProviderAuth,
 };
@@ -32,9 +35,9 @@ use axon_ops_adapter::{
     ResultStore, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
 };
 use axon_protocol::{
-    AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision, GatewayRequest,
-    ProtocolVersion, SegmentKind, ToolAccessMode, ToolCallMeta, ToolCallRequest, ToolCallResult,
-    TrustTier, UsageProvenance, sha256_hex,
+    AttachmentRef, AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision,
+    GatewayRequest, ProtocolVersion, SegmentKind, ToolAccessMode, ToolCallMeta, ToolCallRequest,
+    ToolCallResult, TrustTier, UsageProvenance, base64_decode, base64_encode, sha256_hex,
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
@@ -46,18 +49,22 @@ use uuid::Uuid;
 
 use crate::{
     AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AttachedClient,
-    AxonDispatchParams, AxonEngineClient, AxonEngineConfig, AxonEngineHealth, AxonEngineStatus,
-    BridgeEvent, CompactSessionRequest, CompactSessionResponse, ConfigureGatewayRequest,
-    CreateSessionRequest, DEFAULT_MAX_AUTO_TOOL_ROUNDS, DiffAnnotation, ExtensionRecordView,
-    ExtensionRegistry, ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse,
+    AttachmentDetailView, AttachmentMetaView, AxonDispatchParams, AxonEngineClient,
+    AxonEngineConfig, AxonEngineHealth, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent,
+    CompactSessionRequest, CompactSessionResponse, ConfigResponseView, ConfigSourceReport,
+    ConfigureGatewayRequest, CreateSessionRequest, CustomCommandEntry,
+    DEFAULT_MAX_AUTO_TOOL_ROUNDS, DiffAnnotation, ExtensionRecordView, ExtensionRegistry,
+    ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse, ForkSessionRequest,
     GatewayApiFormat, GatewayStatusView, GitCommitRequest, HookBatchReport, HookDecision,
     HookEventV1, InstallExtensionRequest, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps,
     MAX_ALLOWED_AUTO_TOOL_ROUNDS, McpCallError, McpRuntime, PendingToolApproval, PermissionMode,
-    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, RolloutPage, SessionDetail,
-    SessionSummary, SomaError, SubmitTurnRequest, SwarmProjection, ToggleExtensionRequest,
-    ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview, TurnOutcome, ViewMode,
-    WorkspaceActionResponse, WorkspaceConfigView, WorkspaceGitStatus, WriteMemoryRequest,
-    format_annotations_for_agent, run_hooks,
+    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, RewindSessionRequest,
+    RewindSessionResponse, RolloutPage, SandboxProfile, SessionDetail, SessionSummary,
+    SkillIndexEntry, SomaConfigV1, SomaError, SubmitTurnRequest, SwarmProjection,
+    ToggleExtensionRequest, ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview, TurnOutcome,
+    UploadAttachmentRequest, UsageCallsResponse, ViewMode, WorkspaceActionResponse,
+    WorkspaceCheckpoint, WorkspaceCheckpointStore, WorkspaceConfigView, WorkspaceGitStatus,
+    WorkspacePermissionRules, WriteMemoryRequest, format_annotations_for_agent, run_hooks,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
@@ -221,6 +228,8 @@ impl ActiveSession {
 struct RuntimeGateway {
     client: GatewayClient,
     api_format: GatewayApiFormat,
+    reasoning_effort: Option<String>,
+    thinking_budget_tokens: Option<u64>,
 }
 
 impl RuntimeGateway {
@@ -234,6 +243,8 @@ impl RuntimeGateway {
             api_format: Some(self.api_format),
             has_auth: !matches!(cfg.auth, ProviderAuth::None),
             expected_provenance: Some(cfg.expected_provenance),
+            reasoning_effort: self.reasoning_effort.clone(),
+            thinking_budget_tokens: self.thinking_budget_tokens,
         }
     }
 }
@@ -246,7 +257,8 @@ pub struct SessionBridge {
     traces_dir: PathBuf,
     sessions: RwLock<BTreeMap<String, ActiveSession>>,
     memory: RwLock<JsonlMemoryStore>,
-    attachments: FileAttachmentStore,
+    attachments: RwLock<FileAttachmentStore>,
+    attachment_meta: RwLock<BTreeMap<String, AttachmentMetaView>>,
     ops: Arc<LocalWorkspaceOps>,
     mcp: Arc<McpRuntime>,
     extensions: RwLock<ExtensionRegistry>,
@@ -258,10 +270,14 @@ pub struct SessionBridge {
     active_cancels: RwLock<BTreeMap<String, CancelToken>>,
     prefill_heartbeat_threshold_ms: RwLock<u64>,
     prefill_heartbeat_interval_ms: RwLock<u64>,
+    config_report: RwLock<ConfigSourceReport>,
+    sandbox_profile: RwLock<SandboxProfile>,
+    bg_processes: Arc<crate::process_manager::BackgroundProcessManager>,
 }
 
 impl Drop for SessionBridge {
     fn drop(&mut self) {
+        self.bg_processes.stop_all();
         self.mcp.shutdown_all();
     }
 }
@@ -290,22 +306,78 @@ impl SessionBridge {
             .map_err(|err| SomaError::Budget(err.to_string()))?;
 
         let memory = JsonlMemoryStore::open_or_create(memory_dir.join("entries.jsonl"))?;
-        let attachments = FileAttachmentStore::open_or_create(&attachments_dir)
-            .map_err(|err| SomaError::Context(err.to_string()))?;
+        let attachments = RwLock::new(
+            FileAttachmentStore::open_or_create(&attachments_dir)
+                .map_err(|err| SomaError::Context(err.to_string()))?,
+        );
         let workspace_root = config
             .workspace_root
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| config.data_dir.clone());
-        let ops = Arc::new(LocalWorkspaceOps::new(workspace_root)?);
+        let ops = Arc::new(LocalWorkspaceOps::new(workspace_root.clone())?);
+
+        // Load project-level permission rules if present.
+        let permissions_path = workspace_root.join(".soma").join("permissions.json");
+        if permissions_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&permissions_path)
+            && let Ok(rules) = serde_json::from_str::<WorkspacePermissionRules>(&raw)
+        {
+            ops.apply_workspace_rules(rules);
+        }
+
+        // Load layered configuration (env > workspace > user > default).
+        let resolved_cfg = crate::config::load_effective_config(
+            Some(&workspace_root),
+            crate::config::default_user_config_path().as_deref(),
+        )
+        .unwrap_or_else(|_| crate::config::ResolvedConfig {
+            config: SomaConfigV1::default(),
+            source_report: ConfigSourceReport {
+                loaded_files: Vec::new(),
+                env_overrides_applied: Vec::new(),
+                auto_detected_provider: None,
+                has_resolved_auth: false,
+            },
+            gateway_config: None,
+            gateway_api_format: None,
+        });
+        let sandbox_profile = SandboxProfile::parse_str(&resolved_cfg.config.sandbox_profile)
+            .unwrap_or_default();
+        let max_auto_tool_rounds = resolved_cfg
+            .config
+            .max_auto_tool_rounds
+            .unwrap_or(DEFAULT_MAX_AUTO_TOOL_ROUNDS)
+            .clamp(1, MAX_ALLOWED_AUTO_TOOL_ROUNDS);
+
         let mcp = Arc::new(McpRuntime::new());
         let extensions = RwLock::new(ExtensionRegistry::open(extensions_dir)?);
         let gateway = match &config.gateway {
             Some(gw_cfg) => Some(RuntimeGateway {
                 client: GatewayClient::new(gw_cfg.clone())?,
                 api_format: GatewayApiFormat::OpenaiCompat,
+                reasoning_effort: None,
+                thinking_budget_tokens: None,
             }),
-            None => None,
+            None => match resolved_cfg.gateway_config {
+                Some(gw_cfg) => Some(RuntimeGateway {
+                    client: GatewayClient::new(gw_cfg)?,
+                    api_format: resolved_cfg
+                        .gateway_api_format
+                        .unwrap_or(GatewayApiFormat::OpenaiCompat),
+                    reasoning_effort: resolved_cfg
+                        .config
+                        .gateway
+                        .as_ref()
+                        .and_then(|g| g.reasoning_effort.clone()),
+                    thinking_budget_tokens: resolved_cfg
+                        .config
+                        .gateway
+                        .as_ref()
+                        .and_then(|g| g.thinking_budget_tokens),
+                }),
+                None => None,
+            },
         };
         let engine = match &config.engine {
             Some(eng_cfg) => Some(AxonEngineClient::new(eng_cfg.clone())?),
@@ -320,6 +392,7 @@ impl SessionBridge {
             sessions: RwLock::new(BTreeMap::new()),
             memory: RwLock::new(memory),
             attachments,
+            attachment_meta: RwLock::new(BTreeMap::new()),
             ops,
             mcp,
             extensions,
@@ -327,12 +400,15 @@ impl SessionBridge {
             gateway: RwLock::new(gateway),
             engine,
             events,
-            max_auto_tool_rounds: RwLock::new(DEFAULT_MAX_AUTO_TOOL_ROUNDS),
+            max_auto_tool_rounds: RwLock::new(max_auto_tool_rounds),
             active_cancels: RwLock::new(BTreeMap::new()),
             prefill_heartbeat_threshold_ms: RwLock::new(
                 DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS * 1_000,
             ),
             prefill_heartbeat_interval_ms: RwLock::new(1_000),
+            config_report: RwLock::new(resolved_cfg.source_report),
+            sandbox_profile: RwLock::new(sandbox_profile),
+            bg_processes: Arc::new(crate::process_manager::BackgroundProcessManager::new()),
         };
         bridge.reconcile_mcp_runtime();
         Ok(bridge)
@@ -392,6 +468,8 @@ impl SessionBridge {
                 api_format: None,
                 has_auth: false,
                 expected_provenance: None,
+                reasoning_effort: None,
+                thinking_budget_tokens: None,
             },
             RuntimeGateway::status_view,
         )
@@ -434,6 +512,8 @@ impl SessionBridge {
         let runtime = RuntimeGateway {
             client,
             api_format: req.api_format,
+            reasoning_effort: req.reasoning_effort,
+            thinking_budget_tokens: req.thinking_budget_tokens,
         };
         let view = runtime.status_view();
         *self.gateway.write() = Some(runtime);
@@ -771,6 +851,8 @@ impl SessionBridge {
             .execute_llm_round(
                 session_id,
                 Some(req.content),
+                req.attachment_ids.clone(),
+                0,
                 req.requested_tool_names.clone(),
                 req.memory_query.clone(),
                 req.dry_run,
@@ -1008,6 +1090,8 @@ impl SessionBridge {
                 .execute_llm_round(
                     session_id,
                     None,
+                    Vec::new(),
+                    round as u64,
                     requested_tool_names.to_vec(),
                     None,
                     false,
@@ -1028,6 +1112,8 @@ impl SessionBridge {
         &self,
         session_id: &str,
         user_content: Option<String>,
+        attachment_ids: Vec<String>,
+        round_index: u64,
         requested_tool_names: Vec<String>,
         memory_query: Option<MemoryQuery>,
         dry_run: bool,
@@ -1050,7 +1136,21 @@ impl SessionBridge {
 
         let (_, _) = self.ensure_loaded(session_id)?;
         let ext_fragments = self.extensions.read().active_skill_fragments();
-        let workspace_agents_md = load_workspace_agents_md(&self.ops.workspace_root());
+        let ws_root = self.ops.workspace_root();
+        let global_dir = crate::config::default_user_config_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let instructions_report = crate::skills_discovery::discover_workspace_instructions(
+            &ws_root,
+            global_dir.as_deref(),
+            MAX_AGENTS_MD_BYTES,
+        );
+        let workspace_agents_md = (!instructions_report.combined_prompt.trim().is_empty())
+            .then_some(instructions_report.combined_prompt);
+        let discovered_skills =
+            crate::skills_discovery::discover_skills(&ws_root, global_dir.as_deref());
+        let skills_catalog_prompt =
+            crate::skills_discovery::render_skills_catalog_prompt(&discovered_skills);
+        let user_inline_attachments = self.resolve_inline_image_attachments(&attachment_ids);
         let (turn_index, assembly, gw_req_model, stage_fold_notice) = {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -1106,6 +1206,20 @@ impl SessionBridge {
                     attachments: Vec::new(),
                 });
             }
+            if !skills_catalog_prompt.trim().is_empty() {
+                push_unique(AttributedFragment {
+                    id: "workspace-skills-catalog".to_string(),
+                    kind: SegmentKind::Developer,
+                    trust_tier: TrustTier::User,
+                    source: "workspace:skills".to_string(),
+                    content: skills_catalog_prompt,
+                    token_estimate: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    attachments: Vec::new(),
+                });
+            }
             for frag in ext_fragments {
                 push_unique(frag);
             }
@@ -1123,7 +1237,7 @@ impl SessionBridge {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     tool_name: None,
-                    attachments: Vec::new(),
+                    attachments: user_inline_attachments.clone(),
                 });
             }
             let requested_tools = if !dry_run
@@ -1131,7 +1245,10 @@ impl SessionBridge {
                 && active_gateway.as_ref().is_some_and(|gw| {
                     matches!(
                         gw.api_format,
-                        GatewayApiFormat::OpenaiCompat | GatewayApiFormat::AnthropicMessages
+                        GatewayApiFormat::OpenaiCompat
+                            | GatewayApiFormat::AnthropicMessages
+                            | GatewayApiFormat::OpenaiResponses
+                            | GatewayApiFormat::GeminiNative
                     )
                 }) {
                 let mut names: Vec<String> =
@@ -1172,16 +1289,18 @@ impl SessionBridge {
                 mcp: self.mcp.as_ref(),
             };
             let memory_guard = self.memory.read();
+            let attachments_guard = self.attachments.read();
             let mut outcome = self
                 .orchestrator
                 .assemble(
                     &assemble_req,
-                    &self.attachments,
+                    &*attachments_guard,
                     &ops_view,
                     Some(&*memory_guard),
                     Some(&active.budget),
                 )
                 .map_err(|err| SomaError::Context(err.to_string()))?;
+            drop(attachments_guard);
             drop(memory_guard);
 
             let mut all_segs = outcome.plan.stable_prefix_segments.clone();
@@ -1419,12 +1538,15 @@ impl SessionBridge {
             stream: stream
                 || matches!(
                     gw.api_format,
-                    GatewayApiFormat::OpenaiCompat | GatewayApiFormat::AnthropicMessages
+                    GatewayApiFormat::OpenaiCompat
+                        | GatewayApiFormat::AnthropicMessages
+                        | GatewayApiFormat::OpenaiResponses
+                        | GatewayApiFormat::GeminiNative
                 ),
             max_output_tokens: None,
             temperature: None,
-            reasoning_effort: None,
-            thinking_budget_tokens: None,
+            reasoning_effort: gw.reasoning_effort.clone(),
+            thinking_budget_tokens: gw.thinking_budget_tokens,
         };
         if let Some(notice) = stage_fold_notice {
             gw_req
@@ -1449,6 +1571,7 @@ impl SessionBridge {
             assembly.effective_input_tokens,
             Arc::clone(&first_token_seen),
         );
+        let gw_started = Instant::now();
         let gw_res = match gw.api_format {
             GatewayApiFormat::OpenaiCompat => {
                 gw.client
@@ -1496,6 +1619,52 @@ impl SessionBridge {
                     })
                     .await
             }
+            GatewayApiFormat::OpenaiResponses => {
+                gw.client
+                    .send_openai_responses_stream_cancellable(&gw_req, cancel, |ev| {
+                        first_token_seen.store(true, Ordering::Release);
+                        match ev {
+                            OpenAiStreamDelta::Text(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                            OpenAiStreamDelta::Reasoning(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                        }
+                    })
+                    .await
+            }
+            GatewayApiFormat::GeminiNative => {
+                gw.client
+                    .send_gemini_stream_cancellable(&gw_req, cancel, |ev| {
+                        first_token_seen.store(true, Ordering::Release);
+                        match ev {
+                            OpenAiStreamDelta::Text(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                            OpenAiStreamDelta::Reasoning(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                        }
+                    })
+                    .await
+            }
             #[allow(deprecated)]
             GatewayApiFormat::AxonProtocol if stream => {
                 gw.client
@@ -1512,6 +1681,7 @@ impl SessionBridge {
             #[allow(deprecated)]
             GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
         };
+        let gw_latency_ms = gw_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         drop(hb_guard);
 
         let resp = match gw_res {
@@ -1540,6 +1710,31 @@ impl SessionBridge {
             confirmed_segment_count: assembly.plan.stable_prefix_segments.len(),
         };
 
+        let call_purpose = if round_index == 0 {
+            CallUsagePurpose::Turn
+        } else {
+            CallUsagePurpose::ToolRound
+        };
+        let api_format_str = format!("{:?}", gw.api_format);
+        let call_usage = CallUsageRecord {
+            call_id: resp.request_id.to_string(),
+            session_id: session_id.to_string(),
+            turn_index,
+            round_index,
+            purpose: call_purpose,
+            provider_id: gw.client.config().provider_id.clone(),
+            model_id: resp.model.clone(),
+            api_format: api_format_str.clone(),
+            input_tokens: resp.usage.total_input_tokens,
+            cached_input_tokens: resp.usage.cached_input_tokens,
+            cache_creation_tokens: resp.usage.cache_creation_input_tokens,
+            output_tokens: resp.usage.output_tokens,
+            reasoning_tokens: None,
+            latency_ms: gw_latency_ms,
+            provenance: resp.usage.provenance,
+            estimated_cost_usd: None,
+            timestamp_ms,
+        };
         {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -1549,6 +1744,7 @@ impl SessionBridge {
                 .budget
                 .record_receipt(&resp.usage, None)
                 .map_err(|err| SomaError::Budget(err.to_string()))?;
+            active.budget.record_call_usage(call_usage.clone());
             active.cut_usage.observe_receipt(&resp.usage);
             if !compacted {
                 let _ = active
@@ -1563,6 +1759,27 @@ impl SessionBridge {
                     model_id: resp.model.clone(),
                     request_id: resp.request_id,
                     receipt: resp.usage.clone(),
+                },
+            )?;
+            active.trace.emit(
+                TraceLevel::Info,
+                timestamp_ms,
+                TraceEventKind::CallUsageRecorded {
+                    call_id: call_usage.call_id.clone(),
+                    turn_index: call_usage.turn_index,
+                    round_index: call_usage.round_index,
+                    purpose: format!("{:?}", call_usage.purpose),
+                    provider_id: call_usage.provider_id.clone(),
+                    model_id: call_usage.model_id.clone(),
+                    api_format: api_format_str,
+                    input_tokens: call_usage.input_tokens,
+                    cached_input_tokens: call_usage.cached_input_tokens,
+                    cache_creation_tokens: call_usage.cache_creation_tokens,
+                    output_tokens: call_usage.output_tokens,
+                    reasoning_tokens: call_usage.reasoning_tokens,
+                    latency_ms: call_usage.latency_ms,
+                    provenance: call_usage.provenance,
+                    estimated_cost_usd: call_usage.estimated_cost_usd,
                 },
             )?;
             if !resp.output_text.trim().is_empty() || !resp.tool_calls.is_empty() {
@@ -1603,6 +1820,10 @@ impl SessionBridge {
             )?;
         }
 
+        self.emit(BridgeEvent::CallUsageRecorded {
+            session_id: session_id.to_string(),
+            record: call_usage,
+        });
         self.emit(BridgeEvent::TurnCompleted {
             session_id: session_id.to_string(),
             turn_index,
@@ -2107,6 +2328,7 @@ impl SessionBridge {
                     dry_run: req.dry_run,
                     stream: req.stream,
                     max_tool_rounds: None,
+                    attachment_ids: Vec::new(),
                     timestamp_ms: req.timestamp_ms,
                 },
             )
@@ -2412,6 +2634,8 @@ impl SessionBridge {
                 .execute_llm_round(
                     session_id,
                     None,
+                    Vec::new(),
+                    0,
                     Vec::new(),
                     None,
                     false,
@@ -2799,9 +3023,113 @@ impl SessionBridge {
             let exec = exec_res?;
             return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
         }
+        if let Some(exec_res) = self
+            .execute_async_v3_builtin_tool(session_id, &call)
+            .await
+        {
+            let exec = exec_res?;
+            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+        }
         if let Some(exec_res) = self.execute_session_builtin_tool(session_id, &call, timestamp_ms) {
             let exec = exec_res?;
             return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+        }
+        // Dispatch MCP extension tools (stdio + HTTP/SSE) asynchronously with fault isolation.
+        if self.mcp.lookup_tool(&call.tool_name).is_some() {
+            let (exec, degraded) = match self
+                .mcp
+                .call_tool_async(&call.tool_name, &call.arguments, call.timeout_ms)
+                .await
+            {
+                Ok(out) => {
+                    let (output_preview, offloaded_handle) =
+                        if out.output_text.len() > DEFAULT_INLINE_TOOL_BUDGET {
+                            match self.ops.put(out.output_text.clone()) {
+                                Ok(handle) => {
+                                    let preview = self
+                                        .ops
+                                        .preview(&handle, DEFAULT_INLINE_TOOL_BUDGET)
+                                        .unwrap_or_else(|_| {
+                                            out.output_text
+                                                .chars()
+                                                .take(DEFAULT_INLINE_TOOL_BUDGET)
+                                                .collect()
+                                        });
+                                    (preview, Some(handle))
+                                }
+                                Err(_) => (out.output_text, None),
+                            }
+                        } else {
+                            (out.output_text, None)
+                        };
+                    (
+                        ToolExecutionOutput {
+                            ok: out.ok,
+                            output_preview,
+                            offloaded_handle,
+                            unified_diff: None,
+                            error: out.error,
+                            duration_ms: out.duration_ms,
+                        },
+                        None,
+                    )
+                }
+                Err(McpCallError::NotFound(name)) => (
+                    ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(format!("MCP tool not found: {name}")),
+                        duration_ms: 0,
+                    },
+                    None,
+                ),
+                Err(McpCallError::Degraded {
+                    extension_id,
+                    diagnostic,
+                }) => (
+                    ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(format!(
+                            "extension '{extension_id}' degraded and isolated: {diagnostic}"
+                        )),
+                        duration_ms: 0,
+                    },
+                    Some((extension_id, diagnostic)),
+                ),
+            };
+            if let Some((ext_id, diag)) = degraded {
+                self.handle_mcp_degraded(&ext_id, diag);
+            }
+            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+        }
+        // Capture a content-addressed checkpoint before edit_file / write_file mutates disk.
+        if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
+            && let Some(rel_path) = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok(store) = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)
+            && let Ok(cp) = store.capture_before_write(
+                &self.ops.workspace_root(),
+                turn_index,
+                &format!("{} {}", call.tool_name, rel_path),
+                &[rel_path.to_string()],
+                timestamp_ms,
+            )
+        {
+            self.emit(BridgeEvent::CheckpointCreated {
+                session_id: session_id.to_string(),
+                checkpoint_id: cp.checkpoint_id,
+                turn_index: cp.turn_index,
+            });
         }
         let ops = Arc::clone(&self.ops);
         let mcp = Arc::clone(&self.mcp);
@@ -2826,6 +3154,190 @@ impl SessionBridge {
             self.handle_mcp_degraded(&ext_id, diag);
         }
         self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
+    }
+
+    async fn execute_async_v3_builtin_tool(
+        &self,
+        session_id: &str,
+        call: &ToolCallRequest,
+    ) -> Option<Result<ToolExecutionOutput, SomaError>> {
+        let started = Instant::now();
+        let out = match call.tool_name.as_str() {
+            "load_skill" => {
+                let name = call
+                    .arguments
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let max_bytes = call
+                    .arguments
+                    .get("max_bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(32 * 1024, |n| (n as usize).clamp(256, 128 * 1024));
+                let skills = self.list_skills();
+                match crate::skills_discovery::read_skill_body(&skills, name, max_bytes) {
+                    Ok(body) => Ok(ToolExecutionOutput {
+                        ok: true,
+                        output_preview: body,
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            "web_fetch" => {
+                let url = call
+                    .arguments
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let max_bytes = call
+                    .arguments
+                    .get("max_bytes")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(64 * 1024, |n| n as usize);
+                let timeout_ms = call
+                    .arguments
+                    .get("timeout_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(crate::web_fetch::DEFAULT_WEB_FETCH_TIMEOUT_MS);
+                match crate::web_fetch::fetch_url_text(url, max_bytes, timeout_ms).await {
+                    Ok(res) => Ok(ToolExecutionOutput {
+                        ok: true,
+                        output_preview: serde_json::to_string_pretty(&res).unwrap_or(res.text),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            "start_background_command" => {
+                let command = call
+                    .arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let profile = *self.sandbox_profile.read();
+                match self.bg_processes.start(
+                    session_id,
+                    &self.ops.workspace_root(),
+                    command,
+                    profile,
+                ) {
+                    Ok(info) => {
+                        self.emit(BridgeEvent::BackgroundProcessUpdated {
+                            session_id: session_id.to_string(),
+                            proc_id: info.proc_id.clone(),
+                            status: "running".to_string(),
+                        });
+                        Ok(ToolExecutionOutput {
+                            ok: true,
+                            output_preview: serde_json::to_string_pretty(&info)
+                                .unwrap_or_default(),
+                            offloaded_handle: None,
+                            unified_diff: None,
+                            error: None,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        })
+                    }
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            "background_command_status" => {
+                let proc_id = call
+                    .arguments
+                    .get("proc_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let tail_lines = call
+                    .arguments
+                    .get("tail_lines")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or(80, |n| (n as usize).clamp(1, 500));
+                match self.bg_processes.status(proc_id, tail_lines) {
+                    Ok(st) => Ok(ToolExecutionOutput {
+                        ok: true,
+                        output_preview: serde_json::to_string_pretty(&st).unwrap_or_default(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            "stop_background_command" => {
+                let proc_id = call
+                    .arguments
+                    .get("proc_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                match self.bg_processes.stop(proc_id) {
+                    Ok(info) => {
+                        self.emit(BridgeEvent::BackgroundProcessUpdated {
+                            session_id: session_id.to_string(),
+                            proc_id: info.proc_id.clone(),
+                            status: "stopped".to_string(),
+                        });
+                        Ok(ToolExecutionOutput {
+                            ok: true,
+                            output_preview: serde_json::to_string_pretty(&info)
+                                .unwrap_or_default(),
+                            offloaded_handle: None,
+                            unified_diff: None,
+                            error: None,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        })
+                    }
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }),
+                }
+            }
+            _ => return None,
+        };
+        Some(out)
     }
 
     fn execute_session_builtin_tool(
@@ -2974,6 +3486,10 @@ impl SessionBridge {
             async_mode,
             isolation,
             keep_worktree,
+            race: None,
+            hedge_after_ms: None,
+            context_symbols: Vec::new(),
+            verify_command: None,
         };
         match self.dispatch_to_engine(session_id, params).await {
             Ok(val) => Ok(ToolExecutionOutput {
@@ -3829,7 +4345,15 @@ fn tool_args_sha256(args: &serde_json::Value) -> String {
 fn is_session_builtin_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "context_recall" | "compact_context" | "delegate_subagent" | "subagent_status"
+        "context_recall"
+            | "compact_context"
+            | "delegate_subagent"
+            | "subagent_status"
+            | "load_skill"
+            | "web_fetch"
+            | "start_background_command"
+            | "background_command_status"
+            | "stop_background_command"
     )
 }
 
@@ -3871,23 +4395,439 @@ fn select_foldable_segments(segments: &[CanonicalSegment]) -> &[CanonicalSegment
     }
 }
 
-fn load_workspace_agents_md(root: &Path) -> Option<String> {
-    let path = root.join("AGENTS.md");
-    if !path.is_file() {
-        return None;
+impl SessionBridge {
+    /// Async compaction using `GatewayFoldSummarizer` when a runtime gateway is configured,
+    /// falling back cleanly to `DeterministicLocalSummarizer` on error/timeout/cancel.
+    pub async fn compact_session_with_gateway(
+        &self,
+        session_id: &str,
+        mut req: CompactSessionRequest,
+    ) -> Result<CompactSessionResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let has_explicit = req
+            .summary
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let active_gw = self.gateway.read().clone();
+        if !has_explicit && let Some(gw) = active_gw {
+            let (turn_index, history_segs) = {
+                let sessions = self.sessions.read();
+                let active = sessions
+                    .get(session_id)
+                    .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+                (
+                    active.turn_count(),
+                    active
+                        .history_fragments()
+                        .into_iter()
+                        .map(fragment_to_canonical_segment)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let foldable = select_foldable_segments(&history_segs);
+            if !foldable.is_empty() {
+                let model_id = gw.client.config().default_model.clone();
+                let provider_id = gw.client.config().provider_id.clone();
+                let api_format = gw.api_format;
+                let summarizer = crate::summarizer::GatewayFoldSummarizer::new(
+                    gw.client,
+                    api_format,
+                    model_id.clone(),
+                );
+                let fold_req = axon_live_cut::FoldSummaryRequest {
+                    session_id: session_id.to_string(),
+                    turn_index,
+                    title_hint: req.title.clone(),
+                    segments: foldable.to_vec(),
+                    max_summary_bytes: LiveCutPolicy::default().max_summary_bytes,
+                };
+                let started = Instant::now();
+                let (result, usage_opt, used_fallback) =
+                    summarizer.summarize_with_fallback(&fold_req, None).await;
+                let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                if !used_fallback {
+                    req.summary = Some(result.summary);
+                }
+                if let Some(usage) = usage_opt {
+                    let rec = CallUsageRecord {
+                        call_id: format!("cmp-{}", Uuid::new_v4().simple()),
+                        session_id: session_id.to_string(),
+                        turn_index,
+                        round_index: 0,
+                        purpose: CallUsagePurpose::CompactionSummary,
+                        provider_id,
+                        model_id,
+                        api_format: format!("{api_format:?}"),
+                        input_tokens: usage.total_input_tokens,
+                        cached_input_tokens: usage.cached_input_tokens,
+                        cache_creation_tokens: usage.cache_creation_input_tokens,
+                        output_tokens: usage.output_tokens,
+                        reasoning_tokens: None,
+                        latency_ms,
+                        provenance: usage.provenance,
+                        estimated_cost_usd: None,
+                        timestamp_ms: req.timestamp_ms,
+                    };
+                    if let Some(active) = self.sessions.write().get_mut(session_id) {
+                        active.budget.record_call_usage(rec.clone());
+                        let _ = active.trace.emit(
+                            TraceLevel::Info,
+                            req.timestamp_ms,
+                            TraceEventKind::CallUsageRecorded {
+                                call_id: rec.call_id.clone(),
+                                turn_index: rec.turn_index,
+                                round_index: rec.round_index,
+                                purpose: format!("{:?}", rec.purpose),
+                                provider_id: rec.provider_id.clone(),
+                                model_id: rec.model_id.clone(),
+                                api_format: rec.api_format.clone(),
+                                input_tokens: rec.input_tokens,
+                                cached_input_tokens: rec.cached_input_tokens,
+                                cache_creation_tokens: rec.cache_creation_tokens,
+                                output_tokens: rec.output_tokens,
+                                reasoning_tokens: rec.reasoning_tokens,
+                                latency_ms: rec.latency_ms,
+                                provenance: rec.provenance,
+                                estimated_cost_usd: rec.estimated_cost_usd,
+                            },
+                        );
+                    }
+                    self.emit(BridgeEvent::CallUsageRecorded {
+                        session_id: session_id.to_string(),
+                        record: rec,
+                    });
+                }
+            }
+        }
+        self.compact_session_cancellable(session_id, req, None)
     }
-    let raw = fs::read_to_string(&path).ok()?;
-    if raw.trim().is_empty() {
-        return None;
+
+    /// Returns the effective layered config, source report, and OS sandbox diagnostic.
+    #[must_use]
+    pub fn config_view(&self) -> ConfigResponseView {
+        let ws = self.ops.workspace_root();
+        let resolved = crate::config::load_effective_config(
+            Some(&ws),
+            crate::config::default_user_config_path().as_deref(),
+        );
+        let (config, source_report) = match resolved {
+            Ok(r) => (r.config, r.source_report),
+            Err(_) => (SomaConfigV1::default(), self.config_report.read().clone()),
+        };
+        let profile = *self.sandbox_profile.read();
+        ConfigResponseView {
+            config,
+            source_report,
+            sandbox_probe: crate::sandbox::probe_sandbox(profile),
+        }
     }
-    if raw.len() <= MAX_AGENTS_MD_BYTES {
-        return Some(raw);
+
+    /// Persists workspace config (`<workspace>/.soma/config.json`) after secret-leak guard checks.
+    pub fn save_config(&self, config: SomaConfigV1) -> Result<ConfigResponseView, SomaError> {
+        let ws = self.ops.workspace_root();
+        let _ = crate::config::save_workspace_config(&ws, &config)?;
+        if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
+            *self.sandbox_profile.write() = profile;
+        }
+        if let Some(rounds) = config.max_auto_tool_rounds {
+            self.set_max_auto_tool_rounds(rounds);
+        }
+        let view = self.config_view();
+        *self.config_report.write() = view.source_report.clone();
+        Ok(view)
     }
-    let mut end = MAX_AGENTS_MD_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
+
+    /// Returns the currently active workspace permission rules.
+    #[must_use]
+    pub fn permission_rules(&self) -> WorkspacePermissionRules {
+        self.ops.workspace_rules()
     }
-    Some(raw[..end].to_string())
+
+    /// Validates, persists (`<workspace>/.soma/permissions.json`), and hot-applies permission rules.
+    pub fn save_permission_rules(
+        &self,
+        rules: WorkspacePermissionRules,
+    ) -> Result<WorkspacePermissionRules, SomaError> {
+        let ws = self.ops.workspace_root();
+        let soma_dir = ws.join(".soma");
+        fs::create_dir_all(&soma_dir).map_err(|err| SomaError::Io(err.to_string()))?;
+        let target = soma_dir.join("permissions.json");
+        let tmp = soma_dir.join("permissions.json.tmp");
+        let data = serde_json::to_vec_pretty(&rules)
+            .map_err(|err| SomaError::Serialization(err.to_string()))?;
+        fs::write(&tmp, data).map_err(|err| SomaError::Io(err.to_string()))?;
+        fs::rename(&tmp, &target).map_err(|err| SomaError::Io(err.to_string()))?;
+        self.ops.apply_workspace_rules(rules.clone());
+        Ok(rules)
+    }
+
+    /// Lists discovered `SKILL.md` skills (global + workspace).
+    #[must_use]
+    pub fn list_skills(&self) -> Vec<SkillIndexEntry> {
+        let ws = self.ops.workspace_root();
+        let global_dir = crate::config::default_user_config_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        crate::skills_discovery::discover_skills(&ws, global_dir.as_deref())
+    }
+
+    /// Lists discovered custom slash commands (`.soma/commands/*.md`).
+    #[must_use]
+    pub fn list_commands(&self) -> Vec<CustomCommandEntry> {
+        let ws = self.ops.workspace_root();
+        let global_dir = crate::config::default_user_config_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        crate::skills_discovery::discover_custom_commands(&ws, global_dir.as_deref())
+    }
+
+    /// Uploads and stores an inline image attachment (max 8 MiB) in the content-addressed store.
+    pub fn upload_attachment(
+        &self,
+        req: UploadAttachmentRequest,
+    ) -> Result<AttachmentMetaView, SomaError> {
+        let mime = req.media_type.trim().to_ascii_lowercase();
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+            return Err(SomaError::InvalidRequest(format!(
+                "unsupported image media_type '{mime}'; allowed: image/png, image/jpeg, image/webp"
+            )));
+        }
+        let bytes = base64_decode(req.data_base64.trim())
+            .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
+        if bytes.is_empty() || bytes.len() > axon_protocol::MAX_INLINE_IMAGE_BYTES {
+            return Err(SomaError::InvalidRequest(format!(
+                "attachment size {} bytes out of allowed range 1..={}",
+                bytes.len(),
+                axon_protocol::MAX_INLINE_IMAGE_BYTES
+            )));
+        }
+        let id = format!("att_{}", Uuid::new_v4().simple());
+        let label = req.filename.trim().to_string();
+        let att_ref = self
+            .attachments
+            .write()
+            .put(
+                &id,
+                &mime,
+                &format!("attachment://{id}"),
+                TrustTier::User,
+                (!label.is_empty()).then_some(label.clone()),
+                &bytes,
+            )
+            .map_err(|err| SomaError::Context(err.to_string()))?;
+        let meta = AttachmentMetaView {
+            id: att_ref.id,
+            filename: if label.is_empty() {
+                "image".to_string()
+            } else {
+                label
+            },
+            media_type: att_ref.media_type,
+            sha256: att_ref.sha256,
+            byte_len: att_ref.byte_len,
+        };
+        self.attachment_meta
+            .write()
+            .insert(meta.id.clone(), meta.clone());
+        Ok(meta)
+    }
+
+    /// Lists uploaded attachment metadata (without raw base64 payloads).
+    #[must_use]
+    pub fn list_attachments(&self) -> Vec<AttachmentMetaView> {
+        self.attachment_meta.read().values().cloned().collect()
+    }
+
+    /// Fetches attachment metadata plus a `data:` URL for UI thumbnail rendering.
+    pub fn get_attachment(&self, id: &str) -> Result<AttachmentDetailView, SomaError> {
+        let meta = self
+            .attachment_meta
+            .read()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SomaError::SessionNotFound(format!("attachment not found: {id}")))?;
+        let bytes = self
+            .attachments
+            .read()
+            .get(&meta.sha256)
+            .map_err(|err| SomaError::Context(err.to_string()))?;
+        let b64 = base64_encode(&bytes);
+        Ok(AttachmentDetailView {
+            data_url: format!("data:{};base64,{b64}", meta.media_type),
+            meta,
+        })
+    }
+
+    fn resolve_inline_image_attachments(&self, ids: &[String]) -> Vec<AttachmentRef> {
+        let mut out = Vec::new();
+        let meta_map = self.attachment_meta.read();
+        let store = self.attachments.read();
+        for id in ids {
+            let Some(meta) = meta_map.get(id) else {
+                continue;
+            };
+            let Ok(bytes) = store.get(&meta.sha256) else {
+                continue;
+            };
+            let b64 = base64_encode(&bytes);
+            out.push(AttachmentRef {
+                id: meta.id.clone(),
+                media_type: meta.media_type.clone(),
+                sha256: meta.sha256.clone(),
+                byte_len: meta.byte_len,
+                uri: format!("data:{};base64,{b64}", meta.media_type),
+                trust_tier: TrustTier::User,
+                label: Some(meta.filename.clone()),
+            });
+        }
+        out
+    }
+
+    /// Returns per-call token/cost history and aggregated breakdown for `session_id`.
+    pub fn usage_calls(&self, session_id: &str) -> Result<UsageCallsResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(UsageCallsResponse {
+            session_id: session_id.to_string(),
+            calls: active.budget.call_history().to_vec(),
+            breakdown: active.budget.usage_breakdown(),
+        })
+    }
+
+    /// Lists content-addressed workspace checkpoints captured for `session_id`.
+    pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<WorkspaceCheckpoint>, SomaError> {
+        validate_session_id(session_id)?;
+        let store = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)?;
+        Ok(store.list_checkpoints()?)
+    }
+
+    /// Previews or executes a workspace rewind to `req.checkpoint_id`.
+    pub fn rewind_session(
+        &self,
+        session_id: &str,
+        req: RewindSessionRequest,
+    ) -> Result<RewindSessionResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let store = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)?;
+        let ws = self.ops.workspace_root();
+        if req.preview {
+            let preview = store.preview_restore(&ws, &req.checkpoint_id)?;
+            Ok(RewindSessionResponse {
+                checkpoint_id: req.checkpoint_id,
+                preview: true,
+                restore_preview: Some(preview),
+                restore_report: None,
+            })
+        } else {
+            let report = store.restore_checkpoint(&ws, &req.checkpoint_id)?;
+            self.emit(BridgeEvent::SessionRewound {
+                session_id: session_id.to_string(),
+                checkpoint_id: req.checkpoint_id.clone(),
+            });
+            Ok(RewindSessionResponse {
+                checkpoint_id: req.checkpoint_id,
+                preview: false,
+                restore_preview: None,
+                restore_report: Some(report),
+            })
+        }
+    }
+
+    /// Forks `session_id` up to `req.target_turn` into a new independent session ledger.
+    pub fn fork_session(
+        &self,
+        session_id: &str,
+        req: ForkSessionRequest,
+    ) -> Result<SessionSummary, SomaError> {
+        validate_session_id(session_id)?;
+        validate_session_id(&req.new_session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let new_path = self.sessions_dir.join(format!("{}.jsonl", req.new_session_id));
+        if new_path.exists() || self.sessions.read().contains_key(&req.new_session_id) {
+            return Err(SomaError::SessionAlreadyExists(req.new_session_id));
+        }
+        let (forked_ledger, view_mode, permission_mode, model_id) = {
+            let sessions = self.sessions.read();
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let forked = active.ledger.fork_up_to_turn(
+                req.target_turn,
+                &req.new_session_id,
+                new_path,
+            )?;
+            let model_id = forked.snapshot().model_id.clone();
+            (forked, active.view_mode, active.permission_mode, model_id)
+        };
+        let trace = JsonlTraceSink::create_new(
+            self.traces_dir.join(format!("{}.jsonl", req.new_session_id)),
+            req.new_session_id.clone(),
+        )?;
+        let spine_log = JsonlSpineDecisionsLog::open_or_create(
+            self.traces_dir
+                .join(format!("{}.spine.jsonl", req.new_session_id)),
+            req.new_session_id.clone(),
+        )?;
+        let shadow = ShadowVault::open(
+            &self.config.data_dir,
+            &req.new_session_id,
+            DEFAULT_SHADOW_MAX_BYTES,
+        )
+        .ok();
+        let budget = BudgetLedger::new(self.config.budget_limits.clone())
+            .map_err(|err| SomaError::Budget(err.to_string()))?;
+        let active = ActiveSession {
+            ledger: forked_ledger,
+            trace,
+            budget,
+            shadow,
+            cut_state: CutRuntimeState::default(),
+            spine_log,
+            cut_usage: CutUsageTracker::new(),
+            view_mode,
+            permission_mode,
+            attached_clients: BTreeMap::new(),
+            pending_approvals: BTreeMap::new(),
+            last_plan_id: None,
+            calibrator: PrefixUsageCalibrator::new(axon_protocol::ContextWindowBudget::default()),
+            last_model_id: model_id,
+            compaction_lock: Arc::new(CompactionLock::new()),
+            compaction_breaker: CompactionCircuitBreaker::default(),
+            staged_annotations: Vec::new(),
+        };
+        let summary = active.summary();
+        self.sessions
+            .write()
+            .insert(req.new_session_id, active);
+        self.emit(BridgeEvent::SessionCreated {
+            summary: summary.clone(),
+        });
+        Ok(summary)
+    }
+
+    /// Lists background processes associated with `session_id`.
+    #[must_use]
+    pub fn list_bg_processes(&self, session_id: &str) -> Vec<BackgroundProcessInfo> {
+        self.bg_processes.list(Some(session_id))
+    }
+
+    /// Terminates a background process and its process tree.
+    pub fn stop_bg_process(
+        &self,
+        session_id: &str,
+        proc_id: &str,
+    ) -> Result<BackgroundProcessInfo, SomaError> {
+        let info = self.bg_processes.stop(proc_id)?;
+        self.emit(BridgeEvent::BackgroundProcessUpdated {
+            session_id: session_id.to_string(),
+            proc_id: info.proc_id.clone(),
+            status: "stopped".to_string(),
+        });
+        Ok(info)
+    }
 }
 
 struct PrefillHeartbeatGuard(tokio::task::JoinHandle<()>);

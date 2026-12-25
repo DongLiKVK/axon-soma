@@ -278,6 +278,7 @@ async fn client_roundtrip_and_live_sse_against_soma_core() {
                 stream: false,
                 timestamp_ms: 3,
                 max_tool_rounds: None,
+                attachment_ids: Vec::new(),
             },
         )
         .await
@@ -753,6 +754,8 @@ fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
         api_format: Some(soma_core::GatewayApiFormat::OpenaiCompat),
         has_auth: true,
         expected_provenance: None,
+        reasoning_effort: None,
+        thinking_budget_tokens: None,
     };
     let tools: soma_core::ToolsOverview = serde_json::from_value(serde_json::json!({
         "workspace_root": "D:/repo",

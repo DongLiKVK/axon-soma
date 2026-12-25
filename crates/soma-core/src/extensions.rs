@@ -13,7 +13,8 @@ use crate::SomaError;
 pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
 
 /// Capabilities guaranteed by this Axon Soma runtime under Contract v1.
-pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &["skills.v1", "mcp.stdio.v1", "hooks.v1"];
+pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] =
+    &["skills.v1", "mcp.stdio.v1", "mcp.http.v1", "hooks.v1"];
 
 /// Frozen Contract v1 capabilities accepted in manifests for compatibility but currently inactive.
 pub const FROZEN_EXTENSION_CAPABILITIES: &[&str] = &["presets.routing.v1", "ui.theme.v1"];
@@ -63,6 +64,8 @@ pub struct ExtensionManifestV1 {
     pub skills: Vec<ExtensionSkillV1>,
     #[serde(default)]
     pub mcp_servers: Vec<ExtensionMcpServerV1>,
+    #[serde(default)]
+    pub http_mcp_servers: Vec<crate::McpHttpConfig>,
     #[serde(default)]
     pub hooks: Vec<ExtensionHookV1>,
     #[serde(default)]
@@ -158,6 +161,7 @@ pub(crate) struct ActiveMcpExtensionSpec {
     pub scope_id: Uuid,
     pub source_dir: PathBuf,
     pub servers: Vec<ExtensionMcpServerV1>,
+    pub http_servers: Vec<crate::McpHttpConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,7 +370,7 @@ impl ExtensionRegistry {
             else {
                 continue;
             };
-            if manifest.mcp_servers.is_empty() {
+            if manifest.mcp_servers.is_empty() && manifest.http_mcp_servers.is_empty() {
                 continue;
             }
             out.push(ActiveMcpExtensionSpec {
@@ -374,6 +378,7 @@ impl ExtensionRegistry {
                 scope_id: scope.scope_id,
                 source_dir: PathBuf::from(&loaded.view.source_dir),
                 servers: manifest.mcp_servers.clone(),
+                http_servers: manifest.http_mcp_servers.clone(),
             });
         }
         out
@@ -492,6 +497,7 @@ impl ExtensionRegistry {
             scope_id,
             source_dir: PathBuf::from(&loaded.view.source_dir),
             servers: manifest.mcp_servers,
+            http_servers: manifest.http_mcp_servers,
         })
     }
 
@@ -823,6 +829,43 @@ pub fn validate_manifest_v1(
         }
     }
 
+    for http_srv in &manifest.http_mcp_servers {
+        let srv_name = http_srv.name.trim();
+        let url_str = http_srv.url.trim();
+        if srv_name.is_empty() || url_str.is_empty() {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("HTTP MCP server '{}' has empty name or url", http_srv.name),
+            ));
+        }
+        if !seen_servers.insert(srv_name.to_string()) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("duplicate MCP server name '{}' in manifest", http_srv.name),
+            ));
+        }
+        if let Some(env_name) = http_srv.auth_env.as_deref()
+            && let Err(err) = crate::config::validate_api_key_env_name(env_name)
+        {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "HTTP MCP server '{}' has invalid auth_env: {err}",
+                    http_srv.name
+                ),
+            ));
+        }
+        if !(url_str.starts_with("http://") || url_str.starts_with("https://")) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "HTTP MCP server '{}' url must use http:// or https://",
+                    http_srv.name
+                ),
+            ));
+        }
+    }
+
     for (idx, hook) in manifest.hooks.iter().enumerate() {
         let cmd = hook.command.trim();
         if cmd.is_empty() {
@@ -1027,7 +1070,7 @@ fn load_single_extension(
                 health: ExtensionHealth::Incompatible,
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
-                mcp_servers_count: manifest.mcp_servers.len(),
+                mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
                 hooks_count: manifest.hooks.len(),
                 mcp_runtime_status: (!manifest.mcp_servers.is_empty())
                     .then_some(McpRuntimeStatus::Stopped),
@@ -1057,7 +1100,7 @@ fn load_single_extension(
                 health,
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
-                mcp_servers_count: manifest.mcp_servers.len(),
+                mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
                 hooks_count: manifest.hooks.len(),
                 mcp_runtime_status: (!manifest.mcp_servers.is_empty())
                     .then_some(McpRuntimeStatus::Degraded),
@@ -1101,7 +1144,7 @@ fn load_single_extension(
             health,
             required_capabilities: manifest.required_capabilities.clone(),
             skills_count: manifest.skills.len(),
-            mcp_servers_count: manifest.mcp_servers.len(),
+            mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
             hooks_count: manifest.hooks.len(),
             mcp_runtime_status,
             mcp_tools_count: 0,
