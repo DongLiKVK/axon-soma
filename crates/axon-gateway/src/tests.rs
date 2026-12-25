@@ -7,10 +7,11 @@ use std::time::Duration;
 use axon_budget::{BudgetLedger, BudgetLimits};
 use axon_observability::{MemoryTraceSink, TraceEventKind, TraceSink};
 use axon_protocol::{
-    CanonicalSegment, GatewayRequest, GatewayResponse, GatewayStreamEvent, GatewayStreamPayload,
-    ProbeObservation, PromptPlan, ProtocolError, ProtocolVersion, ProviderCapabilities,
-    ProviderUsageReceipt, SegmentKind, SessionMode, ToolAccessMode, ToolCallMeta, ToolCallRequest,
-    ToolSchema, TrustTier, UsageProvenance, sha256_hex,
+    AttachmentRef, CanonicalSegment, GatewayRequest, GatewayResponse, GatewayStreamEvent,
+    GatewayStreamPayload, ProbeObservation, PromptPlan, ProtocolError, ProtocolVersion,
+    ProviderCapabilities, ProviderUsageReceipt, SegmentKind, SessionMode, ToolAccessMode,
+    ToolCallMeta, ToolCallRequest, ToolSchema, TrustTier, UsageProvenance, base64_encode,
+    sha256_hex,
 };
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     CancelToken, GatewayClient, GatewayConfig, GatewayError, OpenAiStreamDelta, ProviderAuth,
-    SseDecoder, SseEvent, build_rustls_client_config,
+    RetryPolicy, SseDecoder, SseEvent, build_rustls_client_config, parse_retry_after,
 };
 
 async fn spawn_mock_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
@@ -110,6 +111,8 @@ fn sample_request(tool_names: &[&str]) -> GatewayRequest {
         stream: false,
         max_output_tokens: Some(128),
         temperature: Some(0.0),
+        reasoning_effort: None,
+        thinking_budget_tokens: None,
     }
 }
 
@@ -1341,5 +1344,558 @@ async fn anthropic_messages_stream_cancels_mid_stream_via_cancel_token() {
     assert_eq!(pre_err, GatewayError::Cancelled);
 
     canceller.abort();
+    server.abort();
+}
+
+#[test]
+fn retry_policy_defaults_and_parse_retry_after_header() {
+    let default_policy = RetryPolicy::default();
+    assert_eq!(default_policy.max_retries, 3);
+    assert_eq!(default_policy.initial_backoff_ms, 250);
+    assert_eq!(default_policy.max_backoff_ms, 5_000);
+    assert_eq!(default_policy.jitter_ms, 100);
+    assert_eq!(RetryPolicy::disabled().max_retries, 0);
+
+    assert_eq!(parse_retry_after("3"), Some(Duration::from_secs(3)));
+    assert_eq!(parse_retry_after(" 0 "), Some(Duration::from_secs(0)));
+    assert_eq!(parse_retry_after(""), None);
+    assert_eq!(parse_retry_after("abc"), None);
+    assert_eq!(parse_retry_after("-1"), None);
+}
+
+#[tokio::test]
+async fn openai_chat_stream_retries_429_with_retry_after_zero_and_succeeds() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let (base_url, server) = spawn_mock_server(move |_req| {
+        let hit = attempts_srv.fetch_add(1, Ordering::SeqCst);
+        if hit == 0 {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(http::header::RETRY_AFTER, "0")
+                .body(Full::new(Bytes::from("rate limited")))
+                .expect("response")
+        } else {
+            let sse = concat!(
+                "data: {\"model\":\"gpt-retry\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(sse)))
+                .expect("response")
+        }
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client")
+    .with_retry_policy(RetryPolicy {
+        max_retries: 2,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 1_000,
+        jitter_ms: 0,
+    });
+    assert_eq!(client.retry_policy().max_retries, 2);
+
+    let req = sample_request(&[]);
+    let resp = client
+        .send_openai_chat_stream(&req, |_| {})
+        .await
+        .expect("should succeed after retry");
+    assert_eq!(resp.output_text, "recovered");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn retry_backoff_aborts_immediately_when_cancel_token_triggers() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let (base_url, server) = spawn_mock_server(move |_req| {
+        attempts_srv.fetch_add(1, Ordering::SeqCst);
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(http::header::RETRY_AFTER, "30")
+            .body(Full::new(Bytes::from("try later")))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client")
+    .with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        initial_backoff_ms: 10_000,
+        max_backoff_ms: 30_000,
+        jitter_ms: 0,
+    });
+
+    let req = sample_request(&[]);
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_trigger.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let err = client
+        .send_openai_chat_stream_cancellable(&req, Some(&cancel), |_| {})
+        .await
+        .expect_err("must cancel during backoff");
+    assert_eq!(err, GatewayError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "backoff sleep must abort promptly on cancel"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reasoning_effort_and_anthropic_thinking_budget_with_max_tokens_bump() {
+    // 1. OpenAI payload serializes reasoning_effort.
+    let captured_openai: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_oa_srv = Arc::clone(&captured_openai);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let oa_addr: SocketAddr = listener.local_addr().expect("local addr");
+    let oa_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&cap_oa_srv);
+                async move {
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect")
+                        .to_bytes();
+                    *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
+                    let sse = "data: {\"model\":\"o3\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("resp"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let mut oa_req = sample_request(&[]);
+    oa_req.reasoning_effort = Some("high".to_string());
+    let oa_client = GatewayClient::new(sample_config(
+        format!("http://{oa_addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    oa_client
+        .send_openai_chat_stream(&oa_req, |_| {})
+        .await
+        .expect("openai ok");
+    let oa_payload = captured_openai.lock().await.clone().expect("oa payload");
+    assert_eq!(oa_payload["reasoning_effort"], "high");
+    oa_server.abort();
+
+    // 2. Anthropic payload serializes thinking.budget_tokens and bumps max_tokens > budget.
+    let captured_anth: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_an_srv = Arc::clone(&captured_anth);
+    let listener2 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let an_addr: SocketAddr = listener2.local_addr().expect("local addr");
+    let an_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener2.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&cap_an_srv);
+                async move {
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect")
+                        .to_bytes();
+                    *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
+                    let sse = concat!(
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("resp"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let mut an_req = sample_request(&[]);
+    an_req.max_output_tokens = Some(1024);
+    an_req.thinking_budget_tokens = Some(2048);
+    let an_client = GatewayClient::new(sample_config(
+        format!("http://{an_addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    an_client
+        .send_anthropic_messages_stream(&an_req, |_| {})
+        .await
+        .expect("anthropic ok");
+    let an_payload = captured_anth.lock().await.clone().expect("an payload");
+    assert_eq!(an_payload["thinking"]["type"], "enabled");
+    assert_eq!(an_payload["thinking"]["budget_tokens"], 2048);
+    assert_eq!(an_payload["max_tokens"], 3072);
+    an_server.abort();
+}
+
+#[tokio::test]
+async fn multimodal_image_blocks_for_openai_and_anthropic_plus_debug_redaction() {
+    let raw_png = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+    let b64 = base64_encode(raw_png);
+    let data_uri = format!("data:image/png;base64,{b64}");
+
+    let img_att = AttachmentRef {
+        id: "img-1".to_string(),
+        media_type: "image/png".to_string(),
+        sha256: sha256_hex(raw_png),
+        byte_len: raw_png.len() as u64,
+        uri: data_uri.clone(),
+        trust_tier: TrustTier::User,
+        label: Some("shot.png".to_string()),
+    };
+
+    // Debug output must redact the inline base64 data URI.
+    let debug_text = format!("{img_att:?}");
+    assert!(!debug_text.contains(&b64));
+    assert!(debug_text.contains("data:image/png;base64,[REDACTED]"));
+
+    let mut req = sample_request(&[]);
+    req.plan.dynamic_suffix_segments.push(CanonicalSegment::new(
+        "user-img",
+        SegmentKind::UserMessage,
+        TrustTier::User,
+        false,
+        "Describe this image.",
+        vec![img_att],
+    ));
+
+    // OpenAI multimodal image_url serialization.
+    let captured_oa: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_oa_srv = Arc::clone(&captured_oa);
+    let listener1 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let oa_addr: SocketAddr = listener1.local_addr().expect("local addr");
+    let oa_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener1.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&cap_oa_srv);
+                async move {
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect")
+                        .to_bytes();
+                    *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
+                    let sse = "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"a png\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("resp"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let oa_client = GatewayClient::new(sample_config(
+        format!("http://{oa_addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    oa_client
+        .send_openai_chat_stream(&req, |_| {})
+        .await
+        .expect("openai multimodal ok");
+    let oa_payload = captured_oa.lock().await.clone().expect("oa payload");
+    let oa_user_content = oa_payload["messages"][1]["content"]
+        .as_array()
+        .expect("array content");
+    assert_eq!(oa_user_content[0]["type"], "text");
+    assert_eq!(oa_user_content[0]["text"], "Describe this image.");
+    assert_eq!(oa_user_content[1]["type"], "image_url");
+    assert_eq!(oa_user_content[1]["image_url"]["url"], data_uri);
+    oa_server.abort();
+
+    // Anthropic multimodal image block serialization.
+    let captured_an: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_an_srv = Arc::clone(&captured_an);
+    let listener2 = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let an_addr: SocketAddr = listener2.local_addr().expect("local addr");
+    let an_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener2.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&cap_an_srv);
+                async move {
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect")
+                        .to_bytes();
+                    *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
+                    let sse = concat!(
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"a png\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("resp"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let an_client = GatewayClient::new(sample_config(
+        format!("http://{an_addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    an_client
+        .send_anthropic_messages_stream(&req, |_| {})
+        .await
+        .expect("anthropic multimodal ok");
+    let an_payload = captured_an.lock().await.clone().expect("an payload");
+    let an_user_content = an_payload["messages"][0]["content"]
+        .as_array()
+        .expect("array content");
+    assert_eq!(an_user_content[0]["type"], "text");
+    assert_eq!(an_user_content[0]["text"], "Describe this image.");
+    assert_eq!(an_user_content[1]["type"], "image");
+    assert_eq!(an_user_content[1]["source"]["type"], "base64");
+    assert_eq!(an_user_content[1]["source"]["media_type"], "image/png");
+    assert_eq!(an_user_content[1]["source"]["data"], b64);
+    an_server.abort();
+}
+
+#[tokio::test]
+async fn openai_responses_stream_decodes_text_reasoning_function_call_and_usage() {
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(req.uri().path(), "/v1/responses");
+        let sse = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Thinking... \"}\n\n",
+            "event: response.reasoning.delta\n",
+            "data: {\"type\":\"response.reasoning.delta\",\"delta\":\"done.\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Responses!\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_resp_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}\n\n",
+            "event: response.function_call_arguments.done\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_resp_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":120},\"output_tokens\":35}}}\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        format!("{base_url}/v1"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&["read_file"]);
+
+    let mut reasoning = Vec::new();
+    let mut text = Vec::new();
+    let resp = client
+        .send_openai_responses_stream_cancellable(&req, None, |ev| match ev {
+            OpenAiStreamDelta::Reasoning(r) => reasoning.push(r.to_string()),
+            OpenAiStreamDelta::Text(t) => text.push(t.to_string()),
+        })
+        .await
+        .expect("responses stream ok");
+
+    assert_eq!(reasoning, vec!["Thinking... ", "done."]);
+    assert_eq!(text, vec!["Hello ", "Responses!"]);
+    assert_eq!(resp.reasoning_content.as_deref(), Some("Thinking... done."));
+    assert_eq!(resp.output_text, "Hello Responses!");
+    assert_eq!(resp.model, "gpt-5");
+    assert_eq!(resp.finish_reason.as_deref(), Some("completed"));
+
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].call_id, "call_resp_1");
+    assert_eq!(resp.tool_calls[0].tool_name, "read_file");
+    assert_eq!(resp.tool_calls[0].access_mode, ToolAccessMode::ReadOnly);
+    assert_eq!(resp.tool_calls[0].arguments["path"], "Cargo.toml");
+
+    assert_eq!(resp.usage.total_input_tokens, Some(200));
+    assert_eq!(resp.usage.cached_input_tokens, Some(120));
+    assert_eq!(resp.usage.uncached_input_tokens, Some(80));
+    assert_eq!(resp.usage.output_tokens, Some(35));
+    server.abort();
+}
+
+#[tokio::test]
+async fn gemini_stream_decodes_text_thought_function_call_and_usage_metadata() {
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(
+            req.uri().path(),
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent"
+        );
+        assert_eq!(req.uri().query(), Some("alt=sse"));
+        let sse = concat!(
+            "data: {\"modelVersion\":\"gemini-2.5-pro-001\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Step 1\",\"thought\":true}]}}]}\n\n",
+            "data: {\"modelVersion\":\"gemini-2.5-pro-001\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"},{\"text\":\"Gemini!\"}]}}]}\n\n",
+            "data: {\"modelVersion\":\"gemini-2.5-pro-001\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"README.md\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":300,\"cachedContentTokenCount\":180,\"candidatesTokenCount\":40}}\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        format!("{base_url}/v1beta"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let mut req = sample_request(&["read_file"]);
+    req.model = "gemini-2.5-pro".to_string();
+
+    let mut reasoning = Vec::new();
+    let mut text = Vec::new();
+    let resp = client
+        .send_gemini_stream_cancellable(&req, None, |ev| match ev {
+            OpenAiStreamDelta::Reasoning(r) => reasoning.push(r.to_string()),
+            OpenAiStreamDelta::Text(t) => text.push(t.to_string()),
+        })
+        .await
+        .expect("gemini stream ok");
+
+    assert_eq!(reasoning, vec!["Step 1"]);
+    assert_eq!(text, vec!["Hello ", "Gemini!"]);
+    assert_eq!(resp.reasoning_content.as_deref(), Some("Step 1"));
+    assert_eq!(resp.output_text, "Hello Gemini!");
+    assert_eq!(resp.model, "gemini-2.5-pro-001");
+    assert_eq!(resp.finish_reason.as_deref(), Some("STOP"));
+
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].tool_name, "read_file");
+    assert_eq!(resp.tool_calls[0].access_mode, ToolAccessMode::ReadOnly);
+    assert_eq!(resp.tool_calls[0].arguments["path"], "README.md");
+
+    assert_eq!(resp.usage.total_input_tokens, Some(300));
+    assert_eq!(resp.usage.cached_input_tokens, Some(180));
+    assert_eq!(resp.usage.uncached_input_tokens, Some(120));
+    assert_eq!(resp.usage.output_tokens, Some(40));
+    server.abort();
+}
+
+#[tokio::test]
+async fn stream_does_not_retry_after_first_delta_has_been_emitted() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            // Send chunked response with first delta, then drop socket without terminating chunk.
+            let chunk = "data: {\"model\":\"gpt-drop\",\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                chunk.len(),
+                chunk
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.flush().await;
+            drop(stream);
+        }
+    });
+
+    let client = GatewayClient::new(sample_config(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client")
+    .with_retry_policy(RetryPolicy {
+        max_retries: 3,
+        initial_backoff_ms: 10,
+        max_backoff_ms: 50,
+        jitter_ms: 0,
+    });
+
+    let req = sample_request(&[]);
+    let mut seen = Vec::new();
+    let err = client
+        .send_openai_chat_stream(&req, |d| seen.push(d.to_string()))
+        .await
+        .expect_err("must fail on premature chunked EOF");
+
+    assert!(matches!(err, GatewayError::Transport(_)));
+    assert_eq!(seen, vec!["partial"]);
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "must not replay request once any delta has been emitted"
+    );
     server.abort();
 }

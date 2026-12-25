@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::time::Duration;
 
 use axon_cache::{CacheBreakpointPolicy, canonicalize_segment, plan_cache_breakpoints};
@@ -17,7 +18,8 @@ use url::Url;
 
 use crate::{
     CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, ProviderAuth, SseDecoder,
-    http_status_error,
+    extract_retry_after, http_status_error, is_retryable_error, is_retryable_status,
+    sleep_with_cancel,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -47,12 +49,36 @@ struct AnthropicSystemBlock {
     cache_control: Option<CacheControl>,
 }
 
+#[derive(Serialize)]
+struct AnthropicImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+impl fmt::Debug for AnthropicImageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnthropicImageSource")
+            .field("kind", &self.kind)
+            .field("media_type", &self.media_type)
+            .field("data", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 enum AnthropicContentBlock {
     #[serde(rename = "text")]
     Text {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "image")]
+    Image {
+        source: AnthropicImageSource,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
@@ -77,6 +103,7 @@ impl AnthropicContentBlock {
     fn set_cache_control(&mut self, cc: CacheControl) {
         match self {
             Self::Text { cache_control, .. }
+            | Self::Image { cache_control, .. }
             | Self::ToolUse { cache_control, .. }
             | Self::ToolResult { cache_control, .. } => {
                 *cache_control = Some(cc);
@@ -99,12 +126,21 @@ struct AnthropicToolDef<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct AnthropicThinkingConfig {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    budget_tokens: u64,
+}
+
+#[derive(Debug, Serialize)]
 struct AnthropicMessagesRequest<'a> {
     model: &'a str,
     max_tokens: u64,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<AnthropicThinkingConfig>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<AnthropicSystemBlock>,
     messages: Vec<AnthropicMessage>,
@@ -164,101 +200,159 @@ impl GatewayClient {
         req.plan.validate_tools()?;
 
         let payload = build_anthropic_messages_payload(req)?;
-        let body = serde_json::to_vec(&payload)
-            .map_err(|err| GatewayError::Decode(format!("failed to serialize request: {err}")))?;
+        let body_bytes = Bytes::from(
+            serde_json::to_vec(&payload)
+                .map_err(|err| GatewayError::Decode(format!("failed to serialize request: {err}")))?,
+        );
 
         let suffix = anthropic_messages_suffix(self.base_url.path());
         let url = self.endpoint_url(suffix, None)?;
-        let http_req = self.build_anthropic_http_request(&url, Bytes::from(body))?;
-
-        let resp = match cancel {
-            Some(c) => {
-                tokio::select! {
-                    biased;
-                    () = c.cancelled() => return Err(GatewayError::Cancelled),
-                    res = self.execute_http(http_req) => res?,
-                }
-            }
-            None => self.execute_http(http_req).await?,
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let bytes = self.collect_body(resp.into_body()).await?;
-            return Err(http_status_error(status, &bytes));
-        }
-
-        let mut body_stream = resp.into_body();
-        let mut decoder = SseDecoder::new();
-        let mut acc = AnthropicAccum::default();
+        let max_attempts = self.retry_policy.max_retries.saturating_add(1);
+        let seed = req.request_id.as_u128() as u64;
         let deadline = Duration::from_millis(self.config.timeout_ms);
 
-        loop {
+        for attempt in 0..max_attempts {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GatewayError::Cancelled);
             }
-            let next_frame = match cancel {
-                Some(c) => {
-                    tokio::select! {
-                        biased;
-                        () = c.cancelled() => return Err(GatewayError::Cancelled),
-                        res = timeout(deadline, body_stream.frame()) => res,
+            let http_req = self.build_anthropic_http_request(&url, body_bytes.clone())?;
+            let resp = match self.send_http_cancellable(http_req, cancel).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if attempt + 1 < max_attempts && is_retryable_error(&err) {
+                        let delay = self.retry_policy.backoff_delay(attempt, seed, None);
+                        sleep_with_cancel(delay, cancel).await?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                let retry_after = extract_retry_after(&resp);
+                let bytes = self.collect_body(resp.into_body()).await?;
+                let err = http_status_error(status, &bytes);
+                if attempt + 1 < max_attempts && is_retryable_status(status) {
+                    let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
+                    sleep_with_cancel(delay, cancel).await?;
+                    continue;
+                }
+                return Err(err);
+            }
+
+            let mut body_stream = resp.into_body();
+            let mut decoder = SseDecoder::new();
+            let mut acc = AnthropicAccum::default();
+            let mut emitted_any_delta = false;
+            let mut retry_stream = false;
+
+            loop {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(GatewayError::Cancelled);
+                }
+                let next_frame = match cancel {
+                    Some(c) => {
+                        tokio::select! {
+                            biased;
+                            () = c.cancelled() => return Err(GatewayError::Cancelled),
+                            res = timeout(deadline, body_stream.frame()) => res,
+                        }
+                    }
+                    None => timeout(deadline, body_stream.frame()).await,
+                };
+                let frame_res = match next_frame {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break,
+                    Err(_) => {
+                        let err = GatewayError::Transport(
+                            "timed out reading Anthropic SSE frame".into(),
+                        );
+                        if !emitted_any_delta && attempt + 1 < max_attempts {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
+                            sleep_with_cancel(delay, cancel).await?;
+                            retry_stream = true;
+                            break;
+                        }
+                        return Err(err);
+                    }
+                };
+                let frame = match frame_res {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let gw_err = GatewayError::Transport(format!(
+                            "Anthropic SSE read error: {err}"
+                        ));
+                        if !emitted_any_delta && attempt + 1 < max_attempts {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
+                            sleep_with_cancel(delay, cancel).await?;
+                            retry_stream = true;
+                            break;
+                        }
+                        return Err(gw_err);
+                    }
+                };
+                if let Ok(data) = frame.into_data() {
+                    for sse in decoder.feed(&data)? {
+                        apply_anthropic_sse_event(
+                            sse.event.as_deref(),
+                            &sse.data,
+                            &mut acc,
+                            &mut emitted_any_delta,
+                            &mut on_event,
+                        )?;
                     }
                 }
-                None => timeout(deadline, body_stream.frame()).await,
-            };
-            let Some(frame_res) = next_frame.map_err(|_| {
-                GatewayError::Transport("timed out reading Anthropic SSE frame".into())
-            })?
-            else {
-                break;
-            };
-            let frame = frame_res.map_err(|err| {
-                GatewayError::Transport(format!("Anthropic SSE read error: {err}"))
-            })?;
-            if let Ok(data) = frame.into_data() {
-                for sse in decoder.feed(&data)? {
-                    apply_anthropic_sse_event(
-                        sse.event.as_deref(),
-                        &sse.data,
-                        &mut acc,
-                        &mut on_event,
-                    )?;
-                }
             }
+
+            if retry_stream {
+                continue;
+            }
+
+            if let Some(sse) = decoder.finish()? {
+                apply_anthropic_sse_event(
+                    sse.event.as_deref(),
+                    &sse.data,
+                    &mut acc,
+                    &mut emitted_any_delta,
+                    &mut on_event,
+                )?;
+            }
+
+            let total_input_tokens = acc.input_tokens.map(|uncached| {
+                uncached
+                    .saturating_add(acc.cache_read_input_tokens.unwrap_or(0))
+                    .saturating_add(acc.cache_creation_input_tokens.unwrap_or(0))
+            });
+
+            let usage = ProviderUsageReceipt {
+                total_input_tokens,
+                cached_input_tokens: acc.cache_read_input_tokens,
+                uncached_input_tokens: acc.input_tokens,
+                cache_creation_input_tokens: acc.cache_creation_input_tokens,
+                output_tokens: acc.output_tokens,
+                provenance: self.config.expected_provenance,
+                raw_source: Some(format!("anthropic_messages:{}", self.config.provider_id)),
+            };
+
+            let tool_calls = finalize_anthropic_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
+
+            return Ok(GatewayResponse {
+                protocol_version: req.protocol_version,
+                request_id: req.request_id,
+                model: acc.model.unwrap_or_else(|| req.model.clone()),
+                output_text: acc.output_text,
+                reasoning_content: (!acc.reasoning_content.is_empty())
+                    .then_some(acc.reasoning_content),
+                tool_calls,
+                usage,
+                finish_reason: acc.stop_reason,
+            });
         }
-        if let Some(sse) = decoder.finish()? {
-            apply_anthropic_sse_event(sse.event.as_deref(), &sse.data, &mut acc, &mut on_event)?;
-        }
 
-        let total_input_tokens = acc.input_tokens.map(|uncached| {
-            uncached
-                .saturating_add(acc.cache_read_input_tokens.unwrap_or(0))
-                .saturating_add(acc.cache_creation_input_tokens.unwrap_or(0))
-        });
-
-        let usage = ProviderUsageReceipt {
-            total_input_tokens,
-            cached_input_tokens: acc.cache_read_input_tokens,
-            uncached_input_tokens: acc.input_tokens,
-            cache_creation_input_tokens: acc.cache_creation_input_tokens,
-            output_tokens: acc.output_tokens,
-            provenance: self.config.expected_provenance,
-            raw_source: Some(format!("anthropic_messages:{}", self.config.provider_id)),
-        };
-
-        let tool_calls = finalize_anthropic_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
-
-        Ok(GatewayResponse {
-            protocol_version: req.protocol_version,
-            request_id: req.request_id,
-            model: acc.model.unwrap_or_else(|| req.model.clone()),
-            output_text: acc.output_text,
-            reasoning_content: (!acc.reasoning_content.is_empty()).then_some(acc.reasoning_content),
-            tool_calls,
-            usage,
-            finish_reason: acc.stop_reason,
-        })
+        Err(GatewayError::Transport(
+            "Anthropic request exhausted retry attempts".to_string(),
+        ))
     }
 
     fn build_anthropic_http_request(
@@ -442,19 +536,31 @@ fn build_anthropic_messages_payload(
             | SegmentKind::MemoryRecall
             | SegmentKind::CompactedSummary
             | SegmentKind::AttachmentContext => {
+                let mut blocks: Vec<AnthropicContentBlock> = Vec::new();
                 if !seg.content.is_empty() {
-                    let cache_control = want_bp.then(|| {
-                        placed_markers += 1;
-                        CacheControl::ephemeral()
+                    blocks.push(AnthropicContentBlock::Text {
+                        text: seg.content.clone(),
+                        cache_control: None,
                     });
-                    push_or_merge_message(
-                        &mut messages,
-                        "user",
-                        vec![AnthropicContentBlock::Text {
-                            text: seg.content.clone(),
-                            cache_control,
-                        }],
-                    );
+                }
+                for att in &seg.attachments {
+                    if let Some((mime, b64)) = att.parse_inline_image_base64() {
+                        blocks.push(AnthropicContentBlock::Image {
+                            source: AnthropicImageSource {
+                                kind: "base64",
+                                media_type: mime.to_string(),
+                                data: b64.to_string(),
+                            },
+                            cache_control: None,
+                        });
+                    }
+                }
+                if !blocks.is_empty() {
+                    if want_bp && let Some(last) = blocks.last_mut() {
+                        last.set_cache_control(CacheControl::ephemeral());
+                        placed_markers += 1;
+                    }
+                    push_or_merge_message(&mut messages, "user", blocks);
                 }
             }
         }
@@ -488,11 +594,26 @@ fn build_anthropic_messages_payload(
         })
         .collect();
 
+    let mut max_tokens = req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
+    let thinking = req
+        .thinking_budget_tokens
+        .filter(|&budget| budget > 0)
+        .map(|budget| {
+            if max_tokens <= budget {
+                max_tokens = budget.saturating_add(1024);
+            }
+            AnthropicThinkingConfig {
+                kind: "enabled",
+                budget_tokens: budget,
+            }
+        });
+
     Ok(AnthropicMessagesRequest {
         model: &req.model,
-        max_tokens: req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        max_tokens,
         stream: true,
         temperature: req.temperature,
+        thinking,
         system,
         messages,
         tools,
@@ -523,6 +644,7 @@ fn apply_anthropic_sse_event<F>(
     event_name: Option<&str>,
     raw: &str,
     acc: &mut AnthropicAccum,
+    emitted_any_delta: &mut bool,
     on_event: &mut F,
 ) -> Result<(), GatewayError>
 where
@@ -561,6 +683,7 @@ where
             if let Some(block) = chunk.get("content_block")
                 && block.get("type").and_then(Value::as_str) == Some("tool_use")
             {
+                *emitted_any_delta = true;
                 let id = block
                     .get("id")
                     .and_then(Value::as_str)
@@ -589,6 +712,7 @@ where
                         if let Some(text) = delta.get("text").and_then(Value::as_str)
                             && !text.is_empty()
                         {
+                            *emitted_any_delta = true;
                             acc.output_text.push_str(text);
                             on_event(OpenAiStreamDelta::Text(text));
                         }
@@ -597,6 +721,7 @@ where
                         if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
                             && !thinking.is_empty()
                         {
+                            *emitted_any_delta = true;
                             acc.reasoning_content.push_str(thinking);
                             on_event(OpenAiStreamDelta::Reasoning(thinking));
                         }
@@ -605,6 +730,7 @@ where
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
                             && let Some(pending) = acc.tool_calls.get_mut(&index)
                         {
+                            *emitted_any_delta = true;
                             pending.input_buf.push_str(partial);
                         }
                     }

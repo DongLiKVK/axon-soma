@@ -315,6 +315,29 @@ pub enum TraceEventKind {
         request_id: Uuid,
         receipt: ProviderUsageReceipt,
     },
+    CallUsageRecorded {
+        call_id: String,
+        turn_index: u64,
+        round_index: u64,
+        purpose: String,
+        provider_id: String,
+        model_id: String,
+        api_format: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
+        latency_ms: u64,
+        provenance: UsageProvenance,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_cost_usd: Option<f64>,
+    },
     CompactionExecuted {
         turn_index: u64,
         segments_before: usize,
@@ -545,6 +568,25 @@ impl RolloutAuditExport {
                 }
                 TraceEventKind::UsageObserved { receipt, .. } => {
                     provenance_audit.record_receipt(receipt)?;
+                }
+                TraceEventKind::CallUsageRecorded {
+                    input_tokens,
+                    cached_input_tokens,
+                    cache_creation_tokens,
+                    output_tokens,
+                    provenance,
+                    ..
+                } => {
+                    let receipt = ProviderUsageReceipt {
+                        total_input_tokens: *input_tokens,
+                        cached_input_tokens: *cached_input_tokens,
+                        uncached_input_tokens: None,
+                        cache_creation_input_tokens: *cache_creation_tokens,
+                        output_tokens: *output_tokens,
+                        provenance: *provenance,
+                        raw_source: None,
+                    };
+                    provenance_audit.record_receipt(&receipt)?;
                 }
                 TraceEventKind::CapabilityProbed { observation, .. } => {
                     capability_observations.push(observation.clone());

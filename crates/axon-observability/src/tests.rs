@@ -670,3 +670,141 @@ fn cut_usage_tracker_provenance_isolation_pairing_hit_rate_and_payback() {
     let expected_hit_rate = (16_500_f64 / 23_500_f64) * 100.0;
     assert!((hit_rate - expected_hit_rate).abs() < 1e-9);
 }
+
+#[test]
+fn call_usage_recorded_trace_roundtrip_and_jsonl_replay() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("call-usage.jsonl");
+    let mut sink = JsonlTraceSink::create_new(&path, "sess-call-usage").expect("create sink");
+
+    let event = TraceEventKind::CallUsageRecorded {
+        call_id: "call-001".to_string(),
+        turn_index: 2,
+        round_index: 1,
+        purpose: "tool_round".to_string(),
+        provider_id: "openai".to_string(),
+        model_id: "gpt-5".to_string(),
+        api_format: "openai_responses".to_string(),
+        input_tokens: Some(1_200),
+        cached_input_tokens: Some(800),
+        cache_creation_tokens: None,
+        output_tokens: Some(150),
+        reasoning_tokens: Some(40),
+        latency_ms: 412,
+        provenance: UsageProvenance::RealProviderReceipt,
+        estimated_cost_usd: Some(0.0125),
+    };
+
+    let emitted = sink
+        .emit(TraceLevel::Info, 50_000, event.clone())
+        .expect("emit call usage");
+    emitted.verify_digest().expect("verify digest");
+
+    let encoded = serde_json::to_value(&emitted).expect("serialize record");
+    assert_eq!(encoded["event"]["type"], "call_usage_recorded");
+    assert_eq!(encoded["event"]["call_id"], "call-001");
+    assert!(encoded["event"].get("cache_creation_tokens").is_none());
+
+    let decoded: TraceRecord = serde_json::from_value(encoded).expect("deserialize record");
+    assert_eq!(decoded, emitted);
+    drop(sink);
+
+    let replayed = JsonlTraceSink::open_replay(&path).expect("replay jsonl");
+    assert_eq!(replayed.records().len(), 1);
+    assert_eq!(replayed.records()[0], emitted);
+}
+
+#[test]
+fn call_usage_recorded_audit_export_enforces_provenance_honesty() {
+    let mut sink = MemoryTraceSink::new("sess-call-audit").expect("memory sink");
+
+    sink.emit(
+        TraceLevel::Info,
+        1_000,
+        TraceEventKind::CallUsageRecorded {
+            call_id: "real-1".to_string(),
+            turn_index: 0,
+            round_index: 0,
+            purpose: "turn".to_string(),
+            provider_id: "anthropic".to_string(),
+            model_id: "claude-sonnet".to_string(),
+            api_format: "anthropic_messages".to_string(),
+            input_tokens: Some(1_000),
+            cached_input_tokens: Some(400),
+            cache_creation_tokens: Some(100),
+            output_tokens: Some(200),
+            reasoning_tokens: None,
+            latency_ms: 350,
+            provenance: UsageProvenance::RealProviderReceipt,
+            estimated_cost_usd: Some(0.02),
+        },
+    )
+    .expect("emit real");
+
+    sink.emit(
+        TraceLevel::Info,
+        2_000,
+        TraceEventKind::CallUsageRecorded {
+            call_id: "sim-1".to_string(),
+            turn_index: 1,
+            round_index: 0,
+            purpose: "subagent".to_string(),
+            provider_id: "mock".to_string(),
+            model_id: "mock-model".to_string(),
+            api_format: "openai_chat".to_string(),
+            input_tokens: Some(9_000),
+            cached_input_tokens: Some(8_500),
+            cache_creation_tokens: None,
+            output_tokens: Some(500),
+            reasoning_tokens: Some(100),
+            latency_ms: 5,
+            provenance: UsageProvenance::SimulatedMockServer,
+            estimated_cost_usd: Some(0.99),
+        },
+    )
+    .expect("emit simulated");
+
+    sink.emit(
+        TraceLevel::Info,
+        3_000,
+        TraceEventKind::CallUsageRecorded {
+            call_id: "est-1".to_string(),
+            turn_index: 2,
+            round_index: 0,
+            purpose: "compaction_summary".to_string(),
+            provider_id: "local".to_string(),
+            model_id: "local-llm".to_string(),
+            api_format: "openai_chat".to_string(),
+            input_tokens: Some(600),
+            cached_input_tokens: None,
+            cache_creation_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            latency_ms: 90,
+            provenance: UsageProvenance::EstimatedUnavailable,
+            estimated_cost_usd: None,
+        },
+    )
+    .expect("emit estimated");
+
+    let export = sink.export_rollout_audit().expect("export audit");
+    assert_eq!(export.record_count, 3);
+
+    let audit = &export.provenance_audit;
+    assert_eq!(audit.real_provider.receipt_count, 1);
+    assert_eq!(audit.real_provider.total_input_tokens, Some(1_000));
+    assert_eq!(audit.real_provider.cached_input_tokens, Some(400));
+    assert_eq!(audit.real_provider.cache_creation_input_tokens, Some(100));
+    assert_eq!(audit.real_provider.output_tokens, Some(200));
+    assert_eq!(audit.real_provider.uncached_input_tokens, None);
+
+    assert_eq!(audit.simulated_mock.receipt_count, 1);
+    assert_eq!(audit.simulated_mock.total_input_tokens, Some(9_000));
+    assert_eq!(audit.simulated_mock.cached_input_tokens, Some(8_500));
+    assert_eq!(audit.simulated_mock.output_tokens, Some(500));
+
+    assert_eq!(audit.estimated_unavailable.receipt_count, 1);
+    assert_eq!(audit.estimated_unavailable.total_input_tokens, Some(600));
+    assert_eq!(audit.estimated_unavailable.cached_input_tokens, None);
+    assert_eq!(audit.estimated_unavailable.output_tokens, None);
+}

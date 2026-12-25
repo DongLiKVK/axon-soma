@@ -156,6 +156,9 @@ pub enum ProtocolError {
 
     #[error("forbidden legacy identifier '{identifier}' violates rule '{rule}'")]
     ForbiddenLegacyIdentifier { identifier: String, rule: String },
+
+    #[error("invalid base64: {reason}")]
+    InvalidBase64 { reason: String },
 }
 
 /// Session lifecycle mode for prompt planning and replay.
@@ -238,8 +241,11 @@ pub struct AttributedFragment {
     pub tool_name: Option<String>,
 }
 
+/// Maximum allowed decoded size for an inline base64 image attachment (8 MiB).
+pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Content-addressed out-of-band attachment reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRef {
     pub id: String,
     pub media_type: String,
@@ -251,6 +257,33 @@ pub struct AttachmentRef {
     pub label: Option<String>,
 }
 
+impl fmt::Debug for AttachmentRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let uri_display = redact_data_uri(&self.uri);
+        f.debug_struct("AttachmentRef")
+            .field("id", &self.id)
+            .field("media_type", &self.media_type)
+            .field("sha256", &self.sha256)
+            .field("byte_len", &self.byte_len)
+            .field("uri", &uri_display)
+            .field("trust_tier", &self.trust_tier)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+fn redact_data_uri(uri: &str) -> std::borrow::Cow<'_, str> {
+    if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:") {
+        if let Some(comma_idx) = uri.find(',') {
+            std::borrow::Cow::Owned(format!("{},[REDACTED]", &uri[..comma_idx]))
+        } else {
+            std::borrow::Cow::Borrowed("data:[REDACTED]")
+        }
+    } else {
+        std::borrow::Cow::Borrowed(uri)
+    }
+}
+
 impl AttachmentRef {
     /// Returns `true` when this attachment carries an `image/*` media type.
     #[must_use]
@@ -259,6 +292,30 @@ impl AttachmentRef {
             .trim()
             .to_ascii_lowercase()
             .starts_with("image/")
+    }
+
+    /// Parses an inline `data:<mime>;base64,<b64>` image URI for supported image MIME types
+    /// (`image/png`, `image/jpeg`, `image/webp`), verifying valid base64 and that the decoded
+    /// payload length is at most [`MAX_INLINE_IMAGE_BYTES`].
+    #[must_use]
+    pub fn parse_inline_image_base64(&self) -> Option<(&str, &str)> {
+        let rest = self.uri.strip_prefix("data:")?;
+        let (meta, b64) = rest.split_once(',')?;
+        let mime = meta.strip_suffix(";base64")?;
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+            return None;
+        }
+        if b64.is_empty() || b64.len() % 4 != 0 {
+            return None;
+        }
+        if (b64.len() / 4).saturating_mul(3) > MAX_INLINE_IMAGE_BYTES + 2 {
+            return None;
+        }
+        let decoded = base64_decode(b64).ok()?;
+        if decoded.len() > MAX_INLINE_IMAGE_BYTES {
+            return None;
+        }
+        Some((mime, b64))
     }
 }
 
@@ -352,6 +409,122 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes `input` using RFC 4648 standard base64 with `=` padding.
+#[must_use]
+pub fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [b0] => {
+            let n = u32::from(*b0) << 16;
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn base64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 4648 standard base64 with strict character and padding validation.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ProtocolError::InvalidBase64 {
+            reason: "length must be a multiple of 4".to_string(),
+        });
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let num_chunks = bytes.len() / 4;
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = chunk_idx + 1 == num_chunks;
+        let v0 = base64_val(chunk[0]).ok_or_else(|| ProtocolError::InvalidBase64 {
+            reason: "invalid base64 character".to_string(),
+        })?;
+        let v1 = base64_val(chunk[1]).ok_or_else(|| ProtocolError::InvalidBase64 {
+            reason: "invalid base64 character".to_string(),
+        })?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(ProtocolError::InvalidBase64 {
+                    reason: "invalid base64 padding".to_string(),
+                });
+            }
+            if (v1 & 0x0f) != 0 {
+                return Err(ProtocolError::InvalidBase64 {
+                    reason: "non-canonical trailing bits in padded base64".to_string(),
+                });
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(ProtocolError::InvalidBase64 {
+                    reason: "invalid base64 padding".to_string(),
+                });
+            }
+            let v2 = base64_val(chunk[2]).ok_or_else(|| ProtocolError::InvalidBase64 {
+                reason: "invalid base64 character".to_string(),
+            })?;
+            if (v2 & 0x03) != 0 {
+                return Err(ProtocolError::InvalidBase64 {
+                    reason: "non-canonical trailing bits in padded base64".to_string(),
+                });
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let v2 = base64_val(chunk[2]).ok_or_else(|| ProtocolError::InvalidBase64 {
+                reason: "invalid base64 character".to_string(),
+            })?;
+            let v3 = base64_val(chunk[3]).ok_or_else(|| ProtocolError::InvalidBase64 {
+                reason: "invalid base64 character".to_string(),
+            })?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+    }
+
+    Ok(out)
 }
 
 /// Side-effect classification for a tool.
@@ -771,6 +944,10 @@ pub struct GatewayRequest {
     pub max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
 }
 
 /// Versioned gateway completion response envelope.
@@ -1196,6 +1373,8 @@ mod tests {
             stream: true,
             max_output_tokens: Some(512),
             temperature: Some(0.25),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
         };
         let req_json = serde_json::to_string(&request).expect("serialize GatewayRequest");
         assert!(req_json.contains("\"protocol_version\":\"1.0.0\""));
@@ -1563,5 +1742,114 @@ mod tests {
             serde_json::from_str(&receipt_no_label_json)
                 .expect("deserialize DehydratedImageReceipt without label");
         assert_eq!(receipt_no_label_rt, receipt_no_label);
+    }
+
+    #[test]
+    fn base64_encode_decode_roundtrip_and_invalid_rejection() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for (raw, expected) in cases {
+            let encoded = base64_encode(raw);
+            assert_eq!(&encoded, expected);
+            let decoded = base64_decode(&encoded).expect("decode valid base64");
+            assert_eq!(decoded.as_slice(), *raw);
+        }
+
+        // Full byte spectrum 0..=255 round-trip.
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let enc = base64_encode(&all_bytes);
+        let dec = base64_decode(&enc).expect("decode all bytes");
+        assert_eq!(dec, all_bytes);
+
+        // Invalid inputs must be rejected cleanly.
+        for invalid in [
+            "a",
+            "ab",
+            "abc",
+            "====",
+            "Zm=v",
+            "Zm==Zm==",
+            "Zm9$",
+            "Zm9v\n",
+            "Zh==", // non-canonical trailing bits (0x66 -> 0x67)
+            "Zm9=", // non-canonical trailing bits
+        ] {
+            let err = base64_decode(invalid).expect_err(&format!("must reject '{invalid}'"));
+            assert!(matches!(err, ProtocolError::InvalidBase64 { .. }));
+        }
+    }
+
+    #[test]
+    fn attachment_ref_parse_inline_image_base64_and_debug_redaction() {
+        let payload = b"\x89PNG\r\n\x1a\nhello";
+        let b64 = base64_encode(payload);
+
+        for mime in ["image/png", "image/jpeg", "image/webp"] {
+            let att = AttachmentRef {
+                id: "img-1".to_string(),
+                media_type: mime.to_string(),
+                sha256: sha256_hex(payload),
+                byte_len: payload.len() as u64,
+                uri: format!("data:{mime};base64,{b64}"),
+                trust_tier: TrustTier::User,
+                label: Some("img".to_string()),
+            };
+            assert_eq!(att.parse_inline_image_base64(), Some((mime, b64.as_str())));
+
+            let debug_str = format!("{att:?}");
+            assert!(
+                !debug_str.contains(&b64),
+                "Debug must redact base64 payload: {debug_str}"
+            );
+            assert!(
+                debug_str.contains(&format!("data:{mime};base64,[REDACTED]")),
+                "Debug must contain redacted data URI: {debug_str}"
+            );
+        }
+
+        // Non-data URI is preserved in Debug.
+        let cas_att = AttachmentRef {
+            id: "cas-1".to_string(),
+            media_type: "image/png".to_string(),
+            sha256: sha256_hex(payload),
+            byte_len: payload.len() as u64,
+            uri: "cas://sha256/abc".to_string(),
+            trust_tier: TrustTier::User,
+            label: None,
+        };
+        assert_eq!(cas_att.parse_inline_image_base64(), None);
+        assert!(format!("{cas_att:?}").contains("cas://sha256/abc"));
+
+        // Unsupported MIME types rejected.
+        for bad_mime in ["image/gif", "image/svg+xml", "text/plain"] {
+            let att = AttachmentRef {
+                uri: format!("data:{bad_mime};base64,{b64}"),
+                ..cas_att.clone()
+            };
+            assert_eq!(att.parse_inline_image_base64(), None);
+        }
+
+        // Malformed base64 rejected.
+        let bad_b64_att = AttachmentRef {
+            uri: "data:image/png;base64,!!!notbase64!!!".to_string(),
+            ..cas_att.clone()
+        };
+        assert_eq!(bad_b64_att.parse_inline_image_base64(), None);
+
+        // Oversized (> MAX_INLINE_IMAGE_BYTES) rejected.
+        let oversized = vec![0u8; MAX_INLINE_IMAGE_BYTES + 1];
+        let oversized_b64 = base64_encode(&oversized);
+        let oversized_att = AttachmentRef {
+            uri: format!("data:image/png;base64,{oversized_b64}"),
+            ..cas_att
+        };
+        assert_eq!(oversized_att.parse_inline_image_base64(), None);
     }
 }

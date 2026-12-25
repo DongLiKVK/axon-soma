@@ -533,3 +533,267 @@ fn compaction_trigger_and_hard_cap_share_calibrated_total() {
     assert!(shared.exceeds_hard_cap);
     assert!(shared.needs_compaction);
 }
+
+fn sample_call_record(
+    call_id: &str,
+    model_id: &str,
+    purpose: CallUsagePurpose,
+    provenance: UsageProvenance,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    estimated_cost_usd: Option<f64>,
+) -> CallUsageRecord {
+    CallUsageRecord {
+        call_id: call_id.to_string(),
+        session_id: "sess-1".to_string(),
+        turn_index: 1,
+        round_index: 0,
+        purpose,
+        provider_id: "provider-a".to_string(),
+        model_id: model_id.to_string(),
+        api_format: "openai_responses".to_string(),
+        input_tokens,
+        cached_input_tokens,
+        cache_creation_tokens: Some(10),
+        output_tokens,
+        reasoning_tokens: Some(5),
+        latency_ms: 120,
+        provenance,
+        estimated_cost_usd,
+        timestamp_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn call_history_fifo_cap_at_default_500_and_resize_clamping() {
+    assert_eq!(DEFAULT_MAX_CALL_HISTORY, 500);
+    let mut ledger = unlimited();
+    for i in 0..505usize {
+        ledger.record_call_usage(sample_call_record(
+            &format!("call-{i}"),
+            "gpt-5",
+            CallUsagePurpose::Turn,
+            RealProviderReceipt,
+            Some(100),
+            Some(50),
+            Some(20),
+            Some(0.01),
+        ));
+    }
+
+    assert_eq!(ledger.call_history().len(), DEFAULT_MAX_CALL_HISTORY);
+    assert_eq!(ledger.call_history().first().unwrap().call_id, "call-5");
+    assert_eq!(ledger.call_history().last().unwrap().call_id, "call-504");
+
+    // Shrinking trims oldest entries immediately.
+    ledger.set_max_call_history(3);
+    assert_eq!(ledger.call_history().len(), 3);
+    assert_eq!(ledger.call_history()[0].call_id, "call-502");
+    assert_eq!(ledger.call_history()[2].call_id, "call-504");
+
+    // Clamping to >= 1 prevents zero-capacity history.
+    ledger.set_max_call_history(0);
+    assert_eq!(ledger.call_history().len(), 1);
+    assert_eq!(ledger.call_history()[0].call_id, "call-504");
+
+    ledger.record_call_usage(sample_call_record(
+        "call-505",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(10),
+        None,
+        Some(5),
+        None,
+    ));
+    assert_eq!(ledger.call_history().len(), 1);
+    assert_eq!(ledger.call_history()[0].call_id, "call-505");
+}
+
+#[test]
+fn usage_breakdown_cache_hit_rates_handle_zero_denominator_and_provenance_isolation() {
+    let mut ledger = unlimited();
+
+    // Empty ledger: both hit rates and cost must be None.
+    let empty = ledger.usage_breakdown();
+    assert_eq!(empty.total_calls, 0);
+    assert_eq!(empty.overall_cache_hit_rate_pct, None);
+    assert_eq!(empty.real_cache_hit_rate_pct, None);
+    assert_eq!(empty.total_estimated_cost_usd, None);
+    assert!(empty.by_model.is_empty());
+    assert!(empty.by_purpose.is_empty());
+
+    // Zero / missing input tokens: hit rates stay None (never NaN or Inf).
+    ledger.record_call_usage(sample_call_record(
+        "zero-in",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        None,
+        None,
+        Some(50),
+        None,
+    ));
+    let zero_in = ledger.usage_breakdown();
+    assert_eq!(zero_in.overall_cache_hit_rate_pct, None);
+    assert_eq!(zero_in.real_cache_hit_rate_pct, None);
+
+    // Simulated call with 90% cache hit rate must NOT populate real_cache_hit_rate_pct.
+    ledger.record_call_usage(sample_call_record(
+        "sim-1",
+        "gpt-5",
+        CallUsagePurpose::ToolRound,
+        SimulatedMockServer,
+        Some(1_000),
+        Some(900),
+        Some(100),
+        Some(0.50),
+    ));
+    let sim_only = ledger.usage_breakdown();
+    assert_eq!(sim_only.real_billed_calls, 1);
+    assert_eq!(sim_only.simulated_calls, 1);
+    assert!((sim_only.overall_cache_hit_rate_pct.unwrap() - 90.0).abs() < 1e-9);
+    assert_eq!(sim_only.real_cache_hit_rate_pct, None);
+
+    // Real call with 25% cache hit rate: real hit rate is 25%, overall is (900+250)/(1000+1000) = 57.5%.
+    ledger.record_call_usage(sample_call_record(
+        "real-1",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(1_000),
+        Some(250),
+        Some(200),
+        Some(0.25),
+    ));
+    let mixed = ledger.usage_breakdown();
+    assert_eq!(mixed.real_billed_calls, 2);
+    assert_eq!(mixed.simulated_calls, 1);
+    assert!((mixed.overall_cache_hit_rate_pct.unwrap() - 57.5).abs() < 1e-9);
+    assert!((mixed.real_cache_hit_rate_pct.unwrap() - 25.0).abs() < 1e-9);
+    assert!((mixed.total_estimated_cost_usd.unwrap() - 0.75).abs() < 1e-9);
+}
+
+#[test]
+fn usage_breakdown_aggregates_by_model_and_purpose_deterministically() {
+    let mut ledger = unlimited();
+    ledger.record_call_usage(sample_call_record(
+        "c1",
+        "model-b",
+        CallUsagePurpose::Subagent,
+        RealProviderReceipt,
+        Some(400),
+        Some(100),
+        Some(50),
+        Some(0.10),
+    ));
+    ledger.record_call_usage(sample_call_record(
+        "c2",
+        "model-a",
+        CallUsagePurpose::Turn,
+        SimulatedMockServer,
+        Some(200),
+        Some(50),
+        Some(25),
+        None,
+    ));
+    ledger.record_call_usage(sample_call_record(
+        "c3",
+        "model-b",
+        CallUsagePurpose::CompactionSummary,
+        EstimatedUnavailable,
+        Some(300),
+        Some(0),
+        Some(75),
+        Some(0.05),
+    ));
+    ledger.record_call_usage(sample_call_record(
+        "c4",
+        "model-a",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(600),
+        Some(300),
+        Some(100),
+        None,
+    ));
+
+    let breakdown = ledger.usage_breakdown();
+    assert_eq!(breakdown.total_calls, 4);
+    assert_eq!(breakdown.real_billed_calls, 2);
+    assert_eq!(breakdown.simulated_calls, 1);
+    assert_eq!(breakdown.estimated_calls, 1);
+    assert_eq!(breakdown.total_input_tokens, 1_500);
+    assert_eq!(breakdown.total_cached_input_tokens, 450);
+    assert_eq!(breakdown.total_cache_creation_tokens, 40);
+    assert_eq!(breakdown.total_output_tokens, 250);
+    assert_eq!(breakdown.total_reasoning_tokens, 20);
+    assert!((breakdown.total_estimated_cost_usd.unwrap() - 0.15).abs() < 1e-9);
+
+    // by_model is deterministically ordered by model_id (BTreeMap).
+    assert_eq!(breakdown.by_model.len(), 2);
+    assert_eq!(breakdown.by_model[0].model_id, "model-a");
+    assert_eq!(breakdown.by_model[0].calls, 2);
+    assert_eq!(breakdown.by_model[0].input_tokens, 800);
+    assert_eq!(breakdown.by_model[0].cached_input_tokens, 350);
+    assert_eq!(breakdown.by_model[0].output_tokens, 125);
+    assert_eq!(breakdown.by_model[0].reasoning_tokens, 10);
+    assert_eq!(breakdown.by_model[0].estimated_cost_usd, None);
+    assert_eq!(breakdown.by_model[0].real_billed_calls, 1);
+    assert_eq!(breakdown.by_model[0].simulated_calls, 1);
+
+    assert_eq!(breakdown.by_model[1].model_id, "model-b");
+    assert_eq!(breakdown.by_model[1].calls, 2);
+    assert_eq!(breakdown.by_model[1].input_tokens, 700);
+    assert_eq!(breakdown.by_model[1].cached_input_tokens, 100);
+    assert_eq!(breakdown.by_model[1].output_tokens, 125);
+    assert_eq!(breakdown.by_model[1].reasoning_tokens, 10);
+    assert!((breakdown.by_model[1].estimated_cost_usd.unwrap() - 0.15).abs() < 1e-9);
+    assert_eq!(breakdown.by_model[1].real_billed_calls, 1);
+    assert_eq!(breakdown.by_model[1].simulated_calls, 0);
+
+    // by_purpose is deterministically ordered by CallUsagePurpose (Turn, CompactionSummary, Subagent).
+    assert_eq!(breakdown.by_purpose.len(), 3);
+    assert_eq!(breakdown.by_purpose[0].purpose, CallUsagePurpose::Turn);
+    assert_eq!(breakdown.by_purpose[0].calls, 2);
+    assert_eq!(breakdown.by_purpose[0].estimated_cost_usd, None);
+
+    assert_eq!(
+        breakdown.by_purpose[1].purpose,
+        CallUsagePurpose::CompactionSummary
+    );
+    assert_eq!(breakdown.by_purpose[1].calls, 1);
+    assert!((breakdown.by_purpose[1].estimated_cost_usd.unwrap() - 0.05).abs() < 1e-9);
+
+    assert_eq!(breakdown.by_purpose[2].purpose, CallUsagePurpose::Subagent);
+    assert_eq!(breakdown.by_purpose[2].calls, 1);
+    assert!((breakdown.by_purpose[2].estimated_cost_usd.unwrap() - 0.10).abs() < 1e-9);
+}
+
+#[test]
+fn call_usage_record_and_breakdown_serde_roundtrip() {
+    let rec_without_cost = sample_call_record(
+        "serde-1",
+        "claude-sonnet",
+        CallUsagePurpose::CompactionSummary,
+        RealProviderReceipt,
+        Some(500),
+        Some(200),
+        Some(80),
+        None,
+    );
+    let json_val = serde_json::to_value(&rec_without_cost).expect("serialize record");
+    assert_eq!(json_val["purpose"], "compaction_summary");
+    assert!(json_val.get("estimated_cost_usd").is_none());
+    let decoded: CallUsageRecord = serde_json::from_value(json_val).expect("deserialize record");
+    assert_eq!(decoded, rec_without_cost);
+
+    let mut ledger = unlimited();
+    ledger.record_call_usage(rec_without_cost);
+    let breakdown = ledger.usage_breakdown();
+    let encoded_breakdown = serde_json::to_string(&breakdown).expect("serialize breakdown");
+    let decoded_breakdown: UsageBreakdown =
+        serde_json::from_str(&encoded_breakdown).expect("deserialize breakdown");
+    assert_eq!(decoded_breakdown, breakdown);
+}

@@ -6,7 +6,8 @@ use axon_ops_adapter::{
     OPS_PROTOCOL_VERSION, OpsCapabilities, OpsError, OpsJsonRpcRequest, OpsProcessSpec,
     OpsProviderRegistry, OpsTransportKind, PermissionMode, ResultHandle, ResultStore,
     RuleBasedExecutorPolicy, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
-    default_safe_command_prefixes, is_safe_auto_command, reject_legacy_ops_api,
+    WorkspacePermissionRules, default_safe_command_prefixes, is_safe_auto_command,
+    reject_legacy_ops_api,
 };
 use axon_protocol::{ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema};
 use parking_lot::RwLock;
@@ -583,4 +584,256 @@ fn result_store_range_read_and_utf8_byte_budget_preview() {
         mock.preview(&missing, 8),
         Err(OpsError::ResultNotFound("res_missing".to_string()))
     );
+}
+
+#[test]
+fn workspace_rules_precedence_legacy_deny_plan_only_allow_mode_default() {
+    use PermissionMode::{AskAll, AutoEdit, PlanOnly, SafeAuto};
+
+    let mut policy = RuleBasedExecutorPolicy {
+        prompt_on_mutating: false,
+        ..RuleBasedExecutorPolicy::default()
+    };
+    policy.apply_workspace_rules(WorkspacePermissionRules {
+        allow_tools: vec!["background".to_string(), "edit_file".to_string()],
+        deny_tools: vec!["delete_file".to_string()],
+        allow_command_prefixes: vec!["npm test".to_string()],
+        deny_command_prefixes: vec!["npm publish".to_string()],
+        allow_write_globs: vec!["src/**/*.rs".to_string()],
+        deny_write_globs: vec!["src/secret/**".to_string()],
+    });
+    assert!(!policy.workspace_rules().is_empty());
+
+    // 1. Legacy API wins over everything (including workspace allow_tools).
+    let legacy = make_call("legacy", "background", ToolAccessMode::Mutating);
+    assert!(matches!(
+        policy.evaluate_with_mode(&legacy, SafeAuto),
+        ExecDecision::Deny { reason } if reason.contains("forbidden legacy ops API")
+    ));
+
+    // 2. Explicit deny wins over PlanOnly, allow_*, AutoEdit, and prompt_on_mutating = false.
+    let mut denied_tool = make_call("del", "delete_file", ToolAccessMode::Mutating);
+    denied_tool.arguments = json!({"path": "src/lib.rs"});
+    for mode in [PlanOnly, SafeAuto, AutoEdit, AskAll] {
+        assert!(matches!(
+            policy.evaluate_with_mode(&denied_tool, mode),
+            ExecDecision::Deny { reason } if reason.contains("denied by policy")
+        ));
+    }
+
+    let mut denied_cmd = make_call("cmd-deny", "run_command", ToolAccessMode::Mutating);
+    denied_cmd.arguments = json!({"command": "npm test && npm publish"});
+    for mode in [PlanOnly, SafeAuto, AutoEdit, AskAll] {
+        assert!(matches!(
+            policy.evaluate_with_mode(&denied_cmd, mode),
+            ExecDecision::Deny { reason } if reason.contains("denied prefix")
+        ));
+    }
+
+    let mut denied_write = make_call("write-deny", "edit_file", ToolAccessMode::Mutating);
+    denied_write.arguments = json!({"path": "./src\\secret\\keys.rs"});
+    for mode in [PlanOnly, SafeAuto, AutoEdit, AskAll] {
+        assert!(matches!(
+            policy.evaluate_with_mode(&denied_write, mode),
+            ExecDecision::Deny { reason } if reason.contains("denied by workspace glob")
+        ));
+    }
+
+    // 3. PlanOnly wins over explicit allow rules for mutating calls.
+    let mut allowed_edit = make_call("edit-ok", "edit_file", ToolAccessMode::Mutating);
+    allowed_edit.arguments = json!({"path": "src/main.rs"});
+    assert!(matches!(
+        policy.evaluate_with_mode(&allowed_edit, PlanOnly),
+        ExecDecision::Deny { reason } if reason.contains("plan_only")
+    ));
+
+    // 4. Explicit allow rules win over AskAll / SafeAuto mode defaults when not denied or PlanOnly.
+    assert!(matches!(
+        policy.evaluate_with_mode(&allowed_edit, AskAll),
+        ExecDecision::Allow { .. }
+    ));
+
+    let mut allowed_cmd = make_call("cmd-ok", "run_command", ToolAccessMode::Mutating);
+    allowed_cmd.arguments = json!({"command": "npm test -- --watch=false"});
+    assert!(matches!(
+        policy.evaluate_with_mode(&allowed_cmd, AskAll),
+        ExecDecision::Allow { .. }
+    ));
+
+    // Allow command prefix still rejects shell metachars and dangerous flags.
+    let mut unsafe_cmd = make_call("cmd-meta", "run_command", ToolAccessMode::Mutating);
+    unsafe_cmd.arguments = json!({"command": "npm test && echo done"});
+    assert!(matches!(
+        policy.evaluate_with_mode(&unsafe_cmd, AskAll),
+        ExecDecision::PromptUser { .. }
+    ));
+}
+
+#[test]
+fn chained_dangerous_commands_blocked_across_modes_and_allow_tools() {
+    use PermissionMode::{AutoEdit, SafeAuto};
+
+    let mut policy = RuleBasedExecutorPolicy {
+        prompt_on_mutating: false,
+        ..RuleBasedExecutorPolicy::default()
+    };
+    policy.allow_tools.insert("run_command".to_string());
+    policy
+        .allow_tools
+        .insert("start_background_command".to_string());
+    policy.apply_workspace_rules(WorkspacePermissionRules {
+        allow_tools: vec![
+            "run_command".to_string(),
+            "start_background_command".to_string(),
+        ],
+        deny_command_prefixes: vec![
+            "rm -rf".to_string(),
+            "git push --force".to_string(),
+            "git push -f".to_string(),
+        ],
+        ..WorkspacePermissionRules::default()
+    });
+
+    let bypass_attempts = [
+        "echo ok && rm -rf /",
+        "git status; git push --force origin main",
+        "ls | rm -rf build",
+        "FOO=1 rm -rf tmp",
+        "git status\nrm -rf /",
+        "git status\rrm -rf /",
+        "sudo env BAR=\"a b\" rm -rf /tmp/x",
+        "cmd /c \"rm -rf /\"",
+        "powershell -c 'git push -f origin main'",
+        "echo \"unclosed && rm -rf /",
+        "git status || git push origin main --force",
+    ];
+
+    for tool_name in ["run_command", "start_background_command"] {
+        for cmd in bypass_attempts {
+            let mut call = make_call("danger", tool_name, ToolAccessMode::Mutating);
+            call.arguments = json!({"command": cmd});
+            for mode in [SafeAuto, AutoEdit] {
+                assert!(
+                    matches!(policy.evaluate_with_mode(&call, mode), ExecDecision::Deny { .. }),
+                    "expected Deny for tool={tool_name} mode={mode:?} cmd={cmd:?}"
+                );
+            }
+        }
+    }
+
+    // Even with empty deny_command_prefixes, built-in dangerous chaining interception blocks them.
+    let mut default_rules_policy = RuleBasedExecutorPolicy::default();
+    default_rules_policy
+        .allow_tools
+        .insert("run_command".to_string());
+    for cmd in [
+        "echo ok && rm -rf /",
+        "git status; git push --force origin main",
+        "ls | rm -rf build",
+        "FOO=1 rm -rf tmp",
+        "git status\nrm -rf /",
+    ] {
+        let mut call = make_call("builtin-danger", "run_command", ToolAccessMode::Mutating);
+        call.arguments = json!({"command": cmd});
+        for mode in [SafeAuto, AutoEdit] {
+            assert!(
+                matches!(
+                    default_rules_policy.evaluate_with_mode(&call, mode),
+                    ExecDecision::Deny { .. }
+                ),
+                "expected built-in Deny for mode={mode:?} cmd={cmd:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn write_glob_deny_overrides_auto_edit_and_allow_write_globs() {
+    use PermissionMode::{AutoEdit, PlanOnly, SafeAuto};
+
+    let mut policy = RuleBasedExecutorPolicy::default();
+    policy.apply_workspace_rules(WorkspacePermissionRules {
+        allow_write_globs: vec!["src/**/*.rs".to_string(), "docs/*.md".to_string()],
+        deny_write_globs: vec![
+            "**/.env*".to_string(),
+            "src/generated/**".to_string(),
+            "docs/?.md".to_string(),
+        ],
+        ..WorkspacePermissionRules::default()
+    });
+
+    // deny_write_globs overrides AutoEdit and allow_write_globs (supports `path` and `file_path`, `\` and `./`).
+    for (tool, args) in [
+        ("edit_file", json!({"path": "./src\\generated\\schema.rs"})),
+        ("write_file", json!({"file_path": ".env.local"})),
+        ("write_file", json!({"path": "config/.env"})),
+        ("edit_file", json!({"file_path": "docs/a.md"})),
+    ] {
+        let mut call = make_call("denied-write", tool, ToolAccessMode::Mutating);
+        call.arguments = args;
+        for mode in [AutoEdit, SafeAuto] {
+            assert!(
+                matches!(policy.evaluate_with_mode(&call, mode), ExecDecision::Deny { .. }),
+                "expected Deny for {tool} {:?} under {mode:?}",
+                call.arguments
+            );
+        }
+    }
+
+    // allow_write_globs allows writes in SafeAuto when not denied and not PlanOnly.
+    for (tool, args) in [
+        ("edit_file", json!({"path": "src/lib.rs"})),
+        ("write_file", json!({"file_path": "./src\\nested\\mod.rs"})),
+        ("write_file", json!({"path": "docs/readme.md"})),
+    ] {
+        let mut call = make_call("allowed-write", tool, ToolAccessMode::Mutating);
+        call.arguments = args;
+        assert!(
+            matches!(
+                policy.evaluate_with_mode(&call, SafeAuto),
+                ExecDecision::Allow { .. }
+            ),
+            "expected Allow in SafeAuto for {tool} {:?}",
+            call.arguments
+        );
+        assert!(
+            matches!(
+                policy.evaluate_with_mode(&call, PlanOnly),
+                ExecDecision::Deny { .. }
+            ),
+            "expected Deny in PlanOnly for {tool} {:?}",
+            call.arguments
+        );
+    }
+
+    // Unmatched write path in SafeAuto still prompts user.
+    let mut unmatched = make_call("unmatched", "write_file", ToolAccessMode::Mutating);
+    unmatched.arguments = json!({"path": "Cargo.toml"});
+    assert!(matches!(
+        policy.evaluate_with_mode(&unmatched, SafeAuto),
+        ExecDecision::PromptUser { .. }
+    ));
+}
+
+#[test]
+fn workspace_permission_rules_json_roundtrip() {
+    let empty = WorkspacePermissionRules::default();
+    assert!(empty.is_empty());
+    let decoded_empty: WorkspacePermissionRules = serde_json::from_str("{}").unwrap();
+    assert_eq!(decoded_empty, empty);
+    assert!(decoded_empty.is_empty());
+
+    let rules = WorkspacePermissionRules {
+        allow_tools: vec!["format_file".to_string()],
+        deny_tools: vec!["delete_repo".to_string()],
+        allow_command_prefixes: vec!["cargo check".to_string()],
+        deny_command_prefixes: vec!["rm -rf".to_string(), "git push --force".to_string()],
+        allow_write_globs: vec!["src/**/*.rs".to_string()],
+        deny_write_globs: vec!["**/.env*".to_string()],
+    };
+    assert!(!rules.is_empty());
+
+    let encoded = serde_json::to_string(&rules).unwrap();
+    let decoded: WorkspacePermissionRules = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, rules);
 }

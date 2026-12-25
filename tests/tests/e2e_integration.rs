@@ -86,6 +86,8 @@ fn make_gateway_request(plan: PromptPlan, stream: bool) -> GatewayRequest {
         stream,
         max_output_tokens: Some(256),
         temperature: Some(0.0),
+        reasoning_effort: None,
+        thinking_budget_tokens: None,
     }
 }
 

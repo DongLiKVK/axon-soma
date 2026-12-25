@@ -9,10 +9,12 @@ use axon_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod checkpoint;
 mod ledger;
 #[cfg(test)]
 mod tests;
 
+pub use checkpoint::*;
 pub use ledger::{SessionLedger, SessionSnapshot, TailRecoveryReport};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

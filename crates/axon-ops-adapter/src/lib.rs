@@ -355,6 +355,36 @@ pub fn is_safe_auto_command(command: &str, allowed_prefixes: &[String]) -> bool 
     })
 }
 
+/// Project-level persisted permission rules evaluated by [`RuleBasedExecutorPolicy`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePermissionRules {
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub allow_command_prefixes: Vec<String>,
+    #[serde(default)]
+    pub deny_command_prefixes: Vec<String>,
+    #[serde(default)]
+    pub allow_write_globs: Vec<String>,
+    #[serde(default)]
+    pub deny_write_globs: Vec<String>,
+}
+
+impl WorkspacePermissionRules {
+    /// Returns `true` when no allow or deny rules are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.allow_tools.is_empty()
+            && self.deny_tools.is_empty()
+            && self.allow_command_prefixes.is_empty()
+            && self.deny_command_prefixes.is_empty()
+            && self.allow_write_globs.is_empty()
+            && self.deny_write_globs.is_empty()
+    }
+}
+
 /// Rule-based implementation of [`ExecutorPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleBasedExecutorPolicy {
@@ -363,6 +393,7 @@ pub struct RuleBasedExecutorPolicy {
     pub prompt_on_mutating: bool,
     pub permission_mode: PermissionMode,
     pub safe_command_prefixes: Vec<String>,
+    pub workspace_rules: WorkspacePermissionRules,
 }
 
 impl Default for RuleBasedExecutorPolicy {
@@ -373,6 +404,7 @@ impl Default for RuleBasedExecutorPolicy {
             prompt_on_mutating: true,
             permission_mode: PermissionMode::default(),
             safe_command_prefixes: default_safe_command_prefixes(),
+            workspace_rules: WorkspacePermissionRules::default(),
         }
     }
 }
@@ -383,29 +415,515 @@ impl ExecutorPolicy for RuleBasedExecutorPolicy {
     }
 }
 
+fn is_env_assignment_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn split_command_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let bytes = command.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let step = match bytes[i] {
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => 2,
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => 2,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => 2,
+            b';' | b'|' | b'\n' | b'\r' | b'\0' | b'`' | b'(' | b')' => 1,
+            _ => 0,
+        };
+        if step > 0 {
+            if start < i {
+                segments.push(&command[start..i]);
+            }
+            i += step;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < command.len() {
+        segments.push(&command[start..]);
+    }
+    segments
+}
+
+fn next_word_span(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], &s[idx..])),
+        None => Some((s, "")),
+    }
+}
+
+fn strip_token_quotes(token: &str) -> &str {
+    token.trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn normalize_subcommand_tokens(segment: &str) -> Vec<String> {
+    let mut rest = segment;
+    loop {
+        rest = rest.trim_start();
+        let trimmed_quotes = rest.trim_start_matches(['"', '\'']);
+        if trimmed_quotes.len() != rest.len() {
+            rest = trimmed_quotes;
+            continue;
+        }
+        if rest.is_empty() {
+            break;
+        }
+
+        // Strip leading env assignments such as `FOO=1` or `FOO="bar baz"`.
+        if let Some((word, after_word)) = next_word_span(rest) {
+            if let Some(eq_pos) = word.find('=') {
+                let name = &word[..eq_pos];
+                if is_env_assignment_name(name) {
+                    let after_eq = &rest[eq_pos + 1..];
+                    if let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'')
+                    {
+                        let inner = &after_eq[quote.len_utf8()..];
+                        if let Some(close_idx) = inner.find(quote) {
+                            rest = &inner[close_idx + quote.len_utf8()..];
+                            continue;
+                        }
+                    }
+                    rest = after_word;
+                    continue;
+                }
+            }
+
+            let lower = strip_token_quotes(word).to_ascii_lowercase();
+            match lower.as_str() {
+                "sudo" => {
+                    rest = after_word;
+                    // Skip common sudo flags such as `-E`, `-n`, `-H`, `-u <user>`.
+                    while let Some((flag, after_flag)) = next_word_span(rest) {
+                        let clean = strip_token_quotes(flag);
+                        if matches!(clean, "-u" | "-g" | "-C" | "-p" | "-t") {
+                            if let Some((_, after_arg)) = next_word_span(after_flag) {
+                                rest = after_arg;
+                                continue;
+                            }
+                        } else if clean.starts_with('-') && clean.len() > 1 {
+                            rest = after_flag;
+                            continue;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                "env" => {
+                    rest = after_word;
+                    while let Some((flag, after_flag)) = next_word_span(rest) {
+                        let clean = strip_token_quotes(flag);
+                        if clean == "-u" {
+                            if let Some((_, after_arg)) = next_word_span(after_flag) {
+                                rest = after_arg;
+                                continue;
+                            }
+                        } else if clean.starts_with('-') && clean.len() > 1 {
+                            rest = after_flag;
+                            continue;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                "cmd" | "cmd.exe" => {
+                    if let Some((next_w, after_next)) = next_word_span(after_word) {
+                        let next_lower = strip_token_quotes(next_w).to_ascii_lowercase();
+                        if matches!(next_lower.as_str(), "/c" | "/k") {
+                            rest = after_next;
+                            continue;
+                        }
+                    }
+                }
+                "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+                    if let Some((next_w, after_next)) = next_word_span(after_word) {
+                        let next_lower = strip_token_quotes(next_w).to_ascii_lowercase();
+                        if matches!(next_lower.as_str(), "-c" | "-command") {
+                            rest = after_next;
+                            continue;
+                        }
+                    }
+                }
+                "sh" | "bash" | "zsh" | "dash" => {
+                    if let Some((next_w, after_next)) = next_word_span(after_word) {
+                        let next_lower = strip_token_quotes(next_w).to_ascii_lowercase();
+                        if matches!(next_lower.as_str(), "-c" | "-lc") {
+                            rest = after_next;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+
+    rest.split_whitespace()
+        .map(strip_token_quotes)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_builtin_dangerous_subcommand(tokens: &[String]) -> Option<&'static str> {
+    let first = tokens.first()?.to_ascii_lowercase();
+    if first == "rm" {
+        let mut recursive = false;
+        let mut force = false;
+        for token in &tokens[1..] {
+            if token == "--" {
+                break;
+            }
+            if token == "--recursive" {
+                recursive = true;
+            } else if token == "--force" {
+                force = true;
+            } else if token.starts_with('-') && !token.starts_with("--") {
+                if token.chars().skip(1).any(|c| c == 'r' || c == 'R') {
+                    recursive = true;
+                }
+                if token.chars().skip(1).any(|c| c == 'f') {
+                    force = true;
+                }
+            }
+        }
+        if recursive && force {
+            return Some("rm -rf");
+        }
+    }
+
+    if first == "git"
+        && tokens
+            .get(1)
+            .is_some_and(|t| t.eq_ignore_ascii_case("push"))
+    {
+        for token in &tokens[2..] {
+            let flag = token.split_once('=').map_or(token.as_str(), |(n, _)| n);
+            if flag == "--force" {
+                return Some("git push --force");
+            }
+            if flag == "-f" {
+                return Some("git push -f");
+            }
+        }
+    }
+
+    None
+}
+
+fn match_denied_command(command: &str, deny_prefixes: &[String]) -> Option<String> {
+    let parsed_prefixes: Vec<(&str, Vec<&str>)> = deny_prefixes
+        .iter()
+        .filter_map(|raw| {
+            let words: Vec<&str> = raw.split_whitespace().collect();
+            (!words.is_empty()).then_some((raw.as_str(), words))
+        })
+        .collect();
+
+    for segment in split_command_segments(command) {
+        let tokens = normalize_subcommand_tokens(segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        for &(raw, ref words) in &parsed_prefixes {
+            if tokens.len() >= words.len()
+                && tokens
+                    .iter()
+                    .zip(words.iter())
+                    .all(|(tok, pat)| tok.eq_ignore_ascii_case(pat))
+            {
+                return Some(format!(
+                    "command matches denied prefix '{raw}'"
+                ));
+            }
+        }
+        if let Some(keyword) = is_builtin_dangerous_subcommand(&tokens) {
+            return Some(format!(
+                "command contains dangerous operation '{keyword}'"
+            ));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GlobToken {
+    AnyPath,
+    DoubleStar,
+    Star,
+    Question,
+    Literal(char),
+}
+
+fn normalize_glob_path(path: &str) -> String {
+    let replaced = path.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+fn compile_glob_tokens(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            while i < chars.len() && chars[i] == '*' {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '/' {
+                tokens.push(GlobToken::AnyPath);
+                i += 1;
+            } else {
+                tokens.push(GlobToken::DoubleStar);
+            }
+        } else if chars[i] == '*' {
+            tokens.push(GlobToken::Star);
+            i += 1;
+        } else if chars[i] == '?' {
+            tokens.push(GlobToken::Question);
+            i += 1;
+        } else {
+            tokens.push(GlobToken::Literal(chars[i]));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    let norm_pat = normalize_glob_path(pattern);
+    if norm_pat.is_empty() {
+        return false;
+    }
+    let norm_path = normalize_glob_path(path);
+    let tokens = compile_glob_tokens(&norm_pat);
+    let text: Vec<char> = norm_path.chars().collect();
+    let n = text.len();
+
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        let mut next = vec![false; n + 1];
+        match token {
+            GlobToken::Literal(c) => {
+                for j in 0..n {
+                    if dp[j] && text[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Question => {
+                for j in 0..n {
+                    if dp[j] && text[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                    }
+                    if j > 0 && next[j - 1] && text[j - 1] != '/' {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            GlobToken::AnyPath => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        seen = true;
+                    }
+                    if seen && j > 0 && text[j - 1] == '/' {
+                        next[j] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+
+    dp[n]
+}
+
+fn is_mutating_file_tool(call: &ToolCallRequest) -> bool {
+    call.access_mode == ToolAccessMode::Mutating
+        && matches!(
+            call.tool_name.as_str(),
+            "edit_file"
+                | "write_file"
+                | "create_file"
+                | "delete_file"
+                | "remove_file"
+                | "patch_file"
+                | "apply_patch"
+                | "rename_file"
+                | "move_file"
+        )
+}
+
+fn extract_write_path(arguments: &serde_json::Value) -> Option<&str> {
+    arguments
+        .get("path")
+        .or_else(|| arguments.get("file_path"))
+        .and_then(|v| v.as_str())
+}
+
 impl RuleBasedExecutorPolicy {
+    /// Stores project-level workspace rules while preserving legacy `allow_tools`/`deny_tools`.
+    pub fn apply_workspace_rules(&mut self, rules: WorkspacePermissionRules) {
+        self.workspace_rules = rules;
+    }
+
+    /// Returns the active project-level workspace permission rules.
+    #[must_use]
+    pub fn workspace_rules(&self) -> &WorkspacePermissionRules {
+        &self.workspace_rules
+    }
+
     /// Evaluates a single call without changing the configured session mode.
+    ///
+    /// Strict precedence:
+    /// 1. Legacy ops API rejection
+    /// 2. Explicit deny rules (`deny_tools`, `deny_command_prefixes` + dangerous command chaining, `deny_write_globs`)
+    /// 3. `PermissionMode::PlanOnly` for mutating calls
+    /// 4. Explicit allow rules (`allow_tools`, `allow_command_prefixes`, `allow_write_globs`)
+    /// 5. `PermissionMode` defaults
     pub fn evaluate_with_mode(&self, call: &ToolCallRequest, mode: PermissionMode) -> ExecDecision {
+        // 1. Legacy ops APIs are always forbidden.
         if let Err(err) = reject_legacy_ops_api(&call.tool_name) {
             return ExecDecision::Deny {
                 reason: err.to_string(),
             };
         }
-        if self.deny_tools.contains(&call.tool_name) {
+
+        // 2. Explicit deny rules (cannot be bypassed by AutoEdit, allow_*, or prompt_on_mutating = false).
+        if self.deny_tools.contains(&call.tool_name)
+            || self
+                .workspace_rules
+                .deny_tools
+                .iter()
+                .any(|t| t.trim() == call.tool_name)
+        {
             return ExecDecision::Deny {
                 reason: format!("tool '{}' is denied by policy", call.tool_name),
             };
         }
+
+        if matches!(
+            call.tool_name.as_str(),
+            "run_command" | "start_background_command"
+        ) && let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str())
+            && let Some(reason) =
+                match_denied_command(cmd, &self.workspace_rules.deny_command_prefixes)
+        {
+            return ExecDecision::Deny { reason };
+        }
+
+        if is_mutating_file_tool(call)
+            && let Some(path) = extract_write_path(&call.arguments)
+            && let Some(glob) = self
+                .workspace_rules
+                .deny_write_globs
+                .iter()
+                .find(|pattern| glob_matches(pattern, path))
+        {
+            return ExecDecision::Deny {
+                reason: format!("write path '{path}' is denied by workspace glob '{glob}'"),
+            };
+        }
+
+        // 3. PlanOnly forbids all mutating calls.
         if mode == PermissionMode::PlanOnly && call.access_mode == ToolAccessMode::Mutating {
             return ExecDecision::Deny {
                 reason: "session is in plan_only mode; mutating tools are forbidden".to_string(),
             };
         }
-        if self.allow_tools.contains(&call.tool_name) {
+
+        // 4. Explicit allow rules (only reached if not denied and not blocked by PlanOnly).
+        if self.allow_tools.contains(&call.tool_name)
+            || self
+                .workspace_rules
+                .allow_tools
+                .iter()
+                .any(|t| t.trim() == call.tool_name)
+        {
             return ExecDecision::Allow {
                 reason: format!("tool '{}' is explicitly allowed", call.tool_name),
             };
         }
+
+        if call.tool_name == "run_command"
+            && !self.workspace_rules.allow_command_prefixes.is_empty()
+            && call
+                .arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| {
+                    is_safe_auto_command(cmd, &self.workspace_rules.allow_command_prefixes)
+                })
+        {
+            return ExecDecision::Allow {
+                reason: "command is explicitly allowed by workspace prefix rule".to_string(),
+            };
+        }
+
+        if is_mutating_file_tool(call)
+            && let Some(path) = extract_write_path(&call.arguments)
+            && let Some(glob) = self
+                .workspace_rules
+                .allow_write_globs
+                .iter()
+                .find(|pattern| glob_matches(pattern, path))
+        {
+            return ExecDecision::Allow {
+                reason: format!(
+                    "write path '{path}' is explicitly allowed by workspace glob '{glob}'"
+                ),
+            };
+        }
+
+        // 5. Existing PermissionMode default rules.
         if call.access_mode == ToolAccessMode::ReadOnly {
             return ExecDecision::Allow {
                 reason: "read-only tool allowed by default".to_string(),

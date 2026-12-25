@@ -1,11 +1,99 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use axon_protocol::{
     ContextWindowBudget, ContextWindowSemantics, PrefixCalibrationIdentity, PrefixUsageCalibration,
     ProviderUsageReceipt, UsageProvenance,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Default maximum number of per-call usage records retained in [`BudgetLedger`].
+pub const DEFAULT_MAX_CALL_HISTORY: usize = 500;
+
+/// Purpose category for a single model API call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallUsagePurpose {
+    Turn,
+    ToolRound,
+    CompactionSummary,
+    Subagent,
+}
+
+/// Per-call token usage, latency, provenance, and optional estimated cost record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallUsageRecord {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_index: u64,
+    pub round_index: u64,
+    pub purpose: CallUsagePurpose,
+    pub provider_id: String,
+    pub model_id: String,
+    pub api_format: String,
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub latency_ms: u64,
+    pub provenance: UsageProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    pub timestamp_ms: u64,
+}
+
+/// Aggregated usage summary for a single model identifier.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelUsageSummary {
+    pub model_id: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    pub real_billed_calls: u64,
+    pub simulated_calls: u64,
+}
+
+/// Aggregated usage summary for a single [`CallUsagePurpose`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PurposeUsageSummary {
+    pub purpose: CallUsagePurpose,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
+/// Aggregated breakdown of recorded per-call usage history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageBreakdown {
+    pub total_calls: u64,
+    pub real_billed_calls: u64,
+    pub simulated_calls: u64,
+    pub estimated_calls: u64,
+    pub total_input_tokens: u64,
+    pub total_cached_input_tokens: u64,
+    pub total_cache_creation_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall_cache_hit_rate_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_cache_hit_rate_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_estimated_cost_usd: Option<f64>,
+    pub by_model: Vec<ModelUsageSummary>,
+    pub by_purpose: Vec<PurposeUsageSummary>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetLimits {
@@ -139,12 +227,14 @@ fn receipt_tokens(receipt: &ProviderUsageReceipt) -> Result<Option<u64>, BudgetE
         .transpose()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BudgetLedger {
     limits: BudgetLimits,
     real: ProvenanceBucket,
     simulated: ProvenanceBucket,
     estimated: ProvenanceBucket,
+    call_history: Vec<CallUsageRecord>,
+    max_call_history: usize,
 }
 
 impl BudgetLedger {
@@ -155,7 +245,179 @@ impl BudgetLedger {
             real: ProvenanceBucket::default(),
             simulated: ProvenanceBucket::default(),
             estimated: ProvenanceBucket::default(),
+            call_history: Vec::new(),
+            max_call_history: DEFAULT_MAX_CALL_HISTORY,
         })
+    }
+
+    /// Appends a per-call usage record, evicting the oldest entries if the FIFO cap is exceeded.
+    pub fn record_call_usage(&mut self, rec: CallUsageRecord) {
+        self.call_history.push(rec);
+        if self.call_history.len() > self.max_call_history {
+            let excess = self.call_history.len() - self.max_call_history;
+            self.call_history.drain(..excess);
+        }
+    }
+
+    /// Returns the bounded FIFO history of recorded per-call usage entries.
+    #[must_use]
+    pub fn call_history(&self) -> &[CallUsageRecord] {
+        &self.call_history
+    }
+
+    /// Sets the maximum number of retained call history records (clamped to `>= 1`),
+    /// immediately trimming the oldest entries if needed.
+    pub fn set_max_call_history(&mut self, max: usize) {
+        let clamped = max.max(1);
+        self.max_call_history = clamped;
+        if self.call_history.len() > clamped {
+            let excess = self.call_history.len() - clamped;
+            self.call_history.drain(..excess);
+        }
+    }
+
+    /// Computes a deterministic breakdown of recorded per-call usage by model, purpose,
+    /// provenance, and cache hit rate.
+    #[must_use]
+    pub fn usage_breakdown(&self) -> UsageBreakdown {
+        let mut total_calls: u64 = 0;
+        let mut real_billed_calls: u64 = 0;
+        let mut simulated_calls: u64 = 0;
+        let mut estimated_calls: u64 = 0;
+        let mut total_input_tokens: u64 = 0;
+        let mut total_cached_input_tokens: u64 = 0;
+        let mut total_cache_creation_tokens: u64 = 0;
+        let mut total_output_tokens: u64 = 0;
+        let mut total_reasoning_tokens: u64 = 0;
+        let mut real_input_tokens: u64 = 0;
+        let mut real_cached_input_tokens: u64 = 0;
+        let mut total_estimated_cost_usd: Option<f64> = None;
+
+        let mut by_model_map: BTreeMap<String, ModelUsageSummary> = BTreeMap::new();
+        let mut by_purpose_map: BTreeMap<CallUsagePurpose, PurposeUsageSummary> = BTreeMap::new();
+
+        for rec in &self.call_history {
+            let input = rec.input_tokens.unwrap_or(0);
+            let cached = rec.cached_input_tokens.unwrap_or(0);
+            let cache_creation = rec.cache_creation_tokens.unwrap_or(0);
+            let output = rec.output_tokens.unwrap_or(0);
+            let reasoning = rec.reasoning_tokens.unwrap_or(0);
+
+            total_calls = total_calls.saturating_add(1);
+            total_input_tokens = total_input_tokens.saturating_add(input);
+            total_cached_input_tokens = total_cached_input_tokens.saturating_add(cached);
+            total_cache_creation_tokens =
+                total_cache_creation_tokens.saturating_add(cache_creation);
+            total_output_tokens = total_output_tokens.saturating_add(output);
+            total_reasoning_tokens = total_reasoning_tokens.saturating_add(reasoning);
+
+            if let Some(cost) = rec.estimated_cost_usd {
+                total_estimated_cost_usd =
+                    Some(total_estimated_cost_usd.map_or(cost, |prev| prev + cost));
+            }
+
+            let (is_real, is_simulated) = match rec.provenance {
+                UsageProvenance::RealProviderReceipt => {
+                    real_billed_calls = real_billed_calls.saturating_add(1);
+                    real_input_tokens = real_input_tokens.saturating_add(input);
+                    real_cached_input_tokens = real_cached_input_tokens.saturating_add(cached);
+                    (true, false)
+                }
+                UsageProvenance::SimulatedMockServer => {
+                    simulated_calls = simulated_calls.saturating_add(1);
+                    (false, true)
+                }
+                UsageProvenance::EstimatedUnavailable => {
+                    estimated_calls = estimated_calls.saturating_add(1);
+                    (false, false)
+                }
+            };
+
+            let model_entry =
+                by_model_map
+                    .entry(rec.model_id.clone())
+                    .or_insert_with(|| ModelUsageSummary {
+                        model_id: rec.model_id.clone(),
+                        calls: 0,
+                        input_tokens: 0,
+                        cached_input_tokens: 0,
+                        output_tokens: 0,
+                        reasoning_tokens: 0,
+                        estimated_cost_usd: None,
+                        real_billed_calls: 0,
+                        simulated_calls: 0,
+                    });
+            model_entry.calls = model_entry.calls.saturating_add(1);
+            model_entry.input_tokens = model_entry.input_tokens.saturating_add(input);
+            model_entry.cached_input_tokens =
+                model_entry.cached_input_tokens.saturating_add(cached);
+            model_entry.output_tokens = model_entry.output_tokens.saturating_add(output);
+            model_entry.reasoning_tokens = model_entry.reasoning_tokens.saturating_add(reasoning);
+            if let Some(cost) = rec.estimated_cost_usd {
+                model_entry.estimated_cost_usd =
+                    Some(model_entry.estimated_cost_usd.map_or(cost, |prev| prev + cost));
+            }
+            if is_real {
+                model_entry.real_billed_calls = model_entry.real_billed_calls.saturating_add(1);
+            } else if is_simulated {
+                model_entry.simulated_calls = model_entry.simulated_calls.saturating_add(1);
+            }
+
+            let purpose_entry =
+                by_purpose_map
+                    .entry(rec.purpose)
+                    .or_insert_with(|| PurposeUsageSummary {
+                        purpose: rec.purpose,
+                        calls: 0,
+                        input_tokens: 0,
+                        cached_input_tokens: 0,
+                        output_tokens: 0,
+                        reasoning_tokens: 0,
+                        estimated_cost_usd: None,
+                    });
+            purpose_entry.calls = purpose_entry.calls.saturating_add(1);
+            purpose_entry.input_tokens = purpose_entry.input_tokens.saturating_add(input);
+            purpose_entry.cached_input_tokens =
+                purpose_entry.cached_input_tokens.saturating_add(cached);
+            purpose_entry.output_tokens = purpose_entry.output_tokens.saturating_add(output);
+            purpose_entry.reasoning_tokens =
+                purpose_entry.reasoning_tokens.saturating_add(reasoning);
+            if let Some(cost) = rec.estimated_cost_usd {
+                purpose_entry.estimated_cost_usd = Some(
+                    purpose_entry
+                        .estimated_cost_usd
+                        .map_or(cost, |prev| prev + cost),
+                );
+            }
+        }
+
+        let overall_cache_hit_rate_pct = if total_input_tokens == 0 {
+            None
+        } else {
+            Some((total_cached_input_tokens as f64 / total_input_tokens as f64) * 100.0)
+        };
+        let real_cache_hit_rate_pct = if real_input_tokens == 0 {
+            None
+        } else {
+            Some((real_cached_input_tokens as f64 / real_input_tokens as f64) * 100.0)
+        };
+
+        UsageBreakdown {
+            total_calls,
+            real_billed_calls,
+            simulated_calls,
+            estimated_calls,
+            total_input_tokens,
+            total_cached_input_tokens,
+            total_cache_creation_tokens,
+            total_output_tokens,
+            total_reasoning_tokens,
+            overall_cache_hit_rate_pct,
+            real_cache_hit_rate_pct,
+            total_estimated_cost_usd,
+            by_model: by_model_map.into_values().collect(),
+            by_purpose: by_purpose_map.into_values().collect(),
+        }
     }
 
     pub fn limits(&self) -> &BudgetLimits {

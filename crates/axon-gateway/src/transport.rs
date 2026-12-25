@@ -22,10 +22,135 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::{
-    GatewayConfig, GatewayError, ProviderAuth, SseDecoder, SseEvent, build_rustls_client_config,
+    CancelToken, GatewayConfig, GatewayError, ProviderAuth, SseDecoder, SseEvent,
+    build_rustls_client_config,
 };
 
 const PROTOCOL_VERSION_HEADER: &str = "x-axon-protocol-version";
+
+/// Retry and exponential backoff policy for transient gateway failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: usize,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub jitter_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            initial_backoff_ms: 250,
+            max_backoff_ms: 5_000,
+            jitter_ms: 100,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Returns a [`RetryPolicy`] with retries disabled (`max_retries = 0`).
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            max_retries: 0,
+            initial_backoff_ms: 0,
+            max_backoff_ms: 0,
+            jitter_ms: 0,
+        }
+    }
+
+    /// Computes the backoff delay for retry `attempt` (0-indexed) using exponential
+    /// backoff capped at `max_backoff_ms` plus deterministic jitter, honoring any
+    /// server-supplied `Retry-After` duration when present.
+    #[must_use]
+    pub fn backoff_delay(
+        &self,
+        attempt: usize,
+        seed: u64,
+        retry_after: Option<Duration>,
+    ) -> Duration {
+        if let Some(ra) = retry_after {
+            return ra;
+        }
+        let shift = (attempt as u32).min(30);
+        let exp = self
+            .initial_backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_backoff_ms);
+        let jitter = if self.jitter_ms == 0 {
+            0
+        } else {
+            let mut x = seed.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            x % self.jitter_ms.saturating_add(1)
+        };
+        Duration::from_millis(exp.saturating_add(jitter))
+    }
+}
+
+/// Parses a numeric `Retry-After` header value (in seconds) into a [`Duration`].
+#[must_use]
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().map(Duration::from_secs)
+}
+
+pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+pub(crate) fn is_retryable_error(err: &GatewayError) -> bool {
+    match err {
+        GatewayError::HttpStatus { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
+        GatewayError::Transport(_) => true,
+        GatewayError::InvalidConfig(_)
+        | GatewayError::Protocol(_)
+        | GatewayError::Budget(_)
+        | GatewayError::Observability(_)
+        | GatewayError::Tls(_)
+        | GatewayError::Decode(_)
+        | GatewayError::Cancelled => false,
+    }
+}
+
+pub(crate) fn extract_retry_after(resp: &Response<Incoming>) -> Option<Duration> {
+    if !matches!(resp.status().as_u16(), 429 | 503) {
+        return None;
+    }
+    let raw = resp.headers().get(http::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after(raw)
+}
+
+pub(crate) async fn sleep_with_cancel(
+    delay: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<(), GatewayError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(GatewayError::Cancelled);
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    match cancel {
+        Some(c) => {
+            tokio::select! {
+                biased;
+                () = c.cancelled() => Err(GatewayError::Cancelled),
+                () = tokio::time::sleep(delay) => Ok(()),
+            }
+        }
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
+}
 
 /// Pure-Rust HTTP/1.1 + `rustls` client for versioned gateway requests, SSE streams,
 /// and 6-probe capability discovery.
@@ -34,6 +159,7 @@ pub struct GatewayClient {
     pub(crate) config: GatewayConfig,
     pub(crate) base_url: Url,
     tls_config: Arc<ClientConfig>,
+    pub(crate) retry_policy: RetryPolicy,
 }
 
 impl GatewayClient {
@@ -45,7 +171,21 @@ impl GatewayClient {
             config,
             base_url,
             tls_config,
+            retry_policy: RetryPolicy::default(),
         })
+    }
+
+    /// Configures a custom [`RetryPolicy`] for transient failures.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Returns the active [`RetryPolicy`].
+    #[must_use]
+    pub fn retry_policy(&self) -> &RetryPolicy {
+        &self.retry_policy
     }
 
     /// Returns the validated [`GatewayConfig`].
@@ -476,6 +616,23 @@ impl GatewayClient {
                 self.config.timeout_ms
             ))
         })?
+    }
+
+    pub(crate) async fn send_http_cancellable(
+        &self,
+        request: Request<Full<Bytes>>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Response<Incoming>, GatewayError> {
+        match cancel {
+            Some(c) => {
+                tokio::select! {
+                    biased;
+                    () = c.cancelled() => Err(GatewayError::Cancelled),
+                    res = self.execute_http(request) => res,
+                }
+            }
+            None => self.execute_http(request).await,
+        }
     }
 
     pub(crate) async fn collect_body(&self, body: Incoming) -> Result<Bytes, GatewayError> {

@@ -333,6 +333,54 @@ impl SessionLedger {
         Ok(true)
     }
 
+    /// Forks this ledger into a brand new session containing only the history up to
+    /// `target_turn` (inclusive).
+    ///
+    /// The `SessionStarted` record is re-created as `seq = 1` for `new_session_id`; every
+    /// subsequent record whose associated turn is `<= target_turn` is re-appended through
+    /// [`SessionLedger::append_event`], which recomputes `seq`, `session_id`, SHA-256 digests,
+    /// the confirmed watermark, and the session snapshot. Records are copied in order and the
+    /// scan stops at the first record belonging to a turn greater than `target_turn`.
+    ///
+    /// `self` and its backing file are never modified.
+    pub fn fork_up_to_turn(
+        &self,
+        target_turn: u64,
+        new_session_id: &str,
+        new_ledger_path: PathBuf,
+    ) -> Result<SessionLedger, SessionError> {
+        let new_session_id = validate_non_empty_identifier("session_id", new_session_id.to_string())?;
+        validate_safe_session_id(&new_session_id)?;
+
+        if new_ledger_path == self.path {
+            return Err(SessionError::InvalidIdentifier(
+                "fork target path must differ from the original ledger path".to_string(),
+            ));
+        }
+
+        let started_at_ms = self.records.first().map_or(0, |record| record.timestamp_ms);
+        let mut forked = SessionLedger::create_new(
+            &new_ledger_path,
+            new_session_id,
+            self.snapshot.protocol_version,
+            self.snapshot.model_id.clone(),
+            self.snapshot.provider_id.clone(),
+            started_at_ms,
+        )?;
+
+        for record in self.records.iter().skip(1) {
+            let Some(turn_index) = event_turn_index(&record.event) else {
+                continue;
+            };
+            if turn_index > target_turn {
+                break;
+            }
+            forked.append_event(record.timestamp_ms, record.event.clone())?;
+        }
+
+        Ok(forked)
+    }
+
     /// Opens and replays an existing session ledger, transitioning to [`SessionMode::ResumedSession`].
     pub fn open_replay(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref().to_path_buf();
@@ -489,4 +537,34 @@ fn validate_non_empty_identifier(label: &str, value: String) -> Result<String, S
         )));
     }
     Ok(value)
+}
+
+fn validate_safe_session_id(value: &str) -> Result<(), SessionError> {
+    if value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains("..")
+        || value.contains('\0')
+    {
+        return Err(SessionError::InvalidIdentifier(format!(
+            "session_id must be a single safe path component: {value}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the turn a rollout event belongs to, or `None` when it has no turn association.
+fn event_turn_index(event: &RolloutEvent) -> Option<u64> {
+    match event {
+        RolloutEvent::SessionStarted { .. } => None,
+        RolloutEvent::TurnAppended { turn_index, .. }
+        | RolloutEvent::ToolCallRecorded { turn_index, .. }
+        | RolloutEvent::ToolResultRecorded { turn_index, .. }
+        | RolloutEvent::UsageRecorded { turn_index, .. }
+        | RolloutEvent::CompactionStarted { turn_index, .. }
+        | RolloutEvent::CompactionFinished { turn_index, .. }
+        | RolloutEvent::ContextFolded { turn_index, .. } => Some(*turn_index),
+        RolloutEvent::WatermarkConfirmed { watermark } => Some(watermark.turn_index),
+    }
 }

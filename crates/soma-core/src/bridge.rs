@@ -1423,6 +1423,8 @@ impl SessionBridge {
                 ),
             max_output_tokens: None,
             temperature: None,
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
         };
         if let Some(notice) = stage_fold_notice {
             gw_req
