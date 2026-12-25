@@ -59,6 +59,16 @@ pub enum SessionError {
     InvalidWatermarkDigest(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTerminalStatus {
+    Succeeded,
+    CancelledByUser,
+    TimedOut,
+    PersistError,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RolloutEvent {
@@ -85,6 +95,20 @@ pub enum RolloutEvent {
     },
     WatermarkConfirmed {
         watermark: ConfirmedWatermark,
+    },
+    CompactionStarted {
+        compaction_id: String,
+        turn_index: u64,
+        trigger_reason: String,
+    },
+    CompactionFinished {
+        compaction_id: String,
+        turn_index: u64,
+        status: CompactionTerminalStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fold_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     ContextFolded {
         turn_index: u64,

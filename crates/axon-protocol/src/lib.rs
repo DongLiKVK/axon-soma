@@ -229,6 +229,8 @@ pub struct AttributedFragment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_estimate: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -247,6 +249,31 @@ pub struct AttachmentRef {
     pub trust_tier: TrustTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+}
+
+impl AttachmentRef {
+    /// Returns `true` when this attachment carries an `image/*` media type.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        self.media_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("image/")
+    }
+}
+
+/// Receipt recorded when an inline image attachment is dehydrated into a compact reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DehydratedImageReceipt {
+    pub segment_id: String,
+    pub attachment_id: String,
+    pub media_type: String,
+    pub byte_len: u64,
+    pub blob_sha256: String,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub estimated_tokens_saved: u64,
 }
 
 /// Normalized, cache-addressable prompt segment.
@@ -595,6 +622,143 @@ impl ProviderCapabilities {
     ];
 }
 
+/// Accounting semantics for how a context window budget interacts with peer usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextWindowSemantics {
+    #[default]
+    Independent,
+    Shared,
+}
+
+/// Effective context window budget splitting provider-reported limits from user-configured caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextWindowBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
+    pub default_context_window_tokens: u64,
+    #[serde(default)]
+    pub semantics: ContextWindowSemantics,
+}
+
+impl Default for ContextWindowBudget {
+    fn default() -> Self {
+        Self {
+            reported_context_window_tokens: None,
+            context_window_tokens: None,
+            default_context_window_tokens: 128_000,
+            semantics: ContextWindowSemantics::Independent,
+        }
+    }
+}
+
+impl ContextWindowBudget {
+    /// Creates a new [`ContextWindowBudget`] with the given fallback default window size.
+    #[must_use]
+    pub fn new(default_context_window_tokens: u64) -> Self {
+        Self {
+            reported_context_window_tokens: None,
+            context_window_tokens: None,
+            default_context_window_tokens,
+            semantics: ContextWindowSemantics::Independent,
+        }
+    }
+
+    /// Computes the effective context window size in tokens.
+    ///
+    /// Uses `reported_context_window_tokens` when positive, otherwise falls back to
+    /// `default_context_window_tokens.max(1)`. When a positive user cap
+    /// (`context_window_tokens`) is configured, the result is clamped to that cap.
+    #[must_use]
+    pub fn effective_window_tokens(&self) -> u64 {
+        let base = self
+            .reported_context_window_tokens
+            .filter(|&v| v > 0)
+            .unwrap_or(self.default_context_window_tokens.max(1));
+        if let Some(cap) = self.context_window_tokens.filter(|&v| v > 0) {
+            cap.min(base)
+        } else {
+            base
+        }
+    }
+
+    /// Computes the remaining budget available given `shared_peer_tokens` consumed by peers.
+    #[must_use]
+    pub fn effective_budget_for_usage(&self, shared_peer_tokens: u64) -> u64 {
+        match self.semantics {
+            ContextWindowSemantics::Independent => self.effective_window_tokens(),
+            ContextWindowSemantics::Shared => self
+                .effective_window_tokens()
+                .saturating_sub(shared_peer_tokens),
+        }
+    }
+
+    /// Sets or clears the user working budget cap (`None` or `Some(0)` clears the cap).
+    pub fn set_user_context_window(&mut self, cap: Option<u64>) {
+        self.context_window_tokens = cap.filter(|&v| v > 0);
+    }
+
+    /// Sets or clears the provider-reported context window (`None` or `Some(0)` clears it).
+    pub fn set_reported_context_window(&mut self, reported: Option<u64>) {
+        self.reported_context_window_tokens = reported.filter(|&v| v > 0);
+    }
+}
+
+/// Exact identity key binding a prefix token calibration to a specific prompt prefix state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PrefixCalibrationIdentity {
+    pub generation: u64,
+    pub prefix_sha256: String,
+    pub prefix_segment_count: usize,
+    pub tools_sha256: String,
+    pub media_sha256: String,
+    pub model_id: String,
+    pub provider_id: String,
+}
+
+const fn default_calibration_headroom_pct() -> u8 {
+    10
+}
+
+/// Settled prefix input token count with configurable safety headroom.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixUsageCalibration {
+    pub identity: PrefixCalibrationIdentity,
+    pub settled_input_tokens: u64,
+    #[serde(default = "default_calibration_headroom_pct")]
+    pub headroom_pct: u8,
+}
+
+impl PrefixUsageCalibration {
+    /// Creates a new [`PrefixUsageCalibration`] with the default 10% headroom.
+    #[must_use]
+    pub fn new(identity: PrefixCalibrationIdentity, settled_input_tokens: u64) -> Self {
+        Self {
+            identity,
+            settled_input_tokens,
+            headroom_pct: default_calibration_headroom_pct(),
+        }
+    }
+
+    /// Returns the calibrated prefix token count including ceiling-rounded headroom.
+    #[must_use]
+    pub fn calibrated_prefix_tokens(&self) -> u64 {
+        let headroom = self
+            .settled_input_tokens
+            .saturating_mul(u64::from(self.headroom_pct))
+            .div_ceil(100);
+        self.settled_input_tokens.saturating_add(headroom)
+    }
+
+    /// Returns `true` iff this calibration matches `current` across every identity field.
+    #[must_use]
+    pub fn matches(&self, current: &PrefixCalibrationIdentity) -> bool {
+        &self.identity == current
+    }
+}
+
 /// Versioned gateway completion request envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatewayRequest {
@@ -900,11 +1064,13 @@ mod tests {
             source: "axon-memory".to_string(),
             content: "recalled summary".to_string(),
             token_estimate: Some(12),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
         };
         let frag_json = serde_json::to_string(&fragment).expect("serialize fragment");
+        assert!(!frag_json.contains("attachments"));
         assert!(!frag_json.contains("tool_calls"));
         assert!(!frag_json.contains("tool_call_id"));
         assert!(!frag_json.contains("tool_name"));
@@ -1162,5 +1328,245 @@ mod tests {
                 serde_json::from_str(&ev_json).expect("deserialize GatewayStreamEvent");
             assert_eq!(ev_rt, event);
         }
+    }
+
+    #[test]
+    fn context_window_budget_split_clamping_clearing_and_semantics() {
+        let default_budget = ContextWindowBudget::default();
+        assert_eq!(default_budget.reported_context_window_tokens, None);
+        assert_eq!(default_budget.context_window_tokens, None);
+        assert_eq!(default_budget.default_context_window_tokens, 128_000);
+        assert_eq!(
+            default_budget.semantics,
+            ContextWindowSemantics::Independent
+        );
+        assert_eq!(default_budget.effective_window_tokens(), 128_000);
+
+        let mut budget = ContextWindowBudget::new(64_000);
+        assert_eq!(budget.effective_window_tokens(), 64_000);
+
+        // Provider reports 200_000; effective switches to reported.
+        budget.set_reported_context_window(Some(200_000));
+        assert_eq!(budget.reported_context_window_tokens, Some(200_000));
+        assert_eq!(budget.effective_window_tokens(), 200_000);
+
+        // User sets working cap below reported -> clamped to user cap.
+        budget.set_user_context_window(Some(100_000));
+        assert_eq!(budget.context_window_tokens, Some(100_000));
+        assert_eq!(budget.effective_window_tokens(), 100_000);
+
+        // User sets working cap above reported -> clamped to reported.
+        budget.set_user_context_window(Some(300_000));
+        assert_eq!(budget.effective_window_tokens(), 200_000);
+
+        // Clearing user cap with Some(0) restores reported window.
+        budget.set_user_context_window(Some(0));
+        assert_eq!(budget.context_window_tokens, None);
+        assert_eq!(budget.effective_window_tokens(), 200_000);
+
+        // Clearing user cap with None restores reported window.
+        budget.set_user_context_window(Some(50_000));
+        assert_eq!(budget.effective_window_tokens(), 50_000);
+        budget.set_user_context_window(None);
+        assert_eq!(budget.context_window_tokens, None);
+        assert_eq!(budget.effective_window_tokens(), 200_000);
+
+        // Clearing reported with Some(0) or None restores default.
+        budget.set_reported_context_window(Some(0));
+        assert_eq!(budget.reported_context_window_tokens, None);
+        assert_eq!(budget.effective_window_tokens(), 64_000);
+
+        budget.set_reported_context_window(Some(150_000));
+        budget.set_reported_context_window(None);
+        assert_eq!(budget.effective_window_tokens(), 64_000);
+
+        // Zero values stored directly (e.g., via deserialization) are treated as cleared.
+        let zero_default = ContextWindowBudget {
+            reported_context_window_tokens: Some(0),
+            context_window_tokens: Some(0),
+            default_context_window_tokens: 0,
+            semantics: ContextWindowSemantics::Independent,
+        };
+        assert_eq!(zero_default.effective_window_tokens(), 1);
+
+        // Independent vs Shared semantics.
+        budget.set_reported_context_window(Some(100_000));
+        budget.set_user_context_window(Some(80_000));
+        budget.semantics = ContextWindowSemantics::Independent;
+        assert_eq!(budget.effective_budget_for_usage(30_000), 80_000);
+
+        budget.semantics = ContextWindowSemantics::Shared;
+        assert_eq!(budget.effective_budget_for_usage(30_000), 50_000);
+        assert_eq!(budget.effective_budget_for_usage(120_000), 0);
+
+        let serialized = serde_json::to_string(&budget).expect("serialize ContextWindowBudget");
+        assert!(serialized.contains("\"semantics\":\"shared\""));
+        let deserialized: ContextWindowBudget =
+            serde_json::from_str(&serialized).expect("deserialize ContextWindowBudget");
+        assert_eq!(deserialized, budget);
+    }
+
+    #[test]
+    fn prefix_usage_calibration_headroom_and_field_invalidation() {
+        let base_identity = PrefixCalibrationIdentity {
+            generation: 1,
+            prefix_sha256: sha256_hex(b"prefix-v1"),
+            prefix_segment_count: 3,
+            tools_sha256: sha256_hex(b"tools-v1"),
+            media_sha256: sha256_hex(b"media-v1"),
+            model_id: "claude-sonnet".to_string(),
+            provider_id: "anthropic".to_string(),
+        };
+
+        let cal = PrefixUsageCalibration::new(base_identity.clone(), 101);
+        assert_eq!(cal.headroom_pct, 10);
+        // 101 + ceil(101 * 10 / 100) = 101 + 11 = 112
+        assert_eq!(cal.calibrated_prefix_tokens(), 112);
+
+        let exact_cal = PrefixUsageCalibration::new(base_identity.clone(), 100);
+        assert_eq!(exact_cal.calibrated_prefix_tokens(), 110);
+
+        let zero_cal = PrefixUsageCalibration::new(base_identity.clone(), 0);
+        assert_eq!(zero_cal.calibrated_prefix_tokens(), 0);
+
+        // Exact identity matches.
+        assert!(cal.matches(&base_identity));
+
+        // Mutating any single identity field must invalidate matches().
+        let mut diff_generation = base_identity.clone();
+        diff_generation.generation = 2;
+        assert!(!cal.matches(&diff_generation));
+
+        let mut diff_prefix_sha = base_identity.clone();
+        diff_prefix_sha.prefix_sha256 = sha256_hex(b"prefix-v2");
+        assert!(!cal.matches(&diff_prefix_sha));
+
+        let mut diff_segment_count = base_identity.clone();
+        diff_segment_count.prefix_segment_count = 4;
+        assert!(!cal.matches(&diff_segment_count));
+
+        let mut diff_tools_sha = base_identity.clone();
+        diff_tools_sha.tools_sha256 = sha256_hex(b"tools-v2");
+        assert!(!cal.matches(&diff_tools_sha));
+
+        let mut diff_media_sha = base_identity.clone();
+        diff_media_sha.media_sha256 = sha256_hex(b"media-v2");
+        assert!(!cal.matches(&diff_media_sha));
+
+        let mut diff_model = base_identity.clone();
+        diff_model.model_id = "gpt-5".to_string();
+        assert!(!cal.matches(&diff_model));
+
+        let mut diff_provider = base_identity.clone();
+        diff_provider.provider_id = "openai".to_string();
+        assert!(!cal.matches(&diff_provider));
+
+        // Serde defaults headroom_pct to 10 when omitted.
+        let minimal_json = json!({
+            "identity": base_identity,
+            "settled_input_tokens": 101
+        });
+        let deserialized: PrefixUsageCalibration =
+            serde_json::from_value(minimal_json).expect("deserialize PrefixUsageCalibration");
+        assert_eq!(deserialized, cal);
+    }
+
+    #[test]
+    fn attachment_ref_is_image_and_dehydration_serde_round_trips() {
+        let make_attachment = |media_type: &str| AttachmentRef {
+            id: "att-img".to_string(),
+            media_type: media_type.to_string(),
+            sha256: sha256_hex(b"img-bytes"),
+            byte_len: 4096,
+            uri: "cas://sha256/att-img".to_string(),
+            trust_tier: TrustTier::User,
+            label: Some("screenshot.png".to_string()),
+        };
+
+        for image_type in [
+            "image/png",
+            "IMAGE/JPEG",
+            "  Image/WebP  ",
+            "image/svg+xml",
+        ] {
+            assert!(
+                make_attachment(image_type).is_image(),
+                "expected '{image_type}' to be classified as image"
+            );
+        }
+
+        for non_image_type in [
+            "text/plain",
+            "application/pdf",
+            "application/image",
+            "image",
+            "",
+        ] {
+            assert!(
+                !make_attachment(non_image_type).is_image(),
+                "expected '{non_image_type}' not to be classified as image"
+            );
+        }
+
+        // AttributedFragment defaults attachments to empty when omitted from JSON.
+        let omitted_attachments_json = json!({
+            "id": "frag-legacy",
+            "kind": "user_message",
+            "trust_tier": "user",
+            "source": "cli",
+            "content": "hello"
+        });
+        let legacy_frag: AttributedFragment =
+            serde_json::from_value(omitted_attachments_json).expect("deserialize legacy fragment");
+        assert!(legacy_frag.attachments.is_empty());
+
+        // AttributedFragment with attachments round-trips cleanly.
+        let img_attachment = make_attachment("image/png");
+        let frag_with_att = AttributedFragment {
+            id: "frag-img".to_string(),
+            kind: SegmentKind::UserMessage,
+            trust_tier: TrustTier::User,
+            source: "cli".to_string(),
+            content: "inspect this screenshot".to_string(),
+            token_estimate: Some(256),
+            attachments: vec![img_attachment.clone()],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        };
+        let frag_json = serde_json::to_string(&frag_with_att).expect("serialize fragment");
+        assert!(frag_json.contains("\"attachments\""));
+        let frag_rt: AttributedFragment =
+            serde_json::from_str(&frag_json).expect("deserialize fragment");
+        assert_eq!(frag_rt, frag_with_att);
+
+        // DehydratedImageReceipt round-trip with and without label.
+        let receipt_with_label = DehydratedImageReceipt {
+            segment_id: "seg-9".to_string(),
+            attachment_id: img_attachment.id.clone(),
+            media_type: img_attachment.media_type.clone(),
+            byte_len: img_attachment.byte_len,
+            blob_sha256: img_attachment.sha256.clone(),
+            uri: img_attachment.uri.clone(),
+            label: img_attachment.label.clone(),
+            estimated_tokens_saved: 1024,
+        };
+        let receipt_json =
+            serde_json::to_string(&receipt_with_label).expect("serialize DehydratedImageReceipt");
+        let receipt_rt: DehydratedImageReceipt =
+            serde_json::from_str(&receipt_json).expect("deserialize DehydratedImageReceipt");
+        assert_eq!(receipt_rt, receipt_with_label);
+
+        let receipt_no_label = DehydratedImageReceipt {
+            label: None,
+            ..receipt_with_label
+        };
+        let receipt_no_label_json = serde_json::to_string(&receipt_no_label)
+            .expect("serialize DehydratedImageReceipt without label");
+        assert!(!receipt_no_label_json.contains("\"label\""));
+        let receipt_no_label_rt: DehydratedImageReceipt =
+            serde_json::from_str(&receipt_no_label_json)
+                .expect("deserialize DehydratedImageReceipt without label");
+        assert_eq!(receipt_no_label_rt, receipt_no_label);
     }
 }

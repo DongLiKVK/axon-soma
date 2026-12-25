@@ -7,7 +7,8 @@ use axon_protocol::{ConfirmedWatermark, ProtocolVersion, SessionMode};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    RolloutEvent, RolloutRecord, SessionError, validate_mode_transition, validate_watermark_advance,
+    CompactionTerminalStatus, RolloutEvent, RolloutRecord, SessionError, validate_mode_transition,
+    validate_watermark_advance,
 };
 
 /// Materialized summary of a session ledger's current state.
@@ -21,6 +22,8 @@ pub struct SessionSnapshot {
     pub last_seq: u64,
     pub confirmed_watermark: Option<ConfirmedWatermark>,
     pub record_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_compaction_id: Option<String>,
 }
 
 /// Summary returned after safely truncating a partial tail line and replaying the ledger.
@@ -100,6 +103,7 @@ impl SessionLedger {
                 model_id,
                 provider_id,
                 mode: SessionMode::ColdStart,
+                active_compaction_id: None,
                 last_seq: 1,
                 confirmed_watermark: None,
                 record_count: 1,
@@ -137,6 +141,52 @@ impl SessionLedger {
     #[must_use]
     pub fn confirmed_watermark(&self) -> Option<&ConfirmedWatermark> {
         self.snapshot.confirmed_watermark.as_ref()
+    }
+
+    #[must_use]
+    pub fn has_open_compaction(&self) -> bool {
+        self.snapshot.active_compaction_id.is_some()
+    }
+
+    #[must_use]
+    pub fn active_compaction_id(&self) -> Option<&str> {
+        self.snapshot.active_compaction_id.as_deref()
+    }
+
+    fn track_compaction(&mut self, event: &RolloutEvent) {
+        match event {
+            RolloutEvent::CompactionStarted { compaction_id, .. } => {
+                self.snapshot.active_compaction_id = Some(compaction_id.clone());
+            }
+            RolloutEvent::CompactionFinished { compaction_id, .. }
+                if self.active_compaction_id() == Some(compaction_id.as_str()) =>
+            {
+                self.snapshot.active_compaction_id = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Records a terminal outcome, closing only the matching active compaction.
+    pub fn append_compaction_closure(
+        &mut self,
+        timestamp_ms: u64,
+        compaction_id: impl Into<String>,
+        turn_index: u64,
+        status: CompactionTerminalStatus,
+        fold_id: Option<String>,
+        detail: Option<String>,
+    ) -> Result<RolloutRecord, SessionError> {
+        self.append_event(
+            timestamp_ms,
+            RolloutEvent::CompactionFinished {
+                compaction_id: compaction_id.into(),
+                turn_index,
+                status,
+                fold_id,
+                detail,
+            },
+        )
     }
 
     /// Validates, durably appends, and applies a new rollout event.
@@ -197,6 +247,7 @@ impl SessionLedger {
             self.snapshot.confirmed_watermark = Some(watermark);
             self.snapshot.mode = SessionMode::WarmSession;
         }
+        self.track_compaction(&record.event);
         self.digests
             .insert(record.seq, record.record_sha256.clone());
         self.records.push(record.clone());
@@ -273,6 +324,7 @@ impl SessionLedger {
         if let Some(watermark) = watermark_update {
             self.snapshot.confirmed_watermark = Some(watermark);
         }
+        self.track_compaction(&rec.event);
         self.digests.insert(rec.seq, rec.record_sha256.clone());
         self.snapshot.last_seq = rec.seq;
         self.records.push(rec);
@@ -377,6 +429,7 @@ impl SessionLedger {
                 model_id,
                 provider_id,
                 mode: SessionMode::ResumedSession,
+                active_compaction_id: None,
                 last_seq: 1,
                 confirmed_watermark: None,
                 record_count: 1,

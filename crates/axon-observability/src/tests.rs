@@ -71,6 +71,48 @@ fn sample_events() -> Vec<(TraceLevel, u64, TraceEventKind)> {
 }
 
 #[test]
+fn prefill_heartbeat_defaults_label_and_serde_roundtrip() {
+    assert_eq!(crate::DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS, 10);
+    let heartbeat = crate::PrefillHeartbeat {
+        turn_index: 3,
+        elapsed_secs: 12,
+        estimated_context_tokens: 4500,
+    };
+    assert_eq!(heartbeat.status_label(), "Thinking... 12s · ~4500 tokens");
+    let encoded = serde_json::to_string(&heartbeat).expect("serialize heartbeat");
+    let decoded: crate::PrefillHeartbeat = serde_json::from_str(&encoded).expect("read heartbeat");
+    assert_eq!(decoded, heartbeat);
+}
+
+#[test]
+fn prefill_heartbeat_trace_roundtrip_and_rollout_audit() {
+    let record = TraceRecord::new(
+        0,
+        "sess-prefill",
+        12_000,
+        TraceLevel::Info,
+        TraceEventKind::PrefillHeartbeat {
+            turn_index: 3,
+            elapsed_secs: 12,
+            estimated_context_tokens: 4500,
+        },
+    )
+    .expect("create heartbeat record");
+    let encoded = serde_json::to_value(&record).expect("serialize record");
+    assert_eq!(encoded["event"]["type"], "prefill_heartbeat");
+    let decoded: TraceRecord = serde_json::from_value(encoded).expect("read record");
+    assert_eq!(decoded, record);
+    decoded.verify_digest().expect("verify heartbeat digest");
+
+    let export = crate::RolloutAuditExport::from_records("sess-prefill", &[decoded])
+        .expect("export heartbeat");
+    assert_eq!(export.record_count, 1);
+    assert!(export.latency_summaries.is_empty());
+    assert!(export.capability_observations.is_empty());
+    assert_eq!(export.provenance_audit, crate::ProvenanceAuditSummary::default());
+}
+
+#[test]
 fn jsonl_roundtrip_and_replay_append() {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("session.jsonl");

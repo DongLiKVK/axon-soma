@@ -4,10 +4,12 @@ use axon_protocol::{AttributedFragment, SegmentKind, TrustTier, sha256_hex};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod snapshot;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub use snapshot::*;
 pub use store::*;
 
 /// Errors produced by `axon-memory` validation, persistence, replay, and recall.
@@ -38,6 +40,8 @@ pub enum MemoryError {
     DuplicateEntryId(String),
     #[error("memory entry not found: {0}")]
     EntryNotFound(String),
+    #[error("snapshot corrupted: {0}")]
+    SnapshotCorrupted(String),
 }
 
 /// Visibility scope of a persisted memory entry.
@@ -135,6 +139,7 @@ impl MemoryEntry {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            attachments: Vec::new(),
         }
     }
 }

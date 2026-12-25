@@ -258,6 +258,28 @@ impl CutUsageTracker {
     }
 }
 
+/// Default silent prefill interval before a heartbeat is emitted, in seconds.
+pub const DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS: u64 = 10;
+
+/// Heartbeat emitted when model prefill exceeds the silent threshold without a first token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefillHeartbeat {
+    pub turn_index: u64,
+    pub elapsed_secs: u64,
+    pub estimated_context_tokens: u64,
+}
+
+impl PrefillHeartbeat {
+    /// Formats the canonical status label shown in TUI and Desktop status bars.
+    #[must_use]
+    pub fn status_label(&self) -> String {
+        format!(
+            "Thinking... {}s · ~{} tokens",
+            self.elapsed_secs, self.estimated_context_tokens
+        )
+    }
+}
+
 /// Structured trace event payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -269,6 +291,11 @@ pub enum TraceEventKind {
         prefix_bytes: u64,
         compile_duration_us: u64,
         reused: bool,
+    },
+    PrefillHeartbeat {
+        turn_index: u64,
+        elapsed_secs: u64,
+        estimated_context_tokens: u64,
     },
     LatencyMeasured {
         operation: String,

@@ -184,6 +184,7 @@ fn load_tools_and_previews(
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            attachments: Vec::new(),
         });
     }
     Ok((loaded, previews))

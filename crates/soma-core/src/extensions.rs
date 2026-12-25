@@ -693,6 +693,7 @@ impl ExtensionRegistry {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     tool_name: None,
+                    attachments: Vec::new(),
                 });
             }
         }

@@ -470,6 +470,74 @@ fn replay_duplicate_idempotency_conflict_and_out_of_order() {
 }
 
 #[test]
+fn compaction_lifecycle_round_trips_for_every_terminal_status() {
+    use CompactionTerminalStatus::*;
+
+    for status in [Succeeded, CancelledByUser, TimedOut, PersistError, Failed] {
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("compaction.jsonl");
+        let mut ledger = SessionLedger::create_new(
+            &path,
+            "sess-compact",
+            ProtocolVersion::CURRENT,
+            "model-alpha",
+            "provider-test",
+            7_000,
+        )
+        .expect("create ledger");
+        assert!(!ledger.has_open_compaction());
+        let started = ledger
+            .append_event(
+                7_010,
+                RolloutEvent::CompactionStarted {
+                    compaction_id: "compact-1".into(),
+                    turn_index: 4,
+                    trigger_reason: "context limit".into(),
+                },
+            )
+            .expect("start compaction");
+        assert!(ledger.has_open_compaction());
+        assert_eq!(ledger.active_compaction_id(), Some("compact-1"));
+
+        ledger
+            .append_compaction_closure(7_020, "other", 4, Failed, None, None)
+            .expect("record unrelated closure");
+        assert_eq!(ledger.active_compaction_id(), Some("compact-1"));
+        let mut resumed = SessionLedger::open_replay(&path).expect("replay open compaction");
+        assert!(resumed.has_open_compaction());
+        assert_eq!(resumed.active_compaction_id(), Some("compact-1"));
+
+        let fold_id = (status == Succeeded).then(|| "fold-1".to_string());
+        let finished = resumed
+            .append_compaction_closure(7_030, "compact-1", 4, status, fold_id.clone(), None)
+            .expect("finish compaction");
+        assert_eq!(
+            finished.event,
+            RolloutEvent::CompactionFinished {
+                compaction_id: "compact-1".into(),
+                turn_index: 4,
+                status,
+                fold_id,
+                detail: None,
+            }
+        );
+        assert!(!resumed.has_open_compaction());
+        assert_eq!(resumed.active_compaction_id(), None);
+
+        let mut replayed = SessionLedger::open_replay(&path).expect("replay closed compaction");
+        assert!(!replayed.has_open_compaction());
+        assert_eq!(replayed.apply_replay_record(started), Ok(false));
+        assert_eq!(replayed.active_compaction_id(), None);
+        assert_eq!(replayed.records(), resumed.records());
+        assert_eq!(replayed.snapshot().last_seq, 4);
+        for (index, record) in replayed.records().iter().enumerate() {
+            assert_eq!(record.seq, index as u64 + 1);
+            record.verify_digest().expect("valid record digest");
+        }
+    }
+}
+
+#[test]
 fn context_folded_append_and_replay_round_trip() {
     let dir = tempdir().expect("create temp dir");
     let path = dir.path().join("context-folded.jsonl");

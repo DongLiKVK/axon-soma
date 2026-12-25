@@ -9,6 +9,65 @@ use crate::{
     MemoryStore,
 };
 
+use crate::{import_memory_snapshot, verify_memory_snapshot};
+
+fn snapshot_entry(id: &str) -> MemoryEntry {
+    make_entry(id, "notes", MemoryScope::Project, "alpha", 1, TrustTier::Agent, &[])
+}
+
+#[test]
+fn snapshot_roundtrip_and_idempotent_import() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("snapshot");
+    let mut source = JsonlMemoryStore::open_or_create(dir.path().join("source")).expect("source");
+    source.write_entry(snapshot_entry("a"), 1).expect("write");
+    source.supersede_entry("a", snapshot_entry("b"), 2).expect("replace");
+    let active = source.export_snapshot(&path, false, 3).expect("export active");
+    assert_eq!(active.entry_count, 1);
+    assert_eq!(verify_memory_snapshot(&path).expect("active"), (active, vec![snapshot_entry("b")]));
+
+    let full = source.export_snapshot(&path, true, 4).expect("export full");
+    let (verified, entries) = verify_memory_snapshot(&path).expect("verify");
+    assert_eq!(verified, full);
+    assert_eq!(full.entry_count, 2);
+    assert_eq!(entries.iter().collect::<Vec<_>>(), source.list_all_entries());
+    let mut target = JsonlMemoryStore::open_or_create(dir.path().join("target")).expect("target");
+    let first = import_memory_snapshot(&path, &mut target, 5).expect("import");
+    assert_eq!(first.manifest, full);
+    assert_eq!((first.imported_count, first.skipped_duplicate_count), (2, 0));
+    let again = import_memory_snapshot(&path, &mut target, 6).expect("repeat");
+    assert_eq!((again.imported_count, again.skipped_duplicate_count), (0, 2));
+    let replay = JsonlMemoryStore::open_replay(target.path()).expect("replay");
+    assert_eq!(replay.record_count(), 2);
+    assert_eq!(replay.list_all_entries(), source.list_all_entries());
+}
+
+#[test]
+fn snapshot_rejects_tampering_and_truncated_import() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("snapshot");
+    let manifest = crate::export_entries_snapshot(&path, &[&snapshot_entry("a")], 1).expect("export");
+    let bytes = fs::read(&path).expect("read");
+    let digest = 24 + 5 + manifest.toc.entries[0].payload_len as usize;
+    for offset in [0, 24 + 5, digest, digest + 32, bytes.len() - 5, bytes.len() - 1] {
+        let mut changed = bytes.clone();
+        changed[offset] ^= 1;
+        fs::write(&path, changed).expect("tamper");
+        assert!(matches!(verify_memory_snapshot(&path), Err(MemoryError::SnapshotCorrupted(_))));
+    }
+    let mut target = JsonlMemoryStore::open_or_create(dir.path().join("target")).expect("target");
+    for len in [0, 23, digest, bytes.len() - 1] {
+        fs::write(&path, &bytes[..len]).expect("truncate");
+        assert!(matches!(
+            import_memory_snapshot(&path, &mut target, 2),
+            Err(MemoryError::SnapshotCorrupted(_))
+        ));
+        assert_eq!(target.record_count(), 0);
+        assert!(target.list_all_entries().is_empty());
+        assert_eq!(fs::metadata(target.path()).expect("metadata").len(), 0);
+    }
+}
+
 fn make_entry(
     id: &str,
     topic: &str,

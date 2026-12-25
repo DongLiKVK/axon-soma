@@ -30,6 +30,7 @@ fn frag(id: &str, kind: SegmentKind, trust_tier: TrustTier, content: &str) -> At
         tool_calls: Vec::new(),
         tool_call_id: None,
         tool_name: None,
+        attachments: Vec::new(),
     }
 }
 

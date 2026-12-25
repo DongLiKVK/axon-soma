@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     MemoryEntry, MemoryError, MemoryQuery, MemoryRecallHit, MemoryScope, MemoryStore,
-    normalize_tags,
+    SnapshotManifest, normalize_tags, snapshot,
 };
 
 const RECORD_DIGEST_DOMAIN: &[u8] = b"axon-memory/record/v1\0";
@@ -159,6 +159,22 @@ impl JsonlMemoryStore {
     #[must_use]
     pub fn record_count(&self) -> usize {
         self.record_count
+    }
+
+    /// Returns all entries in ID order, including superseded entries.
+    #[must_use]
+    pub fn list_all_entries(&self) -> Vec<&MemoryEntry> {
+        self.entries.values().collect()
+    }
+
+    /// Exports a snapshot without modifying the JSONL log.
+    pub fn export_snapshot(
+        &self,
+        path: impl AsRef<Path>,
+        include_superseded: bool,
+        created_at_ms: u64,
+    ) -> Result<SnapshotManifest, MemoryError> {
+        snapshot::export_memory_snapshot(self, path, include_superseded, created_at_ms)
     }
 
     fn replay_bytes(path: PathBuf, bytes: &[u8]) -> Result<Self, MemoryError> {

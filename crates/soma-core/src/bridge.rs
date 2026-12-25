@@ -151,6 +151,7 @@ impl ActiveSession {
                                 tool_calls: seg.tool_calls.clone(),
                                 tool_call_id: seg.tool_call_id.clone(),
                                 tool_name: seg.tool_name.clone(),
+                                attachments: seg.attachments.clone(),
                             });
                         }
                     }
@@ -168,6 +169,7 @@ impl ActiveSession {
                             tool_calls: Vec::new(),
                             tool_call_id: Some(result.call_id.clone()),
                             tool_name: Some(result.tool_name.clone()),
+                            attachments: Vec::new(),
                         });
                     }
                 }
@@ -190,6 +192,7 @@ impl ActiveSession {
                             tool_calls: summary_segment.tool_calls.clone(),
                             tool_call_id: summary_segment.tool_call_id.clone(),
                             tool_name: summary_segment.tool_name.clone(),
+                            attachments: summary_segment.attachments.clone(),
                         });
                     }
                 }
@@ -1056,6 +1059,7 @@ impl SessionBridge {
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 tool_name: None,
+                attachments: Vec::new(),
             });
             if let Some(agents_md) = workspace_agents_md {
                 push_unique(AttributedFragment {
@@ -1068,6 +1072,7 @@ impl SessionBridge {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     tool_name: None,
+                    attachments: Vec::new(),
                 });
             }
             for frag in ext_fragments {
@@ -1087,6 +1092,7 @@ impl SessionBridge {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     tool_name: None,
+                    attachments: Vec::new(),
                 });
             }
             let requested_tools = if !dry_run
