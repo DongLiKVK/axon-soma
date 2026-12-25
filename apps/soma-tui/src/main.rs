@@ -18,8 +18,9 @@ use ratatui::backend::{CrosstermBackend, TestBackend};
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineConfig, BridgeConfig, BridgeEvent,
     BridgeServerConfig, BridgeServerHandle, CreateSessionRequest, DEFAULT_AXON_ENGINE_URL,
-    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, InvokeToolRequest, ResolveApprovalRequest,
-    SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest, start_bridge_server,
+    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, InvokeToolRequest, PermissionMode,
+    ResolveApprovalRequest, SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest,
+    start_bridge_server,
 };
 use soma_tui::{
     AppState, BridgeHttpClient, FeedKind, MAX_AT_REF_BYTES, MAX_AT_REFS_PER_TURN, SidebarPanel,
@@ -221,7 +222,7 @@ async fn run_interactive_loop(
 
     while !state.should_quit {
         while let Ok(ev) = ev_rx.try_recv() {
-            state.apply_bridge_event(ev);
+            handle_sse_event(state, ev);
         }
         if state.extensions_dirty
             && let Ok(ov) = client.list_extensions().await
@@ -299,7 +300,9 @@ async fn run_interactive_loop(
                 (_, KeyCode::Backspace) => state.handle_backspace(),
                 (_, KeyCode::Enter) => {
                     let raw = state.take_input();
-                    if let Some(cmd) = SlashCommand::parse(&raw) {
+                    if let Some(perm_cmd) = parse_perm_command(&raw) {
+                        execute_perm_command(client, state, perm_cmd).await;
+                    } else if let Some(cmd) = SlashCommand::parse(&raw) {
                         let switched = execute_command(client, state, cmd).await;
                         if switched {
                             if let Some(old) = sse_task.take() {
@@ -451,7 +454,7 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
             );
             false
         }
@@ -1197,5 +1200,172 @@ async fn invoke_and_report(
             }
         }
         Err(err) => state.push_feed(FeedKind::Error, "TOOL ERROR", err.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PermCommand {
+    Show,
+    Set(PermissionMode),
+    Invalid(String),
+}
+
+fn parse_perm_command(input: &str) -> Option<PermCommand> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let (cmd, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((c, r)) => (c, r.trim()),
+        None => (trimmed, ""),
+    };
+    if cmd != "/perm" {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(PermCommand::Show);
+    }
+    match PermissionMode::parse_str(rest) {
+        Some(mode) => Some(PermCommand::Set(mode)),
+        None => Some(PermCommand::Invalid(rest.to_string())),
+    }
+}
+
+async fn execute_perm_command(client: &BridgeHttpClient, state: &mut AppState, cmd: PermCommand) {
+    let session_id = state
+        .active_session
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    match cmd {
+        PermCommand::Show => {
+            let current = state
+                .active_session
+                .as_ref()
+                .map(|s| s.permission_mode.as_str())
+                .unwrap_or("unknown");
+            state.push_feed(
+                FeedKind::System,
+                "PERMISSION MODE",
+                format!("Current: {current} | Usage: /perm <plan|safe|auto_edit|ask_all>"),
+            );
+        }
+        PermCommand::Set(mode) => match client.set_permission_mode(&session_id, mode).await {
+            Ok(sum) => {
+                let label = sum.permission_mode.as_str();
+                state.active_session = Some(sum);
+                state.status_line = format!("Permission -> {label}");
+                state.push_feed(
+                    FeedKind::System,
+                    "PERMISSION MODE",
+                    format!("Switched {session_id} to {label}"),
+                );
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "PERM ERROR", err.to_string()),
+        },
+        PermCommand::Invalid(raw) => {
+            state.push_feed(
+                FeedKind::Error,
+                "PERM ERROR",
+                format!(
+                    "Unknown permission mode '{raw}'. Usage: /perm <plan|safe|auto_edit|ask_all>"
+                ),
+            );
+        }
+    }
+}
+
+fn handle_sse_event(state: &mut AppState, ev: BridgeEvent) {
+    match ev {
+        BridgeEvent::PermissionModeSwitched {
+            session_id,
+            permission_mode,
+        } => {
+            if let Some(active) = state
+                .active_session
+                .as_mut()
+                .filter(|s| s.session_id == session_id)
+            {
+                active.permission_mode = permission_mode;
+            }
+            state.status_line = format!("Permission -> {}", permission_mode.as_str());
+            state.push_feed(
+                FeedKind::System,
+                "PERMISSION MODE",
+                format!("{session_id} switched to {}", permission_mode.as_str()),
+            );
+        }
+        BridgeEvent::SubagentStatusUpdated {
+            session_id,
+            job_id,
+            status,
+            summary,
+        } => {
+            state.status_line = format!("Subagent {job_id}: {status}");
+            let detail = match summary.as_deref() {
+                Some(s) if !s.is_empty() => format!("{job_id} [{status}] ({session_id}): {s}"),
+                _ => format!("{job_id} [{status}] ({session_id})"),
+            };
+            state.push_feed(FeedKind::Engine, "SUBAGENT", detail);
+        }
+        BridgeEvent::HookExecuted {
+            session_id,
+            extension_id,
+            event,
+            allowed,
+            detail,
+        } => {
+            let verdict = if allowed { "allow" } else { "deny" };
+            state.status_line = format!("Hook {extension_id} ({event:?}): {verdict}");
+            let extra = detail
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" | {d}"))
+                .unwrap_or_default();
+            state.push_feed(
+                if allowed {
+                    FeedKind::System
+                } else {
+                    FeedKind::Error
+                },
+                format!("HOOK · {extension_id}"),
+                format!("{event:?} {verdict} ({session_id}){extra}"),
+            );
+        }
+        other => state.apply_bridge_event(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_perm_slash_command_variants() {
+        assert_eq!(parse_perm_command("/perm"), Some(PermCommand::Show));
+        assert_eq!(parse_perm_command("  /perm  "), Some(PermCommand::Show));
+        assert_eq!(
+            parse_perm_command("/perm plan"),
+            Some(PermCommand::Set(PermissionMode::PlanOnly))
+        );
+        assert_eq!(
+            parse_perm_command("/perm safe"),
+            Some(PermCommand::Set(PermissionMode::SafeAuto))
+        );
+        assert_eq!(
+            parse_perm_command("/perm auto_edit"),
+            Some(PermCommand::Set(PermissionMode::AutoEdit))
+        );
+        assert_eq!(
+            parse_perm_command("/perm ask_all"),
+            Some(PermCommand::Set(PermissionMode::AskAll))
+        );
+        assert_eq!(
+            parse_perm_command("/perm invalid_mode"),
+            Some(PermCommand::Invalid("invalid_mode".to_string()))
+        );
+        assert_eq!(parse_perm_command("/help"), None);
+        assert_eq!(parse_perm_command("plain text"), None);
     }
 }

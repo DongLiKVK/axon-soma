@@ -4,8 +4,9 @@ use std::sync::Arc;
 use axon_ops_adapter::{
     CapabilityProbe, DisabledOpsProvider, ExecutorPolicy, LoadedToolSchema, MockOpsProvider,
     OPS_PROTOCOL_VERSION, OpsCapabilities, OpsError, OpsJsonRpcRequest, OpsProcessSpec,
-    OpsProviderRegistry, OpsTransportKind, ResultHandle, ResultStore, RuleBasedExecutorPolicy,
-    SchemaLoader, ToolDirectory, ToolDirectoryEntry, reject_legacy_ops_api,
+    OpsProviderRegistry, OpsTransportKind, PermissionMode, ResultHandle, ResultStore,
+    RuleBasedExecutorPolicy, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
+    default_safe_command_prefixes, is_safe_auto_command, reject_legacy_ops_api,
 };
 use axon_protocol::{ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema};
 use parking_lot::RwLock;
@@ -389,6 +390,151 @@ fn executor_policy_allow_prompt_user_and_deny() {
         permissive.evaluate(&make_call("c5", "write_file", ToolAccessMode::Mutating)),
         ExecDecision::Allow { .. }
     ));
+}
+
+#[test]
+fn permission_mode_names_aliases_and_serde() {
+    assert_eq!(PermissionMode::default(), PermissionMode::SafeAuto);
+    for (mode, name, alias) in [
+        (PermissionMode::PlanOnly, "plan_only", "plan"),
+        (PermissionMode::SafeAuto, "safe_auto", "safe"),
+        (PermissionMode::AutoEdit, "auto_edit", "edit"),
+        (PermissionMode::AskAll, "ask_all", "ask"),
+    ] {
+        assert_eq!(mode.as_str(), name);
+        for input in [name, alias] {
+            let padded = format!(" {} ", input.to_ascii_uppercase());
+            assert_eq!(PermissionMode::parse_str(&padded), Some(mode));
+        }
+        let value = serde_json::to_value(mode).unwrap();
+        assert_eq!(value, json!(name));
+        let decoded: PermissionMode = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, mode);
+    }
+    assert_eq!(PermissionMode::parse_str("unknown"), None);
+    assert_eq!(PermissionMode::parse_str(" "), None);
+}
+
+#[test]
+fn safe_auto_command_checks_tokens_and_shell_characters() {
+    let prefixes = default_safe_command_prefixes();
+    for command in [
+        "cargo test --workspace --locked",
+        "cargo check",
+        "git status",
+        "git diff HEAD",
+        "rg \"fn main\" src",
+        "ls -la",
+        "  git\t  branch --list  ",
+    ] {
+        assert!(is_safe_auto_command(command, &prefixes), "{command:?}");
+    }
+    for command in [
+        " ",
+        "cargo testing",
+        "cargo test && rm -rf /",
+        "git status | cat",
+        "rg foo > out.txt",
+        "git log $(id)",
+        "ls; pwd",
+        "rg foo < input",
+        "ls `id`",
+        "pwd\n",
+        "git\rstatus",
+        "ls \0",
+        "echo hi",
+        "git branch -D main",
+        "git\tbranch  --move main next",
+        "cargo clippy --fix",
+        "git diff --output=/tmp/x",
+        "git diff --output out",
+        "git diff --ext-diff",
+        "git log --exec=id",
+        "rg foo --replace bar",
+    ] {
+        assert!(!is_safe_auto_command(command, &prefixes), "{command:?}");
+    }
+    let custom = [" ".to_string(), "  custom  inspect ".to_string()];
+    assert!(is_safe_auto_command("custom\tinspect file", &custom));
+    assert!(!is_safe_auto_command("custom inspectable", &custom));
+}
+
+#[test]
+fn permission_modes_cover_read_edit_command_and_mcp_calls() {
+    use PermissionMode::{AskAll, AutoEdit, PlanOnly, SafeAuto};
+
+    let policy = RuleBasedExecutorPolicy::default();
+    assert_eq!(policy.permission_mode, SafeAuto);
+    let read = make_call("read", "read_file", ToolAccessMode::ReadOnly);
+    let edit = make_call("edit", "edit_file", ToolAccessMode::Mutating);
+    let write = make_call("write", "write_file", ToolAccessMode::Mutating);
+    let mcp = make_call("mcp", "mcp__server__update", ToolAccessMode::Mutating);
+    let mut safe = make_call("safe", "run_command", ToolAccessMode::Mutating);
+    safe.arguments = json!({"command": "cargo test"});
+    let mut other = make_call("other", "run_command", ToolAccessMode::Mutating);
+    other.arguments = json!({"command": "echo hi"});
+
+    for mode in [PlanOnly, SafeAuto, AutoEdit, AskAll] {
+        assert!(matches!(
+            policy.evaluate_with_mode(&read, mode),
+            ExecDecision::Allow { .. }
+        ));
+        for (call, auto_mode) in [
+            (&edit, Some(AutoEdit)),
+            (&write, Some(AutoEdit)),
+            (&safe, Some(SafeAuto)),
+            (&other, None),
+            (&mcp, None),
+        ] {
+            let result = policy.evaluate_with_mode(call, mode);
+            let expected = if mode == PlanOnly {
+                matches!(result, ExecDecision::Deny { .. })
+            } else if Some(mode) == auto_mode {
+                matches!(result, ExecDecision::Allow { .. })
+            } else {
+                matches!(result, ExecDecision::PromptUser { .. })
+            };
+            assert!(expected, "{mode:?} {}: {result:?}", call.call_id);
+        }
+    }
+}
+
+#[test]
+fn permission_overrides_respect_denials_and_plan_only() {
+    use PermissionMode::{AskAll, AutoEdit, PlanOnly, SafeAuto};
+
+    let mut policy = RuleBasedExecutorPolicy {
+        permission_mode: AskAll,
+        prompt_on_mutating: false,
+        ..RuleBasedExecutorPolicy::default()
+    };
+    let edit = make_call("edit", "edit_file", ToolAccessMode::Mutating);
+    assert!(matches!(
+        policy.evaluate(&edit),
+        ExecDecision::PromptUser { .. }
+    ));
+    policy.allow_tools.insert(edit.tool_name.clone());
+    assert!(matches!(policy.evaluate(&edit), ExecDecision::Allow { .. }));
+    assert!(matches!(
+        policy.evaluate_with_mode(&edit, PlanOnly),
+        ExecDecision::Deny { .. }
+    ));
+
+    policy.prompt_on_mutating = true;
+    for name in ["background", "edit_file", "run_command"] {
+        policy.allow_tools.insert(name.to_string());
+        if name != "background" {
+            policy.deny_tools.insert(name.to_string());
+        }
+        let mut call = make_call("denied", name, ToolAccessMode::Mutating);
+        call.arguments = json!({"command": "git status"});
+        for mode in [AutoEdit, SafeAuto] {
+            assert!(matches!(
+                policy.evaluate_with_mode(&call, mode),
+                ExecDecision::Deny { .. }
+            ));
+        }
+    }
 }
 
 #[test]

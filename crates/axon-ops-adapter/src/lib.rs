@@ -4,6 +4,9 @@
 //! transport contracts, deterministic mock/disabled providers, and runtime
 //! provider hot-swapping so external ops backends stay replaceable.
 
+#![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -254,12 +257,112 @@ impl<T> OpsProvider for T where
 {
 }
 
+/// Session policy for approving mutating tool calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    PlanOnly,
+    #[default]
+    SafeAuto,
+    AutoEdit,
+    AskAll,
+}
+
+impl PermissionMode {
+    /// Accepts canonical names and short aliases.
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "plan_only" | "plan" => Some(Self::PlanOnly),
+            "safe_auto" | "safe" => Some(Self::SafeAuto),
+            "auto_edit" | "edit" => Some(Self::AutoEdit),
+            "ask_all" | "ask" => Some(Self::AskAll),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanOnly => "plan_only",
+            Self::SafeAuto => "safe_auto",
+            Self::AutoEdit => "auto_edit",
+            Self::AskAll => "ask_all",
+        }
+    }
+}
+
+/// Default command prefixes eligible for automatic approval in safe_auto mode.
+pub const DEFAULT_SAFE_COMMAND_PREFIXES: &[&str] = &[
+    "cargo check",
+    "cargo test",
+    "cargo clippy",
+    "cargo fmt --all -- --check",
+    "cargo fmt --check",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
+    "git rev-parse",
+    "rg",
+    "ls",
+    "dir",
+    "pwd",
+];
+
+#[must_use]
+pub fn default_safe_command_prefixes() -> Vec<String> {
+    DEFAULT_SAFE_COMMAND_PREFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Checks whole command tokens, not shell semantics. This is not a sandbox.
+#[must_use]
+pub fn is_safe_auto_command(command: &str, allowed_prefixes: &[String]) -> bool {
+    if command.contains(['|', '&', ';', '>', '<', '`', '$', '\n', '\r', '\0']) {
+        return false;
+    }
+    let tokens: Vec<_> = command.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let git_branch = tokens.starts_with(&["git", "branch"]);
+    for &token in &tokens {
+        let flag = token.split_once('=').map_or(token, |(name, _)| name);
+        if matches!(
+            flag,
+            "--output" | "--fix" | "--delete" | "--ext-diff" | "--exec" | "--replace"
+        ) || (tokens[0] == "git" && flag == "-c")
+        {
+            return false;
+        }
+        if git_branch
+            && matches!(
+                flag,
+                "-D" | "-d" | "-m" | "-M" | "--move" | "-C" | "--copy" | "--force" | "-f"
+            )
+        {
+            return false;
+        }
+    }
+    // Comparing token slices normalizes whitespace and enforces a word boundary.
+    allowed_prefixes.iter().any(|prefix| {
+        let words: Vec<_> = prefix.split_whitespace().collect();
+        !words.is_empty() && tokens.starts_with(&words)
+    })
+}
+
 /// Rule-based implementation of [`ExecutorPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleBasedExecutorPolicy {
     pub deny_tools: BTreeSet<String>,
     pub allow_tools: BTreeSet<String>,
     pub prompt_on_mutating: bool,
+    pub permission_mode: PermissionMode,
+    pub safe_command_prefixes: Vec<String>,
 }
 
 impl Default for RuleBasedExecutorPolicy {
@@ -268,12 +371,21 @@ impl Default for RuleBasedExecutorPolicy {
             deny_tools: BTreeSet::new(),
             allow_tools: BTreeSet::new(),
             prompt_on_mutating: true,
+            permission_mode: PermissionMode::default(),
+            safe_command_prefixes: default_safe_command_prefixes(),
         }
     }
 }
 
 impl ExecutorPolicy for RuleBasedExecutorPolicy {
     fn evaluate(&self, call: &ToolCallRequest) -> ExecDecision {
+        self.evaluate_with_mode(call, self.permission_mode)
+    }
+}
+
+impl RuleBasedExecutorPolicy {
+    /// Evaluates a single call without changing the configured session mode.
+    pub fn evaluate_with_mode(&self, call: &ToolCallRequest, mode: PermissionMode) -> ExecDecision {
         if let Err(err) = reject_legacy_ops_api(&call.tool_name) {
             return ExecDecision::Deny {
                 reason: err.to_string(),
@@ -284,23 +396,54 @@ impl ExecutorPolicy for RuleBasedExecutorPolicy {
                 reason: format!("tool '{}' is denied by policy", call.tool_name),
             };
         }
+        if mode == PermissionMode::PlanOnly && call.access_mode == ToolAccessMode::Mutating {
+            return ExecDecision::Deny {
+                reason: "session is in plan_only mode; mutating tools are forbidden".to_string(),
+            };
+        }
         if self.allow_tools.contains(&call.tool_name) {
             return ExecDecision::Allow {
                 reason: format!("tool '{}' is explicitly allowed", call.tool_name),
             };
         }
-        match call.access_mode {
-            ToolAccessMode::ReadOnly => ExecDecision::Allow {
+        if call.access_mode == ToolAccessMode::ReadOnly {
+            return ExecDecision::Allow {
                 reason: "read-only tool allowed by default".to_string(),
-            },
-            ToolAccessMode::Mutating if self.prompt_on_mutating => ExecDecision::PromptUser {
-                reason: "mutating tool requires user confirmation".to_string(),
-                summary: format!("{}({})", call.tool_name, call.arguments),
-            },
-            ToolAccessMode::Mutating => ExecDecision::Allow {
-                reason: "mutating tool allowed by policy".to_string(),
-            },
+            };
         }
+
+        let prompt = |reason: &str| ExecDecision::PromptUser {
+            reason: reason.to_string(),
+            summary: format!("{}({})", call.tool_name, call.arguments),
+        };
+        if mode == PermissionMode::AskAll {
+            return prompt("ask_all mode requires user confirmation for mutating tools");
+        }
+        if mode == PermissionMode::AutoEdit
+            && matches!(call.tool_name.as_str(), "edit_file" | "write_file")
+        {
+            return ExecDecision::Allow {
+                reason: "file edit auto-approved under auto_edit mode".to_string(),
+            };
+        }
+        if !self.prompt_on_mutating {
+            return ExecDecision::Allow {
+                reason: "mutating tool allowed by policy".to_string(),
+            };
+        }
+        if mode == PermissionMode::SafeAuto
+            && call.tool_name == "run_command"
+            && call
+                .arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(|cmd| is_safe_auto_command(cmd, &self.safe_command_prefixes))
+        {
+            return ExecDecision::Allow {
+                reason: "safe read/test command auto-approved under safe_auto mode".to_string(),
+            };
+        }
+        prompt("mutating tool requires user confirmation")
     }
 }
 

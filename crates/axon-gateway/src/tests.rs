@@ -921,3 +921,425 @@ async fn openai_chat_stream_cancels_mid_stream_via_cancel_token() {
     canceller.abort();
     server.abort();
 }
+
+fn count_cache_control_markers(payload: &Value) -> usize {
+    let mut count = 0;
+    if let Some(sys) = payload.get("system").and_then(Value::as_array) {
+        for block in sys {
+            if block.get("cache_control").is_some() {
+                count += 1;
+            }
+        }
+    }
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("cache_control").is_some() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            if tool.get("cache_control").is_some() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn anthropic_messages_headers_cache_control_cap_and_role_coalescing() {
+    #[derive(Default)]
+    struct Captured {
+        path: String,
+        api_key: Option<String>,
+        version: Option<String>,
+        has_auth: bool,
+        payload: Option<Value>,
+    }
+
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let captured_srv = Arc::clone(&captured);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&captured_srv);
+                async move {
+                    let path = req.uri().path().to_string();
+                    let api_key = req
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    let version = req
+                        .headers()
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    let has_auth = req.headers().contains_key(http::header::AUTHORIZATION);
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect body")
+                        .to_bytes();
+                    let parsed: Value = serde_json::from_slice(&bytes).expect("parse payload");
+                    *cap.lock().await = Captured {
+                        path,
+                        api_key,
+                        version,
+                        has_auth,
+                        payload: Some(parsed),
+                    };
+                    let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":25,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("response"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    // Build 6 cacheable segments (> 4) plus multi-turn tool_use/tool_result and dangling calls.
+    let mut req = sample_request(&["read_file"]);
+    req.plan.stable_prefix_segments = vec![
+        CanonicalSegment::new(
+            "sys-1",
+            SegmentKind::System,
+            TrustTier::User,
+            true,
+            "System rule 1",
+            vec![],
+        ),
+        CanonicalSegment::new(
+            "dev-1",
+            SegmentKind::Developer,
+            TrustTier::User,
+            true,
+            "Developer rule 2",
+            vec![],
+        ),
+        CanonicalSegment::new(
+            "mem-1",
+            SegmentKind::MemoryRecall,
+            TrustTier::User,
+            true,
+            "Memory context",
+            vec![],
+        ),
+        CanonicalSegment::new(
+            "user-1",
+            SegmentKind::UserMessage,
+            TrustTier::User,
+            true,
+            "Inspect Cargo.toml",
+            vec![],
+        ),
+        {
+            let mut seg = CanonicalSegment::new(
+                "asst-1",
+                SegmentKind::AssistantMessage,
+                TrustTier::Agent,
+                true,
+                "Reading now.",
+                vec![],
+            );
+            seg.tool_calls = vec![
+                ToolCallMeta {
+                    call_id: "toolu_paired".to_string(),
+                    tool_name: "read_file".to_string(),
+                    arguments_json: r#"{"path":"Cargo.toml"}"#.to_string(),
+                },
+                ToolCallMeta {
+                    call_id: "toolu_dangling".to_string(),
+                    tool_name: "read_file".to_string(),
+                    arguments_json: r#"{"path":"aborted.rs"}"#.to_string(),
+                },
+            ];
+            seg
+        },
+        {
+            let mut seg = CanonicalSegment::new(
+                "tool-1",
+                SegmentKind::ToolOutput,
+                TrustTier::Tool,
+                true,
+                "[package]\nname = \"axon\"",
+                vec![],
+            );
+            seg.tool_call_id = Some("toolu_paired".to_string());
+            seg.tool_name = Some("read_file".to_string());
+            seg
+        },
+    ];
+    req.plan.dynamic_suffix_segments = vec![
+        CanonicalSegment::new(
+            "tool-unpaired",
+            SegmentKind::ToolOutput,
+            TrustTier::Tool,
+            false,
+            "legacy tool output",
+            vec![],
+        ),
+        CanonicalSegment::new(
+            "user-2",
+            SegmentKind::UserMessage,
+            TrustTier::User,
+            false,
+            "Summarize it.",
+            vec![],
+        ),
+    ];
+
+    let client = GatewayClient::new(sample_config(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+
+    let resp = client
+        .send_anthropic_messages_stream(&req, |_| {})
+        .await
+        .expect("anthropic request ok");
+    assert_eq!(resp.output_text, "ok");
+
+    let cap = captured.lock().await;
+    assert_eq!(cap.path, "/v1/messages");
+    assert_eq!(cap.api_key.as_deref(), Some("sample-redaction-check"));
+    assert_eq!(cap.version.as_deref(), Some("2023-06-01"));
+    assert!(!cap.has_auth, "authorization header must be omitted");
+
+    let payload = cap.payload.as_ref().expect("captured payload");
+    let markers = count_cache_control_markers(payload);
+    assert!(
+        (1..=4).contains(&markers),
+        "cache_control markers must be in 1..=4, got {markers}"
+    );
+    assert_eq!(markers, 4);
+
+    // System blocks contain System + Developer.
+    let system = payload["system"].as_array().expect("system array");
+    assert_eq!(system.len(), 2);
+    assert_eq!(system[0]["text"], "System rule 1");
+    assert_eq!(system[1]["text"], "Developer rule 2");
+
+    // Messages must strictly alternate user -> assistant -> user.
+    let messages = payload["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[2]["role"], "user");
+
+    // First user message coalesced mem-1 + user-1.
+    let u0 = messages[0]["content"].as_array().expect("u0 content");
+    assert_eq!(u0.len(), 2);
+    assert_eq!(u0[0]["text"], "Memory context");
+    assert_eq!(u0[1]["text"], "Inspect Cargo.toml");
+    assert_eq!(u0[0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(u0[1]["cache_control"]["type"], "ephemeral");
+
+    // Assistant message has text + paired tool_use only (dangling stripped); cache_control on last block.
+    let a1 = messages[1]["content"].as_array().expect("a1 content");
+    assert_eq!(a1.len(), 2);
+    assert_eq!(a1[0]["type"], "text");
+    assert!(a1[0].get("cache_control").is_none());
+    assert_eq!(a1[1]["type"], "tool_use");
+    assert_eq!(a1[1]["id"], "toolu_paired");
+    assert_eq!(a1[1]["name"], "read_file");
+    assert_eq!(a1[1]["input"]["path"], "Cargo.toml");
+    assert_eq!(a1[1]["cache_control"]["type"], "ephemeral");
+
+    // Second user message coalesced tool_result + unpaired fallback text + user-2.
+    let u2 = messages[2]["content"].as_array().expect("u2 content");
+    assert_eq!(u2.len(), 3);
+    assert_eq!(u2[0]["type"], "tool_result");
+    assert_eq!(u2[0]["tool_use_id"], "toolu_paired");
+    assert_eq!(u2[0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(u2[1]["type"], "text");
+    assert_eq!(u2[1]["text"], "legacy tool output");
+    assert_eq!(u2[2]["type"], "text");
+    assert_eq!(u2[2]["text"], "Summarize it.");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn anthropic_messages_stream_decodes_text_thinking_tool_use_and_usage_receipt() {
+    let (base_url, server) = spawn_mock_server(move |req| {
+        assert_eq!(req.uri().path(), "/v1/messages");
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":80,\"output_tokens\":0}}}\n\n",
+            "event: ping\n",
+            "data: {\"type\":\"ping\"}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan A. \"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude!\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"src/lib.rs\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        format!("{base_url}/v1"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&["read_file"]);
+
+    let mut thinking_deltas = Vec::new();
+    let mut text_deltas = Vec::new();
+    let resp = client
+        .send_anthropic_messages_stream(&req, |ev| match ev {
+            OpenAiStreamDelta::Reasoning(r) => thinking_deltas.push(r.to_string()),
+            OpenAiStreamDelta::Text(t) => text_deltas.push(t.to_string()),
+        })
+        .await
+        .expect("anthropic stream ok");
+
+    assert_eq!(thinking_deltas, vec!["Plan A. "]);
+    assert_eq!(text_deltas, vec!["Hello ", "Claude!"]);
+    assert_eq!(resp.model, "claude-sonnet-4-5");
+    assert_eq!(resp.reasoning_content.as_deref(), Some("Plan A. "));
+    assert_eq!(resp.output_text, "Hello Claude!");
+    assert_eq!(resp.finish_reason.as_deref(), Some("tool_use"));
+
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].call_id, "toolu_01");
+    assert_eq!(resp.tool_calls[0].tool_name, "read_file");
+    assert_eq!(resp.tool_calls[0].access_mode, ToolAccessMode::ReadOnly);
+    assert_eq!(resp.tool_calls[0].arguments["path"], "src/lib.rs");
+
+    assert_eq!(resp.usage.uncached_input_tokens, Some(120));
+    assert_eq!(resp.usage.cached_input_tokens, Some(300));
+    assert_eq!(resp.usage.cache_creation_input_tokens, Some(80));
+    assert_eq!(resp.usage.total_input_tokens, Some(500));
+    assert_eq!(resp.usage.output_tokens, Some(42));
+    assert_eq!(resp.usage.provenance, UsageProvenance::SimulatedMockServer);
+    assert_eq!(
+        resp.usage.raw_source.as_deref(),
+        Some("anthropic_messages:test-provider")
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn anthropic_messages_stream_cancels_mid_stream_via_cancel_token() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let chunk = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"chunk1\"}}\n\n"
+            );
+            let _ = stream.write_all(chunk.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let client = GatewayClient::new(sample_config(
+        format!("http://{addr}/v1/messages"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let cancel = CancelToken::new();
+    let got_first = Arc::new(Notify::new());
+
+    let cancel_trigger = cancel.clone();
+    let got_first_wait = Arc::clone(&got_first);
+    let canceller = tokio::spawn(async move {
+        got_first_wait.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+    });
+
+    let mut seen = Vec::new();
+    let err = client
+        .send_anthropic_messages_stream_cancellable(&req, Some(&cancel), |ev| {
+            if let OpenAiStreamDelta::Text(t) = ev {
+                seen.push(t.to_string());
+                got_first.notify_one();
+            }
+        })
+        .await
+        .expect_err("must cancel mid-stream");
+
+    assert_eq!(err, GatewayError::Cancelled);
+    assert_eq!(seen, vec!["chunk1"]);
+    assert!(cancel.is_cancelled());
+
+    // Already-cancelled token fails immediately before HTTP I/O.
+    let pre_err = client
+        .send_anthropic_messages_stream_cancellable(&req, Some(&cancel), |_| {})
+        .await
+        .expect_err("must reject pre-cancelled token");
+    assert_eq!(pre_err, GatewayError::Cancelled);
+
+    canceller.abort();
+    server.abort();
+}

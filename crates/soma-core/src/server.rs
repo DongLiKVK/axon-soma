@@ -22,8 +22,8 @@ use tokio::task::JoinHandle;
 use crate::{
     AttachClientRequest, AxonDispatchParams, CompactSessionRequest, ConfigureGatewayRequest,
     CreateSessionRequest, InstallExtensionRequest, InvokeToolRequest, ResolveApprovalRequest,
-    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest,
-    ToggleExtensionRequest, WorkspaceConfigRequest, WriteMemoryRequest,
+    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchPermissionModeRequest,
+    SwitchViewModeRequest, ToggleExtensionRequest, WorkspaceConfigRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -230,6 +230,16 @@ pub async fn route_bridge_request(
             let id = (*id).to_string();
             match read_json::<SwitchViewModeRequest>(req).await {
                 Ok(body) => match bridge.switch_view_mode(&id, body.view_mode) {
+                    Ok(summary) => json_response(StatusCode::OK, &summary),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "permission-mode"]) => {
+            let id = (*id).to_string();
+            match read_json::<SwitchPermissionModeRequest>(req).await {
+                Ok(body) => match bridge.set_permission_mode(&id, body.permission_mode) {
                     Ok(summary) => json_response(StatusCode::OK, &summary),
                     Err(err) => error_response(err),
                 },

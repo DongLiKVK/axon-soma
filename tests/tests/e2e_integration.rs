@@ -636,6 +636,7 @@ async fn streaming_sse_tool_call_ops_policy_batch_and_preview_reingestion() {
         deny_tools,
         allow_tools: BTreeSet::new(),
         prompt_on_mutating: true,
+        ..RuleBasedExecutorPolicy::default()
     };
 
     let mutating_call = ToolCallRequest {

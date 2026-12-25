@@ -13,7 +13,7 @@ use crate::SomaError;
 pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
 
 /// Capabilities guaranteed by this Axon Soma runtime under Contract v1.
-pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &["skills.v1", "mcp.stdio.v1"];
+pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &["skills.v1", "mcp.stdio.v1", "hooks.v1"];
 
 /// Frozen Contract v1 capabilities accepted in manifests for compatibility but currently inactive.
 pub const FROZEN_EXTENSION_CAPABILITIES: &[&str] = &["presets.routing.v1", "ui.theme.v1"];
@@ -64,6 +64,8 @@ pub struct ExtensionManifestV1 {
     #[serde(default)]
     pub mcp_servers: Vec<ExtensionMcpServerV1>,
     #[serde(default)]
+    pub hooks: Vec<ExtensionHookV1>,
+    #[serde(default)]
     pub policy_hints: Option<ExtensionPolicyHintV1>,
     #[serde(default)]
     pub theme_tokens: BTreeMap<String, String>,
@@ -92,6 +94,40 @@ pub struct ExtensionMcpServerV1 {
     pub read_only_hint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+/// Lifecycle event supported by declarative `hooks.v1` extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEventV1 {
+    PreToolUse,
+    PostToolUse,
+    Stop,
+}
+
+/// Declarative subprocess hook declared by a v1 extension manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionHookV1 {
+    pub event: HookEventV1,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_pattern: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub fail_closed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveExtensionHook {
+    pub extension_id: String,
+    pub source_dir: PathBuf,
+    pub hook: ExtensionHookV1,
 }
 
 /// Runtime state of an extension's out-of-process MCP servers.
@@ -173,6 +209,8 @@ pub struct ExtensionRecordView {
     pub required_capabilities: Vec<String>,
     pub skills_count: usize,
     pub mcp_servers_count: usize,
+    #[serde(default)]
+    pub hooks_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_runtime_status: Option<McpRuntimeStatus>,
     #[serde(default)]
@@ -353,6 +391,46 @@ impl ExtensionRegistry {
         loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Degraded);
         loaded.view.mcp_tools.clear();
         loaded.view.mcp_tools_count = 0;
+        Some(loaded.view.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_hooks(&self, event: HookEventV1) -> Vec<ActiveExtensionHook> {
+        let mut out = Vec::new();
+        for (ext_id, loaded) in &self.records {
+            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                continue;
+            }
+            let Some(manifest) = &loaded.manifest else {
+                continue;
+            };
+            let source_dir = PathBuf::from(&loaded.view.source_dir);
+            for hook in &manifest.hooks {
+                if hook.event == event {
+                    out.push(ActiveExtensionHook {
+                        extension_id: ext_id.clone(),
+                        source_dir: source_dir.clone(),
+                        hook: hook.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_hook_degraded(
+        &mut self,
+        id: &str,
+        diagnostic: String,
+    ) -> Option<ExtensionRecordView> {
+        let loaded = self.records.get_mut(id)?;
+        loaded.view.health = ExtensionHealth::Degraded;
+        loaded.view.active_scope = None;
+        loaded.view.diagnostic = Some(diagnostic);
+        if loaded.view.mcp_servers_count > 0 {
+            loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Degraded);
+        }
         Some(loaded.view.clone())
     }
 
@@ -744,6 +822,45 @@ pub fn validate_manifest_v1(
         }
     }
 
+    for (idx, hook) in manifest.hooks.iter().enumerate() {
+        let cmd = hook.command.trim();
+        if cmd.is_empty() {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("hook #{idx} has empty command"),
+            ));
+        }
+        if cmd.contains('\0') || cmd.chars().any(|c| SHELL_METACHARS.contains(&c)) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("hook #{idx} command contains forbidden shell metacharacters or NUL byte"),
+            ));
+        }
+        if hook.args.iter().any(|arg| arg.contains('\0')) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("hook #{idx} arguments must not contain NUL bytes"),
+            ));
+        }
+        if let Some(pattern) = &hook.tool_pattern
+            && pattern.contains('\0')
+        {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("hook #{idx} tool_pattern must not contain NUL bytes"),
+            ));
+        }
+        for env_key in &hook.env_keys {
+            let trimmed = env_key.trim();
+            if crate::mcp_runtime::is_sensitive_env_key(trimmed) {
+                return Err((
+                    ExtensionHealth::Degraded,
+                    format!("hook #{idx} requests forbidden sensitive env key '{trimmed}'"),
+                ));
+            }
+        }
+    }
+
     if let Err(diag) = validate_theme_tokens(&manifest.theme_tokens) {
         return Err((ExtensionHealth::Degraded, diag));
     }
@@ -910,6 +1027,7 @@ fn load_single_extension(
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
                 mcp_servers_count: manifest.mcp_servers.len(),
+                hooks_count: manifest.hooks.len(),
                 mcp_runtime_status: (!manifest.mcp_servers.is_empty())
                     .then_some(McpRuntimeStatus::Stopped),
                 mcp_tools_count: 0,
@@ -939,6 +1057,7 @@ fn load_single_extension(
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
                 mcp_servers_count: manifest.mcp_servers.len(),
+                hooks_count: manifest.hooks.len(),
                 mcp_runtime_status: (!manifest.mcp_servers.is_empty())
                     .then_some(McpRuntimeStatus::Degraded),
                 mcp_tools_count: 0,
@@ -982,6 +1101,7 @@ fn load_single_extension(
             required_capabilities: manifest.required_capabilities.clone(),
             skills_count: manifest.skills.len(),
             mcp_servers_count: manifest.mcp_servers.len(),
+            hooks_count: manifest.hooks.len(),
             mcp_runtime_status,
             mcp_tools_count: 0,
             mcp_tools: Vec::new(),
@@ -1007,6 +1127,7 @@ fn degraded_record(id: &str, source_dir: String, diagnostic: String) -> LoadedEx
             required_capabilities: Vec::new(),
             skills_count: 0,
             mcp_servers_count: 0,
+            hooks_count: 0,
             mcp_runtime_status: None,
             mcp_tools_count: 0,
             mcp_tools: Vec::new(),

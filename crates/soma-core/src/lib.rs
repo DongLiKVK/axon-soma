@@ -5,6 +5,7 @@
 mod bridge;
 mod engine;
 mod extensions;
+mod hooks_runtime;
 mod mcp_runtime;
 mod server;
 mod text_match;
@@ -13,9 +14,11 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
+pub use axon_ops_adapter::PermissionMode;
 pub use bridge::*;
 pub use engine::*;
 pub use extensions::*;
+pub use hooks_runtime::*;
 pub use mcp_runtime::*;
 pub use server::*;
 pub use text_match::*;
@@ -117,6 +120,8 @@ pub struct SessionSummary {
     pub provider_id: String,
     pub mode: SessionMode,
     pub view_mode: ViewMode,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
     pub last_seq: u64,
     pub turn_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +160,25 @@ pub enum BridgeEvent {
     ViewModeSwitched {
         session_id: String,
         view_mode: ViewMode,
+    },
+    PermissionModeSwitched {
+        session_id: String,
+        permission_mode: PermissionMode,
+    },
+    SubagentStatusUpdated {
+        session_id: String,
+        job_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    HookExecuted {
+        session_id: String,
+        extension_id: String,
+        event: HookEventV1,
+        allowed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     PromptPlanned {
         session_id: String,
@@ -253,6 +277,9 @@ impl BridgeEvent {
             Self::ClientAttached { session_id, .. }
             | Self::ClientDetached { session_id, .. }
             | Self::ViewModeSwitched { session_id, .. }
+            | Self::PermissionModeSwitched { session_id, .. }
+            | Self::SubagentStatusUpdated { session_id, .. }
+            | Self::HookExecuted { session_id, .. }
             | Self::PromptPlanned { session_id, .. }
             | Self::TurnCompleted { session_id, .. }
             | Self::TurnDelta { session_id, .. }
@@ -295,6 +322,12 @@ pub struct SwitchViewModeRequest {
     pub view_mode: ViewMode,
 }
 
+/// Request payload for `POST /v1/sessions/{id}/permission-mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchPermissionModeRequest {
+    pub permission_mode: PermissionMode,
+}
+
 /// Request payload for `POST /v1/sessions/{id}/turns`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitTurnRequest {
@@ -319,6 +352,7 @@ pub enum GatewayApiFormat {
     AxonProtocol,
     #[default]
     OpenaiCompat,
+    AnthropicMessages,
 }
 
 /// Runtime gateway configuration request (`POST /v1/gateway`).

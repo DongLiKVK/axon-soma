@@ -936,6 +936,41 @@
           showToast(`扩展 ${ev.extension_id} 状态：${ev.status}`);
         }
         break;
+      case "permission_mode_switched":
+        appendFeed(
+          "system",
+          "PERMISSION MODE SWITCHED",
+          `Session permission mode switched to ${ev.permission_mode}.`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        showToast(`权限模式已切换：${ev.permission_mode}`);
+        refreshActiveDetail();
+        break;
+      case "subagent_status_updated":
+        appendFeed(
+          "dispatch",
+          `SUBAGENT · ${ev.job_id}`,
+          ev.summary ? `${ev.status}: ${ev.summary}` : String(ev.status || "updated"),
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
+      case "hook_executed": {
+        const verdict = ev.allowed ? "allow" : "deny";
+        const detail = ev.detail ? ` · ${ev.detail}` : "";
+        appendFeed(
+          ev.allowed ? "system" : "error",
+          `HOOK · ${ev.extension_id}`,
+          `${ev.event} (${verdict})${detail}`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
+      }
       default:
         break;
     }
@@ -2025,20 +2060,35 @@
       }
     });
 
+    const GATEWAY_PRESETS = {
+      openai: {
+        provider_id: "openai",
+        endpoint_url: "https://api.openai.com",
+        default_model: "gpt-4o-mini",
+        api_format: "openai_compat",
+      },
+      anthropic: {
+        provider_id: "anthropic",
+        endpoint_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-5",
+        api_format: "anthropic_messages",
+      },
+      ollama: {
+        provider_id: "ollama",
+        endpoint_url: "http://127.0.0.1:11434",
+        default_model: "qwen3:8b",
+        api_format: "openai_compat",
+      },
+    };
+
     document.querySelectorAll("[data-gw-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const p = btn.dataset.gwPreset;
-        if (p === "openai") {
-          $("gw-api-format").value = "openai_compat";
-          $("gw-provider-id").value = "openai";
-          $("gw-endpoint-url").value = "https://api.openai.com";
-          $("gw-model").value = "gpt-4o-mini";
-        } else if (p === "ollama") {
-          $("gw-api-format").value = "openai_compat";
-          $("gw-provider-id").value = "ollama";
-          $("gw-endpoint-url").value = "http://127.0.0.1:11434";
-          $("gw-model").value = "qwen3:8b";
-        }
+        const preset = GATEWAY_PRESETS[btn.dataset.gwPreset];
+        if (!preset) return;
+        $("gw-api-format").value = preset.api_format;
+        $("gw-provider-id").value = preset.provider_id;
+        $("gw-endpoint-url").value = preset.endpoint_url;
+        $("gw-model").value = preset.default_model;
       });
     });
 

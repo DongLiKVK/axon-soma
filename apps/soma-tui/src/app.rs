@@ -764,6 +764,57 @@ impl AppState {
                     format!("enabled={enabled} status={status}"),
                 );
             }
+            BridgeEvent::PermissionModeSwitched {
+                permission_mode, ..
+            } => {
+                if let Some(active) = self.active_session.as_mut() {
+                    active.permission_mode = permission_mode;
+                }
+                self.status_line = format!("Permission -> {}", permission_mode.as_str());
+                self.push_feed(
+                    FeedKind::System,
+                    "PERMISSION MODE",
+                    format!("switched to {}", permission_mode.as_str()),
+                );
+            }
+            BridgeEvent::SubagentStatusUpdated {
+                job_id,
+                status,
+                summary,
+                ..
+            } => {
+                let body = match summary {
+                    Some(text) if !text.is_empty() => {
+                        format!("job={job_id} status={status}\n{text}")
+                    }
+                    _ => format!("job={job_id} status={status}"),
+                };
+                self.push_feed(FeedKind::Engine, "SUBAGENT STATUS", body);
+            }
+            BridgeEvent::HookExecuted {
+                extension_id,
+                event,
+                allowed,
+                detail,
+                ..
+            } => {
+                let verdict = if allowed { "allow" } else { "deny" };
+                let body = match detail {
+                    Some(text) if !text.is_empty() => {
+                        format!("event={event:?} verdict={verdict} | {text}")
+                    }
+                    _ => format!("event={event:?} verdict={verdict}"),
+                };
+                self.push_feed(
+                    if allowed {
+                        FeedKind::System
+                    } else {
+                        FeedKind::Error
+                    },
+                    format!("HOOK · {extension_id}"),
+                    body,
+                );
+            }
         }
     }
 

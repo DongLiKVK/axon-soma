@@ -641,10 +641,12 @@
         <form class="dialog-form" id="gateway-config-form">
           <div class="quick-chips">
             <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
+            <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
             <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
           </div>
           <select id="gw-api-format" aria-label="API Format">
             <option value="openai_compat">openai_compat</option>
+            <option value="anthropic_messages">anthropic_messages</option>
           </select>
           <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
           <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>

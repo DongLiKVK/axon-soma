@@ -85,6 +85,10 @@
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/view-mode`, {
         view_mode: viewMode,
       }),
+    setPermissionMode: (sessionId, permissionMode) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/permission-mode`, {
+        permission_mode: permissionMode,
+      }),
     submitTurn: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/turns`, payload),
     cancelTurn: (sessionId) =>

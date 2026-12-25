@@ -34,6 +34,8 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "run_command",
     "context_recall",
     "compact_context",
+    "delegate_subagent",
+    "subagent_status",
 ];
 
 const SENSITIVE_ENV_PREFIXES: &[&str] = &[
@@ -869,7 +871,7 @@ fn parse_discovered_tools(
     Ok(out)
 }
 
-fn apply_sanitized_env(cmd: &mut Command, env_keys: &[String]) {
+pub(crate) fn apply_sanitized_env(cmd: &mut Command, env_keys: &[String]) {
     let vars = collect_sanitized_env(env_keys, |k| std::env::var_os(k));
     cmd.env_clear();
     for (k, v) in vars {
@@ -1082,7 +1084,7 @@ fn terminate_server_map(servers: &BTreeMap<String, Arc<Mutex<McpServerProcess>>>
     }
 }
 
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")

@@ -1,0 +1,703 @@
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use axon_cache::{CacheBreakpointPolicy, canonicalize_segment, plan_cache_breakpoints};
+use axon_protocol::{
+    CanonicalSegment, GatewayRequest, GatewayResponse, ProviderUsageReceipt, SegmentKind,
+    ToolAccessMode, ToolCallRequest, ToolSchema,
+};
+use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use url::Url;
+
+use crate::{
+    CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, ProviderAuth, SseDecoder,
+    http_status_error,
+};
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
+const ANTHROPIC_API_KEY_HEADER: &str = "x-api-key";
+const DEFAULT_MAX_TOKENS: u64 = 4096;
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl CacheControl {
+    const fn ephemeral() -> Self {
+        Self { kind: "ephemeral" }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicSystemBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type")]
+enum AnthropicContentBlock {
+    #[serde(rename = "text")]
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+impl AnthropicContentBlock {
+    fn set_cache_control(&mut self, cc: CacheControl) {
+        match self {
+            Self::Text { cache_control, .. }
+            | Self::ToolUse { cache_control, .. }
+            | Self::ToolResult { cache_control, .. } => {
+                *cache_control = Some(cc);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessage {
+    role: &'static str,
+    content: Vec<AnthropicContentBlock>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicToolDef<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a Value,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessagesRequest<'a> {
+    model: &'a str,
+    max_tokens: u64,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    system: Vec<AnthropicSystemBlock>,
+    messages: Vec<AnthropicMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<AnthropicToolDef<'a>>,
+}
+
+#[derive(Debug, Default)]
+struct PendingAnthropicToolCall {
+    id: String,
+    name: String,
+    input_buf: String,
+}
+
+#[derive(Debug, Default)]
+struct AnthropicAccum {
+    model: Option<String>,
+    output_text: String,
+    reasoning_content: String,
+    stop_reason: Option<String>,
+    input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    tool_calls: BTreeMap<usize, PendingAnthropicToolCall>,
+}
+
+impl GatewayClient {
+    /// Streams an Anthropic Messages API (`POST .../v1/messages`) SSE response,
+    /// invoking `on_event` for each text or thinking delta.
+    pub async fn send_anthropic_messages_stream<F>(
+        &self,
+        req: &GatewayRequest,
+        on_event: F,
+    ) -> Result<GatewayResponse, GatewayError>
+    where
+        F: FnMut(OpenAiStreamDelta<'_>),
+    {
+        self.send_anthropic_messages_stream_cancellable(req, None, on_event)
+            .await
+    }
+
+    /// Streams an Anthropic Messages API (`POST .../v1/messages`) SSE response with
+    /// cooperative cancellation via [`CancelToken`] and typed text/thinking deltas.
+    pub async fn send_anthropic_messages_stream_cancellable<F>(
+        &self,
+        req: &GatewayRequest,
+        cancel: Option<&CancelToken>,
+        mut on_event: F,
+    ) -> Result<GatewayResponse, GatewayError>
+    where
+        F: FnMut(OpenAiStreamDelta<'_>),
+    {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GatewayError::Cancelled);
+        }
+        req.plan.validate_tools()?;
+
+        let payload = build_anthropic_messages_payload(req)?;
+        let body = serde_json::to_vec(&payload)
+            .map_err(|err| GatewayError::Decode(format!("failed to serialize request: {err}")))?;
+
+        let suffix = anthropic_messages_suffix(self.base_url.path());
+        let url = self.endpoint_url(suffix, None)?;
+        let http_req = self.build_anthropic_http_request(&url, Bytes::from(body))?;
+
+        let resp = match cancel {
+            Some(c) => {
+                tokio::select! {
+                    biased;
+                    () = c.cancelled() => return Err(GatewayError::Cancelled),
+                    res = self.execute_http(http_req) => res?,
+                }
+            }
+            None => self.execute_http(http_req).await?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = self.collect_body(resp.into_body()).await?;
+            return Err(http_status_error(status, &bytes));
+        }
+
+        let mut body_stream = resp.into_body();
+        let mut decoder = SseDecoder::new();
+        let mut acc = AnthropicAccum::default();
+        let deadline = Duration::from_millis(self.config.timeout_ms);
+
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GatewayError::Cancelled);
+            }
+            let next_frame = match cancel {
+                Some(c) => {
+                    tokio::select! {
+                        biased;
+                        () = c.cancelled() => return Err(GatewayError::Cancelled),
+                        res = timeout(deadline, body_stream.frame()) => res,
+                    }
+                }
+                None => timeout(deadline, body_stream.frame()).await,
+            };
+            let Some(frame_res) = next_frame.map_err(|_| {
+                GatewayError::Transport("timed out reading Anthropic SSE frame".into())
+            })?
+            else {
+                break;
+            };
+            let frame = frame_res.map_err(|err| {
+                GatewayError::Transport(format!("Anthropic SSE read error: {err}"))
+            })?;
+            if let Ok(data) = frame.into_data() {
+                for sse in decoder.feed(&data)? {
+                    apply_anthropic_sse_event(
+                        sse.event.as_deref(),
+                        &sse.data,
+                        &mut acc,
+                        &mut on_event,
+                    )?;
+                }
+            }
+        }
+        if let Some(sse) = decoder.finish()? {
+            apply_anthropic_sse_event(sse.event.as_deref(), &sse.data, &mut acc, &mut on_event)?;
+        }
+
+        let total_input_tokens = acc.input_tokens.map(|uncached| {
+            uncached
+                .saturating_add(acc.cache_read_input_tokens.unwrap_or(0))
+                .saturating_add(acc.cache_creation_input_tokens.unwrap_or(0))
+        });
+
+        let usage = ProviderUsageReceipt {
+            total_input_tokens,
+            cached_input_tokens: acc.cache_read_input_tokens,
+            uncached_input_tokens: acc.input_tokens,
+            cache_creation_input_tokens: acc.cache_creation_input_tokens,
+            output_tokens: acc.output_tokens,
+            provenance: self.config.expected_provenance,
+            raw_source: Some(format!("anthropic_messages:{}", self.config.provider_id)),
+        };
+
+        let tool_calls = finalize_anthropic_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
+
+        Ok(GatewayResponse {
+            protocol_version: req.protocol_version,
+            request_id: req.request_id,
+            model: acc.model.unwrap_or_else(|| req.model.clone()),
+            output_text: acc.output_text,
+            reasoning_content: (!acc.reasoning_content.is_empty()).then_some(acc.reasoning_content),
+            tool_calls,
+            usage,
+            finish_reason: acc.stop_reason,
+        })
+    }
+
+    fn build_anthropic_http_request(
+        &self,
+        url: &Url,
+        body: Bytes,
+    ) -> Result<Request<Full<Bytes>>, GatewayError> {
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let host_header = format_host_header(url)?;
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(path_and_query)
+            .header(HOST, host_header)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "text/event-stream")
+            .header(
+                HeaderName::from_static(ANTHROPIC_VERSION_HEADER),
+                HeaderValue::from_static(ANTHROPIC_VERSION),
+            );
+
+        if let ProviderAuth::Bearer(token) = &self.config.auth {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                let value = HeaderValue::from_str(trimmed).map_err(|err| {
+                    GatewayError::InvalidConfig(format!("invalid x-api-key header: {err}"))
+                })?;
+                builder = builder.header(HeaderName::from_static(ANTHROPIC_API_KEY_HEADER), value);
+            }
+        }
+
+        builder
+            .body(Full::new(body))
+            .map_err(|err| GatewayError::Transport(format!("failed to build HTTP request: {err}")))
+    }
+}
+
+fn format_host_header(url: &Url) -> Result<String, GatewayError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| GatewayError::InvalidConfig("endpoint_url missing host".to_string()))?;
+    Ok(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+fn anthropic_messages_suffix(base_path: &str) -> &'static str {
+    let trimmed = base_path.trim_end_matches('/');
+    if trimmed.ends_with("/v1/messages") {
+        ""
+    } else if trimmed.ends_with("/v1") {
+        "/messages"
+    } else {
+        "/v1/messages"
+    }
+}
+
+fn build_anthropic_messages_payload(
+    req: &GatewayRequest,
+) -> Result<AnthropicMessagesRequest<'_>, GatewayError> {
+    let canonical_all: Vec<CanonicalSegment> = req
+        .plan
+        .stable_prefix_segments
+        .iter()
+        .chain(req.plan.dynamic_suffix_segments.iter())
+        .map(canonicalize_segment)
+        .collect();
+
+    let policy = CacheBreakpointPolicy {
+        max_breakpoints: MAX_CACHE_BREAKPOINTS,
+        min_prefix_bytes: 0,
+        chars_per_token_estimate: 4,
+    };
+    let breakpoint_plan = plan_cache_breakpoints(&canonical_all, &policy, None).map_err(|err| {
+        GatewayError::InvalidConfig(format!("cache breakpoint plan failed: {err}"))
+    })?;
+    let planned_indices: HashSet<usize> = breakpoint_plan
+        .breakpoints
+        .iter()
+        .map(|bp| bp.segment_index)
+        .take(MAX_CACHE_BREAKPOINTS)
+        .collect();
+
+    let tool_output_ids: HashSet<&str> = canonical_all
+        .iter()
+        .filter(|seg| seg.kind == SegmentKind::ToolOutput)
+        .filter_map(|seg| seg.tool_call_id.as_deref())
+        .filter(|cid| !cid.is_empty())
+        .collect();
+
+    let mut emitted_tool_use_ids: HashSet<String> = HashSet::new();
+    let mut system: Vec<AnthropicSystemBlock> = Vec::new();
+    let mut messages: Vec<AnthropicMessage> = Vec::new();
+    let mut placed_markers: usize = 0;
+
+    for (idx, seg) in canonical_all.iter().enumerate() {
+        let want_bp = planned_indices.contains(&idx) && placed_markers < MAX_CACHE_BREAKPOINTS;
+
+        match seg.kind {
+            SegmentKind::System | SegmentKind::Developer => {
+                if !seg.content.is_empty() {
+                    let cache_control = want_bp.then(|| {
+                        placed_markers += 1;
+                        CacheControl::ephemeral()
+                    });
+                    system.push(AnthropicSystemBlock {
+                        kind: "text",
+                        text: seg.content.clone(),
+                        cache_control,
+                    });
+                }
+            }
+            SegmentKind::AssistantMessage => {
+                let mut blocks: Vec<AnthropicContentBlock> = Vec::new();
+                if !seg.content.is_empty() {
+                    blocks.push(AnthropicContentBlock::Text {
+                        text: seg.content.clone(),
+                        cache_control: None,
+                    });
+                }
+                for tc in &seg.tool_calls {
+                    if tool_output_ids.contains(tc.call_id.as_str()) {
+                        let input = serde_json::from_str::<Value>(&tc.arguments_json)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        emitted_tool_use_ids.insert(tc.call_id.clone());
+                        blocks.push(AnthropicContentBlock::ToolUse {
+                            id: tc.call_id.clone(),
+                            name: tc.tool_name.clone(),
+                            input,
+                            cache_control: None,
+                        });
+                    }
+                }
+                if !blocks.is_empty() {
+                    if want_bp && let Some(last) = blocks.last_mut() {
+                        last.set_cache_control(CacheControl::ephemeral());
+                        placed_markers += 1;
+                    }
+                    push_or_merge_message(&mut messages, "assistant", blocks);
+                }
+            }
+            SegmentKind::ToolOutput => {
+                if let Some(cid) = seg.tool_call_id.as_deref()
+                    && emitted_tool_use_ids.contains(cid)
+                {
+                    let cache_control = want_bp.then(|| {
+                        placed_markers += 1;
+                        CacheControl::ephemeral()
+                    });
+                    push_or_merge_message(
+                        &mut messages,
+                        "user",
+                        vec![AnthropicContentBlock::ToolResult {
+                            tool_use_id: cid.to_string(),
+                            content: seg.content.clone(),
+                            cache_control,
+                        }],
+                    );
+                } else if !seg.content.is_empty() {
+                    let cache_control = want_bp.then(|| {
+                        placed_markers += 1;
+                        CacheControl::ephemeral()
+                    });
+                    push_or_merge_message(
+                        &mut messages,
+                        "user",
+                        vec![AnthropicContentBlock::Text {
+                            text: seg.content.clone(),
+                            cache_control,
+                        }],
+                    );
+                }
+            }
+            SegmentKind::UserMessage
+            | SegmentKind::MemoryRecall
+            | SegmentKind::CompactedSummary
+            | SegmentKind::AttachmentContext => {
+                if !seg.content.is_empty() {
+                    let cache_control = want_bp.then(|| {
+                        placed_markers += 1;
+                        CacheControl::ephemeral()
+                    });
+                    push_or_merge_message(
+                        &mut messages,
+                        "user",
+                        vec![AnthropicContentBlock::Text {
+                            text: seg.content.clone(),
+                            cache_control,
+                        }],
+                    );
+                }
+            }
+        }
+    }
+
+    if !req.plan.stable_prefix_segments.is_empty()
+        && placed_markers == 0
+        && let Some(last_sys) = system.last_mut()
+    {
+        last_sys.cache_control = Some(CacheControl::ephemeral());
+    }
+
+    if messages.is_empty() {
+        messages.push(AnthropicMessage {
+            role: "user",
+            content: vec![AnthropicContentBlock::Text {
+                text: ".".to_string(),
+                cache_control: None,
+            }],
+        });
+    }
+
+    let tools = req
+        .plan
+        .active_tools
+        .iter()
+        .map(|s| AnthropicToolDef {
+            name: &s.name,
+            description: &s.description,
+            input_schema: &s.input_schema,
+        })
+        .collect();
+
+    Ok(AnthropicMessagesRequest {
+        model: &req.model,
+        max_tokens: req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        stream: true,
+        temperature: req.temperature,
+        system,
+        messages,
+        tools,
+    })
+}
+
+fn push_or_merge_message(
+    messages: &mut Vec<AnthropicMessage>,
+    role: &'static str,
+    mut blocks: Vec<AnthropicContentBlock>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut()
+        && last.role == role
+    {
+        last.content.append(&mut blocks);
+    } else {
+        messages.push(AnthropicMessage {
+            role,
+            content: blocks,
+        });
+    }
+}
+
+fn apply_anthropic_sse_event<F>(
+    event_name: Option<&str>,
+    raw: &str,
+    acc: &mut AnthropicAccum,
+    on_event: &mut F,
+) -> Result<(), GatewayError>
+where
+    F: FnMut(OpenAiStreamDelta<'_>),
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let chunk: Value = serde_json::from_str(trimmed).map_err(|err| {
+        GatewayError::Decode(format!("failed to decode Anthropic SSE JSON: {err}"))
+    })?;
+
+    let event_type = chunk
+        .get("type")
+        .and_then(Value::as_str)
+        .or(event_name)
+        .unwrap_or("");
+
+    match event_type {
+        "message_start" => {
+            if let Some(message) = chunk.get("message") {
+                if let Some(model) = message.get("model").and_then(Value::as_str)
+                    && !model.trim().is_empty()
+                {
+                    acc.model = Some(model.to_string());
+                }
+                if let Some(usage) = message.get("usage").and_then(Value::as_object) {
+                    apply_anthropic_usage(usage, acc);
+                }
+            }
+        }
+        "content_block_start" => {
+            let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(block) = chunk.get("content_block")
+                && block.get("type").and_then(Value::as_str) == Some("tool_use")
+            {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                acc.tool_calls.insert(
+                    index,
+                    PendingAnthropicToolCall {
+                        id,
+                        name,
+                        input_buf: String::new(),
+                    },
+                );
+            }
+        }
+        "content_block_delta" => {
+            let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if let Some(delta) = chunk.get("delta") {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            acc.output_text.push_str(text);
+                            on_event(OpenAiStreamDelta::Text(text));
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
+                            && !thinking.is_empty()
+                        {
+                            acc.reasoning_content.push_str(thinking);
+                            on_event(OpenAiStreamDelta::Reasoning(thinking));
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            && let Some(pending) = acc.tool_calls.get_mut(&index)
+                        {
+                            pending.input_buf.push_str(partial);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "message_delta" => {
+            if let Some(stop_reason) = chunk
+                .get("delta")
+                .and_then(|d| d.get("stop_reason"))
+                .and_then(Value::as_str)
+            {
+                acc.stop_reason = Some(stop_reason.to_string());
+            }
+            if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
+                apply_anthropic_usage(usage, acc);
+            }
+        }
+        "error" => {
+            let msg = chunk
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| chunk.get("error").map(ToString::to_string))
+                .unwrap_or_else(|| trimmed.to_string());
+            return Err(GatewayError::Decode(format!(
+                "anthropic stream error: {msg}"
+            )));
+        }
+        "message_stop" | "ping" | "content_block_stop" => {}
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn apply_anthropic_usage(usage: &serde_json::Map<String, Value>, acc: &mut AnthropicAccum) {
+    if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
+        acc.input_tokens = Some(v);
+    }
+    if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        acc.cache_read_input_tokens = Some(v);
+    }
+    if let Some(v) = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        acc.cache_creation_input_tokens = Some(v);
+    }
+    if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
+        acc.output_tokens = Some(v);
+    }
+}
+
+fn finalize_anthropic_tool_calls(
+    pending: BTreeMap<usize, PendingAnthropicToolCall>,
+    active_tools: &[ToolSchema],
+) -> Result<Vec<ToolCallRequest>, GatewayError> {
+    let mut out = Vec::with_capacity(pending.len());
+    for (idx, tc) in pending {
+        if tc.name.trim().is_empty() {
+            continue;
+        }
+        let arguments = if tc.input_buf.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&tc.input_buf).map_err(|err| {
+                GatewayError::Decode(format!(
+                    "malformed tool call arguments for '{}': {err}",
+                    tc.name
+                ))
+            })?
+        };
+        let access_mode = active_tools
+            .iter()
+            .find(|s| s.name == tc.name)
+            .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
+        let call_id = if tc.id.trim().is_empty() {
+            format!("toolu_{idx}")
+        } else {
+            tc.id
+        };
+        let call = ToolCallRequest {
+            call_id,
+            tool_name: tc.name,
+            arguments,
+            access_mode,
+            timeout_ms: None,
+        };
+        call.validate()?;
+        out.push(call);
+    }
+    Ok(out)
+}

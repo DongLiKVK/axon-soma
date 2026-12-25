@@ -13,9 +13,10 @@ use serde::de::DeserializeOwned;
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
     ExtensionRecordView, ExtensionsOverview, GatewayStatusView, InvokeToolRequest,
-    InvokeToolResponse, PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail,
-    SessionSummary, SubmitTurnRequest, SwitchViewModeRequest, ToggleExtensionRequest,
-    ToolsOverview, TurnOutcome, ViewMode, WriteMemoryRequest,
+    InvokeToolResponse, PendingToolApproval, PermissionMode, ResolveApprovalRequest, RolloutPage,
+    SessionDetail, SessionSummary, SubmitTurnRequest, SwitchPermissionModeRequest,
+    SwitchViewModeRequest, ToggleExtensionRequest, ToolsOverview, TurnOutcome, ViewMode,
+    WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -171,6 +172,18 @@ impl BridgeHttpClient {
         self.post_json(
             &format!("/v1/sessions/{session_id}/view-mode"),
             &SwitchViewModeRequest { view_mode },
+        )
+        .await
+    }
+
+    pub async fn set_permission_mode(
+        &self,
+        session_id: &str,
+        permission_mode: PermissionMode,
+    ) -> Result<SessionSummary, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/permission-mode"),
+            &SwitchPermissionModeRequest { permission_mode },
         )
         .await
     }

@@ -4239,3 +4239,790 @@ async fn cache_economics_excludes_simulated_receipts_and_tracks_real_pairs() {
         econ.weighted_cache_hit_rate_pct
     );
 }
+
+#[tokio::test]
+async fn delegate_subagent_and_subagent_status_enforce_free_pool_and_worktree() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock mcp");
+    let addr = listener.local_addr().expect("mock mcp addr");
+    let captured: Arc<parking_lot::Mutex<Option<serde_json::Value>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let captured_bg = Arc::clone(&captured);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let captured_conn = Arc::clone(&captured_bg);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let captured_req = Arc::clone(&captured_conn);
+                    async move {
+                        assert_eq!(req.method(), Method::POST);
+                        assert_eq!(req.uri().path(), "/mcp");
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let tool_name = rpc["params"]["name"].as_str().unwrap_or("");
+                        let args = rpc["params"]["arguments"].clone();
+                        let resp_json = match tool_name {
+                            "axon_dispatch" => {
+                                *captured_req.lock() = Some(args);
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc["id"],
+                                    "result": {
+                                        "structuredContent": {
+                                            "ok": true,
+                                            "jobId": "job_sub_77",
+                                            "status": "queued"
+                                        }
+                                    }
+                                })
+                            }
+                            "axon_job_status" => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc["id"],
+                                "result": {
+                                    "structuredContent": {
+                                        "ok": true,
+                                        "jobId": args["jobId"],
+                                        "status": "completed",
+                                        "result": {
+                                            "fullText": "subagent done"
+                                        }
+                                    }
+                                }
+                            }),
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc["id"],
+                                "error": {
+                                    "code": -32601,
+                                    "message": "unknown tool"
+                                }
+                            }),
+                        };
+                        let bytes = serde_json::to_vec(&resp_json).unwrap();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(bytes)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: Some(AxonEngineConfig {
+            base_url: format!("http://{addr}"),
+            mcp_token: None,
+            timeout_ms: 5000,
+        }),
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+
+    let mut rx = bridge.subscribe();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "sub-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let paid = bridge
+        .invoke_tool_async(
+            "sub-s",
+            crate::InvokeToolRequest {
+                tool_name: "delegate_subagent".to_string(),
+                arguments: serde_json::json!({
+                    "prompt": "do expensive work",
+                    "max_cost_tier": "paid"
+                }),
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let paid_res = paid.result.expect("paid delegate_subagent result");
+    assert!(!paid_res.ok);
+    assert!(
+        paid_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("free_pool"),
+        "expected free_pool error, got: {:?}",
+        paid_res.error
+    );
+    assert!(
+        captured.lock().is_none(),
+        "paid request must not reach mock server"
+    );
+
+    let missing_owned = bridge
+        .invoke_tool_async(
+            "sub-s",
+            crate::InvokeToolRequest {
+                tool_name: "delegate_subagent".to_string(),
+                arguments: serde_json::json!({
+                    "prompt": "edit file",
+                    "role": "writer"
+                }),
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+    let missing_owned_res = missing_owned
+        .result
+        .expect("missing owned_files delegate_subagent result");
+    assert!(!missing_owned_res.ok);
+    assert!(
+        missing_owned_res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("owned_files"),
+        "expected owned_files error, got: {:?}",
+        missing_owned_res.error
+    );
+    assert!(
+        captured.lock().is_none(),
+        "writer request without owned_files must not reach mock server"
+    );
+
+    let dispatched = bridge
+        .invoke_tool_async(
+            "sub-s",
+            crate::InvokeToolRequest {
+                tool_name: "delegate_subagent".to_string(),
+                arguments: serde_json::json!({
+                    "prompt": "update lib.rs",
+                    "role": "writer",
+                    "owned_files": ["src/lib.rs"]
+                }),
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let dispatched_res = dispatched.result.expect("writer delegate_subagent result");
+    assert!(
+        dispatched_res.ok,
+        "expected writer dispatch to succeed, got: {:?}",
+        dispatched_res.error
+    );
+    let payload = captured
+        .lock()
+        .clone()
+        .expect("expected axon_dispatch payload");
+    assert_eq!(payload["maxCostTier"], "free_pool");
+    assert_eq!(payload["role"], "writer");
+    assert_eq!(payload["isolation"], "worktree");
+    assert_eq!(payload["keepWorktree"], true);
+    assert_eq!(payload["ownedFiles"], serde_json::json!(["src/lib.rs"]));
+
+    let polled = bridge
+        .invoke_tool_async(
+            "sub-s",
+            crate::InvokeToolRequest {
+                tool_name: "subagent_status".to_string(),
+                arguments: serde_json::json!({
+                    "job_id": "job_sub_77"
+                }),
+                timestamp_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+    let polled_res = polled.result.expect("subagent_status result");
+    assert!(
+        polled_res.ok,
+        "expected subagent_status to succeed, got: {:?}",
+        polled_res.error
+    );
+
+    let mut saw_status_updated = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let BridgeEvent::SubagentStatusUpdated {
+            session_id,
+            job_id,
+            status,
+            ..
+        } = evt
+            && session_id == "sub-s"
+            && job_id == "job_sub_77"
+            && status == "completed"
+        {
+            saw_status_updated = true;
+        }
+    }
+    assert!(
+        saw_status_updated,
+        "expected BridgeEvent::SubagentStatusUpdated for sub-s / job_sub_77 / completed"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn permission_modes_plan_only_safe_auto_auto_edit_and_ask_all() {
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("demo.txt"), "hello world\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+
+    let handle = start_bridge_server(
+        Arc::clone(&bridge),
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "perm-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    // Default SafeAuto: read-only git status executes; chained command and write_file require approval.
+    let ro_cmd = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "git status" }),
+                timestamp_ms: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(ro_cmd.status, "executed");
+
+    let chained_cmd = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "git status && echo blocked" }),
+                timestamp_ms: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(chained_cmd.status, "approval_required");
+
+    let write_resp = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "write_file".to_string(),
+                arguments: serde_json::json!({ "path": "new.txt", "content": "hi" }),
+                timestamp_ms: 4,
+            },
+        )
+        .unwrap();
+    assert_eq!(write_resp.status, "approval_required");
+
+    // Switch to PlanOnly via HTTP endpoint.
+    let (st, body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions/perm-s/permission-mode",
+        Some(serde_json::json!({ "permission_mode": "plan_only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let summary: SessionSummary = serde_json::from_slice(&body).unwrap();
+    assert_eq!(summary.permission_mode, crate::PermissionMode::PlanOnly);
+
+    let plan_edit_err = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "demo.txt",
+                    "old_str": "hello",
+                    "new_str": "hi"
+                }),
+                timestamp_ms: 5,
+            },
+        )
+        .expect_err("edit_file must fail in plan_only mode");
+    assert!(
+        plan_edit_err.to_string().contains("plan_only"),
+        "expected plan_only error, got: {plan_edit_err}"
+    );
+
+    // Switch to AutoEdit: edit_file executes automatically; run_command requires approval.
+    bridge
+        .set_permission_mode("perm-s", crate::PermissionMode::AutoEdit)
+        .unwrap();
+    let auto_edit = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "demo.txt",
+                    "old_str": "hello",
+                    "new_str": "hi"
+                }),
+                timestamp_ms: 6,
+            },
+        )
+        .unwrap();
+    assert_eq!(auto_edit.status, "executed");
+
+    let auto_edit_cmd = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "git status" }),
+                timestamp_ms: 7,
+            },
+        )
+        .unwrap();
+    assert_eq!(auto_edit_cmd.status, "approval_required");
+
+    // Switch to AskAll: even read-only run_command requires approval.
+    bridge
+        .set_permission_mode("perm-s", crate::PermissionMode::AskAll)
+        .unwrap();
+    let ask_all_cmd = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "git status" }),
+                timestamp_ms: 8,
+            },
+        )
+        .unwrap();
+    assert_eq!(ask_all_cmd.status, "approval_required");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn hooks_v1_pre_tool_deny_post_tool_trigger_and_fault_isolation() {
+    let (shell_cmd, shell_flag) = if cfg!(windows) {
+        ("cmd.exe", "/C")
+    } else {
+        ("sh", "-c")
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("note.txt"), "hook test body\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    let mut rx = bridge.subscribe();
+
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "hook-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "hook-deny",
+                "name": "Hook Deny",
+                "version": "1.0.0",
+                "required_capabilities": ["hooks.v1"],
+                "hooks": [{
+                    "event": "pre_tool_use",
+                    "matcher": "read_file",
+                    "command": shell_cmd,
+                    "args": [shell_flag, "exit 2"]
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 2,
+        })
+        .unwrap();
+
+    let deny_err = bridge
+        .invoke_tool(
+            "hook-s",
+            crate::InvokeToolRequest {
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "note.txt" }),
+                timestamp_ms: 3,
+            },
+        )
+        .expect_err("pre_tool_use exit 2 must deny read_file");
+    let deny_msg = deny_err.to_string();
+    assert!(
+        deny_msg.contains("exit 2") || deny_msg.contains("blocked"),
+        "expected 'exit 2' or 'blocked' in deny error, got: {deny_msg}"
+    );
+
+    bridge
+        .toggle_extension(
+            "hook-deny",
+            crate::ToggleExtensionRequest {
+                enabled: false,
+                timestamp_ms: 4,
+            },
+        )
+        .unwrap();
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "hook-crash",
+                "name": "Hook Crash",
+                "version": "1.0.0",
+                "required_capabilities": ["hooks.v1"],
+                "hooks": [{
+                    "event": "pre_tool_use",
+                    "matcher": "read_file",
+                    "command": shell_cmd,
+                    "args": [shell_flag, "exit 1"],
+                    "fail_closed": false
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 5,
+        })
+        .unwrap();
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "hook-post",
+                "name": "Hook Post",
+                "version": "1.0.0",
+                "required_capabilities": ["hooks.v1"],
+                "hooks": [{
+                    "event": "post_tool_use",
+                    "matcher": "*",
+                    "command": shell_cmd,
+                    "args": [shell_flag, "exit 0"]
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 6,
+        })
+        .unwrap();
+
+    let read_resp = bridge
+        .invoke_tool(
+            "hook-s",
+            crate::InvokeToolRequest {
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "note.txt" }),
+                timestamp_ms: 7,
+            },
+        )
+        .unwrap();
+    assert_eq!(read_resp.status, "executed");
+
+    let ov = bridge.extensions_overview();
+    let crash_ext = ov
+        .extensions
+        .iter()
+        .find(|e| e.id == "hook-crash")
+        .expect("hook-crash extension in overview");
+    assert_eq!(crash_ext.health, crate::ExtensionHealth::Degraded);
+
+    let mut saw_post_hook = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let BridgeEvent::HookExecuted {
+            extension_id,
+            event,
+            allowed,
+            ..
+        } = evt
+            && extension_id == "hook-post"
+            && event == crate::HookEventV1::PostToolUse
+            && allowed
+        {
+            saw_post_hook = true;
+        }
+    }
+    assert!(
+        saw_post_hook,
+        "expected BridgeEvent::HookExecuted for hook-post / PostToolUse / allowed=true"
+    );
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "hook-closed",
+                "name": "Hook Closed",
+                "version": "1.0.0",
+                "required_capabilities": ["hooks.v1"],
+                "hooks": [{
+                    "event": "pre_tool_use",
+                    "matcher": "read_file",
+                    "command": shell_cmd,
+                    "args": [shell_flag, "exit 1"],
+                    "fail_closed": true
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 8,
+        })
+        .unwrap();
+
+    let closed_err = bridge
+        .invoke_tool(
+            "hook-s",
+            crate::InvokeToolRequest {
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "note.txt" }),
+                timestamp_ms: 9,
+            },
+        )
+        .expect_err("fail_closed hook exit 1 must block read_file");
+    assert!(
+        closed_err.to_string().contains("exit"),
+        "expected 'exit' in fail_closed error, got: {closed_err}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_messages_gateway_turn_streams_deltas_tools_and_cache_receipts() {
+    use std::sync::atomic::AtomicBool;
+
+    const DUMMY_HDR: &str = "dummy-local-header-val";
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock anthropic");
+    let mock_addr = listener.local_addr().expect("mock anthropic addr");
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let headers_ok = Arc::new(AtomicBool::new(true));
+    let saw_cache_control = Arc::new(AtomicBool::new(false));
+
+    let count_bg = Arc::clone(&call_count);
+    let headers_bg = Arc::clone(&headers_ok);
+    let cache_bg = Arc::clone(&saw_cache_control);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count_conn = Arc::clone(&count_bg);
+            let headers_conn = Arc::clone(&headers_bg);
+            let cache_conn = Arc::clone(&cache_bg);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let count_req = Arc::clone(&count_conn);
+                    let headers_req = Arc::clone(&headers_conn);
+                    let cache_req = Arc::clone(&cache_conn);
+                    async move {
+                        assert_eq!(req.method(), Method::POST);
+                        assert_eq!(req.uri().path(), "/v1/messages");
+
+                        let api_key_ok =
+                            req.headers().get("x-api-key").and_then(|v| v.to_str().ok())
+                                == Some(DUMMY_HDR);
+                        let version_ok = req
+                            .headers()
+                            .get("anthropic-version")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("2023-06-01");
+                        let auth_absent = req.headers().get("authorization").is_none();
+                        if !(api_key_ok && version_ok && auth_absent) {
+                            headers_req.store(false, Ordering::SeqCst);
+                        }
+
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let body_str = String::from_utf8_lossy(&raw);
+                        if body_str.contains("cache_control") {
+                            cache_req.store(true, Ordering::SeqCst);
+                        }
+
+                        let round = count_req.fetch_add(1, Ordering::SeqCst);
+                        let sse = if round == 0 {
+                            concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking file\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done reading hello.txt\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":8}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n"
+                            )
+                        };
+
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("hello.txt"), "anthropic works!\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("anthropic-loopback-test".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("claude-sonnet-4-5".to_string()),
+            api_format: crate::GatewayApiFormat::AnthropicMessages,
+            api_key: Some(DUMMY_HDR.to_string()),
+            expected_provenance: Some(UsageProvenance::RealProviderReceipt),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut rx = bridge.subscribe();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "anth-s".to_string(),
+            model_id: "claude-sonnet-4-5".to_string(),
+            provider_id: "anthropic-loopback-test".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let out = bridge
+        .submit_turn(
+            "anth-s",
+            SubmitTurnRequest {
+                content: "read hello.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(out.output_text.as_deref(), Some("done reading hello.txt"));
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    assert!(
+        headers_ok.load(Ordering::SeqCst),
+        "expected x-api-key, anthropic-version=2023-06-01, and absent authorization header"
+    );
+    assert!(
+        saw_cache_control.load(Ordering::SeqCst),
+        "expected cache_control in Anthropic Messages request body"
+    );
+
+    let usage = out.usage.expect("provider usage receipt");
+    assert_eq!(usage.uncached_input_tokens, Some(40));
+    assert_eq!(usage.cached_input_tokens, Some(80));
+    assert_eq!(usage.cache_creation_input_tokens, Some(0));
+    assert_eq!(usage.total_input_tokens, Some(120));
+    assert_eq!(usage.provenance, UsageProvenance::RealProviderReceipt);
+
+    let mut reasoning_deltas = String::new();
+    let mut turn_deltas = String::new();
+    while let Ok(evt) = rx.try_recv() {
+        match evt {
+            BridgeEvent::ReasoningDelta {
+                session_id, delta, ..
+            } if session_id == "anth-s" => reasoning_deltas.push_str(&delta),
+            BridgeEvent::TurnDelta {
+                session_id, delta, ..
+            } if session_id == "anth-s" => turn_deltas.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert!(
+        reasoning_deltas.contains("checking file"),
+        "expected ReasoningDelta containing 'checking file', got: {reasoning_deltas:?}"
+    );
+    assert!(
+        turn_deltas.contains("done reading hello.txt"),
+        "expected TurnDelta containing 'done reading hello.txt', got: {turn_deltas:?}"
+    );
+
+    server_task.abort();
+}

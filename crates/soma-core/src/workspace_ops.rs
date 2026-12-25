@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use axon_ops_adapter::{
     CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, OpsTransportKind,
-    ResultHandle, ResultStore, RuleBasedExecutorPolicy, SchemaLoader, ToolDirectory,
-    ToolDirectoryEntry, reject_legacy_ops_api,
+    PermissionMode, ResultHandle, ResultStore, RuleBasedExecutorPolicy, SchemaLoader,
+    ToolDirectory, ToolDirectoryEntry, reject_legacy_ops_api,
 };
 use axon_protocol::{
     ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema, sha256_hex,
@@ -113,6 +113,12 @@ impl LocalWorkspaceOps {
         self.tools.values().map(|t| t.schema.clone()).collect()
     }
 
+    /// Evaluates a tool call under the given session permission mode.
+    #[must_use]
+    pub fn evaluate_with_mode(&self, call: &ToolCallRequest, mode: PermissionMode) -> ExecDecision {
+        self.policy.evaluate_with_mode(call, mode)
+    }
+
     /// Computes a human-reviewable preview (unified diff or command block) prior to execution.
     pub fn preview_call(&self, call: &ToolCallRequest) -> Result<Option<String>, SomaError> {
         let root = self.workspace_root();
@@ -195,6 +201,12 @@ impl LocalWorkspaceOps {
                 Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
+            name @ ("delegate_subagent" | "subagent_status") => (
+                false,
+                String::new(),
+                None,
+                Some(format!("{name} is handled by SessionBridge")),
+            ),
             other => (
                 false,
                 String::new(),
@@ -564,6 +576,76 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 idempotent: false,
             },
             vec!["context".to_string(), "compact".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "delegate_subagent".to_string(),
+                description: "Delegate an isolated subagent task to the local axon-rs compute pool (127.0.0.1:4771). Defaults to max_cost_tier='free_pool'. Writer tasks require 1..=32 non-empty owned_files and automatically run inside an isolated git worktree.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["prompt"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Self-contained task assignment for the subagent."
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["readonly", "writer"],
+                            "description": "Subagent role (defaults to 'readonly')."
+                        },
+                        "owned_files": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Exclusive repo-relative file paths for role='writer' (1..=32 entries required)."
+                        },
+                        "max_cost_tier": {
+                            "type": "string",
+                            "description": "Maximum allowed cost tier (defaults to 'free_pool'; paid tiers are blocked unless explicitly enabled)."
+                        },
+                        "workspace_key": {
+                            "type": "string",
+                            "description": "Optional repository root path (defaults to active workspace root)."
+                        },
+                        "async_mode": {
+                            "type": "boolean",
+                            "description": "Dispatch asynchronously and return job_id immediately (defaults to true)."
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec![
+                "subagent".to_string(),
+                "delegate".to_string(),
+                "axon".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "subagent_status".to_string(),
+                description: "Query the current status, output summary, and worktree metadata of a delegated axon-rs subagent job by job_id.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["job_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_id": {
+                            "type": "string",
+                            "description": "Job ID returned by delegate_subagent."
+                        }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "subagent".to_string(),
+                "status".to_string(),
+                "axon".to_string(),
+            ],
         ),
     ];
 

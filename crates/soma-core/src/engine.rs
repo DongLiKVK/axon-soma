@@ -152,6 +152,10 @@ pub struct AxonDispatchParams {
     pub owned_files: Vec<String>,
     #[serde(default = "default_true")]
     pub async_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_worktree: Option<bool>,
 }
 
 impl Default for AxonDispatchParams {
@@ -163,6 +167,8 @@ impl Default for AxonDispatchParams {
             workspace_key: None,
             owned_files: Vec::new(),
             async_mode: true,
+            isolation: None,
+            keep_worktree: None,
         }
     }
 }
@@ -260,6 +266,19 @@ impl AxonEngineClient {
                 "dispatch prompt must not be empty".to_string(),
             ));
         }
+        let is_writer = params.role == "writer";
+        if is_writer {
+            if params.owned_files.is_empty() || params.owned_files.len() > 32 {
+                return Err(SomaError::InvalidRequest(
+                    "writer dispatch requires 1..=32 owned_files".to_string(),
+                ));
+            }
+            if params.owned_files.iter().any(|path| path.trim().is_empty()) {
+                return Err(SomaError::InvalidRequest(
+                    "writer dispatch owned_files must not contain blank entries".to_string(),
+                ));
+            }
+        }
         let mut args = serde_json::json!({
             "prompt": params.prompt,
             "role": params.role,
@@ -271,6 +290,17 @@ impl AxonEngineClient {
         }
         if !params.owned_files.is_empty() {
             args["ownedFiles"] = serde_json::json!(params.owned_files);
+        }
+        if is_writer {
+            args["isolation"] = serde_json::json!("worktree");
+            args["keepWorktree"] = serde_json::json!(true);
+        } else {
+            if let Some(isolation) = params.isolation {
+                args["isolation"] = serde_json::Value::String(isolation);
+            }
+            if let Some(keep_worktree) = params.keep_worktree {
+                args["keepWorktree"] = serde_json::Value::Bool(keep_worktree);
+            }
         }
         self.call_mcp_tool("axon_dispatch", args).await
     }
