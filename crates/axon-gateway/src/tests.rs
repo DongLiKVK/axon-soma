@@ -610,3 +610,46 @@ async fn axon_stream_with_callback_invokes_delta_handler_and_checks_provenance()
     assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
     server.abort();
 }
+
+#[tokio::test]
+async fn openai_chat_stream_assembles_fragmented_tool_calls_and_preserves_access_mode() {
+    let (base_url, server) = spawn_mock_server(move |_req| {
+        let sse = concat!(
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"content\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let mut req = sample_request(&[]);
+    req.plan.active_tools.push(ToolSchema {
+        name: "write_file".to_string(),
+        description: "write file".to_string(),
+        access_mode: ToolAccessMode::Mutating,
+        input_schema: json!({"type": "object"}),
+        idempotent: false,
+    });
+
+    let resp = client
+        .send_openai_chat_stream(&req, |_| {})
+        .await
+        .expect("stream ok");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].call_id, "call_abc");
+    assert_eq!(resp.tool_calls[0].tool_name, "write_file");
+    assert_eq!(resp.tool_calls[0].access_mode, ToolAccessMode::Mutating);
+    assert_eq!(resp.tool_calls[0].arguments["path"], "a.txt");
+    assert_eq!(resp.tool_calls[0].arguments["content"], "hi");
+    server.abort();
+}

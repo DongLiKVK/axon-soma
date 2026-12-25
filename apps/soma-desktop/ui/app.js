@@ -20,6 +20,8 @@
     hasMore: false,
     totalRecords: 0,
     streamingCard: null,
+    pendingApprovals: new Map(),
+    approvalCards: new Map(),
     engineTimer: null,
     toastTimer: null,
   };
@@ -483,6 +485,33 @@
         }
         appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
         break;
+      case "tool_call_proposed":
+        appendFeed(
+          "tool",
+          `TOOL PROPOSED · ${ev.tool_name}`,
+          ev.arguments_preview || "{}",
+          [`mode=${ev.access_mode}`, `call=${ev.call_id.slice(0, 14)}`],
+          false
+        );
+        break;
+      case "approval_requested":
+        renderApprovalCard(ev.approval);
+        break;
+      case "approval_resolved":
+        markApprovalResolved(ev.approval_id, ev.approved, ev.reason);
+        break;
+      case "tool_call_finished": {
+        const meta = [`ok=${ev.ok}`, `call=${ev.call_id.slice(0, 14)}`];
+        if (ev.offloaded_handle) {
+          meta.push(`offloaded=${ev.offloaded_handle.byte_len}B`);
+        }
+        let body = ev.output_preview || "(empty)";
+        if (ev.unified_diff) {
+          body += `\n\`\`\`diff\n${ev.unified_diff}\n\`\`\``;
+        }
+        appendFeed(ev.ok ? "tool" : "error", `TOOL RESULT · ${ev.tool_name}`, body, meta, true);
+        break;
+      }
       case "engine_dispatched":
         appendFeed(
           "dispatch",
@@ -533,6 +562,15 @@
       page = { records: (detail.records || []).slice(-50), has_more: false, oldest_seq: null, total_records: (detail.records || []).length };
     }
     resetFeed(detail, page);
+    state.pendingApprovals.clear();
+    state.approvalCards.clear();
+    updateApprovalsBadge();
+    try {
+      const approvals = await API.listApprovals(sessionId);
+      for (const appr of approvals || []) renderApprovalCard(appr);
+    } catch {
+      // ignore
+    }
     if (detail.summary.view_mode === "studio" || detail.summary.view_mode === "geek_tui") {
       applyViewMode(detail.summary.view_mode, true);
     }
@@ -598,6 +636,114 @@
         el("div", { className: "empty-hint", text: "无法读取任务列表" })
       );
     }
+  }
+
+  function updateApprovalsBadge() {
+    const badge = $("ribbon-approvals");
+    if (!badge) return;
+    const count = state.pendingApprovals.size;
+    badge.textContent = String(count);
+    badge.className = count > 0 ? "badge badge-amber" : "badge badge-subtle";
+  }
+
+  function renderApprovalCard(approval) {
+    if (!approval || state.approvalCards.has(approval.approval_id)) return;
+    state.pendingApprovals.set(approval.approval_id, approval);
+    updateApprovalsBadge();
+
+    const stream = $("event-stream");
+    const statusBadge = el("span", { className: "badge badge-amber", text: "MUTATING · APPROVAL REQUIRED" });
+    const body = el("div", { className: "feed-body" });
+    body.appendChild(el("p", { className: "rich-p", text: `${approval.reason} — ${approval.summary}` }));
+    if (approval.unified_diff) {
+      body.appendChild(buildCodeBlock("diff", approval.unified_diff));
+    }
+
+    const approveBtn = el("button", { type: "button", className: "btn btn-sm btn-approve", text: "Approve & Execute" });
+    const rejectBtn = el("button", { type: "button", className: "btn btn-sm btn-reject", text: "Reject" });
+    const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
+
+    approveBtn.addEventListener("click", async () => {
+      approveBtn.disabled = true;
+      rejectBtn.disabled = true;
+      try {
+        await API.resolveApproval(state.activeSessionId, approval.approval_id, {
+          approve: true,
+          timestamp_ms: Date.now(),
+        });
+      } catch (err) {
+        showToast(`审批失败: ${err.message}`, true);
+        approveBtn.disabled = false;
+        rejectBtn.disabled = false;
+      }
+    });
+
+    rejectBtn.addEventListener("click", async () => {
+      approveBtn.disabled = true;
+      rejectBtn.disabled = true;
+      try {
+        await API.resolveApproval(state.activeSessionId, approval.approval_id, {
+          approve: false,
+          reason: "rejected from Studio UI",
+          timestamp_ms: Date.now(),
+        });
+      } catch (err) {
+        showToast(`拒绝失败: ${err.message}`, true);
+        approveBtn.disabled = false;
+        rejectBtn.disabled = false;
+      }
+    });
+
+    const card = el("article", { className: "feed-card kind-approval" }, [
+      el("div", { className: "feed-head" }, [
+        el("span", { className: "feed-title", text: `APPROVAL · ${approval.call.tool_name}` }),
+        statusBadge,
+      ]),
+      body,
+      actions,
+      el("div", { className: "feed-meta" }, [
+        el("span", { text: `id=${approval.approval_id}` }),
+      ]),
+    ]);
+    state.approvalCards.set(approval.approval_id, { card, statusBadge, actions });
+    stream.appendChild(card);
+    while (stream.children.length > MAX_DOM_CARDS) {
+      stream.removeChild(stream.firstElementChild);
+    }
+    stream.scrollTop = stream.scrollHeight;
+    updateDomCap();
+  }
+
+  function markApprovalResolved(approvalId, approved, reason) {
+    state.pendingApprovals.delete(approvalId);
+    updateApprovalsBadge();
+    const rec = state.approvalCards.get(approvalId);
+    if (!rec) return;
+    rec.statusBadge.textContent = approved ? "APPROVED" : `REJECTED${reason ? `: ${reason}` : ""}`;
+    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-rose";
+    rec.actions.remove();
+  }
+
+  async function refreshToolsOverview() {
+    try {
+      const ov = await API.getTools();
+      const input = $("ws-root-input");
+      if (input && ov.workspace_root) input.value = ov.workspace_root;
+    } catch {
+      // ignore
+    }
+  }
+
+  function syncToolFormFields() {
+    const name = $("tool-name-select").value;
+    const isMut = name === "write_file" || name === "run_command";
+    const badge = $("tool-mode-badge");
+    badge.textContent = isMut ? "mutating" : "read_only";
+    badge.className = isMut ? "badge badge-amber" : "badge badge-cyan";
+    $("tool-arg-path").classList.toggle("is-hidden", name === "run_command");
+    $("tool-arg-query").classList.toggle("is-hidden", name !== "search_text" && name !== "run_command");
+    $("tool-arg-query").placeholder = name === "run_command" ? "shell command (e.g. cargo --version)" : "search query";
+    $("tool-arg-content").classList.toggle("is-hidden", name !== "write_file");
   }
 
   async function refreshGatewayStatus() {
@@ -750,11 +896,64 @@
           appendFeed(
             "system",
             "SLASH COMMANDS",
-            "/new <id> · /mode <studio|geek_tui|native_tui> · /live <msg> · /gateway · /dispatch <prompt> · /engine · /mem <topic> <text> · /recall <query> · /audit · /tui · /help",
+            "/new <id> · /mode <studio|geek_tui|native_tui> · /live <msg> · /gateway · /tools · /ls [path] · /read <path> · /grep <q> · /approve <id> · /reject <id> · /dispatch <prompt> · /engine · /mem <topic> <text> · /recall <query> · /audit · /tui · /help",
             [],
             false
           );
           break;
+        case "/tools": {
+          const ov = await API.getTools();
+          appendFeed(
+            "system",
+            `TOOLS · ${ov.workspace_root}`,
+            (ov.tools || []).map((t) => `- ${t.name} (${t.access_mode}): ${t.summary}`).join("\n"),
+            [],
+            false
+          );
+          break;
+        }
+        case "/ls":
+          await API.invokeTool(state.activeSessionId, {
+            tool_name: "list_files",
+            arguments: rest ? { path: rest } : {},
+            timestamp_ms: Date.now(),
+          });
+          break;
+        case "/read":
+          if (!rest) throw new Error("用法: /read <path>");
+          await API.invokeTool(state.activeSessionId, {
+            tool_name: "read_file",
+            arguments: { path: rest },
+            timestamp_ms: Date.now(),
+          });
+          break;
+        case "/grep":
+          if (!rest) throw new Error("用法: /grep <query>");
+          await API.invokeTool(state.activeSessionId, {
+            tool_name: "search_text",
+            arguments: { query: rest },
+            timestamp_ms: Date.now(),
+          });
+          break;
+        case "/approve": {
+          const id = rest || Array.from(state.pendingApprovals.keys())[0];
+          if (!id) throw new Error("无待审批项");
+          await API.resolveApproval(state.activeSessionId, id, {
+            approve: true,
+            timestamp_ms: Date.now(),
+          });
+          break;
+        }
+        case "/reject": {
+          const id = rest || Array.from(state.pendingApprovals.keys())[0];
+          if (!id) throw new Error("无待审批项");
+          await API.resolveApproval(state.activeSessionId, id, {
+            approve: false,
+            reason: "rejected via command",
+            timestamp_ms: Date.now(),
+          });
+          break;
+        }
         case "/gateway":
           await refreshGatewayStatus();
           appendFeed(
@@ -875,6 +1074,56 @@
     $("btn-open-tui").addEventListener("click", runOpenNativeTui);
     $("btn-refresh-engine").addEventListener("click", refreshEngine);
     $("btn-load-older").addEventListener("click", loadOlderRecords);
+    $("tool-name-select").addEventListener("change", syncToolFormFields);
+    syncToolFormFields();
+
+    $("workspace-root-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await API.setWorkspace($("ws-root-input").value.trim());
+        $("ws-root-input").value = res.workspace_root;
+        showToast("已切换工作区沙箱");
+      } catch (err) {
+        showToast(`切换工作区失败: ${err.message}`, true);
+      }
+    });
+
+    $("tool-invoke-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.activeSessionId) return;
+      const toolName = $("tool-name-select").value;
+      const args = {};
+      const pathVal = $("tool-arg-path").value.trim();
+      const queryVal = $("tool-arg-query").value.trim();
+      const contentVal = $("tool-arg-content").value;
+      if (toolName === "list_files") {
+        if (pathVal) args.path = pathVal;
+      } else if (toolName === "read_file") {
+        args.path = pathVal;
+      } else if (toolName === "search_text") {
+        args.query = queryVal;
+        if (pathVal) args.path = pathVal;
+      } else if (toolName === "write_file") {
+        args.path = pathVal;
+        args.content = contentVal;
+      } else if (toolName === "run_command") {
+        args.command = queryVal;
+      }
+      try {
+        const res = await API.invokeTool(state.activeSessionId, {
+          tool_name: toolName,
+          arguments: args,
+          timestamp_ms: Date.now(),
+        });
+        if (res.status === "approval_required") {
+          showToast("操作需审批，请在对话流中确认 Diff");
+        } else {
+          showToast(`工具 ${toolName} 执行完成`);
+        }
+      } catch (err) {
+        showToast(`工具调用失败: ${err.message}`, true);
+      }
+    });
 
     document.querySelectorAll("[data-gw-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1153,6 +1402,7 @@
     }
 
     await refreshGatewayStatus();
+    await refreshToolsOverview();
     await refreshEngine();
     state.engineTimer = setInterval(refreshEngine, 10000);
   }

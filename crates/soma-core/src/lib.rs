@@ -5,6 +5,7 @@
 mod bridge;
 mod engine;
 mod server;
+mod workspace_ops;
 
 #[cfg(test)]
 mod tests;
@@ -12,13 +13,15 @@ mod tests;
 pub use bridge::*;
 pub use engine::*;
 pub use server::*;
+pub use workspace_ops::*;
 
 use axon_gateway::GatewayError;
 use axon_memory::{MemoryError, MemoryQuery, MemoryScope};
 use axon_observability::ObservabilityError;
+use axon_ops_adapter::{ResultHandle, ToolDirectoryEntry};
 use axon_protocol::{
-    ConfirmedWatermark, PromptPlan, ProtocolError, ProviderUsageReceipt, SessionMode, TrustTier,
-    UsageProvenance,
+    ConfirmedWatermark, PromptPlan, ProtocolError, ProviderUsageReceipt, SessionMode,
+    ToolAccessMode, ToolCallRequest, ToolCallResult, TrustTier, UsageProvenance,
 };
 use axon_session::{RolloutRecord, SessionError};
 use serde::{Deserialize, Serialize};
@@ -173,6 +176,35 @@ pub enum BridgeEvent {
         role: String,
         max_cost_tier: String,
     },
+    ToolCallProposed {
+        session_id: String,
+        call_id: String,
+        tool_name: String,
+        access_mode: ToolAccessMode,
+        arguments_preview: String,
+    },
+    ApprovalRequested {
+        session_id: String,
+        approval: PendingToolApproval,
+    },
+    ApprovalResolved {
+        session_id: String,
+        approval_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ToolCallFinished {
+        session_id: String,
+        call_id: String,
+        tool_name: String,
+        ok: bool,
+        output_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offloaded_handle: Option<ResultHandle>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unified_diff: Option<String>,
+    },
 }
 
 impl BridgeEvent {
@@ -190,7 +222,11 @@ impl BridgeEvent {
             | Self::TurnCompleted { session_id, .. }
             | Self::TurnDelta { session_id, .. }
             | Self::TurnFailed { session_id, .. }
-            | Self::EngineDispatched { session_id, .. } => session_id,
+            | Self::EngineDispatched { session_id, .. }
+            | Self::ToolCallProposed { session_id, .. }
+            | Self::ApprovalRequested { session_id, .. }
+            | Self::ApprovalResolved { session_id, .. }
+            | Self::ToolCallFinished { session_id, .. } => session_id,
         }
     }
 }
@@ -308,6 +344,70 @@ pub struct RolloutPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_seq: Option<u64>,
     pub records: Vec<RolloutRecord>,
+}
+
+/// Pending user approval item for a mutating workspace tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingToolApproval {
+    pub approval_id: String,
+    pub session_id: String,
+    pub call: ToolCallRequest,
+    pub reason: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_diff: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/tools/invoke`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvokeToolRequest {
+    pub tool_name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+    pub timestamp_ms: u64,
+}
+
+/// Result returned when invoking a tool or resolving a pending approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvokeToolResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ToolCallResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offloaded_handle: Option<ResultHandle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<PendingToolApproval>,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/approvals/{approval_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveApprovalRequest {
+    pub approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+/// Tool catalog and active sandbox root exposed at `GET /v1/tools`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolsOverview {
+    pub workspace_root: String,
+    pub tools: Vec<ToolDirectoryEntry>,
+}
+
+/// Request payload for `POST /v1/workspace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfigRequest {
+    pub workspace_root: String,
+}
+
+/// Active sandboxed workspace path view (`GET /v1/workspace`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceConfigView {
+    pub workspace_root: String,
 }
 
 /// Result returned from executing or dry-running a session turn.

@@ -43,6 +43,8 @@ struct Cli {
     no_engine: bool,
     #[arg(long, default_value = ".soma")]
     data_dir: PathBuf,
+    #[arg(long)]
+    workspace: Option<PathBuf>,
     #[arg(long, default_value = "default")]
     session: String,
     #[arg(long)]
@@ -129,6 +131,7 @@ fn build_backend(cli: &Cli) -> Result<(DesktopBackend, u16), Box<dyn std::error:
     };
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: cli.data_dir.clone(),
+        workspace_root: cli.workspace.clone(),
         gateway: None,
         engine,
         budget_limits: BudgetLimits::default(),
@@ -151,6 +154,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     };
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: temp_dir.clone(),
+        workspace_root: cli.workspace.clone(),
         gateway: None,
         engine,
         budget_limits: BudgetLimits::default(),

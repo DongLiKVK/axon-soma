@@ -143,6 +143,10 @@
             <span class="ribbon-label">Compaction</span>
             <span class="badge badge-violet" id="ribbon-live-cut">Live-Cut Ready</span>
           </div>
+          <div class="ribbon-item">
+            <span class="ribbon-label">Approvals</span>
+            <span class="badge badge-subtle" id="ribbon-approvals">0</span>
+          </div>
           <div class="ribbon-item ribbon-right">
             <span class="ribbon-label">View</span>
             <span class="mono ribbon-val" id="ribbon-view-mode">studio</span>
@@ -193,10 +197,11 @@
       <!-- Right Inspector Drawer (Studio Mode) -->
       <aside class="right-drawer studio-only">
         <div class="drawer-tabs">
-          <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">Memory</button>
+          <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">Mem</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">Audit</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="dispatch">Dispatch</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="gateway">Gateway</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="dispatch">4771</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="gateway">GW</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="tools">Tools</button>
         </div>
 
         <!-- Memory Tab -->
@@ -295,6 +300,34 @@
               <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">Clear</button>
               <button type="submit" class="btn btn-primary btn-sm">Save Gateway</button>
             </div>
+          </form>
+        </div>
+
+        <!-- Tools Tab -->
+        <div class="drawer-pane" id="pane-tools">
+          <form class="inspector-card" id="workspace-root-form">
+            <h3>Sandboxed Workspace</h3>
+            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
+            <button type="submit" class="btn btn-secondary btn-xs full-width">切换工作区</button>
+          </form>
+
+          <form class="inspector-card" id="tool-invoke-form">
+            <div class="card-head-inline">
+              <h3>Invoke Tool</h3>
+              <span class="badge badge-subtle" id="tool-mode-badge">read_only</span>
+            </div>
+            <select id="tool-name-select" aria-label="Tool Name">
+              <option value="list_files">list_files (read_only)</option>
+              <option value="read_file">read_file (read_only)</option>
+              <option value="search_text">search_text (read_only)</option>
+              <option value="write_file">write_file (mutating · 需审批)</option>
+              <option value="run_command">run_command (mutating · 需审批)</option>
+            </select>
+            <input type="text" id="tool-arg-path" placeholder="path (e.g. hello.txt)">
+            <input type="text" id="tool-arg-query" class="is-hidden" placeholder="query / command">
+            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="content (write_file 写入内容)"></textarea>
+            <div class="honesty-note">Mutating 工具必须先看 Diff 并经用户点击 <strong>Approve &amp; Execute</strong> 才会落盘或执行。</div>
+            <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">Run Tool</button>
           </form>
         </div>
       </aside>

@@ -141,6 +141,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
     let mock = LoopbackMockGateway::start().await;
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: Some(mock.gateway_config()),
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -205,6 +206,7 @@ async fn hot_handoff_native_tui_to_studio_shares_watermark_and_prefix() {
     let mock = LoopbackMockGateway::start().await;
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: Some(mock.gateway_config()),
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -273,6 +275,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
     {
         let bridge = SessionBridge::open(BridgeConfig {
             data_dir: tmp.path().to_path_buf(),
+            workspace_root: None,
             gateway: Some(mock.gateway_config()),
             engine: None,
             budget_limits: BudgetLimits::default(),
@@ -305,6 +308,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
 
     let reopened = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -329,6 +333,7 @@ async fn http_api_roundtrip_and_audit_export() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -409,6 +414,7 @@ async fn live_sse_stream_delivers_view_mode_switched_event() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -482,6 +488,7 @@ async fn memory_write_and_recall_preserve_kind_and_never_promote_trust() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -524,6 +531,7 @@ async fn security_rejects_non_loopback_bind_and_path_traversal_session_ids() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -565,6 +573,7 @@ async fn live_turn_without_gateway_config_returns_invalid_request() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -747,6 +756,7 @@ async fn bridge_proxies_engine_health_status_jobs_and_job_status_over_http() {
     let engine = MockAxonEngine::start().await;
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: Some(engine.config()),
         budget_limits: BudgetLimits::default(),
@@ -794,6 +804,7 @@ async fn session_dispatch_forwards_to_engine_broadcasts_event_and_records_audit(
     let engine = MockAxonEngine::start().await;
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: Some(engine.config()),
         budget_limits: BudgetLimits::default(),
@@ -863,6 +874,7 @@ async fn unconfigured_engine_returns_invalid_request() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -905,6 +917,7 @@ async fn runtime_gateway_configure_streams_openai_deltas_over_sse_and_redacts_se
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -994,6 +1007,7 @@ async fn paginated_records_endpoint_returns_bounded_windows_and_has_more() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -1064,6 +1078,7 @@ fn gateway_clear_resets_runtime_gateway_status() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -1090,4 +1105,311 @@ fn gateway_clear_resets_runtime_gateway_status() {
         })
         .unwrap();
     assert!(!cleared.configured);
+}
+
+#[test]
+fn workspace_ops_reads_searches_and_blocks_path_traversal() {
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("alpha.txt"), "hello world\nneedle line\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    std::fs::write(ws.path().join("sub/beta.rs"), "fn demo() {}\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "ws-1".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let ls = bridge
+        .invoke_tool(
+            "ws-1",
+            crate::InvokeToolRequest {
+                tool_name: "list_files".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(ls.status, "executed");
+    let ls_preview = ls.result.unwrap().output["preview"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ls_preview.contains("alpha.txt"));
+    assert!(ls_preview.contains("sub/beta.rs"));
+
+    let rd = bridge
+        .invoke_tool(
+            "ws-1",
+            crate::InvokeToolRequest {
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "alpha.txt", "start_line": 2, "end_line": 2 }),
+                timestamp_ms: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rd.result.unwrap().output["preview"].as_str(),
+        Some("needle line")
+    );
+
+    let grep = bridge
+        .invoke_tool(
+            "ws-1",
+            crate::InvokeToolRequest {
+                tool_name: "search_text".to_string(),
+                arguments: serde_json::json!({ "query": "needle" }),
+                timestamp_ms: 4,
+            },
+        )
+        .unwrap();
+    assert!(
+        grep.result.unwrap().output["preview"]
+            .as_str()
+            .unwrap()
+            .contains("alpha.txt:2: needle line")
+    );
+
+    let escape = bridge
+        .invoke_tool(
+            "ws-1",
+            crate::InvokeToolRequest {
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "../outside.txt" }),
+                timestamp_ms: 5,
+            },
+        )
+        .unwrap();
+    let escape_res = escape.result.unwrap();
+    assert!(!escape_res.ok);
+    assert!(escape_res.error.unwrap_or_default().contains("traversal"));
+}
+
+#[tokio::test]
+async fn mutating_write_file_requires_approval_shows_diff_and_applies_only_after_approve() {
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().join("hello.txt");
+    std::fs::write(&target, "line1\nold_value\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    let mut rx = bridge.subscribe();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "appr-1".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let pending = bridge
+        .invoke_tool(
+            "appr-1",
+            crate::InvokeToolRequest {
+                tool_name: "write_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "hello.txt",
+                    "content": "line1\nnew_value\n"
+                }),
+                timestamp_ms: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(pending.status, "approval_required");
+    let appr = pending.approval.expect("approval item");
+    let diff = appr.unified_diff.expect("unified diff");
+    assert!(diff.contains("-old_value"));
+    assert!(diff.contains("+new_value"));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "line1\nold_value\n",
+        "file must stay untouched before approval"
+    );
+
+    let done = bridge
+        .resolve_approval(
+            "appr-1",
+            &appr.approval_id,
+            crate::ResolveApprovalRequest {
+                approve: true,
+                reason: Some("looks good".to_string()),
+                timestamp_ms: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(done.status, "executed");
+    assert!(done.result.unwrap().ok);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "line1\nnew_value\n"
+    );
+    assert!(bridge.list_approvals("appr-1").unwrap().is_empty());
+
+    let mut saw_req = false;
+    let mut saw_res = false;
+    let mut saw_fin = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            BridgeEvent::ApprovalRequested { .. } => saw_req = true,
+            BridgeEvent::ApprovalResolved { approved: true, .. } => saw_res = true,
+            BridgeEvent::ToolCallFinished { ok: true, .. } => saw_fin = true,
+            _ => {}
+        }
+    }
+    assert!(saw_req && saw_res && saw_fin);
+}
+
+#[test]
+fn rejected_approval_leaves_workspace_untouched_and_records_audit() {
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let target = ws.path().join("keep.txt");
+    std::fs::write(&target, "original\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "rej-1".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let pending = bridge
+        .invoke_tool(
+            "rej-1",
+            crate::InvokeToolRequest {
+                tool_name: "write_file".to_string(),
+                arguments: serde_json::json!({ "path": "keep.txt", "content": "overwritten\n" }),
+                timestamp_ms: 2,
+            },
+        )
+        .unwrap();
+    let appr_id = pending.approval.unwrap().approval_id;
+    let rejected = bridge
+        .resolve_approval(
+            "rej-1",
+            &appr_id,
+            crate::ResolveApprovalRequest {
+                approve: false,
+                reason: Some("unsafe".to_string()),
+                timestamp_ms: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(rejected.status, "rejected");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+    assert!(bridge.list_approvals("rej-1").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_openai_tool_call_queues_approval_without_silent_mutation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    let sse = concat!(
+                        "data: {\"model\":\"oai-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_live_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"agent.txt\\\",\\\"content\\\":\\\"from agent\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .unwrap(),
+                    )
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-tc".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-tc".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "live-tc".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-tc".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let _ = bridge
+        .submit_turn(
+            "live-tc",
+            SubmitTurnRequest {
+                content: "create agent.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(!ws.path().join("agent.txt").exists());
+    let pending = bridge.list_approvals("live-tc").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].call.tool_name, "write_file");
+    assert!(
+        pending[0]
+            .unified_diff
+            .as_deref()
+            .unwrap_or("")
+            .contains("+from agent")
+    );
+    server_task.abort();
 }

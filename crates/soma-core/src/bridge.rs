@@ -12,10 +12,10 @@ use axon_memory::{
 use axon_observability::{
     JsonlTraceSink, RolloutAuditExport, TraceEventKind, TraceLevel, TraceSink,
 };
-use axon_ops_adapter::MockOpsProvider;
+use axon_ops_adapter::{ExecutorPolicy, ToolDirectory};
 use axon_protocol::{
-    AttributedFragment, CanonicalSegment, ConfirmedWatermark, GatewayRequest, ProtocolVersion,
-    SegmentKind, TrustTier, UsageProvenance,
+    AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision, GatewayRequest,
+    ProtocolVersion, SegmentKind, ToolCallRequest, ToolCallResult, TrustTier, UsageProvenance,
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
@@ -25,8 +25,10 @@ use uuid::Uuid;
 use crate::{
     AttachClientRequest, AttachedClient, AxonDispatchParams, AxonEngineClient, AxonEngineConfig,
     AxonEngineHealth, AxonEngineStatus, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest,
-    GatewayApiFormat, GatewayStatusView, RolloutPage, SessionDetail, SessionSummary, SomaError,
-    SubmitTurnRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
+    GatewayApiFormat, GatewayStatusView, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps,
+    PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail, SessionSummary,
+    SomaError, SubmitTurnRequest, ToolsOverview, TurnOutcome, ViewMode, WorkspaceConfigView,
+    WriteMemoryRequest,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
@@ -35,6 +37,7 @@ const BROADCAST_CAPACITY: usize = 128;
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub data_dir: PathBuf,
+    pub workspace_root: Option<PathBuf>,
     pub gateway: Option<GatewayConfig>,
     pub engine: Option<AxonEngineConfig>,
     pub budget_limits: BudgetLimits,
@@ -47,6 +50,7 @@ struct ActiveSession {
     budget: BudgetLedger,
     view_mode: ViewMode,
     attached_clients: BTreeMap<String, AttachedClient>,
+    pending_approvals: BTreeMap<String, PendingToolApproval>,
     last_plan_id: Option<Uuid>,
 }
 
@@ -138,7 +142,7 @@ pub struct SessionBridge {
     sessions: RwLock<BTreeMap<String, ActiveSession>>,
     memory: RwLock<JsonlMemoryStore>,
     attachments: FileAttachmentStore,
-    ops: MockOpsProvider,
+    ops: LocalWorkspaceOps,
     orchestrator: ContextOrchestrator,
     gateway: RwLock<Option<RuntimeGateway>>,
     engine: Option<AxonEngineClient>,
@@ -164,6 +168,12 @@ impl SessionBridge {
         let memory = JsonlMemoryStore::open_or_create(memory_dir.join("entries.jsonl"))?;
         let attachments = FileAttachmentStore::open_or_create(&attachments_dir)
             .map_err(|err| SomaError::Context(err.to_string()))?;
+        let workspace_root = config
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| config.data_dir.clone());
+        let ops = LocalWorkspaceOps::new(workspace_root)?;
         let gateway = match &config.gateway {
             Some(gw_cfg) => Some(RuntimeGateway {
                 client: GatewayClient::new(gw_cfg.clone())?,
@@ -184,7 +194,7 @@ impl SessionBridge {
             sessions: RwLock::new(BTreeMap::new()),
             memory: RwLock::new(memory),
             attachments,
-            ops: MockOpsProvider::default(),
+            ops,
             orchestrator: ContextOrchestrator::default(),
             gateway: RwLock::new(gateway),
             engine,
@@ -352,6 +362,7 @@ impl SessionBridge {
             budget,
             view_mode: ViewMode::Studio,
             attached_clients: BTreeMap::new(),
+            pending_approvals: BTreeMap::new(),
             last_plan_id: None,
         };
         let summary = active.summary();
@@ -565,6 +576,16 @@ impl SessionBridge {
                 content: req.content.clone(),
                 token_estimate: None,
             });
+            let requested_tools = if !req.dry_run
+                && req.requested_tool_names.is_empty()
+                && active_gateway
+                    .as_ref()
+                    .is_some_and(|gw| gw.api_format == GatewayApiFormat::OpenaiCompat)
+            {
+                self.ops.all_schemas().into_iter().map(|s| s.name).collect()
+            } else {
+                req.requested_tool_names.clone()
+            };
             let assemble_req = ContextAssemblyRequest {
                 session_id: snap.session_id.clone(),
                 session_mode: snap.mode,
@@ -573,7 +594,7 @@ impl SessionBridge {
                 turn_index,
                 fragments,
                 attachments: Vec::new(),
-                requested_tool_names: req.requested_tool_names.clone(),
+                requested_tool_names: requested_tools,
                 result_handles: Vec::new(),
                 memory_query: req.memory_query.clone(),
                 confirmed_watermark: snap.confirmed_watermark.clone(),
@@ -746,6 +767,10 @@ impl SessionBridge {
             confirmed_watermark: watermark.clone(),
         });
 
+        for call in resp.tool_calls {
+            let _ = self.process_tool_call(session_id, turn_index, call, req.timestamp_ms);
+        }
+
         Ok(TurnOutcome {
             turn_index,
             plan: assembly.plan,
@@ -788,6 +813,282 @@ impl SessionBridge {
             .get(session_id)
             .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
         Ok(active.trace.export_rollout_audit()?)
+    }
+
+    /// Returns the built-in tool directory and active sandboxed workspace root.
+    pub fn tools_overview(&self) -> Result<ToolsOverview, SomaError> {
+        let tools = self
+            .ops
+            .list_directory()
+            .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
+        Ok(ToolsOverview {
+            workspace_root: self.ops.workspace_root().display().to_string(),
+            tools,
+        })
+    }
+
+    /// Returns the active sandboxed workspace root.
+    #[must_use]
+    pub fn workspace_view(&self) -> WorkspaceConfigView {
+        WorkspaceConfigView {
+            workspace_root: self.ops.workspace_root().display().to_string(),
+        }
+    }
+
+    /// Updates the sandboxed workspace root directory.
+    pub fn set_workspace_root(&self, path: PathBuf) -> Result<WorkspaceConfigView, SomaError> {
+        let canonical = self.ops.set_workspace_root(path)?;
+        Ok(WorkspaceConfigView {
+            workspace_root: canonical.display().to_string(),
+        })
+    }
+
+    /// Lists pending user approval items for a session.
+    pub fn list_approvals(&self, session_id: &str) -> Result<Vec<PendingToolApproval>, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(active.pending_approvals.values().cloned().collect())
+    }
+
+    /// Invokes a built-in workspace tool through the policy gate (queuing mutating calls for approval).
+    pub fn invoke_tool(
+        &self,
+        session_id: &str,
+        req: InvokeToolRequest,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let access_mode = self.ops.lookup_access_mode(&req.tool_name)?;
+        let call = ToolCallRequest {
+            call_id: format!("call_{}", Uuid::new_v4().simple()),
+            tool_name: req.tool_name,
+            arguments: req.arguments,
+            access_mode,
+            timeout_ms: None,
+        };
+        let turn_index = {
+            let sessions = self.sessions.read();
+            sessions
+                .get(session_id)
+                .map_or(1, ActiveSession::turn_count)
+        };
+        self.process_tool_call(session_id, turn_index, call, req.timestamp_ms)
+    }
+
+    /// Approves or rejects a pending mutating tool call by `approval_id`.
+    pub fn resolve_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        req: ResolveApprovalRequest,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let (approval, turn_index) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let found = active
+                .pending_approvals
+                .remove(approval_id)
+                .ok_or_else(|| {
+                    SomaError::SessionNotFound(format!("approval not found: {approval_id}"))
+                })?;
+            let turn_idx = active.turn_count();
+            (found, turn_idx)
+        };
+
+        self.emit(BridgeEvent::ApprovalResolved {
+            session_id: session_id.to_string(),
+            approval_id: approval_id.to_string(),
+            approved: req.approve,
+            reason: req.reason.clone(),
+        });
+
+        if !req.approve {
+            let reject_msg = req.reason.unwrap_or_else(|| "rejected by user".to_string());
+            let result = ToolCallResult {
+                call_id: approval.call.call_id.clone(),
+                tool_name: approval.call.tool_name.clone(),
+                ok: false,
+                output: serde_json::json!({ "rejected": true }),
+                error: Some(reject_msg.clone()),
+                duration_ms: Some(0),
+            };
+            {
+                let mut sessions = self.sessions.write();
+                let active = sessions
+                    .get_mut(session_id)
+                    .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+                active.ledger.append_event(
+                    req.timestamp_ms,
+                    RolloutEvent::ToolResultRecorded {
+                        turn_index,
+                        result: result.clone(),
+                    },
+                )?;
+            }
+            self.emit(BridgeEvent::ToolCallFinished {
+                session_id: session_id.to_string(),
+                call_id: approval.call.call_id,
+                tool_name: approval.call.tool_name,
+                ok: false,
+                output_preview: reject_msg,
+                offloaded_handle: None,
+                unified_diff: None,
+            });
+            return Ok(InvokeToolResponse {
+                status: "rejected".to_string(),
+                result: Some(result),
+                offloaded_handle: None,
+                unified_diff: None,
+                approval: None,
+            });
+        }
+
+        self.execute_and_record_tool(session_id, turn_index, &approval.call, req.timestamp_ms)
+    }
+
+    fn process_tool_call(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        mut call: ToolCallRequest,
+        timestamp_ms: u64,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        call.access_mode = self.ops.lookup_access_mode(&call.tool_name)?;
+        let decision = self.ops.evaluate(&call);
+        let args_preview = serde_json::to_string(&call.arguments).unwrap_or_default();
+        let args_preview_short = args_preview.chars().take(180).collect::<String>();
+
+        {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.trace.emit(
+                TraceLevel::Info,
+                timestamp_ms,
+                TraceEventKind::PolicyEvaluated {
+                    tool_name: call.tool_name.clone(),
+                    decision: decision.clone(),
+                },
+            )?;
+            active.ledger.append_event(
+                timestamp_ms,
+                RolloutEvent::ToolCallRecorded {
+                    turn_index,
+                    request: call.clone(),
+                },
+            )?;
+        }
+
+        self.emit(BridgeEvent::ToolCallProposed {
+            session_id: session_id.to_string(),
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            access_mode: call.access_mode,
+            arguments_preview: args_preview_short,
+        });
+
+        match decision {
+            ExecDecision::Deny { reason } => Err(SomaError::InvalidRequest(reason)),
+            ExecDecision::PromptUser { reason, summary } => {
+                let unified_diff = self.ops.preview_call(&call)?;
+                let approval = PendingToolApproval {
+                    approval_id: format!("appr_{}", Uuid::new_v4().simple()),
+                    session_id: session_id.to_string(),
+                    call,
+                    reason,
+                    summary,
+                    unified_diff: unified_diff.clone(),
+                    created_at_ms: timestamp_ms,
+                };
+                {
+                    let mut sessions = self.sessions.write();
+                    let active = sessions
+                        .get_mut(session_id)
+                        .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+                    active
+                        .pending_approvals
+                        .insert(approval.approval_id.clone(), approval.clone());
+                }
+                self.emit(BridgeEvent::ApprovalRequested {
+                    session_id: session_id.to_string(),
+                    approval: approval.clone(),
+                });
+                Ok(InvokeToolResponse {
+                    status: "approval_required".to_string(),
+                    result: None,
+                    offloaded_handle: None,
+                    unified_diff,
+                    approval: Some(approval),
+                })
+            }
+            ExecDecision::Allow { .. } => {
+                self.execute_and_record_tool(session_id, turn_index, &call, timestamp_ms)
+            }
+        }
+    }
+
+    fn execute_and_record_tool(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        call: &ToolCallRequest,
+        timestamp_ms: u64,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        let exec = self.ops.execute_single_approved(call, 4_096)?;
+        let result = ToolCallResult {
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            ok: exec.ok,
+            output: serde_json::json!({
+                "preview": exec.output_preview,
+                "offloaded_handle": exec.offloaded_handle,
+            }),
+            error: exec.error.clone(),
+            duration_ms: Some(exec.duration_ms),
+        };
+        {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.ledger.append_event(
+                timestamp_ms,
+                RolloutEvent::ToolResultRecorded {
+                    turn_index,
+                    result: result.clone(),
+                },
+            )?;
+        }
+        let preview_or_err = if exec.ok {
+            exec.output_preview
+        } else {
+            exec.error.unwrap_or(exec.output_preview)
+        };
+        self.emit(BridgeEvent::ToolCallFinished {
+            session_id: session_id.to_string(),
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            ok: exec.ok,
+            output_preview: preview_or_err,
+            offloaded_handle: exec.offloaded_handle.clone(),
+            unified_diff: exec.unified_diff.clone(),
+        });
+        Ok(InvokeToolResponse {
+            status: "executed".to_string(),
+            result: Some(result),
+            offloaded_handle: exec.offloaded_handle,
+            unified_diff: exec.unified_diff,
+            approval: None,
+        })
     }
 
     /// Queries `GET /health` on the connected `axon-rs` compute engine.
@@ -914,6 +1215,7 @@ impl SessionBridge {
             budget,
             view_mode: ViewMode::Studio,
             attached_clients: BTreeMap::new(),
+            pending_approvals: BTreeMap::new(),
             last_plan_id: None,
         };
         let detail = active.detail();

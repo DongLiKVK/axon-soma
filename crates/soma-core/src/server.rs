@@ -21,8 +21,8 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AttachClientRequest, AxonDispatchParams, ConfigureGatewayRequest, CreateSessionRequest,
-    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest,
-    WriteMemoryRequest,
+    InvokeToolRequest, ResolveApprovalRequest, SOMA_CORE_VERSION, SessionBridge, SomaError,
+    SubmitTurnRequest, SwitchViewModeRequest, WorkspaceConfigRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -264,6 +264,47 @@ pub async fn route_bridge_request(
             Ok(audit) => json_response(StatusCode::OK, &audit),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "tools"]) => match bridge.tools_overview() {
+            Ok(overview) => json_response(StatusCode::OK, &overview),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "workspace"]) => {
+            json_response(StatusCode::OK, &bridge.workspace_view())
+        }
+        (Method::POST, ["v1", "workspace"]) => {
+            match read_json::<WorkspaceConfigRequest>(req).await {
+                Ok(body) => match bridge.set_workspace_root(body.workspace_root.into()) {
+                    Ok(view) => json_response(StatusCode::OK, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "tools", "invoke"]) => {
+            let id = (*id).to_string();
+            match read_json::<InvokeToolRequest>(req).await {
+                Ok(body) => match bridge.invoke_tool(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "approvals"]) => match bridge.list_approvals(id) {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "approvals", approval_id]) => {
+            let id = (*id).to_string();
+            let approval_id = (*approval_id).to_string();
+            match read_json::<ResolveApprovalRequest>(req).await {
+                Ok(body) => match bridge.resolve_approval(&id, &approval_id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "gateway"]) => json_response(StatusCode::OK, &bridge.gateway_status()),
         (Method::POST, ["v1", "gateway"]) => {
             match read_json::<ConfigureGatewayRequest>(req).await {

@@ -18,8 +18,8 @@ use ratatui::backend::{CrosstermBackend, TestBackend};
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineConfig, BridgeConfig, BridgeEvent,
     BridgeServerConfig, BridgeServerHandle, CreateSessionRequest, DEFAULT_AXON_ENGINE_URL,
-    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, SessionBridge, SubmitTurnRequest, ViewMode,
-    WriteMemoryRequest, start_bridge_server,
+    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, InvokeToolRequest, ResolveApprovalRequest,
+    SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest, start_bridge_server,
 };
 use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand, parse_engine_jobs, render};
 use tokio::sync::mpsc;
@@ -33,6 +33,8 @@ struct Cli {
     engine_url: String,
     #[arg(long, default_value = ".soma")]
     data_dir: PathBuf,
+    #[arg(long)]
+    workspace: Option<PathBuf>,
     #[arg(long, default_value = "default")]
     session: String,
     #[arg(long)]
@@ -85,6 +87,7 @@ async fn init_bridge(
         };
         let bridge = SessionBridge::open(BridgeConfig {
             data_dir,
+            workspace_root: cli.workspace.clone(),
             gateway: None,
             engine: Some(AxonEngineConfig {
                 base_url: cli.engine_url.clone(),
@@ -146,6 +149,7 @@ async fn bootstrap_session(
         .map(|v| parse_engine_jobs(&v))
         .unwrap_or_default();
     state.gateway_status = client.gateway_status().await.ok();
+    state.pending_approvals = client.list_approvals(session_id).await.unwrap_or_default();
     Ok(())
 }
 
@@ -275,8 +279,111 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
             );
+            false
+        }
+        SlashCommand::ToolsList => {
+            match client.tools_overview().await {
+                Ok(ov) => {
+                    let body = ov
+                        .tools
+                        .iter()
+                        .map(|t| format!("{} ({:?}): {}", t.name, t.access_mode, t.summary))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    state.push_feed(
+                        FeedKind::System,
+                        format!("TOOLS · {}", ov.workspace_root),
+                        body,
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "TOOLS ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::ListFiles(path) => {
+            let args = match path {
+                Some(p) => serde_json::json!({ "path": p }),
+                None => serde_json::json!({}),
+            };
+            invoke_and_report(client, state, &session_id, "list_files", args).await;
+            false
+        }
+        SlashCommand::ReadFile(path) => {
+            invoke_and_report(
+                client,
+                state,
+                &session_id,
+                "read_file",
+                serde_json::json!({ "path": path }),
+            )
+            .await;
+            false
+        }
+        SlashCommand::SearchText(query) => {
+            invoke_and_report(
+                client,
+                state,
+                &session_id,
+                "search_text",
+                serde_json::json!({ "query": query }),
+            )
+            .await;
+            false
+        }
+        SlashCommand::Approve(opt_id) => {
+            let target_id = opt_id.or_else(|| {
+                state
+                    .pending_approvals
+                    .first()
+                    .map(|a| a.approval_id.clone())
+            });
+            match target_id {
+                Some(id) => match client
+                    .resolve_approval(
+                        &session_id,
+                        &id,
+                        &ResolveApprovalRequest {
+                            approve: true,
+                            reason: None,
+                            timestamp_ms: now_ms(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(res) => state.push_feed(FeedKind::System, "APPROVED", res.status),
+                    Err(err) => state.push_feed(FeedKind::Error, "APPROVE ERROR", err.to_string()),
+                },
+                None => state.push_feed(FeedKind::System, "APPROVALS", "No pending approvals."),
+            }
+            false
+        }
+        SlashCommand::Reject(opt_id) => {
+            let target_id = opt_id.or_else(|| {
+                state
+                    .pending_approvals
+                    .first()
+                    .map(|a| a.approval_id.clone())
+            });
+            match target_id {
+                Some(id) => match client
+                    .resolve_approval(
+                        &session_id,
+                        &id,
+                        &ResolveApprovalRequest {
+                            approve: false,
+                            reason: Some("rejected in soma-tui".to_string()),
+                            timestamp_ms: now_ms(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(res) => state.push_feed(FeedKind::System, "REJECTED", res.status),
+                    Err(err) => state.push_feed(FeedKind::Error, "REJECT ERROR", err.to_string()),
+                },
+                None => state.push_feed(FeedKind::System, "APPROVALS", "No pending approvals."),
+            }
             false
         }
         SlashCommand::JobsRefresh => {
@@ -549,5 +656,53 @@ async fn execute_command(
             }
             false
         }
+    }
+}
+
+async fn invoke_and_report(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) {
+    match client
+        .invoke_tool(
+            session_id,
+            &InvokeToolRequest {
+                tool_name: tool_name.to_string(),
+                arguments,
+                timestamp_ms: now_ms(),
+            },
+        )
+        .await
+    {
+        Ok(res) => {
+            if let Some(r) = res.result {
+                let text = r
+                    .output
+                    .get("preview")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let kind = if r.ok {
+                    FeedKind::Assistant
+                } else {
+                    FeedKind::Error
+                };
+                state.push_feed(
+                    kind,
+                    format!("TOOL · {tool_name}"),
+                    if r.ok { text } else { r.error.unwrap_or(text) },
+                );
+            } else {
+                state.push_feed(
+                    FeedKind::Engine,
+                    format!("APPROVAL REQUIRED · {tool_name}"),
+                    res.unified_diff.unwrap_or(res.status),
+                );
+            }
+        }
+        Err(err) => state.push_feed(FeedKind::Error, "TOOL ERROR", err.to_string()),
     }
 }

@@ -623,6 +623,30 @@ html[data-mode="geek_tui"] .stream-container {
 .feed-card.kind-memory { border-left: 3px solid var(--violet); }
 .feed-card.kind-error { border-left: 3px solid var(--rose); }
 .feed-card.kind-system { border-left: 3px solid var(--text-dim); }
+.feed-card.kind-tool { border-left: 3px solid var(--cyan); }
+.feed-card.kind-approval {
+  border-left: 3px solid var(--amber);
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.btn-approve {
+  background: var(--emerald);
+  color: #04140d;
+}
+.btn-approve:hover { filter: brightness(1.06); }
+
+.btn-reject {
+  background: rgba(251, 113, 133, 0.16);
+  color: var(--rose);
+  border-color: rgba(251, 113, 133, 0.4);
+}
+.btn-reject:hover { background: rgba(251, 113, 133, 0.28); }
 
 html[data-mode="geek_tui"] .feed-card {
   padding: 3px 6px;
@@ -821,7 +845,7 @@ html[data-mode="geek_tui"] .feed-meta {
 
 .drawer-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   border-bottom: 1px solid var(--border);
 }
 

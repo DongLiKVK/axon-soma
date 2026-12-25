@@ -28,6 +28,8 @@ enum Command {
         port: u16,
         #[arg(long, default_value = ".soma")]
         data_dir: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         #[arg(long, default_value = DEFAULT_AXON_ENGINE_URL)]
         engine_url: String,
         #[arg(long)]
@@ -84,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             host,
             port,
             data_dir,
+            workspace,
             engine_url,
             no_engine,
         } => {
@@ -100,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let bridge = SessionBridge::open(BridgeConfig {
                 data_dir,
+                workspace_root: workspace,
                 gateway: None,
                 engine,
                 budget_limits: BudgetLimits::default(),

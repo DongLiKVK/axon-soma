@@ -1,13 +1,15 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axon_protocol::{
     CanonicalSegment, GatewayRequest, GatewayResponse, ProviderUsageReceipt, SegmentKind,
+    ToolAccessMode, ToolCallRequest, ToolSchema,
 };
 use http::Method;
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::{GatewayClient, GatewayError, SseDecoder, http_status_error};
@@ -19,6 +21,20 @@ struct OpenAiMessage {
 }
 
 #[derive(Debug, Serialize)]
+struct OpenAiToolDef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OpenAiToolFunction<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiToolFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a Value,
+}
+
+#[derive(Debug, Serialize)]
 struct OpenAiStreamOptions {
     include_usage: bool,
 }
@@ -27,12 +43,21 @@ struct OpenAiStreamOptions {
 struct OpenAiChatRequest<'a> {
     model: &'a str,
     messages: Vec<OpenAiMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<OpenAiToolDef<'a>>,
     stream: bool,
     stream_options: OpenAiStreamOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+}
+
+#[derive(Debug, Default)]
+struct PendingOpenAiToolCall {
+    id: String,
+    name: String,
+    arguments_buf: String,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +68,7 @@ struct OpenAiAccum {
     total_input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    tool_calls: BTreeMap<usize, PendingOpenAiToolCall>,
 }
 
 impl GatewayClient {
@@ -62,9 +88,11 @@ impl GatewayClient {
             &req.plan.stable_prefix_segments,
             &req.plan.dynamic_suffix_segments,
         );
+        let tools = build_openai_tools(&req.plan.active_tools);
         let payload = OpenAiChatRequest {
             model: &req.model,
             messages,
+            tools,
             stream: true,
             stream_options: OpenAiStreamOptions {
                 include_usage: true,
@@ -129,16 +157,73 @@ impl GatewayClient {
             raw_source: Some(format!("openai_compat:{}", self.config.provider_id)),
         };
 
+        let tool_calls = finalize_openai_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
+
         Ok(GatewayResponse {
             protocol_version: req.protocol_version,
             request_id: req.request_id,
             model: acc.model.unwrap_or_else(|| req.model.clone()),
             output_text: acc.output_text,
-            tool_calls: Vec::new(),
+            tool_calls,
             usage,
             finish_reason: acc.finish_reason,
         })
     }
+}
+
+fn build_openai_tools(schemas: &[ToolSchema]) -> Vec<OpenAiToolDef<'_>> {
+    schemas
+        .iter()
+        .map(|s| OpenAiToolDef {
+            kind: "function",
+            function: OpenAiToolFunction {
+                name: &s.name,
+                description: &s.description,
+                parameters: &s.input_schema,
+            },
+        })
+        .collect()
+}
+
+fn finalize_openai_tool_calls(
+    pending: BTreeMap<usize, PendingOpenAiToolCall>,
+    active_tools: &[ToolSchema],
+) -> Result<Vec<ToolCallRequest>, GatewayError> {
+    let mut out = Vec::with_capacity(pending.len());
+    for (idx, tc) in pending {
+        if tc.name.trim().is_empty() {
+            continue;
+        }
+        let arguments = if tc.arguments_buf.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str::<Value>(&tc.arguments_buf).map_err(|err| {
+                GatewayError::Decode(format!(
+                    "malformed tool call arguments for '{}': {err}",
+                    tc.name
+                ))
+            })?
+        };
+        let access_mode = active_tools
+            .iter()
+            .find(|s| s.name == tc.name)
+            .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
+        let call_id = if tc.id.trim().is_empty() {
+            format!("call_{idx}")
+        } else {
+            tc.id
+        };
+        let call = ToolCallRequest {
+            call_id,
+            tool_name: tc.name,
+            arguments,
+            access_mode,
+            timeout_ms: None,
+        };
+        call.validate()?;
+        out.push(call);
+    }
+    Ok(out)
 }
 
 fn openai_chat_suffix(base_path: &str) -> &'static str {
@@ -217,14 +302,34 @@ where
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
     {
-        if let Some(delta) = choice
-            .get("delta")
-            .and_then(|d| d.get("content"))
-            .and_then(Value::as_str)
-            && !delta.is_empty()
-        {
-            acc.output_text.push_str(delta);
-            on_delta(delta);
+        if let Some(delta_obj) = choice.get("delta") {
+            if let Some(delta) = delta_obj.get("content").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                acc.output_text.push_str(delta);
+                on_delta(delta);
+            }
+            if let Some(tc_arr) = delta_obj.get("tool_calls").and_then(Value::as_array) {
+                for item in tc_arr {
+                    let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = acc.tool_calls.entry(index).or_default();
+                    if let Some(id) = item.get("id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        entry.id = id.to_string();
+                    }
+                    if let Some(func) = item.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                        {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            entry.arguments_buf.push_str(args);
+                        }
+                    }
+                }
+            }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             acc.finish_reason = Some(reason.to_string());

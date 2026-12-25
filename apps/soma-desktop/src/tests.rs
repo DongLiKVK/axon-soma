@@ -58,6 +58,7 @@ impl TuiSpawner for CountingTuiSpawner {
 fn open_temp_bridge(tmp: &TempDir) -> Arc<SessionBridge> {
     SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(tmp.path().to_path_buf()),
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -207,6 +208,8 @@ async fn serves_embedded_ui_assets() {
     assert!(app_js_str.contains("turn_delta"));
     assert!(app_js_str.contains("MAX_DOM_CARDS"));
     assert!(app_js_str.contains("configureGateway"));
+    assert!(app_js_str.contains("approval_requested"));
+    assert!(app_js_str.contains("resolveApproval"));
 
     let (st, ct, svg) = send_http(addr, Method::GET, "/favicon.svg", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -354,6 +357,54 @@ async fn embedded_mode_full_roundtrip_and_sse() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&rec_bytes).contains("\"records\""));
+
+    let (st, _, tools_bytes) = send_http(addr, Method::GET, "/v1/tools", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&tools_bytes).contains("write_file"));
+
+    let write_req = serde_json::json!({
+        "tool_name": "write_file",
+        "arguments": { "path": "ui_test.txt", "content": "hello approval\n" },
+        "timestamp_ms": 200
+    });
+    let (st, _, invoke_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/demo-1/tools/invoke",
+        Some(write_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let invoke_json: serde_json::Value = serde_json::from_slice(&invoke_bytes).unwrap();
+    assert_eq!(invoke_json["status"], "approval_required");
+    let appr_id = invoke_json["approval"]["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        invoke_json["unified_diff"]
+            .as_str()
+            .unwrap()
+            .contains("+hello approval")
+    );
+
+    let resolve_req = serde_json::json!({
+        "approve": true,
+        "timestamp_ms": 201
+    });
+    let (st, _, res_bytes) = send_http(
+        addr,
+        Method::POST,
+        &format!("/v1/sessions/demo-1/approvals/{appr_id}"),
+        Some(resolve_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&res_bytes).contains("\"status\":\"executed\""));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("ui_test.txt")).unwrap(),
+        "hello approval\n"
+    );
 
     handle.shutdown();
 }

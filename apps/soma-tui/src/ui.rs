@@ -68,7 +68,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         _ => ("GW: dry-run", MUTED),
     };
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             " AXON SOMA ",
             Style::default()
@@ -93,15 +93,26 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(gw_label, Style::default().fg(gw_color)),
         Span::raw("  │  "),
         Span::styled(wm_txt, Style::default().fg(ACCENT)),
-        Span::raw("  │  "),
-        Span::styled(
-            format!(
-                "Real:{} Sim:{}",
-                state.real_billed_receipts, state.simulated_receipts
-            ),
-            Style::default().fg(MUTED),
+    ];
+    if !state.pending_approvals.is_empty() {
+        spans.push(Span::raw("  │  "));
+        spans.push(Span::styled(
+            format!("PEND: {}", state.pending_approvals.len()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::raw("  │  "));
+    spans.push(Span::styled(
+        format!(
+            "Real:{} Sim:{}",
+            state.real_billed_receipts, state.simulated_receipts
         ),
-    ]);
+        Style::default().fg(MUTED),
+    ));
+    let line = Line::from(spans);
 
     let header = Paragraph::new(line).block(
         Block::default()
@@ -306,7 +317,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send Ctrl+T:Mode Ctrl+B:Sidebar PgUp/PgDn:Scroll /switch /live /jobs /gateway /engine /help Esc:Quit",
+        " Enter:Send Ctrl+T:Mode /tools /ls /read /grep /approve /reject /switch /live /jobs /engine /help Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

@@ -1,5 +1,6 @@
 use soma_core::{
-    AxonEngineStatus, BridgeEvent, GatewayStatusView, SessionDetail, SessionSummary, ViewMode,
+    AxonEngineStatus, BridgeEvent, GatewayStatusView, PendingToolApproval, SessionDetail,
+    SessionSummary, ViewMode,
 };
 
 /// Maximum feed entries retained in memory for O(1) TUI footprint.
@@ -44,6 +45,12 @@ pub enum SlashCommand {
     EngineRefresh,
     JobsRefresh,
     GatewayInfo,
+    ToolsList,
+    ListFiles(Option<String>),
+    ReadFile(String),
+    SearchText(String),
+    Approve(Option<String>),
+    Reject(Option<String>),
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
@@ -81,6 +88,24 @@ impl SlashCommand {
             "/engine" => Some(Self::EngineRefresh),
             "/jobs" => Some(Self::JobsRefresh),
             "/gateway" => Some(Self::GatewayInfo),
+            "/tools" => Some(Self::ToolsList),
+            "/ls" => Some(Self::ListFiles(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/read" if !rest.is_empty() => Some(Self::ReadFile(rest.to_string())),
+            "/grep" if !rest.is_empty() => Some(Self::SearchText(rest.to_string())),
+            "/approve" => Some(Self::Approve(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/reject" => Some(Self::Reject(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
             "/mem" => {
                 if let Some((topic, content)) = rest.split_once(' ') {
                     let topic = topic.trim();
@@ -112,6 +137,7 @@ pub struct AppState {
     pub engine_status: Option<AxonEngineStatus>,
     pub engine_jobs: Vec<EngineJobSummary>,
     pub gateway_status: Option<GatewayStatusView>,
+    pub pending_approvals: Vec<PendingToolApproval>,
     pub feed: Vec<FeedEntry>,
     pub input: String,
     pub scroll: u16,
@@ -135,6 +161,7 @@ impl AppState {
             engine_status: None,
             engine_jobs: Vec::new(),
             gateway_status: None,
+            pending_approvals: Vec::new(),
             feed: vec![FeedEntry {
                 kind: FeedKind::System,
                 title: "AXON SOMA READY".to_string(),
@@ -306,6 +333,61 @@ impl AppState {
                     FeedKind::Engine,
                     "AXON-RS DISPATCH",
                     format!("job={job_id} role={role} tier={max_cost_tier}"),
+                );
+            }
+            BridgeEvent::ToolCallProposed {
+                tool_name,
+                access_mode,
+                arguments_preview,
+                ..
+            } => {
+                self.push_feed(
+                    FeedKind::Plan,
+                    format!("TOOL · {tool_name} ({access_mode:?})"),
+                    arguments_preview,
+                );
+            }
+            BridgeEvent::ApprovalRequested { approval, .. } => {
+                let mut body = format!(
+                    "id={} | {}\n{}",
+                    approval.approval_id, approval.reason, approval.summary
+                );
+                if let Some(diff) = &approval.unified_diff {
+                    body.push('\n');
+                    body.push_str(diff);
+                }
+                self.pending_approvals.push(approval);
+                self.push_feed(FeedKind::Engine, "APPROVAL REQUIRED", body);
+            }
+            BridgeEvent::ApprovalResolved {
+                approval_id,
+                approved,
+                reason,
+                ..
+            } => {
+                self.pending_approvals
+                    .retain(|a| a.approval_id != approval_id);
+                let label = if approved { "APPROVED" } else { "REJECTED" };
+                self.push_feed(
+                    FeedKind::System,
+                    format!("APPROVAL {label}"),
+                    format!("id={approval_id} {}", reason.unwrap_or_default()),
+                );
+            }
+            BridgeEvent::ToolCallFinished {
+                tool_name,
+                ok,
+                output_preview,
+                ..
+            } => {
+                self.push_feed(
+                    if ok {
+                        FeedKind::Assistant
+                    } else {
+                        FeedKind::Error
+                    },
+                    format!("TOOL RESULT · {tool_name}"),
+                    output_preview,
                 );
             }
         }

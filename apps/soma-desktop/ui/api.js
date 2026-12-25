@@ -39,6 +39,20 @@
     getGateway: () => requestJson("GET", "/v1/gateway"),
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
 
+    getTools: () => requestJson("GET", "/v1/tools"),
+    setWorkspace: (workspaceRoot) =>
+      requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
+    invokeTool: (sessionId, payload) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/tools/invoke`, payload),
+    listApprovals: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/approvals`),
+    resolveApproval: (sessionId, approvalId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
+        payload
+      ),
+
     listSessions: () => requestJson("GET", "/v1/sessions"),
     createSession: (payload) => requestJson("POST", "/v1/sessions", payload),
     resumeSession: (sessionId) =>

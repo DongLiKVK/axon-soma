@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
-    GatewayStatusView, RolloutPage, SessionDetail, SessionSummary, SubmitTurnRequest,
-    SwitchViewModeRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
+    GatewayStatusView, InvokeToolRequest, InvokeToolResponse, PendingToolApproval,
+    ResolveApprovalRequest, RolloutPage, SessionDetail, SessionSummary, SubmitTurnRequest,
+    SwitchViewModeRequest, ToolsOverview, TurnOutcome, ViewMode, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -84,6 +85,40 @@ impl BridgeHttpClient {
     ) -> Result<RolloutPage, TuiError> {
         self.get_json(&format!("/v1/sessions/{session_id}/records?limit={limit}"))
             .await
+    }
+
+    pub async fn tools_overview(&self) -> Result<ToolsOverview, TuiError> {
+        self.get_json("/v1/tools").await
+    }
+
+    pub async fn invoke_tool(
+        &self,
+        session_id: &str,
+        req: &InvokeToolRequest,
+    ) -> Result<InvokeToolResponse, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/tools/invoke"), req)
+            .await
+    }
+
+    pub async fn list_approvals(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<PendingToolApproval>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/approvals"))
+            .await
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        req: &ResolveApprovalRequest,
+    ) -> Result<InvokeToolResponse, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/approvals/{approval_id}"),
+            req,
+        )
+        .await
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, TuiError> {

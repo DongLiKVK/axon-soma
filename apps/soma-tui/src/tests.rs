@@ -194,6 +194,7 @@ async fn client_roundtrip_and_live_sse_against_soma_core() {
     let tmp = TempDir::new().unwrap();
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
         gateway: None,
         engine: None,
         budget_limits: BudgetLimits::default(),
@@ -403,4 +404,62 @@ fn parse_engine_jobs_reads_active_and_recent_and_renders_in_sidebar() {
     assert!(rendered.contains("job_active_001"));
     assert!(rendered.contains("running"));
     assert!(rendered.contains("completed"));
+}
+
+#[test]
+fn approval_sse_lifecycle_and_header_pending_badge() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    let approval = soma_core::PendingToolApproval {
+        approval_id: "appr_99".to_string(),
+        session_id: "s1".to_string(),
+        call: axon_protocol::ToolCallRequest {
+            call_id: "call_99".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments: serde_json::json!({"path": "a.txt", "content": "hi"}),
+            access_mode: axon_protocol::ToolAccessMode::Mutating,
+            timeout_ms: None,
+        },
+        reason: "mutating tool requires approval".to_string(),
+        summary: "write_file(a.txt)".to_string(),
+        unified_diff: Some("--- a/a.txt\n+++ b/a.txt\n+hi".to_string()),
+        created_at_ms: 1,
+    };
+    state.apply_bridge_event(BridgeEvent::ApprovalRequested {
+        session_id: "s1".to_string(),
+        approval,
+    });
+    assert_eq!(state.pending_approvals.len(), 1);
+    let rendered = sample_buffer_text(120, 36, &state);
+    assert!(rendered.contains("PEND: 1"));
+    assert!(rendered.contains("+hi"));
+
+    state.apply_bridge_event(BridgeEvent::ApprovalResolved {
+        session_id: "s1".to_string(),
+        approval_id: "appr_99".to_string(),
+        approved: true,
+        reason: None,
+    });
+    assert!(state.pending_approvals.is_empty());
+
+    assert_eq!(SlashCommand::parse("/tools"), Some(SlashCommand::ToolsList));
+    assert_eq!(
+        SlashCommand::parse("/ls src"),
+        Some(SlashCommand::ListFiles(Some("src".to_string())))
+    );
+    assert_eq!(
+        SlashCommand::parse("/read a.txt"),
+        Some(SlashCommand::ReadFile("a.txt".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/grep needle"),
+        Some(SlashCommand::SearchText("needle".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/approve"),
+        Some(SlashCommand::Approve(None))
+    );
+    assert_eq!(
+        SlashCommand::parse("/reject appr_1"),
+        Some(SlashCommand::Reject(Some("appr_1".to_string())))
+    );
 }
