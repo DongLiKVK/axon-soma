@@ -216,9 +216,10 @@ impl GatewayClient {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty()),
         };
-        let body_bytes = Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
-            GatewayError::Decode(format!("failed to serialize request: {err}"))
-        })?);
+        let body_bytes =
+            Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
+                GatewayError::Decode(format!("failed to serialize request: {err}"))
+            })?);
 
         let suffix = openai_chat_suffix(self.base_url.path());
         let url = self.endpoint_url(suffix, None)?;
@@ -288,9 +289,8 @@ impl GatewayClient {
                     Ok(Some(res)) => res,
                     Ok(None) => break,
                     Err(_) => {
-                        let err = GatewayError::Transport(
-                            "timed out reading OpenAI SSE frame".into(),
-                        );
+                        let err =
+                            GatewayError::Transport("timed out reading OpenAI SSE frame".into());
                         if !emitted_any_delta && attempt + 1 < max_attempts {
                             let delay = self.retry_policy.backoff_delay(attempt, seed, None);
                             sleep_with_cancel(delay, cancel).await?;
@@ -331,12 +331,7 @@ impl GatewayClient {
             }
 
             if let Some(sse) = decoder.finish()? {
-                apply_openai_sse_data(
-                    &sse.data,
-                    &mut acc,
-                    &mut emitted_any_delta,
-                    &mut on_event,
-                )?;
+                apply_openai_sse_data(&sse.data, &mut acc, &mut emitted_any_delta, &mut on_event)?;
             }
 
             let uncached_input_tokens = acc
@@ -643,9 +638,8 @@ impl GatewayClient {
                     Ok(Some(res)) => res,
                     Ok(None) => break,
                     Err(_) => {
-                        let err = GatewayError::Transport(
-                            "timed out reading Gemini SSE frame".into(),
-                        );
+                        let err =
+                            GatewayError::Transport("timed out reading Gemini SSE frame".into());
                         if !emitted_any_delta && attempt + 1 < max_attempts {
                             let delay = self.retry_policy.backoff_delay(attempt, seed, None);
                             sleep_with_cancel(delay, cancel).await?;
@@ -955,7 +949,10 @@ fn segment_to_openai_message(
         | SegmentKind::CompactedSummary
         | SegmentKind::AttachmentContext => {
             let source = seg.segment_id.as_str();
-            let text = format!("[{:?}|{:?}|{source}]\n{}", seg.kind, seg.trust_tier, seg.content);
+            let text = format!(
+                "[{:?}|{:?}|{source}]\n{}",
+                seg.kind, seg.trust_tier, seg.content
+            );
             Some(OpenAiMessage {
                 role: "user",
                 content: Some(build_openai_content_with_attachments(text, seg)),
@@ -1137,8 +1134,10 @@ fn build_openai_responses_payload(req: &GatewayRequest) -> Value {
             | SegmentKind::CompactedSummary
             | SegmentKind::AttachmentContext => {
                 let source = seg.segment_id.as_str();
-                let text =
-                    format!("[{:?}|{:?}|{source}]\n{}", seg.kind, seg.trust_tier, seg.content);
+                let text = format!(
+                    "[{:?}|{:?}|{source}]\n{}",
+                    seg.kind, seg.trust_tier, seg.content
+                );
                 input.push(json!({
                     "role": "user",
                     "content": build_responses_user_content(&text, seg),

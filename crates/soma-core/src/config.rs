@@ -203,10 +203,7 @@ pub fn validate_api_key_env_name(name: &str) -> Result<(), SomaError> {
         ));
     }
 
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return Err(SomaError::InvalidRequest(
             "api_key_env must contain only ASCII letters, digits, and underscores".to_string(),
         ));
@@ -496,9 +493,7 @@ where
         && let (Some(endpoint_url), Some(default_model)) = (&env_endpoint, &env_model)
     {
         config.gateway = Some(PersistedGatewayConfig {
-            provider_id: env_provider
-                .clone()
-                .unwrap_or_else(|| "custom".to_string()),
+            provider_id: env_provider.clone().unwrap_or_else(|| "custom".to_string()),
             endpoint_url: endpoint_url.clone(),
             default_model: default_model.clone(),
             api_format: GatewayApiFormat::OpenaiCompat,
@@ -624,9 +619,12 @@ mod tests {
         let workspace_root = tmp.path().join("workspace");
 
         // 1. Default only (no files, no env)
-        let resolved_default =
-            load_effective_config_with_env(Some(&workspace_root), Some(&user_path), env_from_pairs(&[]))
-                .unwrap();
+        let resolved_default = load_effective_config_with_env(
+            Some(&workspace_root),
+            Some(&user_path),
+            env_from_pairs(&[]),
+        )
+        .unwrap();
         assert_eq!(resolved_default.config, SomaConfigV1::default());
         assert_eq!(resolved_default.config.version, SOMA_CONFIG_VERSION);
         assert_eq!(
@@ -657,9 +655,12 @@ mod tests {
         };
         save_config_to_path(&user_path, &user_cfg).unwrap();
 
-        let resolved_user =
-            load_effective_config_with_env(Some(&workspace_root), Some(&user_path), env_from_pairs(&[]))
-                .unwrap();
+        let resolved_user = load_effective_config_with_env(
+            Some(&workspace_root),
+            Some(&user_path),
+            env_from_pairs(&[]),
+        )
+        .unwrap();
         assert_eq!(resolved_user.config, user_cfg);
         assert_eq!(resolved_user.source_report.loaded_files.len(), 1);
 
@@ -684,9 +685,12 @@ mod tests {
         )
         .unwrap();
 
-        let resolved_ws =
-            load_effective_config_with_env(Some(&workspace_root), Some(&user_path), env_from_pairs(&[]))
-                .unwrap();
+        let resolved_ws = load_effective_config_with_env(
+            Some(&workspace_root),
+            Some(&user_path),
+            env_from_pairs(&[]),
+        )
+        .unwrap();
         assert_eq!(resolved_ws.source_report.loaded_files.len(), 2);
         assert_eq!(resolved_ws.config.sandbox_profile, "user_profile");
         assert_eq!(

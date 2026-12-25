@@ -644,15 +644,11 @@ fn match_denied_command(command: &str, deny_prefixes: &[String]) -> Option<Strin
                     .zip(words.iter())
                     .all(|(tok, pat)| tok.eq_ignore_ascii_case(pat))
             {
-                return Some(format!(
-                    "command matches denied prefix '{raw}'"
-                ));
+                return Some(format!("command matches denied prefix '{raw}'"));
             }
         }
         if let Some(keyword) = is_builtin_dangerous_subcommand(&tokens) {
-            return Some(format!(
-                "command contains dangerous operation '{keyword}'"
-            ));
+            return Some(format!("command contains dangerous operation '{keyword}'"));
         }
     }
     None

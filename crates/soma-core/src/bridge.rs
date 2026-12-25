@@ -342,8 +342,8 @@ impl SessionBridge {
             gateway_config: None,
             gateway_api_format: None,
         });
-        let sandbox_profile = SandboxProfile::parse_str(&resolved_cfg.config.sandbox_profile)
-            .unwrap_or_default();
+        let sandbox_profile =
+            SandboxProfile::parse_str(&resolved_cfg.config.sandbox_profile).unwrap_or_default();
         let max_auto_tool_rounds = resolved_cfg
             .config
             .max_auto_tool_rounds
@@ -3023,10 +3023,7 @@ impl SessionBridge {
             let exec = exec_res?;
             return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
         }
-        if let Some(exec_res) = self
-            .execute_async_v3_builtin_tool(session_id, &call)
-            .await
-        {
+        if let Some(exec_res) = self.execute_async_v3_builtin_tool(session_id, &call).await {
             let exec = exec_res?;
             return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
         }
@@ -3252,8 +3249,7 @@ impl SessionBridge {
                         });
                         Ok(ToolExecutionOutput {
                             ok: true,
-                            output_preview: serde_json::to_string_pretty(&info)
-                                .unwrap_or_default(),
+                            output_preview: serde_json::to_string_pretty(&info).unwrap_or_default(),
                             offloaded_handle: None,
                             unified_diff: None,
                             error: None,
@@ -3317,8 +3313,7 @@ impl SessionBridge {
                         });
                         Ok(ToolExecutionOutput {
                             ok: true,
-                            output_preview: serde_json::to_string_pretty(&info)
-                                .unwrap_or_default(),
+                            output_preview: serde_json::to_string_pretty(&info).unwrap_or_default(),
                             offloaded_handle: None,
                             unified_diff: None,
                             error: None,
@@ -4405,10 +4400,7 @@ impl SessionBridge {
     ) -> Result<CompactSessionResponse, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
-        let has_explicit = req
-            .summary
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+        let has_explicit = req.summary.as_deref().is_some_and(|s| !s.trim().is_empty());
         let active_gw = self.gateway.read().clone();
         if !has_explicit && let Some(gw) = active_gw {
             let (turn_index, history_segs) = {
@@ -4698,7 +4690,10 @@ impl SessionBridge {
     }
 
     /// Lists content-addressed workspace checkpoints captured for `session_id`.
-    pub fn list_checkpoints(&self, session_id: &str) -> Result<Vec<WorkspaceCheckpoint>, SomaError> {
+    pub fn list_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<WorkspaceCheckpoint>, SomaError> {
         validate_session_id(session_id)?;
         let store = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)?;
         Ok(store.list_checkpoints()?)
@@ -4745,7 +4740,9 @@ impl SessionBridge {
         validate_session_id(session_id)?;
         validate_session_id(&req.new_session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
-        let new_path = self.sessions_dir.join(format!("{}.jsonl", req.new_session_id));
+        let new_path = self
+            .sessions_dir
+            .join(format!("{}.jsonl", req.new_session_id));
         if new_path.exists() || self.sessions.read().contains_key(&req.new_session_id) {
             return Err(SomaError::SessionAlreadyExists(req.new_session_id));
         }
@@ -4754,16 +4751,16 @@ impl SessionBridge {
             let active = sessions
                 .get(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            let forked = active.ledger.fork_up_to_turn(
-                req.target_turn,
-                &req.new_session_id,
-                new_path,
-            )?;
+            let forked =
+                active
+                    .ledger
+                    .fork_up_to_turn(req.target_turn, &req.new_session_id, new_path)?;
             let model_id = forked.snapshot().model_id.clone();
             (forked, active.view_mode, active.permission_mode, model_id)
         };
         let trace = JsonlTraceSink::create_new(
-            self.traces_dir.join(format!("{}.jsonl", req.new_session_id)),
+            self.traces_dir
+                .join(format!("{}.jsonl", req.new_session_id)),
             req.new_session_id.clone(),
         )?;
         let spine_log = JsonlSpineDecisionsLog::open_or_create(
@@ -4799,9 +4796,7 @@ impl SessionBridge {
             staged_annotations: Vec::new(),
         };
         let summary = active.summary();
-        self.sessions
-            .write()
-            .insert(req.new_session_id, active);
+        self.sessions.write().insert(req.new_session_id, active);
         self.emit(BridgeEvent::SessionCreated {
             summary: summary.clone(),
         });

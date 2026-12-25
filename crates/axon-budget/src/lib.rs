@@ -354,8 +354,11 @@ impl BudgetLedger {
             model_entry.output_tokens = model_entry.output_tokens.saturating_add(output);
             model_entry.reasoning_tokens = model_entry.reasoning_tokens.saturating_add(reasoning);
             if let Some(cost) = rec.estimated_cost_usd {
-                model_entry.estimated_cost_usd =
-                    Some(model_entry.estimated_cost_usd.map_or(cost, |prev| prev + cost));
+                model_entry.estimated_cost_usd = Some(
+                    model_entry
+                        .estimated_cost_usd
+                        .map_or(cost, |prev| prev + cost),
+                );
             }
             if is_real {
                 model_entry.real_billed_calls = model_entry.real_billed_calls.saturating_add(1);

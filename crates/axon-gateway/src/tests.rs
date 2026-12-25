@@ -1477,12 +1477,7 @@ async fn reasoning_effort_and_anthropic_thinking_budget_with_max_tokens_bump() {
             let svc = service_fn(move |req: Request<Incoming>| {
                 let cap = Arc::clone(&cap_oa_srv);
                 async move {
-                    let bytes = req
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("collect")
-                        .to_bytes();
+                    let bytes = req.into_body().collect().await.expect("collect").to_bytes();
                     *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
                     let sse = "data: {\"model\":\"o3\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     Ok::<_, Infallible>(
@@ -1526,12 +1521,7 @@ async fn reasoning_effort_and_anthropic_thinking_budget_with_max_tokens_bump() {
             let svc = service_fn(move |req: Request<Incoming>| {
                 let cap = Arc::clone(&cap_an_srv);
                 async move {
-                    let bytes = req
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("collect")
-                        .to_bytes();
+                    let bytes = req.into_body().collect().await.expect("collect").to_bytes();
                     *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
                     let sse = concat!(
                         "event: content_block_delta\n",
@@ -1615,12 +1605,7 @@ async fn multimodal_image_blocks_for_openai_and_anthropic_plus_debug_redaction()
             let svc = service_fn(move |req: Request<Incoming>| {
                 let cap = Arc::clone(&cap_oa_srv);
                 async move {
-                    let bytes = req
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("collect")
-                        .to_bytes();
+                    let bytes = req.into_body().collect().await.expect("collect").to_bytes();
                     *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
                     let sse = "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"a png\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                     Ok::<_, Infallible>(
@@ -1668,12 +1653,7 @@ async fn multimodal_image_blocks_for_openai_and_anthropic_plus_debug_redaction()
             let svc = service_fn(move |req: Request<Incoming>| {
                 let cap = Arc::clone(&cap_an_srv);
                 async move {
-                    let bytes = req
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("collect")
-                        .to_bytes();
+                    let bytes = req.into_body().collect().await.expect("collect").to_bytes();
                     *cap.lock().await = Some(serde_json::from_slice(&bytes).expect("json"));
                     let sse = concat!(
                         "event: content_block_delta\n",

@@ -196,9 +196,8 @@ pub fn resolve_prompt(args: &HeadlessRunArgs, stdin_text: Option<&str>) -> Resul
                 }
             }
         } else {
-            fs::read_to_string(path).map_err(|err| {
-                format!("failed to read prompt file '{}': {err}", path.display())
-            })?
+            fs::read_to_string(path)
+                .map_err(|err| format!("failed to read prompt file '{}': {err}", path.display()))?
         };
 
         if content.trim().is_empty() {
@@ -708,11 +707,7 @@ fn classify_turn_error(err: &SomaError) -> i32 {
     }
 }
 
-fn map_bridge_event(
-    event: BridgeEvent,
-    out: &mut Vec<HeadlessEvent>,
-    approval_blocked: &mut bool,
-) {
+fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_blocked: &mut bool) {
     match event {
         BridgeEvent::ToolCallProposed {
             session_id,
@@ -842,11 +837,9 @@ pub fn format_report(report: &HeadlessRunReport, format: HeadlessOutputFormat) -
                 )
             }
         }
-        HeadlessOutputFormat::Json => {
-            serde_json::to_string_pretty(report).unwrap_or_else(|err| {
-                format!(r#"{{"ok":false,"exit_code":{EXIT_CONFIG_ERROR},"error":"{err}"}}"#)
-            })
-        }
+        HeadlessOutputFormat::Json => serde_json::to_string_pretty(report).unwrap_or_else(|err| {
+            format!(r#"{{"ok":false,"exit_code":{EXIT_CONFIG_ERROR},"error":"{err}"}}"#)
+        }),
         HeadlessOutputFormat::Jsonl => report
             .events
             .iter()
@@ -950,7 +943,10 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert!(lines.len() >= 2);
-        assert_eq!(lines.first().unwrap()["event"], serde_json::json!("turn_start"));
+        assert_eq!(
+            lines.first().unwrap()["event"],
+            serde_json::json!("turn_start")
+        );
         let final_ev = lines.last().unwrap();
         assert_eq!(final_ev["event"], serde_json::json!("final"));
         assert_eq!(final_ev["payload"]["dry_run"], serde_json::json!(true));

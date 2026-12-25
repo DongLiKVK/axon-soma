@@ -123,7 +123,11 @@ pub(crate) fn extract_retry_after(resp: &Response<Incoming>) -> Option<Duration>
     if !matches!(resp.status().as_u16(), 429 | 503) {
         return None;
     }
-    let raw = resp.headers().get(http::header::RETRY_AFTER)?.to_str().ok()?;
+    let raw = resp
+        .headers()
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
     parse_retry_after(raw)
 }
 

@@ -295,15 +295,13 @@ pub async fn route_bridge_request(
             }
         }
         (Method::GET, ["v1", "config"]) => json_response(StatusCode::OK, &bridge.config_view()),
-        (Method::POST, ["v1", "config"]) => {
-            match read_json::<crate::SomaConfigV1>(req).await {
-                Ok(body) => match bridge.save_config(body) {
-                    Ok(view) => json_response(StatusCode::OK, &view),
-                    Err(err) => error_response(err),
-                },
+        (Method::POST, ["v1", "config"]) => match read_json::<crate::SomaConfigV1>(req).await {
+            Ok(body) => match bridge.save_config(body) {
+                Ok(view) => json_response(StatusCode::OK, &view),
                 Err(err) => error_response(err),
-            }
-        }
+            },
+            Err(err) => error_response(err),
+        },
         (Method::GET, ["v1", "permissions", "rules"]) => {
             json_response(StatusCode::OK, &bridge.permission_rules())
         }
@@ -338,12 +336,10 @@ pub async fn route_bridge_request(
             Ok(res) => json_response(StatusCode::OK, &res),
             Err(err) => error_response(err),
         },
-        (Method::GET, ["v1", "sessions", id, "checkpoints"]) => {
-            match bridge.list_checkpoints(id) {
-                Ok(list) => json_response(StatusCode::OK, &list),
-                Err(err) => error_response(err),
-            }
-        }
+        (Method::GET, ["v1", "sessions", id, "checkpoints"]) => match bridge.list_checkpoints(id) {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(err) => error_response(err),
+        },
         (Method::POST, ["v1", "sessions", id, "rewind"]) => {
             let id = (*id).to_string();
             match read_json::<crate::RewindSessionRequest>(req).await {

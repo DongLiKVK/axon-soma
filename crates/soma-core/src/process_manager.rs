@@ -308,14 +308,9 @@ impl BackgroundProcessManager {
         proc_id: &str,
         tail_lines: usize,
     ) -> Result<BackgroundProcessStatus, SomaError> {
-        let managed = self
-            .processes
-            .lock()
-            .get(proc_id)
-            .cloned()
-            .ok_or_else(|| {
-                SomaError::InvalidRequest(format!("background process not found: {proc_id}"))
-            })?;
+        let managed = self.processes.lock().get(proc_id).cloned().ok_or_else(|| {
+            SomaError::InvalidRequest(format!("background process not found: {proc_id}"))
+        })?;
 
         let mut proc = managed.lock();
         proc.refresh();
@@ -354,14 +349,9 @@ impl BackgroundProcessManager {
 
     /// Terminates a background process and its process tree, then waits for exit.
     pub fn stop(&self, proc_id: &str) -> Result<BackgroundProcessInfo, SomaError> {
-        let managed = self
-            .processes
-            .lock()
-            .get(proc_id)
-            .cloned()
-            .ok_or_else(|| {
-                SomaError::InvalidRequest(format!("background process not found: {proc_id}"))
-            })?;
+        let managed = self.processes.lock().get(proc_id).cloned().ok_or_else(|| {
+            SomaError::InvalidRequest(format!("background process not found: {proc_id}"))
+        })?;
 
         let mut proc = managed.lock();
         Ok(proc.terminate())

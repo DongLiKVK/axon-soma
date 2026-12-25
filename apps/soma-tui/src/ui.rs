@@ -544,17 +544,20 @@ fn render_usage_panel(frame: &mut Frame, area: Rect, state: &AppState) {
                         format!("calls:{} ", bd.total_calls),
                         Style::default().fg(FG).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("R:{} ", bd.real_billed_calls), Style::default().fg(OK)),
-                    Span::styled(format!("S:{}", bd.simulated_calls), Style::default().fg(WARN)),
+                    Span::styled(
+                        format!("R:{} ", bd.real_billed_calls),
+                        Style::default().fg(OK),
+                    ),
+                    Span::styled(
+                        format!("S:{}", bd.simulated_calls),
+                        Style::default().fg(WARN),
+                    ),
                 ]),
                 Line::from(format!(
                     "in:{} c:{} out:{}",
                     bd.total_input_tokens, bd.total_cached_input_tokens, bd.total_output_tokens
                 )),
-                Line::from(format!(
-                    "reas:{} hit:{hit}",
-                    bd.total_reasoning_tokens
-                )),
+                Line::from(format!("reas:{} hit:{hit}", bd.total_reasoning_tokens)),
             ]
         } else {
             let real = state

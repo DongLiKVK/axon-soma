@@ -31,9 +31,7 @@ pub use axon_session::{
     WorkspaceCheckpointStore,
 };
 pub use bridge::*;
-pub use config::{
-    ConfigSourceReport, PersistedGatewayConfig, ResolvedConfig, SomaConfigV1,
-};
+pub use config::{ConfigSourceReport, PersistedGatewayConfig, ResolvedConfig, SomaConfigV1};
 pub use engine::*;
 pub use extensions::*;
 pub use hooks_runtime::*;
@@ -527,7 +525,10 @@ impl std::fmt::Debug for UploadAttachmentRequest {
         f.debug_struct("UploadAttachmentRequest")
             .field("filename", &self.filename)
             .field("media_type", &self.media_type)
-            .field("data_base64", &format!("[REDACTED {} chars]", self.data_base64.len()))
+            .field(
+                "data_base64",
+                &format!("[REDACTED {} chars]", self.data_base64.len()),
+            )
             .finish()
     }
 }

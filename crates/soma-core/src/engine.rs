@@ -804,13 +804,10 @@ impl AxonEngineClient {
     }
 
     /// Sends a strongly typed Stage-2 mission control request to `POST /api/mission`.
-    pub async fn mission(
-        &self,
-        req: &AxonMissionRequest,
-    ) -> Result<serde_json::Value, SomaError> {
+    pub async fn mission(&self, req: &AxonMissionRequest) -> Result<serde_json::Value, SomaError> {
         req.validate()?;
-        let body = serde_json::to_vec(req)
-            .map_err(|err| SomaError::Serialization(err.to_string()))?;
+        let body =
+            serde_json::to_vec(req).map_err(|err| SomaError::Serialization(err.to_string()))?;
         let (status, bytes) = self
             .http_request(Method::POST, "/api/mission", Some(body))
             .await?;
@@ -1105,15 +1102,12 @@ mod tests {
                         async move {
                             let method = req.method().to_string();
                             let path = req.uri().path().to_string();
-                            let body = req
-                                .into_body()
-                                .collect()
-                                .await
-                                .expect("body")
-                                .to_bytes();
+                            let body = req.into_body().collect().await.expect("body").to_bytes();
                             let json_body: Value =
                                 serde_json::from_slice(&body).unwrap_or(Value::Null);
-                            cap.lock().expect("lock").push((method, path.clone(), json_body));
+                            cap.lock()
+                                .expect("lock")
+                                .push((method, path.clone(), json_body));
                             let resp = if path == "/mcp" {
                                 json!({
                                     "jsonrpc": "2.0",
@@ -1127,7 +1121,9 @@ mod tests {
                                 Response::builder()
                                     .status(StatusCode::OK)
                                     .header(CONTENT_TYPE, "application/json")
-                                    .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                                    .body(Full::new(Bytes::from(
+                                        serde_json::to_vec(&resp).unwrap(),
+                                    )))
                                     .unwrap(),
                             )
                         }
@@ -1186,7 +1182,10 @@ mod tests {
             && p == "/api/mission"
             && b["action"] == "run"
             && b["poolHints"]["race"] == 2));
-        assert!(log.iter().any(|(m, p, _)| m == "GET" && p == "/api/mission/m-42"));
+        assert!(
+            log.iter()
+                .any(|(m, p, _)| m == "GET" && p == "/api/mission/m-42")
+        );
         assert!(log.iter().any(|(m, p, b)| m == "POST"
             && p == "/mcp"
             && b["params"]["arguments"]["race"] == 2

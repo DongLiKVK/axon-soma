@@ -527,10 +527,7 @@ fn next_line_with_offset(s: &str, start: usize) -> Option<(&str, usize)> {
 }
 
 fn parse_frontmatter_fields(block: &str) -> FrontmatterMeta {
-    let lines: Vec<&str> = block
-        .lines()
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
+    let lines: Vec<&str> = block.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut meta = FrontmatterMeta::default();
     let mut idx = 0usize;
 
@@ -802,11 +799,7 @@ mod tests {
         .unwrap();
 
         // Workspace .soma/skills overrides .agents/skills `deploy`
-        let soma_deploy_dir = workspace
-            .path()
-            .join(".soma")
-            .join("skills")
-            .join("deploy");
+        let soma_deploy_dir = workspace.path().join(".soma").join("skills").join("deploy");
         fs::create_dir_all(&soma_deploy_dir).unwrap();
         fs::write(
             soma_deploy_dir.join("SKILL.md"),

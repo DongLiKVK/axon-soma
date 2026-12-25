@@ -174,7 +174,9 @@ impl WorkspaceCheckpointStore {
             files,
         };
 
-        let manifest_path = self.manifests_dir.join(format!("{}.json", checkpoint.checkpoint_id));
+        let manifest_path = self
+            .manifests_dir
+            .join(format!("{}.json", checkpoint.checkpoint_id));
         let manifest_bytes = serde_json::to_vec_pretty(&checkpoint)
             .map_err(|err| SessionError::Serialization(err.to_string()))?;
         write_atomic(&manifest_path, &manifest_bytes)?;
@@ -350,7 +352,11 @@ impl WorkspaceCheckpointStore {
 
         let mut candidate = base.clone();
         let mut suffix = 1u32;
-        while self.manifests_dir.join(format!("{candidate}.json")).exists() {
+        while self
+            .manifests_dir
+            .join(format!("{candidate}.json"))
+            .exists()
+        {
             suffix += 1;
             candidate = format!("{base}-{suffix}");
         }
@@ -397,9 +403,7 @@ impl WorkspaceCheckpointStore {
         if actual != digest {
             return Err(SessionError::CorruptedRecord {
                 line_number: 0,
-                reason: format!(
-                    "checkpoint blob digest mismatch: expected {digest}, got {actual}"
-                ),
+                reason: format!("checkpoint blob digest mismatch: expected {digest}, got {actual}"),
             });
         }
         Ok(bytes)

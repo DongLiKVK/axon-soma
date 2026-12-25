@@ -193,7 +193,10 @@ async fn e2e_v3_multimodal_and_reasoning_payloads() {
         label: Some("demo.png".to_string()),
     };
     let dbg = format!("{att:?}");
-    assert!(!dbg.contains(&b64), "AttachmentRef Debug must redact base64");
+    assert!(
+        !dbg.contains(&b64),
+        "AttachmentRef Debug must redact base64"
+    );
 
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_srv = Arc::clone(&captured);
@@ -574,7 +577,11 @@ async fn e2e_v3_multilevel_agents_md_skills_and_load_skill() {
         .unwrap();
     let res = loaded.result.unwrap();
     assert!(res.ok);
-    assert!(res.output.to_string().contains("Follow the demo checklist."));
+    assert!(
+        res.output
+            .to_string()
+            .contains("Follow the demo checklist.")
+    );
 }
 
 #[test]
@@ -590,7 +597,8 @@ fn e2e_v3_config_permissions_persistence_and_guard() {
     })
     .unwrap();
 
-    let synthetic_secret_like = format!("{}{}", concat!("s", "k", "-"), "testvalue1234567890123456");
+    let synthetic_secret_like =
+        format!("{}{}", concat!("s", "k", "-"), "testvalue1234567890123456");
     let bad_cfg = SomaConfigV1 {
         gateway: Some(PersistedGatewayConfig {
             provider_id: "openai".to_string(),
@@ -621,12 +629,7 @@ fn e2e_v3_config_permissions_persistence_and_guard() {
     };
     let saved_view = bridge.save_config(good_cfg).expect("save valid cfg");
     assert_eq!(
-        saved_view
-            .config
-            .gateway
-            .unwrap()
-            .api_key_env
-            .as_deref(),
+        saved_view.config.gateway.unwrap().api_key_env.as_deref(),
         Some("MY_SAFE_ENV_NAME")
     );
 
@@ -670,9 +673,15 @@ async fn e2e_v3_http_mcp_tool_call_and_disconnect_isolation() {
                     let id = rpc.get("id").cloned().unwrap_or(json!(1));
                     let method = rpc["method"].as_str().unwrap_or("");
                     let result = match method {
-                        "initialize" => json!({ "protocolVersion": "2024-11-05", "capabilities": {} }),
-                        "tools/list" => json!({ "tools": [{ "name": "ping", "description": "Ping", "inputSchema": { "type": "object" } }] }),
-                        "tools/call" => json!({ "content": [{ "type": "text", "text": "pong" }], "isError": false }),
+                        "initialize" => {
+                            json!({ "protocolVersion": "2024-11-05", "capabilities": {} })
+                        }
+                        "tools/list" => {
+                            json!({ "tools": [{ "name": "ping", "description": "Ping", "inputSchema": { "type": "object" } }] })
+                        }
+                        "tools/call" => {
+                            json!({ "content": [{ "type": "text", "text": "pong" }], "isError": false })
+                        }
                         _ => json!({}),
                     };
                     Ok::<_, Infallible>(
@@ -681,7 +690,10 @@ async fn e2e_v3_http_mcp_tool_call_and_disconnect_isolation() {
                             .header(CONTENT_TYPE, "application/json")
                             .header("Mcp-Session-Id", "sess-http-1")
                             .body(Full::new(Bytes::from(
-                                serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap(),
+                                serde_json::to_vec(
+                                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                                )
+                                .unwrap(),
                             )))
                             .unwrap(),
                     )
@@ -721,7 +733,12 @@ fn e2e_v3_background_process_lifecycle() {
     let mgr = BackgroundProcessManager::new();
     let fast_cmd = "echo harness-v3-bg-ok";
     let fast = mgr
-        .start("bg-s", ws.path(), fast_cmd, SandboxProfile::WorkspaceStandard)
+        .start(
+            "bg-s",
+            ws.path(),
+            fast_cmd,
+            SandboxProfile::WorkspaceStandard,
+        )
         .expect("start fast");
     let mut saw_exit = false;
     for _ in 0..40 {
@@ -742,9 +759,18 @@ fn e2e_v3_background_process_lifecycle() {
         "sleep 30"
     };
     let long = mgr
-        .start("bg-s", ws.path(), long_cmd, SandboxProfile::WorkspaceStandard)
+        .start(
+            "bg-s",
+            ws.path(),
+            long_cmd,
+            SandboxProfile::WorkspaceStandard,
+        )
         .expect("start long");
-    assert!(mgr.list(Some("bg-s")).iter().any(|p| p.proc_id == long.proc_id));
+    assert!(
+        mgr.list(Some("bg-s"))
+            .iter()
+            .any(|p| p.proc_id == long.proc_id)
+    );
     let stopped = mgr.stop(&long.proc_id).expect("stop");
     assert!(!stopped.running);
     drop(mgr);

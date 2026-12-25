@@ -1770,14 +1770,7 @@ mod tests {
 
         // Invalid inputs must be rejected cleanly.
         for invalid in [
-            "a",
-            "ab",
-            "abc",
-            "====",
-            "Zm=v",
-            "Zm==Zm==",
-            "Zm9$",
-            "Zm9v\n",
+            "a", "ab", "abc", "====", "Zm=v", "Zm==Zm==", "Zm9$", "Zm9v\n",
             "Zh==", // non-canonical trailing bits (0x66 -> 0x67)
             "Zm9=", // non-canonical trailing bits
         ] {

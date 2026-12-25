@@ -745,7 +745,10 @@ fn checkpoint_restore_deletes_files_created_after_capture() {
     let report = store
         .restore_checkpoint(&workspace, &checkpoint.checkpoint_id)
         .expect("restore checkpoint");
-    assert_eq!(report.deleted_files, vec!["nested/new_file.txt".to_string()]);
+    assert_eq!(
+        report.deleted_files,
+        vec!["nested/new_file.txt".to_string()]
+    );
     assert!(report.restored_files.is_empty());
     assert!(report.unchanged_files.is_empty());
     assert!(!created.exists(), "restore must delete the created file");
@@ -753,7 +756,10 @@ fn checkpoint_restore_deletes_files_created_after_capture() {
     let second = store
         .restore_checkpoint(&workspace, &checkpoint.checkpoint_id)
         .expect("restore checkpoint again");
-    assert_eq!(second.unchanged_files, vec!["nested/new_file.txt".to_string()]);
+    assert_eq!(
+        second.unchanged_files,
+        vec!["nested/new_file.txt".to_string()]
+    );
     assert!(second.deleted_files.is_empty());
 }
 
@@ -767,10 +773,22 @@ fn checkpoint_listing_is_sorted_and_blobs_are_deduplicated() {
 
     let store = WorkspaceCheckpointStore::new(&data_dir, "sess-list").expect("create store");
     let later = store
-        .capture_before_write(&workspace, 2, "later", &["./src/lib.rs".to_string()], 20_000)
+        .capture_before_write(
+            &workspace,
+            2,
+            "later",
+            &["./src/lib.rs".to_string()],
+            20_000,
+        )
         .expect("capture later checkpoint");
     let earlier = store
-        .capture_before_write(&workspace, 1, "earlier", &["src/lib.rs".to_string()], 10_000)
+        .capture_before_write(
+            &workspace,
+            1,
+            "earlier",
+            &["src/lib.rs".to_string()],
+            10_000,
+        )
         .expect("capture earlier checkpoint");
 
     assert_eq!(later.files[0].rel_path, "src/lib.rs");
@@ -822,13 +840,7 @@ fn checkpoint_store_rejects_unsafe_identifiers_and_paths() {
         "   ",
     ] {
         let err = store
-            .capture_before_write(
-                &workspace,
-                1,
-                "bad path",
-                &[bad_path.to_string()],
-                9_000,
-            )
+            .capture_before_write(&workspace, 1, "bad path", &[bad_path.to_string()], 9_000)
             .expect_err("capture must reject unsafe rel_path");
         assert!(
             matches!(err, SessionError::InvalidIdentifier(_)),
@@ -1004,13 +1016,10 @@ fn fork_up_to_turn_produces_independent_ledger_with_valid_chain() {
         record.verify_digest().expect("valid fork digest");
     }
     assert!(
-        !fork
-            .records()
-            .iter()
-            .any(|record| matches!(
-                &record.event,
-                RolloutEvent::TurnAppended { turn_index: 3, .. }
-            )),
+        !fork.records().iter().any(|record| matches!(
+            &record.event,
+            RolloutEvent::TurnAppended { turn_index: 3, .. }
+        )),
         "records beyond the target turn must not be copied"
     );
 

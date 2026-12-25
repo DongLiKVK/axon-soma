@@ -228,7 +228,10 @@ mod tests {
                 Some(profile)
             );
         }
-        assert_eq!(SandboxProfile::parse_str("  workspace_strict  "), Some(SandboxProfile::WorkspaceStrict));
+        assert_eq!(
+            SandboxProfile::parse_str("  workspace_strict  "),
+            Some(SandboxProfile::WorkspaceStrict)
+        );
         assert_eq!(SandboxProfile::parse_str("unknown"), None);
         assert_eq!(SandboxProfile::parse_str(""), None);
     }

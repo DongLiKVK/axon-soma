@@ -464,7 +464,9 @@ impl McpHttpClient {
                     ));
                 }
             }
-            .map_err(|err| RpcCallError::Transport(format!("MCP HTTP TCP connect failed: {err}")))?;
+            .map_err(|err| {
+                RpcCallError::Transport(format!("MCP HTTP TCP connect failed: {err}"))
+            })?;
 
             if is_https {
                 let raw_host = url_clone
@@ -533,9 +535,9 @@ impl McpHttpClient {
                         "MCP SSE response exceeded {MAX_MCP_HTTP_RESPONSE_BYTES} bytes"
                     )));
                 }
-                let events = decoder
-                    .feed(&data)
-                    .map_err(|err| RpcCallError::Transport(format!("MCP SSE decode error: {err}")))?;
+                let events = decoder.feed(&data).map_err(|err| {
+                    RpcCallError::Transport(format!("MCP SSE decode error: {err}"))
+                })?;
                 if let Some(matched) = find_matching_sse_response(events, req_id)? {
                     return Ok(matched);
                 }
@@ -637,10 +639,7 @@ fn find_matching_sse_response(
 }
 
 fn matches_rpc_id(id_val: &Value, expected: u64) -> bool {
-    id_val.as_u64() == Some(expected)
-        || id_val
-            .as_str()
-            .is_some_and(|s| s == expected.to_string())
+    id_val.as_u64() == Some(expected) || id_val.as_str().is_some_and(|s| s == expected.to_string())
 }
 
 fn parse_json_rpc_response(parsed: &Value, expected_id: u64) -> Result<Value, RpcCallError> {
@@ -811,9 +810,7 @@ mod tests {
                             .expect("build response")
                     }
                     "tools/call" => {
-                        let arg_q = body["params"]["arguments"]["q"]
-                            .as_str()
-                            .unwrap_or("none");
+                        let arg_q = body["params"]["arguments"]["q"].as_str().unwrap_or("none");
                         let resp_body = json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -945,7 +942,10 @@ mod tests {
                 *auth_slot.lock() = auth_hdr.clone();
 
                 // Echo the auth value in an error body to verify redaction.
-                let leaked = format!("unauthorized with credential {}", auth_hdr.unwrap_or_default());
+                let leaked = format!(
+                    "unauthorized with credential {}",
+                    auth_hdr.unwrap_or_default()
+                );
                 Response::builder()
                     .status(StatusCode::UNAUTHORIZED)
                     .header(CONTENT_TYPE, "text/plain")
@@ -981,7 +981,10 @@ mod tests {
         // Error messages must never expose the credential value.
         let err = client.initialize().await.expect_err("expected 401 error");
         let err_text = err.to_string();
-        assert!(!err_text.contains(secret_val), "error leaked credential: {err_text}");
+        assert!(
+            !err_text.contains(secret_val),
+            "error leaked credential: {err_text}"
+        );
         assert!(err_text.contains("[REDACTED]"));
         assert_eq!(
             captured_auth.lock().as_deref(),

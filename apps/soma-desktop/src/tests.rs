@@ -984,7 +984,10 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
     assert_eq!(st, StatusCode::OK);
     let saved_rules: serde_json::Value =
         serde_json::from_slice(&saved_rules_bytes).expect("parse saved rules");
-    assert_eq!(saved_rules["allow_tools"], serde_json::json!(["read_file", "list_files"]));
+    assert_eq!(
+        saved_rules["allow_tools"],
+        serde_json::json!(["read_file", "list_files"])
+    );
 
     let (st, _, skills_bytes) = send_http(addr, Method::GET, "/v1/skills", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -1004,15 +1007,18 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
     let (st, _, cp_bytes) =
         send_http(addr, Method::GET, "/v1/sessions/s14-demo/checkpoints", None).await;
     assert_eq!(st, StatusCode::OK);
-    let cp_json: serde_json::Value =
-        serde_json::from_slice(&cp_bytes).expect("parse checkpoints");
+    let cp_json: serde_json::Value = serde_json::from_slice(&cp_bytes).expect("parse checkpoints");
     assert!(cp_json.is_array());
 
-    let (st, _, bg_bytes) =
-        send_http(addr, Method::GET, "/v1/sessions/s14-demo/bg-processes", None).await;
+    let (st, _, bg_bytes) = send_http(
+        addr,
+        Method::GET,
+        "/v1/sessions/s14-demo/bg-processes",
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let bg_json: serde_json::Value =
-        serde_json::from_slice(&bg_bytes).expect("parse bg-processes");
+    let bg_json: serde_json::Value = serde_json::from_slice(&bg_bytes).expect("parse bg-processes");
     assert!(bg_json.is_array());
 
     handle.shutdown();

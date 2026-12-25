@@ -349,7 +349,8 @@ impl SessionLedger {
         new_session_id: &str,
         new_ledger_path: PathBuf,
     ) -> Result<SessionLedger, SessionError> {
-        let new_session_id = validate_non_empty_identifier("session_id", new_session_id.to_string())?;
+        let new_session_id =
+            validate_non_empty_identifier("session_id", new_session_id.to_string())?;
         validate_safe_session_id(&new_session_id)?;
 
         if new_ledger_path == self.path {

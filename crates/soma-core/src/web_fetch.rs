@@ -85,8 +85,7 @@ pub(crate) async fn fetch_url_text_with_options(
         .trim_end_matches(']')
         .to_string();
     let host_lower = bare_host.trim_end_matches('.').to_ascii_lowercase();
-    if !allow_loopback_for_test
-        && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+    if !allow_loopback_for_test && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
     {
         return Err(SomaError::InvalidRequest(format!(
             "SSRF protection blocked host '{raw_host}'"
@@ -179,9 +178,9 @@ pub(crate) async fn fetch_url_text_with_options(
     let is_https = parsed.scheme() == "https";
     let resp = timeout(remaining, async {
         // Connect directly to the validated SocketAddr to prevent DNS rebinding.
-        let tcp = TcpStream::connect(target_addr).await.map_err(|err| {
-            SomaError::Io(format!("TCP connect to {target_addr} failed: {err}"))
-        })?;
+        let tcp = TcpStream::connect(target_addr)
+            .await
+            .map_err(|err| SomaError::Io(format!("TCP connect to {target_addr} failed: {err}")))?;
         if is_https {
             let tls_config = Arc::new(build_rustls_client_config()?);
             let server_name = ServerName::try_from(bare_host.clone()).map_err(|err| {
@@ -233,8 +232,8 @@ pub(crate) async fn fetch_url_text_with_options(
         let Some(frame_res) = next_frame else {
             break;
         };
-        let frame = frame_res
-            .map_err(|err| SomaError::Io(format!("web fetch body read error: {err}")))?;
+        let frame =
+            frame_res.map_err(|err| SomaError::Io(format!("web fetch body read error: {err}")))?;
         if let Ok(data) = frame.into_data() {
             if data.is_empty() {
                 continue;

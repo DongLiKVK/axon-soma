@@ -1422,7 +1422,10 @@ async fn execute_command(
                                     rep.unchanged_files.len()
                                 )
                             } else {
-                                format!("checkpoint {} processed (preview={})", res.checkpoint_id, res.preview)
+                                format!(
+                                    "checkpoint {} processed (preview={})",
+                                    res.checkpoint_id, res.preview
+                                )
                             };
                             let title = if res.preview {
                                 format!("REWIND PREVIEW · {}", res.checkpoint_id)
@@ -1566,11 +1569,7 @@ async fn execute_command(
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    state.push_feed(
-                        FeedKind::System,
-                        format!("SKILLS ({})", skills.len()),
-                        body,
-                    );
+                    state.push_feed(FeedKind::System, format!("SKILLS ({})", skills.len()), body);
                 }
                 Err(err) => state.push_feed(FeedKind::Error, "SKILLS ERROR", err.to_string()),
             }
@@ -1647,10 +1646,8 @@ async fn execute_command(
             match prepare_image_attachment(Path::new(&image_path)) {
                 Ok(req) => match client.upload_attachment(&req).await {
                     Ok(meta) => {
-                        state.status_line = format!(
-                            "Staged attachment {} ({}B)",
-                            meta.filename, meta.byte_len
-                        );
+                        state.status_line =
+                            format!("Staged attachment {} ({}B)", meta.filename, meta.byte_len);
                         state.push_feed(
                             FeedKind::System,
                             "ATTACHMENT STAGED",

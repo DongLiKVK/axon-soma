@@ -84,11 +84,8 @@ impl GatewayFoldSummarizer {
         let gateway_req = self.build_gateway_request(req);
         let timeout_dur = Duration::from_millis(self.timeout_ms);
 
-        let call_result = tokio::time::timeout(
-            timeout_dur,
-            self.dispatch_request(&gateway_req, cancel),
-        )
-        .await;
+        let call_result =
+            tokio::time::timeout(timeout_dur, self.dispatch_request(&gateway_req, cancel)).await;
 
         let Ok(Ok(resp)) = call_result else {
             return (local_fallback(req), None, true);
@@ -204,9 +201,8 @@ impl GatewayFoldSummarizer {
 
         let prefix_bytes = system_seg.content.len() as u64;
         let prefix_sha256 = system_seg.content_sha256.clone();
-        let plan_fingerprint = sha256_hex(
-            format!("{}:{}", prefix_sha256, user_seg.content_sha256).as_bytes(),
-        );
+        let plan_fingerprint =
+            sha256_hex(format!("{}:{}", prefix_sha256, user_seg.content_sha256).as_bytes());
 
         let plan = PromptPlan {
             plan_id: Uuid::new_v4(),
@@ -403,9 +399,7 @@ mod tests {
     use std::time::Duration;
 
     use axon_gateway::{CancelToken, GatewayClient, GatewayConfig, ProviderAuth};
-    use axon_live_cut::{
-        DeterministicLocalSummarizer, FoldSummarizer, FoldSummaryRequest,
-    };
+    use axon_live_cut::{DeterministicLocalSummarizer, FoldSummarizer, FoldSummaryRequest};
     use axon_protocol::{CanonicalSegment, SegmentKind, TrustTier, UsageProvenance};
     use http::header::CONTENT_TYPE;
     use http::{Request, Response, StatusCode};
@@ -597,7 +591,11 @@ mod tests {
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         assert_eq!(result.title, "compaction-slice-s9");
         assert!(result.summary.contains("## Goal"));
-        assert!(result.summary.contains("crates/soma-core/src/summarizer.rs"));
+        assert!(
+            result
+                .summary
+                .contains("crates/soma-core/src/summarizer.rs")
+        );
         assert_eq!(result.key_points.len(), 5);
         assert_eq!(
             result.key_points[0],
@@ -635,8 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_server_exceeding_timeout_falls_back_cleanly() {
-        let server =
-            MockSummaryServer::start(MockBehavior::Slow(Duration::from_millis(500))).await;
+        let server = MockSummaryServer::start(MockBehavior::Slow(Duration::from_millis(500))).await;
         let summarizer = GatewayFoldSummarizer::new(
             server.build_client(),
             GatewayApiFormat::OpenaiCompat,

@@ -200,10 +200,10 @@ impl GatewayClient {
         req.plan.validate_tools()?;
 
         let payload = build_anthropic_messages_payload(req)?;
-        let body_bytes = Bytes::from(
-            serde_json::to_vec(&payload)
-                .map_err(|err| GatewayError::Decode(format!("failed to serialize request: {err}")))?,
-        );
+        let body_bytes =
+            Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
+                GatewayError::Decode(format!("failed to serialize request: {err}"))
+            })?);
 
         let suffix = anthropic_messages_suffix(self.base_url.path());
         let url = self.endpoint_url(suffix, None)?;
@@ -265,9 +265,8 @@ impl GatewayClient {
                     Ok(Some(res)) => res,
                     Ok(None) => break,
                     Err(_) => {
-                        let err = GatewayError::Transport(
-                            "timed out reading Anthropic SSE frame".into(),
-                        );
+                        let err =
+                            GatewayError::Transport("timed out reading Anthropic SSE frame".into());
                         if !emitted_any_delta && attempt + 1 < max_attempts {
                             let delay = self.retry_policy.backoff_delay(attempt, seed, None);
                             sleep_with_cancel(delay, cancel).await?;
@@ -280,9 +279,8 @@ impl GatewayClient {
                 let frame = match frame_res {
                     Ok(frame) => frame,
                     Err(err) => {
-                        let gw_err = GatewayError::Transport(format!(
-                            "Anthropic SSE read error: {err}"
-                        ));
+                        let gw_err =
+                            GatewayError::Transport(format!("Anthropic SSE read error: {err}"));
                         if !emitted_any_delta && attempt + 1 < max_attempts {
                             let delay = self.retry_policy.backoff_delay(attempt, seed, None);
                             sleep_with_cancel(delay, cancel).await?;

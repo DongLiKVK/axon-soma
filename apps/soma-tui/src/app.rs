@@ -1146,7 +1146,8 @@ impl AppState {
                 .total_reasoning_tokens
                 .saturating_add(record.reasoning_tokens.unwrap_or(0));
             if let Some(cost) = record.estimated_cost_usd {
-                bd.total_estimated_cost_usd = Some(bd.total_estimated_cost_usd.unwrap_or(0.0) + cost);
+                bd.total_estimated_cost_usd =
+                    Some(bd.total_estimated_cost_usd.unwrap_or(0.0) + cost);
             }
         }
         self.usage_calls.push(record);
@@ -1198,8 +1199,8 @@ pub fn prepare_image_attachment(path: &Path) -> Result<UploadAttachmentRequest, 
             MAX_ATTACHMENT_BYTES
         ));
     }
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())

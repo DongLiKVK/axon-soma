@@ -604,13 +604,10 @@ impl McpRuntime {
                 .extensions
                 .get(&tool.extension_id)
                 .ok_or_else(|| McpCallError::NotFound(namespaced_tool.to_string()))?;
-            ext.http_servers.get(&tool.server_name).cloned().map(|c| {
-                (
-                    tool.extension_id.clone(),
-                    tool.remote_tool_name.clone(),
-                    c,
-                )
-            })
+            ext.http_servers
+                .get(&tool.server_name)
+                .cloned()
+                .map(|c| (tool.extension_id.clone(), tool.remote_tool_name.clone(), c))
         };
         if let Some((ext_id, remote_tool_name, client)) = http_target {
             match client.call_tool(&remote_tool_name, arguments.clone()).await {
@@ -841,8 +838,14 @@ fn start_extension_servers(spec: &ActiveMcpExtensionSpec) -> Result<RunningMcpEx
                 .build()
                 .map_err(|err| format!("build runtime failed: {err}"))?;
             rt.block_on(async move {
-                init_client.initialize().await.map_err(|err| err.to_string())?;
-                init_client.list_tools().await.map_err(|err| err.to_string())
+                init_client
+                    .initialize()
+                    .await
+                    .map_err(|err| err.to_string())?;
+                init_client
+                    .list_tools()
+                    .await
+                    .map_err(|err| err.to_string())
             })
         })
         .join()
@@ -860,7 +863,10 @@ fn start_extension_servers(spec: &ActiveMcpExtensionSpec) -> Result<RunningMcpEx
         };
 
         for raw_schema in listed_tools {
-            let namespaced = format!("ext.{}.{}.{}", spec.extension_id, http_cfg.name, raw_schema.name);
+            let namespaced = format!(
+                "ext.{}.{}.{}",
+                spec.extension_id, http_cfg.name, raw_schema.name
+            );
             if BUILTIN_TOOL_NAMES.contains(&namespaced.as_str()) {
                 terminate_server_map(&servers);
                 return Err(format!(
@@ -875,13 +881,12 @@ fn start_extension_servers(spec: &ActiveMcpExtensionSpec) -> Result<RunningMcpEx
                 terminate_server_map(&servers);
                 return Err(err.to_string());
             }
-            let access_mode = if http_cfg.read_only_hint
-                && raw_schema.access_mode == ToolAccessMode::ReadOnly
-            {
-                ToolAccessMode::ReadOnly
-            } else {
-                raw_schema.access_mode
-            };
+            let access_mode =
+                if http_cfg.read_only_hint && raw_schema.access_mode == ToolAccessMode::ReadOnly {
+                    ToolAccessMode::ReadOnly
+                } else {
+                    raw_schema.access_mode
+                };
             let schema = ToolSchema {
                 name: namespaced.clone(),
                 description: raw_schema.description.clone(),

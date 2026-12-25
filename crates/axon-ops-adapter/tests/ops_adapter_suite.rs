@@ -714,7 +714,10 @@ fn chained_dangerous_commands_blocked_across_modes_and_allow_tools() {
             call.arguments = json!({"command": cmd});
             for mode in [SafeAuto, AutoEdit] {
                 assert!(
-                    matches!(policy.evaluate_with_mode(&call, mode), ExecDecision::Deny { .. }),
+                    matches!(
+                        policy.evaluate_with_mode(&call, mode),
+                        ExecDecision::Deny { .. }
+                    ),
                     "expected Deny for tool={tool_name} mode={mode:?} cmd={cmd:?}"
                 );
             }
@@ -773,7 +776,10 @@ fn write_glob_deny_overrides_auto_edit_and_allow_write_globs() {
         call.arguments = args;
         for mode in [AutoEdit, SafeAuto] {
             assert!(
-                matches!(policy.evaluate_with_mode(&call, mode), ExecDecision::Deny { .. }),
+                matches!(
+                    policy.evaluate_with_mode(&call, mode),
+                    ExecDecision::Deny { .. }
+                ),
                 "expected Deny for {tool} {:?} under {mode:?}",
                 call.arguments
             );

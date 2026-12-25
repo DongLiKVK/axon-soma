@@ -278,15 +278,13 @@ impl LocalWorkspaceOps {
                 Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
-            name @ (
-                "delegate_subagent"
-                | "subagent_status"
-                | "load_skill"
-                | "web_fetch"
-                | "start_background_command"
-                | "background_command_status"
-                | "stop_background_command"
-            ) => (
+            name @ ("delegate_subagent"
+            | "subagent_status"
+            | "load_skill"
+            | "web_fetch"
+            | "start_background_command"
+            | "background_command_status"
+            | "stop_background_command") => (
                 false,
                 String::new(),
                 None,
