@@ -288,17 +288,93 @@
     }
   }
 
+  function setThemeOverride(choice) {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (!meta) return;
+    const osDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    if (choice === "system") {
+      try { localStorage.removeItem("color-scheme"); } catch {}
+      meta.content = "light dark";
+    } else if (choice === "light" || choice === "dark") {
+      try { localStorage.setItem("color-scheme", choice); } catch {}
+      meta.content = choice;
+    }
+    syncThemeControls(choice, osDark);
+  }
+
+  function currentThemeChoice() {
+    let saved = null;
+    try { saved = localStorage.getItem("color-scheme"); } catch {}
+    return saved === "light" || saved === "dark" ? saved : "system";
+  }
+
+  function effectiveIsDark() {
+    const choice = currentThemeChoice();
+    if (choice === "dark") return true;
+    if (choice === "light") return false;
+    return window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
+  }
+
+  function toggleThemeComfort() {
+    const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
+    const target = effectiveIsDark() ? "light" : "dark";
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if ((target === "dark") === osDark) {
+      try { localStorage.removeItem("color-scheme"); } catch {}
+      if (meta) meta.content = "light dark";
+      syncThemeControls("system", osDark);
+    } else {
+      try { localStorage.setItem("color-scheme", target); } catch {}
+      if (meta) meta.content = target;
+      syncThemeControls(target, osDark);
+    }
+  }
+
+  function syncThemeControls(choice, osDark) {
+    const active = choice || currentThemeChoice();
+    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.themeChoice === active);
+    });
+    const glyph = $("theme-glyph");
+    if (glyph) {
+      const dark = active === "dark" || (active === "system" && osDark);
+      glyph.textContent = dark ? "☾" : "☀";
+    }
+  }
+
+  function setInspectorOpen(open, tabName) {
+    const drawer = $("right-drawer");
+    const toggle = $("btn-toggle-inspector");
+    if (!drawer) return;
+    drawer.classList.toggle("is-collapsed", !open);
+    if (toggle) toggle.setAttribute("aria-expanded", String(open));
+    if (open && tabName) {
+      const btn = document.querySelector(`[data-drawer-tab="${tabName}"]`);
+      if (btn) btn.click();
+    }
+  }
+
   function applyViewMode(mode, silent) {
     const normalized = mode === "geek_tui" ? "geek_tui" : "studio";
-    state.viewMode = normalized;
-    document.documentElement.setAttribute("data-mode", normalized);
-    $("btn-mode-studio").classList.toggle("is-active", normalized === "studio");
-    $("btn-mode-geek").classList.toggle("is-active", normalized === "geek_tui");
-    $("ribbon-view-mode").textContent = mode;
-    $("status-mode-badge").textContent = `[${normalized.toUpperCase()}]`;
-    if (!silent) {
+    const doUpdate = () => {
+      state.viewMode = normalized;
+      document.documentElement.setAttribute("data-mode", normalized);
+      $("btn-mode-studio").classList.toggle("is-active", normalized === "studio");
+      $("btn-mode-geek").classList.toggle("is-active", normalized === "geek_tui");
+      $("ribbon-view-mode").textContent = mode;
+      $("status-mode-badge").textContent = `[${normalized.toUpperCase()}]`;
+    };
+    const routeFocus = () => {
+      if (silent) return;
       if (normalized === "geek_tui") $("geek-input").focus();
       else $("studio-input").focus();
+    };
+    if (!silent && document.startViewTransition) {
+      const tx = document.startViewTransition(doUpdate);
+      tx.finished.finally(routeFocus);
+    } else {
+      doUpdate();
+      routeFocus();
     }
   }
 
@@ -770,9 +846,8 @@
   async function runLiveTurn(content) {
     if (!state.activeSessionId || !content.trim()) return;
     if (!state.gateway || !state.gateway.configured) {
-      showToast("请先在 Gateway 标签配置模型端点", true);
-      const tabBtn = document.querySelector('[data-drawer-tab="gateway"]');
-      if (tabBtn) tabBtn.click();
+      showToast("请先在 GW 标签配置模型端点", true);
+      setInspectorOpen(true, "gateway");
       return;
     }
     appendFeed("system", "YOU", content.trim(), ["live=true"], true);
@@ -1069,10 +1144,40 @@
   }
 
   function bindEvents() {
+    const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
+    syncThemeControls(currentThemeChoice(), osDark);
+
+    $("btn-theme-toggle").addEventListener("click", toggleThemeComfort);
+    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      btn.addEventListener("click", () => setThemeOverride(btn.dataset.themeChoice));
+    });
+    window.addEventListener("storage", (e) => {
+      if (e.key === "color-scheme") {
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        const choice = currentThemeChoice();
+        if (meta) meta.content = choice === "system" ? "light dark" : choice;
+        syncThemeControls(choice, effectiveIsDark());
+      }
+    });
+
+    $("btn-toggle-sidebar").addEventListener("click", () => {
+      $("left-rail").classList.toggle("is-collapsed");
+    });
+    $("btn-toggle-inspector").addEventListener("click", () => {
+      const collapsed = $("right-drawer").classList.contains("is-collapsed");
+      setInspectorOpen(collapsed);
+    });
+    $("btn-close-inspector").addEventListener("click", () => setInspectorOpen(false));
+    $("engine-chip").addEventListener("click", () => setInspectorOpen(true, "dispatch"));
+
     $("btn-mode-studio").addEventListener("click", () => switchViewModeRemote("studio"));
     $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
     $("btn-open-tui").addEventListener("click", runOpenNativeTui);
-    $("btn-refresh-engine").addEventListener("click", refreshEngine);
+    $("btn-refresh-engine").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      refreshEngine();
+    });
     $("btn-load-older").addEventListener("click", loadOlderRecords);
     $("tool-name-select").addEventListener("change", syncToolFormFields);
     syncToolFormFields();
@@ -1211,17 +1316,17 @@
         const send = $("btn-studio-send");
         const input = $("studio-input");
         if (state.composerTab === "turn") {
-          send.textContent = "执行规划";
-          input.placeholder = "输入对话内容（Dry-Run 将生成真实 PromptPlan / 前缀 SHA-256 指纹与水位校验）…";
+          send.textContent = "Plan";
+          input.placeholder = "Message Axon Soma… (Enter send · Shift+Enter newline)";
         } else if (state.composerTab === "live") {
-          send.textContent = "流式发送";
-          input.placeholder = "输入消息并通过已配置的 /v1/gateway 进行流式对话…";
+          send.textContent = "Send";
+          input.placeholder = "Stream via /v1/gateway… (Enter send · Shift+Enter newline)";
         } else if (state.composerTab === "dispatch") {
-          send.textContent = "派发 4771";
-          input.placeholder = "输入要派发给 axon-rs 4771 (free_pool, readonly) 的任务…";
+          send.textContent = "Dispatch";
+          input.placeholder = "Task for axon-rs :4771 free_pool…";
         } else {
-          send.textContent = "执行命令";
-          input.placeholder = "输入斜杠命令，如 /engine、/gateway、/audit、/live <词>、/mode geek_tui…";
+          send.textContent = "Run";
+          input.placeholder = "/tools, /ls, /read <path>, /gateway, /mode geek_tui…";
         }
       });
     });
@@ -1252,7 +1357,11 @@
     });
 
     $("studio-input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
+        $("studio-composer-form").requestSubmit();
+      } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         $("studio-composer-form").requestSubmit();
       }
@@ -1368,6 +1477,9 @@
         e.preventDefault();
         if (state.viewMode === "geek_tui") $("geek-input").focus();
         else $("studio-input").focus();
+      } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        $("left-rail").classList.toggle("is-collapsed");
       }
     });
   }

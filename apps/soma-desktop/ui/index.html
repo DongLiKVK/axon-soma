@@ -3,67 +3,76 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Axon Soma · Dual-Mode Workbench</title>
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>Axon Soma</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <div class="shell">
-    <!-- Top Command Bar -->
+    <!-- Compact Top Bar -->
     <header class="topbar">
       <div class="topbar-left">
+        <button type="button" class="icon-btn studio-only" id="btn-toggle-sidebar" title="收起/展开侧栏 (Ctrl+B)" aria-label="Toggle sidebar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+            <rect x="3" y="4" width="18" height="16" rx="2"/>
+            <line x1="9" y1="4" x2="9" y2="20"/>
+          </svg>
+        </button>
         <div class="brand">
-          <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="26" height="26">
-          <div class="brand-copy">
-            <span class="brand-name">Axon Soma</span>
-            <span class="brand-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
-          </div>
+          <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="22" height="22">
+          <span class="brand-name">Axon Soma</span>
+          <span class="brand-meta is-sr-hidden" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
         </div>
-        <div class="session-pill" id="active-session-pill" title="当前活动会话">
-          <span class="pill-dot"></span>
-          <span class="mono" id="pill-session-id">default</span>
-          <span class="pill-sep">/</span>
-          <span class="pill-sub" id="pill-model-id">axon-default</span>
-          <span class="badge badge-subtle" id="pill-session-mode">cold_start</span>
+        <div class="session-crumb" id="active-session-pill" title="当前会话">
+          <span class="crumb-sep">/</span>
+          <span class="mono crumb-id" id="pill-session-id">default</span>
+          <span class="crumb-sub" id="pill-model-id">axon-default</span>
+          <span class="badge badge-subtle is-hidden" id="pill-session-mode">cold_start</span>
         </div>
       </div>
 
       <div class="topbar-center">
         <div class="mode-switch" role="group" aria-label="视图模式切换">
-          <button type="button" class="mode-btn is-active" data-switch-mode="studio" id="btn-mode-studio">
-            Studio
-          </button>
-          <button type="button" class="mode-btn" data-switch-mode="geek_tui" id="btn-mode-geek">
-            Geek TUI
-          </button>
-          <span class="kbd-hint" title="全局快捷键切换">Ctrl+Shift+T</span>
+          <button type="button" class="mode-btn is-active" data-switch-mode="studio" id="btn-mode-studio">Studio</button>
+          <button type="button" class="mode-btn" data-switch-mode="geek_tui" id="btn-mode-geek">Geek TUI</button>
         </div>
       </div>
 
       <div class="topbar-right">
-        <div class="status-chip" id="sse-chip" title="soma-core SSE 实时事件流">
+        <span class="status-dot-wrap" id="sse-chip" title="SSE 实时事件流">
           <span class="status-dot" id="sse-dot"></span>
-          <span id="sse-label">SSE</span>
-        </div>
-        <div class="status-chip" id="engine-chip" title="axon-rs 4771 计算引擎状态">
+          <span class="status-text" id="sse-label">SSE</span>
+        </span>
+        <button type="button" class="status-chip" id="engine-chip" title="查看 axon-rs :4771 状态">
           <span class="status-dot" id="engine-dot"></span>
-          <span id="engine-label">4771 · 检测中</span>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-tui" title="热切换到原生 ratatui 终端">
-          Open Native TUI
+          <span id="engine-label">4771</span>
         </button>
+        <button type="button" class="btn btn-ghost btn-sm studio-only" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="打开检查器面板">
+          Inspector
+          <span class="badge badge-subtle" id="ribbon-approvals">0</span>
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-open-tui" title="热切换到原生 ratatui 终端">Native TUI</button>
       </div>
     </header>
 
-    <!-- Main Workbench Grid -->
-    <div class="workbench">
-      <!-- Left Rail -->
-      <aside class="left-rail">
-        <section class="panel-section">
-          <div class="section-head">
-            <h2>Sessions</h2>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-new-session">+ New</button>
-          </div>
+    <!-- Main Layout -->
+    <div class="workbench" id="workbench">
+      <!-- Calm Collapsible Left Rail -->
+      <aside class="left-rail" id="left-rail">
+        <div class="rail-top">
+          <button type="button" class="btn-new-session" id="btn-toggle-new-session">
+            <span>+</span>
+            <span>New Session</span>
+          </button>
           <form class="new-session-form is-hidden" id="new-session-form">
             <input type="text" id="new-session-id" placeholder="session-id" required>
             <div class="form-row-2">
@@ -71,131 +80,144 @@
               <input type="text" id="new-provider-id" value="axon-local" placeholder="provider_id" required>
             </div>
             <div class="form-actions">
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-cancel-new-session">取消</button>
-              <button type="submit" class="btn btn-primary btn-xs">创建并接入</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-cancel-new-session">Cancel</button>
+              <button type="submit" class="btn btn-primary btn-xs">Create</button>
             </div>
           </form>
+        </div>
+
+        <section class="rail-section rail-sessions">
+          <div class="section-head">
+            <h2>Sessions</h2>
+          </div>
           <div class="session-list" id="session-list"></div>
         </section>
 
-        <section class="panel-section">
-          <div class="section-head">
-            <h2>Attached Surfaces</h2>
-            <span class="counter-chip" id="surfaces-count">0</span>
-          </div>
-          <div class="surface-list" id="surfaces-list"></div>
-        </section>
+        <div class="rail-bottom">
+          <details class="rail-details">
+            <summary class="rail-summary">
+              <span>Surfaces</span>
+              <span class="counter-chip" id="surfaces-count">0</span>
+            </summary>
+            <div class="surface-list" id="surfaces-list"></div>
+          </details>
 
-        <section class="panel-section engine-panel">
-          <div class="section-head">
-            <h2>axon-rs :4771</h2>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-engine">Refresh</button>
-          </div>
-          <div class="engine-grid" id="engine-metrics">
-            <div class="metric-card">
-              <span class="metric-label">Mode / PID</span>
-              <span class="metric-value mono" id="eng-mode-pid">—</span>
+          <details class="rail-details" open>
+            <summary class="rail-summary">
+              <span>axon-rs :4771</span>
+              <button type="button" class="mini-action" id="btn-refresh-engine" title="刷新算力状态">↻</button>
+            </summary>
+            <div class="engine-grid" id="engine-metrics">
+              <div class="metric-card">
+                <span class="metric-label">Mode / PID</span>
+                <span class="metric-value mono" id="eng-mode-pid">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Writer</span>
+                <span class="metric-value mono" id="eng-writer">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Free RO</span>
+                <span class="metric-value mono" id="eng-ro-idle">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Free WR</span>
+                <span class="metric-value mono" id="eng-wr-idle">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Running</span>
+                <span class="metric-value mono" id="eng-running">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Queued</span>
+                <span class="metric-value mono" id="eng-queued">0</span>
+              </div>
             </div>
-            <div class="metric-card">
-              <span class="metric-label">Writer</span>
-              <span class="metric-value mono" id="eng-writer">—</span>
-            </div>
-            <div class="metric-card">
-              <span class="metric-label">Free RO Idle</span>
-              <span class="metric-value mono accent-cyan" id="eng-ro-idle">0</span>
-            </div>
-            <div class="metric-card">
-              <span class="metric-label">Free WR Idle</span>
-              <span class="metric-value mono accent-emerald" id="eng-wr-idle">0</span>
-            </div>
-            <div class="metric-card">
-              <span class="metric-label">Running</span>
-              <span class="metric-value mono" id="eng-running">0</span>
-            </div>
-            <div class="metric-card">
-              <span class="metric-label">Queued</span>
-              <span class="metric-value mono accent-amber" id="eng-queued">0</span>
-            </div>
-          </div>
-          <div class="subhead">Recent Engine Jobs</div>
-          <div class="jobs-list" id="engine-jobs-list">
-            <div class="empty-hint">等待 4771 任务列表…</div>
-          </div>
-        </section>
-      </aside>
+            <details class="jobs-details">
+              <summary class="sub-summary">Recent Jobs</summary>
+              <div class="jobs-list" id="engine-jobs-list">
+                <div class="empty-hint">Waiting for 4771…</div>
+              </div>
+            </details>
+          </details>
 
-      <!-- Center Stage -->
-      <main class="center-stage">
-        <div class="telemetry-ribbon">
-          <div class="ribbon-item">
-            <span class="ribbon-label">Watermark</span>
-            <span class="mono ribbon-val" id="ribbon-watermark">none</span>
-          </div>
-          <div class="ribbon-item">
-            <span class="ribbon-label">Real Billed</span>
-            <span class="mono ribbon-val accent-emerald" id="ribbon-real">0</span>
-          </div>
-          <div class="ribbon-item">
-            <span class="ribbon-label">Simulated / Dry-Run</span>
-            <span class="mono ribbon-val accent-amber" id="ribbon-sim">0</span>
-          </div>
-          <div class="ribbon-item">
-            <span class="ribbon-label">Compaction</span>
-            <span class="badge badge-violet" id="ribbon-live-cut">Live-Cut Ready</span>
-          </div>
-          <div class="ribbon-item">
-            <span class="ribbon-label">Approvals</span>
-            <span class="badge badge-subtle" id="ribbon-approvals">0</span>
-          </div>
-          <div class="ribbon-item ribbon-right">
-            <span class="ribbon-label">View</span>
-            <span class="mono ribbon-val" id="ribbon-view-mode">studio</span>
+          <div class="rail-footer">
+            <button type="button" class="icon-btn" id="btn-theme-toggle" title="切换亮色 / 暗色" aria-label="Toggle color scheme">
+              <span class="theme-glyph" id="theme-glyph">◐</span>
+            </button>
+            <span class="rail-version mono">v0.1.0 · AGPL-3.0</span>
           </div>
         </div>
+      </aside>
 
-        <div class="stream-paging is-hidden" id="stream-paging-bar">
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-load-older">Load Older History</button>
-          <span class="mono paging-info" id="paging-info"></span>
+      <!-- Centered Editorial Stage -->
+      <main class="center-stage">
+        <div class="stage-meta">
+          <details class="meta-disclosure">
+            <summary class="meta-summary mono">
+              <span>wm: <strong id="ribbon-watermark">none</strong></span>
+              <span class="meta-sep">·</span>
+              <span>view: <strong id="ribbon-view-mode">studio</strong></span>
+            </summary>
+            <div class="meta-expanded mono">
+              <span>Real Billed: <strong class="accent-emerald" id="ribbon-real">0</strong></span>
+              <span>Simulated / Dry-Run: <strong class="accent-amber" id="ribbon-sim">0</strong></span>
+              <span class="badge badge-subtle" id="ribbon-live-cut">Live-Cut Ready</span>
+            </div>
+          </details>
+          <div class="stream-paging is-hidden" id="stream-paging-bar">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-load-older">Load older</button>
+            <span class="mono paging-info" id="paging-info"></span>
+          </div>
         </div>
 
         <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
 
-        <!-- Composer Dock (Studio Mode) -->
-        <div class="composer-dock studio-only">
-          <div class="composer-tabs">
-            <button type="button" class="tab-btn is-active" data-composer-tab="turn">Plan (Dry-Run)</button>
-            <button type="button" class="tab-btn" data-composer-tab="live">Live Stream</button>
-            <button type="button" class="tab-btn" data-composer-tab="dispatch">Dispatch 4771</button>
-            <button type="button" class="tab-btn" data-composer-tab="slash">Slash</button>
+        <!-- Floating Capsule Composer (Studio Mode) -->
+        <div class="composer-wrap studio-only">
+          <div class="composer-dock">
+            <form class="composer-form" id="studio-composer-form">
+              <label for="studio-input" class="visually-hidden">Message composer</label>
+              <textarea id="studio-input" rows="1" placeholder="Message Axon Soma… (Enter send · Shift+Enter newline)"></textarea>
+              <div class="composer-footer">
+                <div class="composer-tabs">
+                  <button type="button" class="tab-btn is-active" data-composer-tab="turn">Plan</button>
+                  <button type="button" class="tab-btn" data-composer-tab="live">Live</button>
+                  <button type="button" class="tab-btn" data-composer-tab="dispatch">4771</button>
+                  <button type="button" class="tab-btn" data-composer-tab="slash">Slash</button>
+                </div>
+                <div class="composer-right">
+                  <div class="quick-chips is-compact">
+                    <button type="button" class="chip-btn" data-quick="/tools">/tools</button>
+                    <button type="button" class="chip-btn" data-quick="/help">/help</button>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-send" id="btn-studio-send">Plan</button>
+                </div>
+              </div>
+            </form>
           </div>
-          <form class="composer-form" id="studio-composer-form">
-            <textarea id="studio-input" rows="2" placeholder="输入对话内容（Dry-Run 将生成真实 PromptPlan / 前缀 SHA-256 指纹与水位校验）…"></textarea>
-            <div class="composer-footer">
-              <div class="quick-chips">
-                <button type="button" class="chip-btn" data-quick="/engine">/engine</button>
-                <button type="button" class="chip-btn" data-quick="/gateway">/gateway</button>
-                <button type="button" class="chip-btn" data-quick="/audit">/audit</button>
-                <button type="button" class="chip-btn" data-quick="/help">/help</button>
-                <button type="button" class="chip-btn" data-quick="/mode geek_tui">Geek TUI</button>
-              </div>
-              <div class="composer-submit-row">
-                <span class="kbd-hint">Ctrl+Enter 发送 · Ctrl+K 聚焦</span>
-                <button type="submit" class="btn btn-primary" id="btn-studio-send">执行规划</button>
-              </div>
-            </div>
-          </form>
         </div>
 
         <!-- Terminal Prompt (Geek TUI Mode) -->
         <form class="tui-prompt geek-only" id="geek-prompt-form" autocomplete="off">
           <span class="prompt-prefix mono" id="geek-prompt-prefix">axon-soma [default] &gt;</span>
-          <input type="text" id="geek-input" class="mono" placeholder="输入消息或命令 (/help /mode /engine /dispatch /mem /recall /audit /tui /new)">
+          <input type="text" id="geek-input" class="mono" placeholder="command or message (/help /tools /ls /read /grep /approve /reject /live /gateway /mode)">
           <button type="submit" class="btn btn-primary btn-xs">RUN</button>
         </form>
       </main>
 
-      <!-- Right Inspector Drawer (Studio Mode) -->
-      <aside class="right-drawer studio-only">
+      <!-- On-Demand Right Inspector Drawer (Collapsed by Default in Studio) -->
+      <aside class="right-drawer studio-only is-collapsed" id="right-drawer">
+        <div class="drawer-header">
+          <span class="drawer-title">Inspector</span>
+          <div class="theme-tri" role="group" aria-label="Appearance">
+            <button type="button" class="tri-btn" data-theme-choice="system" title="跟随系统">Auto</button>
+            <button type="button" class="tri-btn" data-theme-choice="light" title="浅色模式">Light</button>
+            <button type="button" class="tri-btn" data-theme-choice="dark" title="深色模式">Dark</button>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-inspector" title="关闭检查器" aria-label="Close inspector">×</button>
+        </div>
+
         <div class="drawer-tabs">
           <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">Mem</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">Audit</button>
@@ -207,7 +229,7 @@
         <!-- Memory Tab -->
         <div class="drawer-pane is-active" id="pane-memory">
           <form class="inspector-card" id="memory-write-form">
-            <h3>Write Memory Entry</h3>
+            <h3>Write Memory</h3>
             <input type="text" id="mem-topic" placeholder="Topic (e.g. architecture)" required>
             <div class="form-row-2">
               <select id="mem-scope" aria-label="Memory Scope">
@@ -221,19 +243,19 @@
                 <option value="agent">agent</option>
               </select>
             </div>
-            <input type="text" id="mem-tags" placeholder="tags (逗号分隔，可选)">
-            <textarea id="mem-content" rows="3" placeholder="内容（持久化到 JSONL 并保留来源信任层级）" required></textarea>
-            <button type="submit" class="btn btn-primary btn-sm full-width">写入记忆</button>
+            <input type="text" id="mem-tags" placeholder="tags (comma-separated)">
+            <textarea id="mem-content" rows="3" placeholder="Persisted to JSONL with trust tier provenance" required></textarea>
+            <button type="submit" class="btn btn-primary btn-sm full-width">Save Entry</button>
           </form>
 
           <form class="inspector-card" id="memory-recall-form">
-            <h3>Recall Search</h3>
+            <h3>Recall</h3>
             <div class="form-row-inline">
-              <input type="text" id="recall-query" placeholder="检索关键词…" required>
-              <button type="submit" class="btn btn-secondary btn-sm">召回</button>
+              <input type="text" id="recall-query" placeholder="Search keyword…" required>
+              <button type="submit" class="btn btn-secondary btn-sm">Find</button>
             </div>
             <div class="recall-results" id="recall-results">
-              <div class="empty-hint">输入关键词按信任等级与相关性检索记忆。</div>
+              <div class="empty-hint">Search ranked memory entries.</div>
             </div>
           </form>
         </div>
@@ -242,21 +264,21 @@
         <div class="drawer-pane" id="pane-audit">
           <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>Rollout Audit &amp; Provenance</h3>
-              <button type="button" class="btn btn-primary btn-xs" id="btn-export-audit">Export Audit</button>
+              <h3>Rollout Audit</h3>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-export-audit">Export</button>
             </div>
             <div class="audit-summary" id="audit-summary">
-              <div class="empty-hint">点击 Export Audit 生成带 SHA-256 的诚实度审计报告（严格区分 Real / Simulated / Estimated）。</div>
+              <div class="empty-hint">Generates SHA-256 verified provenance audit (Real vs Simulated vs Estimated).</div>
             </div>
             <pre class="code-box is-hidden" id="audit-json-box"></pre>
-            <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">复制 JSON</button>
+            <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">Copy JSON</button>
           </div>
         </div>
 
         <!-- Dispatch Tab -->
         <div class="drawer-pane" id="pane-dispatch">
           <form class="inspector-card" id="inspector-dispatch-form">
-            <h3>Dispatch to axon-rs :4771</h3>
+            <h3>Dispatch to :4771</h3>
             <div class="form-row-2">
               <select id="disp-role" aria-label="Dispatch Role">
                 <option value="readonly">readonly</option>
@@ -264,14 +286,14 @@
               </select>
               <input type="text" id="disp-tier" value="free_pool" readonly title="安全默认：免费池" aria-label="Cost Tier">
             </div>
-            <input type="text" id="disp-workspace" placeholder="workspace_key (可选仓库路径)">
-            <textarea id="disp-prompt" rows="4" placeholder="描述要派发给 axon-rs 4771 免费池的任务…" required></textarea>
-            <div class="honesty-note">默认锁定 <code>free_pool</code>；不会自动升级至付费档位。</div>
-            <button type="submit" class="btn btn-primary btn-sm full-width">派发异步任务</button>
+            <input type="text" id="disp-workspace" placeholder="workspace_key (optional)">
+            <textarea id="disp-prompt" rows="4" placeholder="Task for axon-rs :4771 free_pool…" required></textarea>
+            <div class="honesty-note">Locked to <code>free_pool</code>; never escalates to paid tiers automatically.</div>
+            <button type="submit" class="btn btn-primary btn-sm full-width">Dispatch</button>
           </form>
           <div class="inspector-card">
-            <h3>Last Dispatch Result</h3>
-            <pre class="code-box" id="dispatch-result-box">尚未派发任务。</pre>
+            <h3>Last Result</h3>
+            <pre class="code-box" id="dispatch-result-box">No dispatches yet.</pre>
           </div>
         </div>
 
@@ -279,7 +301,7 @@
         <div class="drawer-pane" id="pane-gateway">
           <form class="inspector-card" id="gateway-config-form">
             <div class="card-head-inline">
-              <h3>Live LLM Gateway</h3>
+              <h3>Live Gateway</h3>
               <span class="badge badge-subtle" id="gw-status-badge">Not Configured</span>
             </div>
             <div class="quick-chips">
@@ -294,8 +316,8 @@
             <input type="text" id="gw-provider-id" placeholder="provider_id (e.g. openai)" required>
             <input type="text" id="gw-endpoint-url" placeholder="http(s)://api.openai.com" required>
             <input type="text" id="gw-model" placeholder="default_model (e.g. gpt-4o-mini)" required>
-            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，绝不落盘）">
-            <div class="honesty-note">密钥仅保存在 <code>soma-core</code> 进程内存中，不会写入 JSONL 或日志。</div>
+            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key (memory only)">
+            <div class="honesty-note">Credentials stay strictly in process memory — never persisted to disk.</div>
             <div class="form-actions">
               <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">Clear</button>
               <button type="submit" class="btn btn-primary btn-sm">Save Gateway</button>
@@ -307,8 +329,8 @@
         <div class="drawer-pane" id="pane-tools">
           <form class="inspector-card" id="workspace-root-form">
             <h3>Sandboxed Workspace</h3>
-            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
-            <button type="submit" class="btn btn-secondary btn-xs full-width">切换工作区</button>
+            <input type="text" id="ws-root-input" placeholder="Workspace root path" required>
+            <button type="submit" class="btn btn-secondary btn-xs full-width">Switch Workspace</button>
           </form>
 
           <form class="inspector-card" id="tool-invoke-form">
@@ -320,33 +342,31 @@
               <option value="list_files">list_files (read_only)</option>
               <option value="read_file">read_file (read_only)</option>
               <option value="search_text">search_text (read_only)</option>
-              <option value="write_file">write_file (mutating · 需审批)</option>
-              <option value="run_command">run_command (mutating · 需审批)</option>
+              <option value="write_file">write_file (mutating)</option>
+              <option value="run_command">run_command (mutating)</option>
             </select>
             <input type="text" id="tool-arg-path" placeholder="path (e.g. hello.txt)">
             <input type="text" id="tool-arg-query" class="is-hidden" placeholder="query / command">
-            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="content (write_file 写入内容)"></textarea>
-            <div class="honesty-note">Mutating 工具必须先看 Diff 并经用户点击 <strong>Approve &amp; Execute</strong> 才会落盘或执行。</div>
+            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="content"></textarea>
+            <div class="honesty-note">Mutating tools require explicit diff approval before execution.</div>
             <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">Run Tool</button>
           </form>
         </div>
       </aside>
     </div>
 
-    <!-- Bottom Status Bar -->
+    <!-- Whisper-Quiet Status Bar -->
     <footer class="statusbar">
       <div class="status-left">
         <span class="mono" id="status-mode-badge">[STUDIO]</span>
-        <span class="mono" id="status-bridge-url">bridge: —</span>
-        <span class="mono" id="status-shell-info">shell: —</span>
+        <span class="mono status-bridge" id="status-bridge-url">bridge: —</span>
+        <span class="mono status-shell" id="status-shell-info">shell: —</span>
       </div>
       <div class="status-center" id="toast-bar"></div>
       <div class="status-right mono">
-        <span id="status-dom-cap" title="薄前端有界 DOM 窗口，保持 O(1) 内存">DOM: 0/80 · O(1)</span>
-        <span>·</span>
-        <span>Ctrl+Shift+T: Switch View</span>
-        <span>·</span>
-        <span>AGPL-3.0-only</span>
+        <span id="status-dom-cap" title="有界 DOM 窗口，保持 O(1) 内存">DOM: 0/80 · O(1)</span>
+        <span class="status-sep">·</span>
+        <span class="status-hint">Ctrl+Shift+T</span>
       </div>
     </footer>
   </div>
