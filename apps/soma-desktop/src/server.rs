@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST};
 use http::{Method, Request, Response, StatusCode};
@@ -11,10 +13,10 @@ use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use soma_core::{BridgeBody, BridgeServerConfig, route_bridge_request};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use url::Url;
@@ -28,10 +30,65 @@ use crate::{
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const UPSTREAM_BODY_TIMEOUT_MS: u64 = 30_000;
 
+#[derive(Debug, Default)]
+struct WindowLifecycle {
+    windows: Mutex<HashMap<String, Instant>>,
+    ever_connected: AtomicBool,
+    changed: Notify,
+}
+
+impl WindowLifecycle {
+    fn record_heartbeat(&self, window_id: &str) {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(window_id.to_string(), Instant::now());
+        self.ever_connected.store(true, Ordering::Release);
+        drop(map);
+        self.changed.notify_waiters();
+    }
+
+    fn record_closed(&self, window_id: &str) {
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(window_id);
+        drop(map);
+        self.changed.notify_waiters();
+    }
+
+    fn active_count(&self, stale_after: Duration) -> usize {
+        let now = Instant::now();
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, last_seen| now.duration_since(*last_seen) <= stale_after);
+        map.len()
+    }
+
+    async fn wait_for_all_windows_closed(&self, grace_period: Duration, stale_after: Duration) {
+        loop {
+            while !self.ever_connected.load(Ordering::Acquire)
+                || self.active_count(stale_after) > 0
+            {
+                let notified = self.changed.notified();
+                let _ = timeout(Duration::from_secs(1), notified).await;
+            }
+
+            let notified = self.changed.notified();
+            let _ = timeout(grace_period, notified).await;
+            if self.ever_connected.load(Ordering::Acquire) && self.active_count(stale_after) == 0 {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowLifecyclePayload {
+    #[serde(default)]
+    window_id: String,
+}
+
 /// Running handle to the loopback desktop workbench HTTP/1.1 + SSE server.
 #[derive(Debug)]
 pub struct DesktopServerHandle {
     addr: SocketAddr,
+    lifecycle: Arc<WindowLifecycle>,
     task: JoinHandle<()>,
 }
 
@@ -46,6 +103,18 @@ impl DesktopServerHandle {
     #[must_use]
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Resolves once at least one desktop window has connected and all windows remain closed
+    /// (or stale past `stale_after`) for `grace_period`.
+    pub async fn wait_for_all_windows_closed(
+        &self,
+        grace_period: Duration,
+        stale_after: Duration,
+    ) {
+        self.lifecycle
+            .wait_for_all_windows_closed(grace_period, stale_after)
+            .await;
     }
 
     /// Immediately stops the background accept loop.
@@ -66,6 +135,7 @@ struct DesktopState {
     spawner: Arc<dyn TuiSpawner>,
     self_url: String,
     engine_url: Option<String>,
+    lifecycle: Arc<WindowLifecycle>,
 }
 
 impl DesktopState {
@@ -129,11 +199,13 @@ pub async fn start_desktop_server(
         .local_addr()
         .map_err(|err| DesktopError::Io(err.to_string()))?;
 
+    let lifecycle = Arc::new(WindowLifecycle::default());
     let state = Arc::new(DesktopState {
         backend,
         spawner,
         self_url: format!("http://{addr}"),
         engine_url: config.engine_url,
+        lifecycle: Arc::clone(&lifecycle),
     });
 
     let task = tokio::spawn(async move {
@@ -150,7 +222,11 @@ pub async fn start_desktop_server(
         }
     });
 
-    Ok(DesktopServerHandle { addr, task })
+    Ok(DesktopServerHandle {
+        addr,
+        lifecycle,
+        task,
+    })
 }
 
 async fn route_desktop_request(
@@ -179,10 +255,41 @@ async fn route_desktop_request(
         return handle_open_tui(state, req).await;
     }
 
+    if method == Method::POST && path == "/desktop/heartbeat" {
+        return handle_window_event(state, req, false).await;
+    }
+
+    if method == Method::POST && path == "/desktop/window-closed" {
+        return handle_window_event(state, req, true).await;
+    }
+
     match &state.backend {
         DesktopBackend::Embedded(bridge) => route_bridge_request(Arc::clone(bridge), req).await,
         DesktopBackend::Attached { bridge_url } => proxy_to_bridge(bridge_url, req).await,
     }
+}
+
+async fn handle_window_event(
+    state: Arc<DesktopState>,
+    req: Request<Incoming>,
+    closed: bool,
+) -> Response<BridgeBody> {
+    let bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map_or_else(|_| Bytes::new(), |c| c.to_bytes());
+    let window_id = serde_json::from_slice::<WindowLifecyclePayload>(&bytes)
+        .ok()
+        .map(|p| p.window_id.trim().to_string())
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .unwrap_or_else(|| "default".to_string());
+    if closed {
+        state.lifecycle.record_closed(&window_id);
+    } else {
+        state.lifecycle.record_heartbeat(&window_id);
+    }
+    json_response(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
 async fn handle_open_tui(state: Arc<DesktopState>, req: Request<Incoming>) -> Response<BridgeBody> {

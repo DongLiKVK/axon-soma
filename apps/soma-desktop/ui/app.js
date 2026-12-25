@@ -4,6 +4,36 @@
   const API = window.SomaAPI;
   const CLIENT_ID = "soma-desktop-ui";
   const MAX_DOM_CARDS = 80;
+  const WINDOW_ID =
+    window.crypto && typeof window.crypto.randomUUID === "function"
+      ? window.crypto.randomUUID()
+      : `win-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  let windowClosedSent = false;
+
+  function sendWindowHeartbeat() {
+    fetch("/desktop/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ window_id: WINDOW_ID }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function notifyWindowClosed() {
+    if (windowClosedSent) return;
+    windowClosedSent = true;
+    const payload = JSON.stringify({ window_id: WINDOW_ID });
+    if (navigator.sendBeacon) {
+      const blob = new Blob([payload], { type: "application/json" });
+      if (navigator.sendBeacon("/desktop/window-closed", blob)) return;
+    }
+    fetch("/desktop/window-closed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {});
+  }
 
   const state = {
     meta: null,
@@ -1761,6 +1791,10 @@
 
   async function bootstrap() {
     bindEvents();
+    sendWindowHeartbeat();
+    setInterval(sendWindowHeartbeat, 3000);
+    window.addEventListener("pagehide", notifyWindowClosed);
+    window.addEventListener("beforeunload", notifyWindowClosed);
     setSidebarCollapsed(window.innerWidth < 900);
     if (window.matchMedia) {
       const mql = window.matchMedia("(prefers-color-scheme: dark)");

@@ -1,6 +1,6 @@
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use crate::{
     DesktopError, OpenTuiResponse, TuiSpawner, parse_loopback_http_url, validate_desktop_session_id,
@@ -26,6 +26,7 @@ impl AppWindowSpec {
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
             "--disable-features=Translate".to_string(),
+            "--disable-background-mode".to_string(),
         ]
     }
 }
@@ -92,8 +93,8 @@ pub fn detect_app_shell() -> Option<(String, PathBuf)> {
     None
 }
 
-/// Launches the detected desktop app-window shell for `spec`.
-pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
+/// Launches the detected desktop app-window shell for `spec` and returns `(kind, child)`.
+pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), DesktopError> {
     parse_loopback_http_url(&spec.url)?;
     let (kind, exe) = detect_app_shell().ok_or_else(|| {
         DesktopError::Launcher(
@@ -101,7 +102,7 @@ pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
         )
     })?;
     std::fs::create_dir_all(&spec.profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
-    Command::new(&exe)
+    let child = Command::new(&exe)
         .args(spec.build_args())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -110,7 +111,12 @@ pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
         .map_err(|err| {
             DesktopError::Launcher(format!("failed to launch {}: {err}", exe.display()))
         })?;
-    Ok(kind)
+    Ok((kind, child))
+}
+
+/// Launches the detected desktop app-window shell for `spec`.
+pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
+    launch_app_window_child(spec).map(|(kind, _)| kind)
 }
 
 /// Resolves the sibling `soma-tui` binary next to the current executable or on `PATH`.

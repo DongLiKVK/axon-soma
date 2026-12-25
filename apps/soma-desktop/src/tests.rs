@@ -553,8 +553,81 @@ fn app_window_spec_builds_expected_args() {
     let args = spec.build_args();
     assert!(args.contains(&"--app=http://127.0.0.1:4780".to_string()));
     assert!(args.contains(&"--window-size=1440,920".to_string()));
+    assert!(args.contains(&"--disable-background-mode".to_string()));
     assert!(
         args.iter()
             .any(|a| a.starts_with("--user-data-dir=") && a.contains("axon-profile"))
     );
+}
+
+#[tokio::test]
+async fn window_lifecycle_grace_period_survives_reload_and_exits_on_close() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/heartbeat",
+        Some(serde_json::json!({ "window_id": "win-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Simulate reload: old tab closes, new tab immediately checks in.
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/window-closed",
+        Some(serde_json::json!({ "window_id": "win-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/heartbeat",
+        Some(serde_json::json!({ "window_id": "win-2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let still_open = timeout(
+        Duration::from_millis(350),
+        handle.wait_for_all_windows_closed(Duration::from_millis(180), Duration::from_secs(5)),
+    )
+    .await;
+    assert!(still_open.is_err(), "server must stay alive while win-2 is active");
+
+    // Closing the last tab resolves after the grace period.
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/window-closed",
+        Some(serde_json::json!({ "window_id": "win-2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let exited = timeout(
+        Duration::from_secs(2),
+        handle.wait_for_all_windows_closed(Duration::from_millis(180), Duration::from_secs(5)),
+    )
+    .await;
+    assert!(exited.is_ok(), "server must exit once all windows close");
+
+    handle.shutdown();
 }

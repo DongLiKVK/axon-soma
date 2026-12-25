@@ -20,7 +20,7 @@ use soma_core::{
 use soma_desktop::{
     AppWindowSpec, DEFAULT_ATTACHED_DESKTOP_PORT, DesktopBackend, DesktopMeta, DesktopServerConfig,
     DryRunTuiSpawner, NativeTuiSpawner, OpenTuiRequest, OpenTuiResponse, TuiSpawner,
-    launch_app_window, parse_loopback_http_url, start_desktop_server,
+    launch_app_window_child, parse_loopback_http_url, start_desktop_server,
 };
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -83,15 +83,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handle = start_desktop_server(backend, spawner, server_cfg).await?;
     let base_url = handle.base_url();
 
-    let shell = if cli.no_launch {
-        "headless".to_string()
+    let (shell, _window_child) = if cli.no_launch {
+        ("headless".to_string(), None)
     } else {
-        launch_app_window(&AppWindowSpec {
+        let (kind, child) = launch_app_window_child(&AppWindowSpec {
             url: base_url.clone(),
             profile_dir: cli.data_dir.join("webview-profile"),
             width: 1440,
             height: 920,
-        })?
+        })?;
+        (kind, Some(child))
     };
 
     println!(
@@ -107,8 +108,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
 
-    let mut buf = String::new();
-    let _ = std::io::stdin().read_line(&mut buf);
+    if cli.no_launch {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_line(&mut buf);
+    } else {
+        let stdin_enter = tokio::task::spawn_blocking(|| {
+            let mut buf = String::new();
+            std::io::stdin().read_line(&mut buf)
+        });
+        tokio::select! {
+            _ = handle.wait_for_all_windows_closed(Duration::from_millis(1200), Duration::from_secs(12)) => {}
+            res = stdin_enter => {
+                if !matches!(res, Ok(Ok(n)) if n > 0) {
+                    handle
+                        .wait_for_all_windows_closed(Duration::from_millis(1200), Duration::from_secs(12))
+                        .await;
+                }
+            }
+        }
+    }
     handle.shutdown();
     Ok(())
 }
