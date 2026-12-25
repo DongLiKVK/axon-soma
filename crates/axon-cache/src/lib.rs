@@ -96,6 +96,21 @@ fn segment_digest(seg: &CanonicalSegment) -> String {
         &mut hash,
         &serde_json::to_vec(&seg.attachments).expect("serializable attachment refs"),
     );
+    if !seg.tool_calls.is_empty() {
+        hash.update(b"\x01tc");
+        frame(
+            &mut hash,
+            &serde_json::to_vec(&seg.tool_calls).expect("serializable tool call metadata"),
+        );
+    }
+    if let Some(call_id) = &seg.tool_call_id {
+        hash.update(b"\x02tcid");
+        frame(&mut hash, call_id.as_bytes());
+    }
+    if let Some(tool_name) = &seg.tool_name {
+        hash.update(b"\x03tname");
+        frame(&mut hash, tool_name.as_bytes());
+    }
     format!("{:x}", hash.finalize())
 }
 

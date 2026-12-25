@@ -198,6 +198,26 @@ pub enum SegmentKind {
     AttachmentContext,
 }
 
+/// Structured tool call metadata attached to assistant fragments and canonical segments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolCallMeta {
+    pub call_id: String,
+    pub tool_name: String,
+    pub arguments_json: String,
+}
+
+impl ToolCallMeta {
+    /// Constructs a [`ToolCallMeta`] from a [`ToolCallRequest`].
+    #[must_use]
+    pub fn from_request(req: &ToolCallRequest) -> Self {
+        Self {
+            call_id: req.call_id.clone(),
+            tool_name: req.tool_name.clone(),
+            arguments_json: req.arguments.to_string(),
+        }
+    }
+}
+
 /// Raw attributed context unit prior to canonicalization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributedFragment {
@@ -208,6 +228,12 @@ pub struct AttributedFragment {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_estimate: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 /// Content-addressed out-of-band attachment reference.
@@ -234,6 +260,12 @@ pub struct CanonicalSegment {
     pub content_sha256: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
 }
 
 impl CanonicalSegment {
@@ -257,7 +289,29 @@ impl CanonicalSegment {
             content,
             content_sha256,
             attachments,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
         }
+    }
+
+    /// Attaches structured tool call metadata to this segment.
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCallMeta>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    /// Attaches tool output correlation metadata (`tool_call_id` and `tool_name`) to this segment.
+    #[must_use]
+    pub fn with_tool_output_meta(
+        mut self,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+    ) -> Self {
+        self.tool_call_id = Some(call_id.into());
+        self.tool_name = Some(tool_name.into());
+        self
     }
 }
 
@@ -562,6 +616,8 @@ pub struct GatewayResponse {
     pub request_id: Uuid,
     pub model: String,
     pub output_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRequest>,
     pub usage: ProviderUsageReceipt,
@@ -574,6 +630,9 @@ pub struct GatewayResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayStreamPayload {
     TextDelta {
+        delta: String,
+    },
+    ReasoningDelta {
         delta: String,
     },
     ToolCallDelta {
@@ -841,8 +900,14 @@ mod tests {
             source: "axon-memory".to_string(),
             content: "recalled summary".to_string(),
             token_estimate: Some(12),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
         };
         let frag_json = serde_json::to_string(&fragment).expect("serialize fragment");
+        assert!(!frag_json.contains("tool_calls"));
+        assert!(!frag_json.contains("tool_call_id"));
+        assert!(!frag_json.contains("tool_name"));
         assert_eq!(
             serde_json::from_str::<AttributedFragment>(&frag_json).expect("deserialize fragment"),
             fragment
@@ -995,6 +1060,7 @@ mod tests {
             request_id: req_id,
             model: "model-x".to_string(),
             output_text: "done".to_string(),
+            reasoning_content: Some("checked Cargo.toml first".to_string()),
             tool_calls: vec![tool_call.clone()],
             usage: receipt.clone(),
             finish_reason: Some("stop".to_string()),
@@ -1003,6 +1069,34 @@ mod tests {
         let resp_rt: GatewayResponse =
             serde_json::from_str(&resp_json).expect("deserialize GatewayResponse");
         assert_eq!(resp_rt, response);
+
+        let tool_meta = ToolCallMeta::from_request(&tool_call);
+        assert_eq!(tool_meta.call_id, "call-9");
+        assert_eq!(tool_meta.tool_name, "read_file");
+        assert_eq!(tool_meta.arguments_json, "{\"path\":\"Cargo.toml\"}");
+
+        let seg_with_calls = CanonicalSegment::new(
+            "asst-1",
+            SegmentKind::AssistantMessage,
+            TrustTier::Agent,
+            false,
+            "",
+            vec![],
+        )
+        .with_tool_calls(vec![tool_meta.clone()]);
+        assert_eq!(seg_with_calls.tool_calls, vec![tool_meta]);
+
+        let seg_with_output = CanonicalSegment::new(
+            "tool-1",
+            SegmentKind::ToolOutput,
+            TrustTier::Tool,
+            false,
+            "ok",
+            vec![],
+        )
+        .with_tool_output_meta("call-9", "read_file");
+        assert_eq!(seg_with_output.tool_call_id.as_deref(), Some("call-9"));
+        assert_eq!(seg_with_output.tool_name.as_deref(), Some("read_file"));
 
         let events = [
             GatewayStreamEvent {
@@ -1017,6 +1111,14 @@ mod tests {
                 protocol_version: ProtocolVersion::CURRENT,
                 request_id: req_id,
                 sequence: 1,
+                payload: GatewayStreamPayload::ReasoningDelta {
+                    delta: "thinking...".to_string(),
+                },
+            },
+            GatewayStreamEvent {
+                protocol_version: ProtocolVersion::CURRENT,
+                request_id: req_id,
+                sequence: 2,
                 payload: GatewayStreamPayload::ToolCallDelta {
                     call_id: "call-9".to_string(),
                     tool_name: "read_file".to_string(),
@@ -1026,19 +1128,19 @@ mod tests {
             GatewayStreamEvent {
                 protocol_version: ProtocolVersion::CURRENT,
                 request_id: req_id,
-                sequence: 2,
+                sequence: 3,
                 payload: GatewayStreamPayload::ToolCallReady { request: tool_call },
             },
             GatewayStreamEvent {
                 protocol_version: ProtocolVersion::CURRENT,
                 request_id: req_id,
-                sequence: 3,
+                sequence: 4,
                 payload: GatewayStreamPayload::Usage { receipt },
             },
             GatewayStreamEvent {
                 protocol_version: ProtocolVersion::CURRENT,
                 request_id: req_id,
-                sequence: 4,
+                sequence: 5,
                 payload: GatewayStreamPayload::Completed {
                     finish_reason: Some("stop".to_string()),
                 },
@@ -1046,7 +1148,7 @@ mod tests {
             GatewayStreamEvent {
                 protocol_version: ProtocolVersion::CURRENT,
                 request_id: req_id,
-                sequence: 5,
+                sequence: 6,
                 payload: GatewayStreamPayload::Error {
                     code: "rate_limited".to_string(),
                     message: "retry later".to_string(),

@@ -612,6 +612,9 @@ impl ExtensionRegistry {
                     source: format!("extension:{ext_id}/{}", skill.id),
                     content: format!("{header}\n{}", skill.prompt_fragment.trim()),
                     token_estimate: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
                 });
             }
         }

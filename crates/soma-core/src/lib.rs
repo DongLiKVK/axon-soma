@@ -7,6 +7,7 @@ mod engine;
 mod extensions;
 mod mcp_runtime;
 mod server;
+mod text_match;
 mod workspace_ops;
 
 #[cfg(test)]
@@ -17,6 +18,7 @@ pub use engine::*;
 pub use extensions::*;
 pub use mcp_runtime::*;
 pub use server::*;
+pub use text_match::*;
 pub use workspace_ops::*;
 
 use axon_gateway::GatewayError;
@@ -40,6 +42,12 @@ pub const DEFAULT_BRIDGE_HOST: &str = "127.0.0.1";
 
 /// Default loopback port for the local session bridge.
 pub const DEFAULT_BRIDGE_PORT: u16 = 4780;
+
+/// Default maximum automatic tool rounds per turn.
+pub const DEFAULT_MAX_AUTO_TOOL_ROUNDS: usize = 30;
+
+/// Upper bound on automatic tool rounds per turn.
+pub const MAX_ALLOWED_AUTO_TOOL_ROUNDS: usize = 100;
 
 /// Errors produced by `soma-core` session management, hot handoff, persistence, and HTTP/SSE serving.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -169,10 +177,27 @@ pub enum BridgeEvent {
         turn_index: u64,
         delta: String,
     },
+    ReasoningDelta {
+        session_id: String,
+        turn_index: u64,
+        delta: String,
+    },
+    TurnCancelled {
+        session_id: String,
+        turn_index: u64,
+        reason: String,
+    },
     TurnFailed {
         session_id: String,
         turn_index: u64,
         error: String,
+    },
+    ToolOutputDelta {
+        session_id: String,
+        call_id: String,
+        tool_name: String,
+        stream: String,
+        chunk: String,
     },
     EngineDispatched {
         session_id: String,
@@ -231,7 +256,10 @@ impl BridgeEvent {
             | Self::PromptPlanned { session_id, .. }
             | Self::TurnCompleted { session_id, .. }
             | Self::TurnDelta { session_id, .. }
+            | Self::ReasoningDelta { session_id, .. }
+            | Self::TurnCancelled { session_id, .. }
             | Self::TurnFailed { session_id, .. }
+            | Self::ToolOutputDelta { session_id, .. }
             | Self::EngineDispatched { session_id, .. }
             | Self::ToolCallProposed { session_id, .. }
             | Self::ApprovalRequested { session_id, .. }
@@ -279,6 +307,8 @@ pub struct SubmitTurnRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_rounds: Option<usize>,
     pub timestamp_ms: u64,
 }
 

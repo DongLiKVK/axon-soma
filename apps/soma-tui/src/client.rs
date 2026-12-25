@@ -184,6 +184,14 @@ impl BridgeHttpClient {
             .await
     }
 
+    pub async fn cancel_turn(&self, session_id: &str) -> Result<serde_json::Value, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/cancel"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     pub async fn dispatch_to_engine(
         &self,
         session_id: &str,

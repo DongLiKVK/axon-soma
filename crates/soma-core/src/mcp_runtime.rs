@@ -29,8 +29,11 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_files",
     "read_file",
     "search_text",
+    "edit_file",
     "write_file",
     "run_command",
+    "context_recall",
+    "compact_context",
 ];
 
 const SENSITIVE_ENV_PREFIXES: &[&str] = &[
@@ -54,6 +57,15 @@ const SENSITIVE_ENV_EXACT: &[&str] = &[
     "CARGO_REGISTRY_TOKEN",
     "SSH_AUTH_SOCK",
     "NODE_OPTIONS",
+];
+
+const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "_ACCESS_KEY",
 ];
 
 #[cfg(windows)]
@@ -893,12 +905,25 @@ where
     out
 }
 
+pub(crate) fn apply_workspace_command_sanitized_env(cmd: &mut Command) {
+    let safe_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(key, _)| !is_sensitive_env_key(&key.to_string_lossy()))
+        .collect();
+    cmd.env_clear();
+    for (k, v) in safe_vars {
+        cmd.env(k, v);
+    }
+}
+
 pub(crate) fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     SENSITIVE_ENV_EXACT.iter().any(|exact| upper == *exact)
         || SENSITIVE_ENV_PREFIXES
             .iter()
             .any(|prefix| upper.starts_with(prefix))
+        || SENSITIVE_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
 }
 
 fn read_bounded_line<R: BufRead>(

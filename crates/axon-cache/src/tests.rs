@@ -280,3 +280,34 @@ fn verify_watermark_continuity_pass_and_errors() {
         Err(CacheError::WatermarkContinuityMismatch { turn_index: 3, .. })
     ));
 }
+
+#[test]
+fn segment_digest_hashes_optional_tool_metadata_with_domain_separation() {
+    use axon_protocol::ToolCallMeta;
+
+    let base = mk_seg("s-tool", "output", true);
+    let base_fp = compute_prefix_fingerprint(std::slice::from_ref(&base));
+
+    let with_calls = base.clone().with_tool_calls(vec![ToolCallMeta {
+        call_id: "call-1".to_string(),
+        tool_name: "read_file".to_string(),
+        arguments_json: "{\"path\":\"Cargo.toml\"}".to_string(),
+    }]);
+    let with_output = base.clone().with_tool_output_meta("call-1", "read_file");
+
+    let mut only_call_id = base.clone();
+    only_call_id.tool_call_id = Some("call-1".to_string());
+
+    let mut only_tool_name = base.clone();
+    only_tool_name.tool_name = Some("call-1".to_string());
+
+    let fp_calls = compute_prefix_fingerprint(&[with_calls]);
+    let fp_output = compute_prefix_fingerprint(&[with_output]);
+    let fp_id = compute_prefix_fingerprint(&[only_call_id]);
+    let fp_name = compute_prefix_fingerprint(&[only_tool_name]);
+
+    assert_ne!(base_fp.prefix_sha256, fp_calls.prefix_sha256);
+    assert_ne!(base_fp.prefix_sha256, fp_output.prefix_sha256);
+    assert_ne!(fp_id.prefix_sha256, fp_name.prefix_sha256);
+    assert_ne!(fp_output.prefix_sha256, fp_id.prefix_sha256);
+}

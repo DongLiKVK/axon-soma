@@ -200,6 +200,7 @@ async fn handle_completions(
         request_id: parsed.request_id,
         model: parsed.model,
         output_text: state.completion_text.clone(),
+        reasoning_content: None,
         tool_calls: state.tool_calls.clone(),
         usage: ProviderUsageReceipt {
             total_input_tokens: Some(120),

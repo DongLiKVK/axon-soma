@@ -319,6 +319,7 @@ impl GatewayClient {
             request_id: req.request_id,
             model: req.model.clone(),
             output_text,
+            reasoning_content: None,
             tool_calls,
             usage,
             finish_reason,
@@ -558,7 +559,8 @@ where
             }
             Ok(())
         }
-        GatewayStreamPayload::ToolCallDelta { .. } => Ok(()),
+        GatewayStreamPayload::ReasoningDelta { .. }
+        | GatewayStreamPayload::ToolCallDelta { .. } => Ok(()),
         GatewayStreamPayload::ToolCallReady { request } => {
             tool_calls.push(request);
             Ok(())

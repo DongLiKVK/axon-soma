@@ -60,7 +60,10 @@
     oldestSeq: null,
     hasMore: false,
     totalRecords: 0,
+    turnRunning: false,
     streamingCard: null,
+    reasoningCard: null,
+    toolOutputCard: null,
     pendingApprovals: new Map(),
     approvalCards: new Map(),
     hasConversation: false,
@@ -346,6 +349,8 @@
   function resetFeed(detail, page, animate) {
     state.feedItems = [];
     state.streamingCard = null;
+    state.reasoningCard = null;
+    state.toolOutputCard = null;
     state.hasConversation = false;
     $("event-stream").replaceChildren();
     if (!detail) {
@@ -724,6 +729,14 @@
     $("sse-label").textContent = label;
   }
 
+  function setTurnRunning(running) {
+    state.turnRunning = Boolean(running);
+    const abortBtn = $("btn-studio-abort");
+    const sendBtn = $("btn-studio-send");
+    if (abortBtn) abortBtn.classList.toggle("is-hidden", !state.turnRunning);
+    if (sendBtn) sendBtn.classList.toggle("is-hidden", state.turnRunning);
+  }
+
   function handleBridgeEvent(ev) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
@@ -794,6 +807,9 @@
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
         }
+        state.reasoningCard = null;
+        state.toolOutputCard = null;
+        setTurnRunning(false);
         refreshActiveDetail();
         break;
       case "turn_failed":
@@ -801,8 +817,72 @@
           state.streamingCard.card.classList.remove("is-streaming");
           state.streamingCard = null;
         }
+        state.reasoningCard = null;
+        state.toolOutputCard = null;
+        setTurnRunning(false);
         appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
         break;
+      case "turn_cancelled":
+        if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+          state.streamingCard.card.classList.remove("is-streaming");
+          const titleNode = state.streamingCard.card.querySelector(".feed-title");
+          if (titleNode) titleNode.textContent = `TURN CANCELLED #${ev.turn_index}`;
+          state.streamingCard = null;
+        }
+        state.reasoningCard = null;
+        state.toolOutputCard = null;
+        setTurnRunning(false);
+        appendFeed(
+          "system",
+          `已停止生成 · #${ev.turn_index}`,
+          ev.reason || "用户已取消",
+          [`session=${ev.session_id}`],
+          false,
+          false
+        );
+        refreshActiveDetail();
+        break;
+      case "reasoning_delta": {
+        if (!ev.delta) break;
+        if (!state.reasoningCard || state.reasoningCard.turnIndex !== ev.turn_index) {
+          const card = appendFeed(
+            "plan",
+            `THINKING · TURN #${ev.turn_index}`,
+            ev.delta,
+            ["reasoning=true"],
+            false,
+            true
+          );
+          state.reasoningCard = { turnIndex: ev.turn_index, card, text: ev.delta };
+        } else {
+          state.reasoningCard.text += ev.delta;
+          const bodyNode = state.reasoningCard.card.querySelector(".feed-body");
+          if (bodyNode) bodyNode.textContent = state.reasoningCard.text;
+          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+        }
+        break;
+      }
+      case "tool_output_delta": {
+        if (!ev.chunk) break;
+        const key = ev.call_id || ev.tool_name || "tool";
+        if (!state.toolOutputCard || state.toolOutputCard.callId !== key) {
+          const card = appendFeed(
+            "tool",
+            `RUNNING · ${ev.tool_name || "tool"}`,
+            ev.chunk,
+            [`stream=${ev.stream || "stdout"}`, `call=${String(key).slice(0, 14)}`],
+            false,
+            true
+          );
+          state.toolOutputCard = { callId: key, card, text: ev.chunk };
+        } else {
+          state.toolOutputCard.text += ev.chunk;
+          const bodyNode = state.toolOutputCard.card.querySelector(".feed-body");
+          if (bodyNode) bodyNode.textContent = state.toolOutputCard.text;
+          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+        }
+        break;
+      }
       case "tool_call_proposed":
         appendFeed(
           "tool",
@@ -820,6 +900,9 @@
         markApprovalResolved(ev.approval_id, ev.approved, ev.reason);
         break;
       case "tool_call_finished": {
+        if (state.toolOutputCard && state.toolOutputCard.callId === ev.call_id) {
+          state.toolOutputCard = null;
+        }
         const meta = [`ok=${ev.ok}`, `call=${ev.call_id.slice(0, 14)}`];
         if (ev.offloaded_handle) {
           meta.push(`offloaded=${ev.offloaded_handle.byte_len}B`);
@@ -1371,15 +1454,20 @@
       return;
     }
     appendFeed("user", "你", content.trim(), [], false, false);
-    await API.submitTurn(state.activeSessionId, {
-      content: content.trim(),
-      requested_tool_names: [],
-      memory_query: null,
-      dry_run: false,
-      stream: true,
-      timestamp_ms: Date.now(),
-    });
-    await refreshActiveDetail();
+    setTurnRunning(true);
+    try {
+      await API.submitTurn(state.activeSessionId, {
+        content: content.trim(),
+        requested_tool_names: [],
+        memory_query: null,
+        dry_run: false,
+        stream: true,
+        timestamp_ms: Date.now(),
+      });
+      await refreshActiveDetail();
+    } finally {
+      setTurnRunning(false);
+    }
   }
 
   async function runDryTurn(content) {
@@ -1725,6 +1813,22 @@
     if (composerWs) composerWs.addEventListener("click", () => setInspectorOpen(true, "tools"));
     const composerModel = $("btn-composer-model");
     if (composerModel) composerModel.addEventListener("click", openGatewayDialog);
+
+    const abortBtn = $("btn-studio-abort");
+    if (abortBtn) {
+      abortBtn.addEventListener("click", async () => {
+        if (!state.activeSessionId) return;
+        abortBtn.disabled = true;
+        try {
+          await API.cancelTurn(state.activeSessionId);
+          showToast("正在停止生成…");
+        } catch (err) {
+          showToast(`停止失败: ${err.message}`, true);
+        } finally {
+          abortBtn.disabled = false;
+        }
+      });
+    }
 
     const menuGw = $("menu-open-gateway");
     if (menuGw) menuGw.addEventListener("click", openGatewayDialog);

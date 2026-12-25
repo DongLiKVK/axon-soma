@@ -246,6 +246,13 @@ pub async fn route_bridge_request(
                 Err(err) => error_response(err),
             }
         }
+        (Method::POST, ["v1", "sessions", id, "cancel"]) => match bridge.cancel_turn(id) {
+            Ok(cancelled) => json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "ok": true, "cancelled": cancelled }),
+            ),
+            Err(err) => error_response(err),
+        },
         (Method::GET, ["v1", "sessions", id, "events"]) => {
             let rx = bridge.subscribe();
             Response::builder()

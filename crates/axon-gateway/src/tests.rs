@@ -2,28 +2,31 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axon_budget::{BudgetLedger, BudgetLimits};
 use axon_observability::{MemoryTraceSink, TraceEventKind, TraceSink};
 use axon_protocol::{
     CanonicalSegment, GatewayRequest, GatewayResponse, GatewayStreamEvent, GatewayStreamPayload,
     ProbeObservation, PromptPlan, ProtocolError, ProtocolVersion, ProviderCapabilities,
-    ProviderUsageReceipt, SegmentKind, SessionMode, ToolAccessMode, ToolCallRequest, ToolSchema,
-    TrustTier, UsageProvenance, sha256_hex,
+    ProviderUsageReceipt, SegmentKind, SessionMode, ToolAccessMode, ToolCallMeta, ToolCallRequest,
+    ToolSchema, TrustTier, UsageProvenance, sha256_hex,
 };
 use http::{Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use serde_json::json;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::{
-    GatewayClient, GatewayConfig, GatewayError, ProviderAuth, SseDecoder, SseEvent,
-    build_rustls_client_config,
+    CancelToken, GatewayClient, GatewayConfig, GatewayError, OpenAiStreamDelta, ProviderAuth,
+    SseDecoder, SseEvent, build_rustls_client_config,
 };
 
 async fn spawn_mock_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
@@ -238,6 +241,7 @@ async fn send_request_roundtrip_negotiates_version_and_rejects_major_mismatch() 
             request_id: req_id,
             model: "model-alpha".to_string(),
             output_text: "ok".to_string(),
+            reasoning_content: None,
             tool_calls: vec![],
             usage: sample_usage(UsageProvenance::SimulatedMockServer),
             finish_reason: Some("stop".to_string()),
@@ -268,6 +272,7 @@ async fn send_request_roundtrip_negotiates_version_and_rejects_major_mismatch() 
             request_id: req_id,
             model: "model-alpha".to_string(),
             output_text: "incompatible".to_string(),
+            reasoning_content: None,
             tool_calls: vec![],
             usage: sample_usage(UsageProvenance::SimulatedMockServer),
             finish_reason: None,
@@ -441,6 +446,7 @@ async fn send_request_tracked_isolates_simulated_receipts_and_blocks_legacy_tool
             request_id: Uuid::new_v4(),
             model: "model-alpha".to_string(),
             output_text: "tracked".to_string(),
+            reasoning_content: None,
             tool_calls: vec![],
             usage: sample_usage(UsageProvenance::SimulatedMockServer),
             finish_reason: Some("stop".to_string()),
@@ -656,5 +662,262 @@ async fn openai_chat_stream_assembles_fragmented_tool_calls_and_preserves_access
     assert_eq!(resp.tool_calls[0].access_mode, ToolAccessMode::Mutating);
     assert_eq!(resp.tool_calls[0].arguments["path"], "a.txt");
     assert_eq!(resp.tool_calls[0].arguments["content"], "hi");
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_messages_preserve_native_tool_calls_and_tool_role_pairing() {
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let captured_srv = Arc::clone(&captured);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let cap = Arc::clone(&captured_srv);
+                async move {
+                    let bytes = req
+                        .into_body()
+                        .collect()
+                        .await
+                        .expect("collect body")
+                        .to_bytes();
+                    let parsed: Value = serde_json::from_slice(&bytes).expect("parse request json");
+                    *cap.lock().await = Some(parsed);
+                    let sse = concat!(
+                        "data: {\"model\":\"gpt-wire\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Full::new(Bytes::from(sse)))
+                            .expect("response"),
+                    )
+                }
+            });
+            let _ = http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let mut req = sample_request(&["read_file"]);
+    let mut assistant_seg = CanonicalSegment::new(
+        "asst-1",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        false,
+        "",
+        vec![],
+    );
+    assistant_seg.tool_calls = vec![
+        ToolCallMeta {
+            call_id: "call_paired".to_string(),
+            tool_name: "read_file".to_string(),
+            arguments_json: r#"{"path":"Cargo.toml"}"#.to_string(),
+        },
+        ToolCallMeta {
+            call_id: "call_dangling".to_string(),
+            tool_name: "read_file".to_string(),
+            arguments_json: r#"{"path":"aborted.rs"}"#.to_string(),
+        },
+    ];
+
+    let mut tool_seg = CanonicalSegment::new(
+        "tool-1",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        false,
+        "[package]\nname = \"axon\"",
+        vec![],
+    );
+    tool_seg.tool_call_id = Some("call_paired".to_string());
+    tool_seg.tool_name = Some("read_file".to_string());
+
+    let mut dangling_only_asst = CanonicalSegment::new(
+        "asst-aborted",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        false,
+        "",
+        vec![],
+    );
+    dangling_only_asst.tool_calls = vec![ToolCallMeta {
+        call_id: "call_unanswered".to_string(),
+        tool_name: "read_file".to_string(),
+        arguments_json: r#"{"path":"never.rs"}"#.to_string(),
+    }];
+
+    let legacy_tool_seg = CanonicalSegment::new(
+        "tool-legacy",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        false,
+        "legacy output",
+        vec![],
+    );
+
+    req.plan.dynamic_suffix_segments =
+        vec![assistant_seg, tool_seg, dangling_only_asst, legacy_tool_seg];
+
+    let client = GatewayClient::new(sample_config(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let resp = client
+        .send_openai_chat_stream(&req, |_| {})
+        .await
+        .expect("wire test ok");
+    assert_eq!(resp.output_text, "done");
+
+    let payload = captured
+        .lock()
+        .await
+        .clone()
+        .expect("captured JSON payload");
+    let messages = payload["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 4);
+
+    assert_eq!(messages[0]["role"], "system");
+
+    assert_eq!(messages[1]["role"], "assistant");
+    assert!(messages[1].get("content").is_none());
+    let tc_arr = messages[1]["tool_calls"]
+        .as_array()
+        .expect("assistant tool_calls");
+    assert_eq!(tc_arr.len(), 1);
+    assert_eq!(tc_arr[0]["id"], "call_paired");
+    assert_eq!(tc_arr[0]["type"], "function");
+    assert_eq!(tc_arr[0]["function"]["name"], "read_file");
+    assert_eq!(
+        tc_arr[0]["function"]["arguments"],
+        r#"{"path":"Cargo.toml"}"#
+    );
+
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[2]["tool_call_id"], "call_paired");
+    assert_eq!(messages[2]["name"], "read_file");
+    assert_eq!(messages[2]["content"], "[package]\nname = \"axon\"");
+
+    assert_eq!(messages[3]["role"], "user");
+    assert_eq!(
+        messages[3]["content"],
+        "[ToolOutput|Tool|tool-legacy]\nlegacy output"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_chat_stream_parses_reasoning_content_and_emits_callback() {
+    let (base_url, server) = spawn_mock_server(move |_req| {
+        let sse = concat!(
+            "data: {\"model\":\"deepseek-r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1. \"}}]}\n\n",
+            "data: {\"model\":\"deepseek-r1\",\"choices\":[{\"delta\":{\"reasoning\":\"Step 2.\"}}]}\n\n",
+            "data: {\"model\":\"deepseek-r1\",\"choices\":[{\"delta\":{\"content\":\"Answer.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let mut reasoning_deltas = Vec::new();
+    let mut text_deltas = Vec::new();
+
+    let resp = client
+        .send_openai_chat_stream_cancellable(&req, None, |ev| match ev {
+            OpenAiStreamDelta::Reasoning(r) => reasoning_deltas.push(r.to_string()),
+            OpenAiStreamDelta::Text(t) => text_deltas.push(t.to_string()),
+        })
+        .await
+        .expect("reasoning stream ok");
+
+    assert_eq!(reasoning_deltas, vec!["Step 1. ", "Step 2."]);
+    assert_eq!(text_deltas, vec!["Answer."]);
+    assert_eq!(resp.reasoning_content.as_deref(), Some("Step 1. Step 2."));
+    assert_eq!(resp.output_text, "Answer.");
+    assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_chat_stream_cancels_mid_stream_via_cancel_token() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf).await;
+            let chunk = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "data: {\"model\":\"slow-model\",\"choices\":[{\"delta\":{\"content\":\"part1\"}}]}\n\n"
+            );
+            let _ = stream.write_all(chunk.as_bytes()).await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let client = GatewayClient::new(sample_config(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let cancel = CancelToken::new();
+    let got_first = Arc::new(Notify::new());
+
+    let cancel_trigger = cancel.clone();
+    let got_first_wait = Arc::clone(&got_first);
+    let canceller = tokio::spawn(async move {
+        got_first_wait.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_trigger.cancel();
+    });
+
+    let mut seen = Vec::new();
+    let err = client
+        .send_openai_chat_stream_cancellable(&req, Some(&cancel), |ev| {
+            if let OpenAiStreamDelta::Text(t) = ev {
+                seen.push(t.to_string());
+                got_first.notify_one();
+            }
+        })
+        .await
+        .expect_err("must cancel mid-stream");
+
+    assert_eq!(err, GatewayError::Cancelled);
+    assert_eq!(seen, vec!["part1"]);
+    assert!(cancel.is_cancelled());
+
+    // Already-cancelled token fails immediately before HTTP I/O.
+    let pre_err = client
+        .send_openai_chat_stream_cancellable(&req, Some(&cancel), |_| {})
+        .await
+        .expect_err("must reject pre-cancelled token");
+    assert_eq!(pre_err, GatewayError::Cancelled);
+
+    canceller.abort();
     server.abort();
 }

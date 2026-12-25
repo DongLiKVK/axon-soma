@@ -9,6 +9,7 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
+pub use openai::OpenAiStreamDelta;
 pub use transport::*;
 
 use std::fmt;
@@ -47,6 +48,58 @@ pub enum GatewayError {
 
     #[error("decode error: {0}")]
     Decode(String),
+
+    #[error("request cancelled")]
+    Cancelled,
+}
+
+/// Pure-Rust cooperative cancellation token backed by `tokio::sync::watch`.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    /// Creates an uncancelled [`CancelToken`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    /// Signals cancellation to all clones and awaiting tasks.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` if cancellation has been signalled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Completes once cancellation has been signalled.
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
 }
 
 impl From<BudgetError> for GatewayError {

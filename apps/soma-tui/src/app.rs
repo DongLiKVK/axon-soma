@@ -214,6 +214,7 @@ pub enum SlashCommand {
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
+    Cancel,
     Help,
     Quit,
     SendTurn(String),
@@ -314,6 +315,7 @@ impl SlashCommand {
             }
             "/recall" if !rest.is_empty() => Some(Self::RecallMemory(rest.to_string())),
             "/audit" => Some(Self::Audit),
+            "/cancel" | "/stop" => Some(Self::Cancel),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),
         }
@@ -344,6 +346,7 @@ pub struct AppState {
     pub status_line: String,
     pub real_billed_receipts: u64,
     pub simulated_receipts: u64,
+    pub is_turn_running: bool,
     pub should_quit: bool,
     streaming_turn_index: Option<u64>,
     at_complete_prefix_idx: Option<usize>,
@@ -383,6 +386,7 @@ impl AppState {
             status_line: "Ready".to_string(),
             real_billed_receipts: 0,
             simulated_receipts: 0,
+            is_turn_running: false,
             should_quit: false,
             streaming_turn_index: None,
             at_complete_prefix_idx: None,
@@ -566,6 +570,7 @@ impl AppState {
             BridgeEvent::TurnDelta {
                 turn_index, delta, ..
             } => {
+                self.is_turn_running = true;
                 if !self.telemetry.is_streaming || self.streaming_turn_index != Some(turn_index) {
                     self.telemetry.is_streaming = true;
                     self.telemetry.streaming_started_at = Some(Instant::now());
@@ -595,6 +600,7 @@ impl AppState {
                 confirmed_watermark,
                 ..
             } => {
+                self.is_turn_running = false;
                 if self.telemetry.is_streaming {
                     let elapsed = self
                         .telemetry
@@ -640,12 +646,36 @@ impl AppState {
             BridgeEvent::TurnFailed {
                 turn_index, error, ..
             } => {
+                self.is_turn_running = false;
                 self.telemetry.is_streaming = false;
                 self.telemetry.streaming_started_at = None;
                 self.telemetry.streaming_bytes = 0;
                 self.telemetry.streaming_chars = 0;
                 self.streaming_turn_index = None;
                 self.push_feed(FeedKind::Error, format!("TURN {turn_index} FAILED"), error);
+            }
+            BridgeEvent::ReasoningDelta { .. } => {
+                self.is_turn_running = true;
+                self.status_line = "Thinking...".to_string();
+            }
+            BridgeEvent::TurnCancelled {
+                turn_index, reason, ..
+            } => {
+                self.is_turn_running = false;
+                self.telemetry.is_streaming = false;
+                self.telemetry.streaming_started_at = None;
+                self.telemetry.streaming_bytes = 0;
+                self.telemetry.streaming_chars = 0;
+                self.streaming_turn_index = None;
+                self.status_line = "Turn cancelled".to_string();
+                self.push_feed(
+                    FeedKind::System,
+                    "TURN CANCELLED",
+                    format!("turn #{turn_index}: {reason}"),
+                );
+            }
+            BridgeEvent::ToolOutputDelta { tool_name, .. } => {
+                self.status_line = format!("Running {tool_name}...");
             }
             BridgeEvent::EngineDispatched {
                 job_id,

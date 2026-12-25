@@ -275,6 +275,7 @@ async fn client_roundtrip_and_live_sse_against_soma_core() {
                 dry_run: true,
                 stream: false,
                 timestamp_ms: 3,
+                max_tool_rounds: None,
             },
         )
         .await

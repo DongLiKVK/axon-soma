@@ -302,6 +302,7 @@ async fn embedded_mode_full_roundtrip_and_sse() {
         dry_run: true,
         stream: false,
         timestamp_ms: 105,
+        max_tool_rounds: None,
     })
     .expect("serialize turn");
     let (st, _, turn_bytes) =

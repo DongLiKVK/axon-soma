@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use axon_protocol::{
@@ -12,12 +12,40 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use crate::{GatewayClient, GatewayError, SseDecoder, http_status_error};
+use crate::{CancelToken, GatewayClient, GatewayError, SseDecoder, http_status_error};
+
+/// Incremental delta yielded while streaming an OpenAI-compatible chat completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenAiStreamDelta<'a> {
+    Text(&'a str),
+    Reasoning(&'a str),
+}
 
 #[derive(Debug, Serialize)]
 struct OpenAiMessage {
     role: &'static str,
-    content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<OpenAiMsgToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiMsgToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OpenAiMsgToolCallFunction,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiMsgToolCallFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +92,7 @@ struct PendingOpenAiToolCall {
 struct OpenAiAccum {
     model: Option<String>,
     output_text: String,
+    reasoning_content: String,
     finish_reason: Option<String>,
     total_input_tokens: Option<u64>,
     cached_input_tokens: Option<u64>,
@@ -83,6 +112,28 @@ impl GatewayClient {
     where
         F: FnMut(&str) + Send,
     {
+        self.send_openai_chat_stream_cancellable(req, None, |ev| {
+            if let OpenAiStreamDelta::Text(t) = ev {
+                on_delta(t);
+            }
+        })
+        .await
+    }
+
+    /// Streams an OpenAI-compatible `POST .../chat/completions` SSE response with
+    /// cooperative cancellation via [`CancelToken`] and typed text/reasoning deltas.
+    pub async fn send_openai_chat_stream_cancellable<F>(
+        &self,
+        req: &GatewayRequest,
+        cancel: Option<&CancelToken>,
+        mut on_event: F,
+    ) -> Result<GatewayResponse, GatewayError>
+    where
+        F: FnMut(OpenAiStreamDelta<'_>) + Send,
+    {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(GatewayError::Cancelled);
+        }
         req.plan.validate_tools()?;
         let messages = build_openai_messages(
             &req.plan.stable_prefix_segments,
@@ -114,7 +165,16 @@ impl GatewayClient {
             Bytes::from(body),
         )?;
 
-        let resp = self.execute_http(http_req).await?;
+        let resp = match cancel {
+            Some(c) => {
+                tokio::select! {
+                    biased;
+                    () = c.cancelled() => return Err(GatewayError::Cancelled),
+                    res = self.execute_http(http_req) => res?,
+                }
+            }
+            None => self.execute_http(http_req).await?,
+        };
         let status = resp.status();
         if !status.is_success() {
             let bytes = self.collect_body(resp.into_body()).await?;
@@ -126,20 +186,36 @@ impl GatewayClient {
         let mut acc = OpenAiAccum::default();
         let deadline = Duration::from_millis(self.config.timeout_ms);
 
-        while let Some(frame_res) = timeout(deadline, body_stream.frame())
-            .await
-            .map_err(|_| GatewayError::Transport("timed out reading OpenAI SSE frame".into()))?
-        {
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GatewayError::Cancelled);
+            }
+            let next_frame = match cancel {
+                Some(c) => {
+                    tokio::select! {
+                        biased;
+                        () = c.cancelled() => return Err(GatewayError::Cancelled),
+                        res = timeout(deadline, body_stream.frame()) => res,
+                    }
+                }
+                None => timeout(deadline, body_stream.frame()).await,
+            };
+            let Some(frame_res) = next_frame.map_err(|_| {
+                GatewayError::Transport("timed out reading OpenAI SSE frame".into())
+            })?
+            else {
+                break;
+            };
             let frame = frame_res
                 .map_err(|err| GatewayError::Transport(format!("OpenAI SSE read error: {err}")))?;
             if let Ok(data) = frame.into_data() {
                 for sse in decoder.feed(&data)? {
-                    apply_openai_sse_data(&sse.data, &mut acc, &mut on_delta)?;
+                    apply_openai_sse_data(&sse.data, &mut acc, &mut on_event)?;
                 }
             }
         }
         if let Some(sse) = decoder.finish()? {
-            apply_openai_sse_data(&sse.data, &mut acc, &mut on_delta)?;
+            apply_openai_sse_data(&sse.data, &mut acc, &mut on_event)?;
         }
 
         let uncached_input_tokens = acc
@@ -164,6 +240,7 @@ impl GatewayClient {
             request_id: req.request_id,
             model: acc.model.unwrap_or_else(|| req.model.clone()),
             output_text: acc.output_text,
+            reasoning_content: (!acc.reasoning_content.is_empty()).then_some(acc.reasoning_content),
             tool_calls,
             usage,
             finish_reason: acc.finish_reason,
@@ -239,39 +316,124 @@ fn build_openai_messages(
     stable_prefix: &[CanonicalSegment],
     dynamic_suffix: &[CanonicalSegment],
 ) -> Vec<OpenAiMessage> {
+    let answered_call_ids: HashSet<&str> = stable_prefix
+        .iter()
+        .chain(dynamic_suffix.iter())
+        .filter(|seg| seg.kind == SegmentKind::ToolOutput)
+        .filter_map(|seg| seg.tool_call_id.as_deref())
+        .filter(|cid| !cid.is_empty())
+        .collect();
+
+    let declared_call_ids: HashSet<&str> = stable_prefix
+        .iter()
+        .chain(dynamic_suffix.iter())
+        .filter(|seg| seg.kind == SegmentKind::AssistantMessage)
+        .flat_map(|seg| seg.tool_calls.iter())
+        .map(|tc| tc.call_id.as_str())
+        .filter(|cid| answered_call_ids.contains(cid))
+        .collect();
+
     stable_prefix
         .iter()
         .chain(dynamic_suffix.iter())
-        .map(segment_to_openai_message)
+        .filter_map(|seg| segment_to_openai_message(seg, &answered_call_ids, &declared_call_ids))
         .collect()
 }
 
-fn segment_to_openai_message(seg: &CanonicalSegment) -> OpenAiMessage {
+fn segment_to_openai_message(
+    seg: &CanonicalSegment,
+    answered_call_ids: &HashSet<&str>,
+    declared_call_ids: &HashSet<&str>,
+) -> Option<OpenAiMessage> {
     match seg.kind {
-        SegmentKind::System | SegmentKind::Developer => OpenAiMessage {
+        SegmentKind::System | SegmentKind::Developer => Some(OpenAiMessage {
             role: "system",
-            content: seg.content.clone(),
-        },
-        SegmentKind::AssistantMessage => OpenAiMessage {
-            role: "assistant",
-            content: seg.content.clone(),
-        },
-        SegmentKind::UserMessage => OpenAiMessage {
+            content: Some(seg.content.clone()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }),
+        SegmentKind::UserMessage => Some(OpenAiMessage {
             role: "user",
-            content: seg.content.clone(),
-        },
+            content: Some(seg.content.clone()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }),
+        SegmentKind::AssistantMessage => {
+            let paired_calls: Vec<OpenAiMsgToolCall> = seg
+                .tool_calls
+                .iter()
+                .filter(|tc| answered_call_ids.contains(tc.call_id.as_str()))
+                .map(|tc| OpenAiMsgToolCall {
+                    id: tc.call_id.clone(),
+                    kind: "function",
+                    function: OpenAiMsgToolCallFunction {
+                        name: tc.tool_name.clone(),
+                        arguments: tc.arguments_json.clone(),
+                    },
+                })
+                .collect();
+
+            if !paired_calls.is_empty() {
+                Some(OpenAiMessage {
+                    role: "assistant",
+                    content: (!seg.content.is_empty()).then(|| seg.content.clone()),
+                    tool_calls: paired_calls,
+                    tool_call_id: None,
+                    name: None,
+                })
+            } else if !seg.content.is_empty() {
+                Some(OpenAiMessage {
+                    role: "assistant",
+                    content: Some(seg.content.clone()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                })
+            } else {
+                None
+            }
+        }
+        SegmentKind::ToolOutput => {
+            if let Some(cid) = seg.tool_call_id.as_deref()
+                && declared_call_ids.contains(cid)
+            {
+                Some(OpenAiMessage {
+                    role: "tool",
+                    content: Some(seg.content.clone()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(cid.to_string()),
+                    name: seg.tool_name.clone(),
+                })
+            } else {
+                let source = seg.segment_id.as_str();
+                Some(OpenAiMessage {
+                    role: "user",
+                    content: Some(format!(
+                        "[{:?}|{:?}|{source}]\n{}",
+                        seg.kind, seg.trust_tier, seg.content
+                    )),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                })
+            }
+        }
         SegmentKind::MemoryRecall
-        | SegmentKind::ToolOutput
         | SegmentKind::CompactedSummary
         | SegmentKind::AttachmentContext => {
             let source = seg.segment_id.as_str();
-            OpenAiMessage {
+            Some(OpenAiMessage {
                 role: "user",
-                content: format!(
+                content: Some(format!(
                     "[{:?}|{:?}|{source}]\n{}",
                     seg.kind, seg.trust_tier, seg.content
-                ),
-            }
+                )),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            })
         }
     }
 }
@@ -279,10 +441,10 @@ fn segment_to_openai_message(seg: &CanonicalSegment) -> OpenAiMessage {
 fn apply_openai_sse_data<F>(
     raw: &str,
     acc: &mut OpenAiAccum,
-    on_delta: &mut F,
+    on_event: &mut F,
 ) -> Result<(), GatewayError>
 where
-    F: FnMut(&str),
+    F: FnMut(OpenAiStreamDelta<'_>),
 {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -303,11 +465,21 @@ where
         .and_then(|arr| arr.first())
     {
         if let Some(delta_obj) = choice.get("delta") {
+            let reasoning = delta_obj
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .or_else(|| delta_obj.get("reasoning").and_then(Value::as_str));
+            if let Some(reasoning) = reasoning
+                && !reasoning.is_empty()
+            {
+                acc.reasoning_content.push_str(reasoning);
+                on_event(OpenAiStreamDelta::Reasoning(reasoning));
+            }
             if let Some(delta) = delta_obj.get("content").and_then(Value::as_str)
                 && !delta.is_empty()
             {
                 acc.output_text.push_str(delta);
-                on_delta(delta);
+                on_event(OpenAiStreamDelta::Text(delta));
             }
             if let Some(tc_arr) = delta_obj.get("tool_calls").and_then(Value::as_array) {
                 for item in tc_arr {

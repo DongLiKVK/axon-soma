@@ -234,7 +234,22 @@ async fn run_interactive_loop(
             && let Event::Key(key) = event::read()?
         {
             match (key.modifiers, key.code) {
-                (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Esc) => {
+                (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+                    if state.is_turn_running {
+                        let session_id = state
+                            .active_session
+                            .as_ref()
+                            .map(|s| s.session_id.clone())
+                            .unwrap_or_else(|| "default".to_string());
+                        state.status_line = "Cancelling active turn...".to_string();
+                        if let Err(err) = client.cancel_turn(&session_id).await {
+                            state.push_feed(FeedKind::Error, "CANCEL ERROR", err.to_string());
+                        }
+                    } else {
+                        state.should_quit = true;
+                    }
+                }
+                (_, KeyCode::Esc) => {
                     state.should_quit = true;
                 }
                 (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
@@ -436,8 +451,31 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /cancel | /quit",
             );
+            false
+        }
+        SlashCommand::Cancel => {
+            match client.cancel_turn(&session_id).await {
+                Ok(res) => {
+                    let cancelled = res
+                        .get("cancelled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if cancelled {
+                        state.status_line = "Cancelling active turn...".to_string();
+                        state.push_feed(
+                            FeedKind::System,
+                            "CANCEL",
+                            "Cancellation requested for active turn.",
+                        );
+                    } else {
+                        state.status_line = "No active turn to cancel".to_string();
+                        state.push_feed(FeedKind::System, "CANCEL", "No active turn running.");
+                    }
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "CANCEL ERROR", err.to_string()),
+            }
             false
         }
         SlashCommand::SwitchPanel(panel) => {
@@ -724,6 +762,7 @@ async fn execute_command(
         SlashCommand::LiveTurn(content) => {
             state.push_feed(FeedKind::User, "YOU (LIVE)", content.clone());
             let expanded = expand_at_file_refs(client, state, &session_id, &content).await;
+            state.is_turn_running = true;
             match client
                 .submit_turn(
                     &session_id,
@@ -734,17 +773,22 @@ async fn execute_command(
                         dry_run: false,
                         stream: true,
                         timestamp_ms: now_ms(),
+                        max_tool_rounds: None,
                     },
                 )
                 .await
             {
                 Ok(out) => {
+                    state.is_turn_running = false;
                     let body = out.output_text.unwrap_or_default();
                     if !body.is_empty() {
                         state.status_line = format!("Live turn #{} completed", out.turn_index);
                     }
                 }
-                Err(err) => state.push_feed(FeedKind::Error, "LIVE ERROR", err.to_string()),
+                Err(err) => {
+                    state.is_turn_running = false;
+                    state.push_feed(FeedKind::Error, "LIVE ERROR", err.to_string());
+                }
             }
             false
         }
@@ -993,6 +1037,7 @@ async fn execute_command(
                         dry_run: true,
                         stream: false,
                         timestamp_ms: now_ms(),
+                        max_tool_rounds: None,
                     },
                 )
                 .await

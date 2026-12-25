@@ -181,6 +181,9 @@ fn load_tools_and_previews(
             source: format!("ops:result:{}", handle.id),
             content: preview,
             token_estimate: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
         });
     }
     Ok((loaded, previews))
@@ -256,7 +259,7 @@ fn build_canonical_segments(
         .chain(recalled.iter())
         .chain(previews.iter());
     for (idx, fragment) in all_fragments.enumerate() {
-        let seg = CanonicalSegment::new(
+        let mut seg = CanonicalSegment::new(
             fragment.id.clone(),
             fragment.kind,
             fragment.trust_tier,
@@ -264,6 +267,11 @@ fn build_canonical_segments(
             fragment.content.clone(),
             Vec::new(),
         );
+        if !fragment.tool_calls.is_empty() {
+            seg = seg.with_tool_calls(fragment.tool_calls.clone());
+        }
+        seg.tool_call_id = fragment.tool_call_id.clone();
+        seg.tool_name = fragment.tool_name.clone();
         segments.push(canonicalize_segment(&seg));
     }
 

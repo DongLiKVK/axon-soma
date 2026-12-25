@@ -132,6 +132,9 @@ impl MemoryEntry {
             source: format!("memory:{}:{}", self.topic, self.provenance.source),
             content: self.content.clone(),
             token_estimate: Some((self.content.chars().count() as u64).div_ceil(4)),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
         }
     }
 }

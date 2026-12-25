@@ -151,6 +151,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 memory_query: None,
                 dry_run: true,
                 stream: false,
+                max_tool_rounds: None,
                 timestamp_ms: 1001,
             },
         )
@@ -168,6 +169,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
                 memory_query: None,
                 dry_run: false,
                 stream: false,
+                max_tool_rounds: None,
                 timestamp_ms: 1002,
             },
         )
@@ -228,6 +230,7 @@ async fn hot_handoff_native_tui_to_studio_shares_watermark_and_prefix() {
                 memory_query: None,
                 dry_run: false,
                 stream: false,
+                max_tool_rounds: None,
                 timestamp_ms: 3,
             },
         )
@@ -282,6 +285,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
                     memory_query: None,
                     dry_run: false,
                     stream: false,
+                    max_tool_rounds: None,
                     timestamp_ms: 11,
                 },
             )
@@ -580,6 +584,7 @@ async fn live_turn_without_gateway_config_returns_invalid_request() {
                 memory_query: None,
                 dry_run: false,
                 stream: false,
+                max_tool_rounds: None,
                 timestamp_ms: 2,
             },
         )
@@ -721,7 +726,7 @@ impl Drop for MockAxonEngine {
 #[test]
 fn engine_config_rejects_non_loopback_and_redacts_token_in_debug() {
     let bad = AxonEngineConfig {
-        base_url: "http://192.168.1.5:4771".to_string(),
+        base_url: "http://203.0.113.5:4771".to_string(),
         mcp_token: Some("dummy-redaction-sample".to_string()),
         timeout_ms: 5000,
     };
@@ -1146,7 +1151,7 @@ fn workspace_ops_reads_searches_and_blocks_path_traversal() {
         .unwrap();
     assert_eq!(
         rd.result.unwrap().output["preview"].as_str(),
-        Some("needle line")
+        Some("// alpha.txt (lines 2..=2 of 2)\nL2: needle line")
     );
 
     let grep = bridge
@@ -1382,6 +1387,7 @@ async fn live_openai_tool_call_queues_approval_without_silent_mutation() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 2,
             },
         )
@@ -1557,6 +1563,7 @@ async fn auto_readonly_tool_loop_feeds_result_back_to_llm() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 2,
             },
         )
@@ -1573,7 +1580,7 @@ async fn auto_readonly_tool_loop_feeds_result_back_to_llm() {
         bodies[1].contains("SOMA_TOKEN_42"),
         "second LLM request must contain tool output"
     );
-    assert!(bodies[1].contains("ToolOutput"));
+    assert!(bodies[1].contains("\"role\":\"tool\"") && bodies[1].contains("\"tool_call_id\""));
     server_task.abort();
 }
 
@@ -1677,6 +1684,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 2,
             },
         )
@@ -1728,6 +1736,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 4,
             },
         )
@@ -1864,13 +1873,14 @@ async fn infinite_tool_loop_stops_at_max_auto_rounds() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 2,
             },
         )
         .await
         .unwrap();
-    // 1 initial round + 4 auto tool follow-up rounds = 5 total requests.
-    assert_eq!(call_count.load(Ordering::SeqCst), 5);
+    // 1 initial round + 3 auto tool follow-up rounds = 4 total requests (doom-loop guard stops spinning calls at 4).
+    assert_eq!(call_count.load(Ordering::SeqCst), 4);
     server_task.abort();
 }
 
@@ -2485,6 +2495,7 @@ async fn mcp_stdio_readonly_auto_tool_loop_and_offload() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 3,
             },
         )
@@ -2644,6 +2655,7 @@ async fn mcp_stdio_mutating_requires_approval_before_subprocess_call() {
                 memory_query: None,
                 dry_run: false,
                 stream: true,
+                max_tool_rounds: None,
                 timestamp_ms: 3,
             },
         )
@@ -3119,4 +3131,773 @@ async fn mcp_security_env_isolation_theme_tokens_and_routing_hints() {
         assert_eq!(bad.health, crate::ExtensionHealth::Degraded);
         assert!(!bad.enabled);
     }
+}
+
+#[test]
+fn edit_file_single_batch_overlap_and_ambiguous_rejection() {
+    let ws = TempDir::new().unwrap();
+    let demo_path = ws.path().join("demo.txt");
+    std::fs::write(
+        &demo_path,
+        "alpha = 1\nbeta = 2\ngamma = 3\ndup_token = A\ndup_token = B\n",
+    )
+    .unwrap();
+    let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+
+    // 1. Unique single replace succeeds and emits a unified diff.
+    let single = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "edit-single".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "demo.txt",
+                    "old_str": "beta = 2",
+                    "new_str": "beta = 20"
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(single.ok, "single edit failed: {:?}", single.error);
+    let single_diff = single.unified_diff.as_deref().unwrap_or("");
+    assert!(single_diff.contains("-beta = 2"));
+    assert!(single_diff.contains("+beta = 20"));
+    assert!(
+        std::fs::read_to_string(&demo_path)
+            .unwrap()
+            .contains("beta = 20")
+    );
+
+    // 2. Ambiguous (>1 match without replace_all) is rejected without modifying disk.
+    let before_ambig = std::fs::read_to_string(&demo_path).unwrap();
+    let ambig = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "edit-ambig".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "demo.txt",
+                    "old_str": "dup_token",
+                    "new_str": "unique_token"
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(!ambig.ok);
+    assert!(ambig.error.is_some());
+    assert_eq!(std::fs::read_to_string(&demo_path).unwrap(), before_ambig);
+
+    // 3. replace_all: true replaces all occurrences.
+    let all = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "edit-all".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "demo.txt",
+                    "old_str": "dup_token",
+                    "new_str": "renamed_token",
+                    "replace_all": true
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(all.ok, "replace_all failed: {:?}", all.error);
+    let after_all = std::fs::read_to_string(&demo_path).unwrap();
+    assert!(!after_all.contains("dup_token"));
+    assert_eq!(after_all.matches("renamed_token").count(), 2);
+
+    // 4. Batch non-overlapping edits produce a multi-hunk unified diff.
+    let multi_path = ws.path().join("multi.txt");
+    let multi_lines: Vec<String> = (1..=20)
+        .map(|i| format!("line_{i:02} = val_{i:02}"))
+        .collect();
+    std::fs::write(&multi_path, format!("{}\n", multi_lines.join("\n"))).unwrap();
+
+    let batch = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "edit-batch".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "multi.txt",
+                    "edits": [
+                        { "old_str": "line_01 = val_01", "new_str": "line_01 = UPDATED_01" },
+                        { "old_str": "line_19 = val_19", "new_str": "line_19 = UPDATED_19" }
+                    ]
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(batch.ok, "batch edit failed: {:?}", batch.error);
+    let batch_diff = batch.unified_diff.as_deref().unwrap_or("");
+    assert!(
+        batch_diff.matches("@@ ").count() >= 2,
+        "expected multi-hunk unified diff, got:\n{batch_diff}"
+    );
+    let after_batch = std::fs::read_to_string(&multi_path).unwrap();
+    assert!(after_batch.contains("line_01 = UPDATED_01"));
+    assert!(after_batch.contains("line_19 = UPDATED_19"));
+
+    // 5. Overlapping batch edits are rejected atomically without modifying disk.
+    let overlap = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "edit-overlap".to_string(),
+                tool_name: "edit_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "multi.txt",
+                    "edits": [
+                        {
+                            "old_str": "line_05 = val_05\nline_06 = val_06",
+                            "new_str": "REPLACED_A"
+                        },
+                        {
+                            "old_str": "line_06 = val_06\nline_07 = val_07",
+                            "new_str": "REPLACED_B"
+                        }
+                    ]
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(!overlap.ok);
+    assert!(overlap.error.is_some());
+    assert_eq!(std::fs::read_to_string(&multi_path).unwrap(), after_batch);
+}
+
+#[test]
+fn read_file_outputs_line_numbers_and_paginates() {
+    let ws = TempDir::new().unwrap();
+    let content = (1..=300)
+        .map(|i| format!("row_{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(ws.path().join("long.txt"), format!("{content}\n")).unwrap();
+    let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+
+    let first_page = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "rd-page-1".to_string(),
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "long.txt" }),
+                access_mode: axon_protocol::ToolAccessMode::ReadOnly,
+                timeout_ms: None,
+            },
+            64 * 1024,
+        )
+        .unwrap();
+    assert!(first_page.ok, "read_file failed: {:?}", first_page.error);
+    assert!(
+        first_page
+            .output_preview
+            .contains("// long.txt (lines 1..=250 of 300)"),
+        "missing pagination header in:\n{}",
+        first_page.output_preview
+    );
+    assert!(first_page.output_preview.contains("L1: row_001"));
+    assert!(first_page.output_preview.contains("L250: row_250"));
+    assert!(!first_page.output_preview.contains("L251:"));
+    assert!(
+        first_page.output_preview.contains("251"),
+        "expected continuation hint referencing line 251"
+    );
+
+    let explicit_page = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "rd-page-2".to_string(),
+                tool_name: "read_file".to_string(),
+                arguments: serde_json::json!({
+                    "path": "long.txt",
+                    "start_line": 251,
+                    "end_line": 260
+                }),
+                access_mode: axon_protocol::ToolAccessMode::ReadOnly,
+                timeout_ms: None,
+            },
+            64 * 1024,
+        )
+        .unwrap();
+    assert!(explicit_page.ok);
+    assert!(
+        explicit_page
+            .output_preview
+            .contains("// long.txt (lines 251..=260 of 300)")
+    );
+    assert!(explicit_page.output_preview.contains("L251: row_251"));
+    assert!(explicit_page.output_preview.contains("L260: row_260"));
+    assert!(!explicit_page.output_preview.contains("L250:"));
+    assert!(!explicit_page.output_preview.contains("L261:"));
+}
+
+#[test]
+fn search_text_supports_regex_globs_and_gitignore() {
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::create_dir_all(ws.path().join("docs")).unwrap();
+    std::fs::create_dir_all(ws.path().join("ignored_dir")).unwrap();
+
+    std::fs::write(
+        ws.path().join("src/app.rs"),
+        "fn compute_42() -> usize { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("src/app_test.rs"),
+        "fn compute_99() -> usize { 99 }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("docs/notes.md"), "compute_77 in markdown\n").unwrap();
+    std::fs::write(
+        ws.path().join("ignored_dir/secret.rs"),
+        "fn compute_13() -> usize { 13 }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("debug.log"), "compute_88 in log\n").unwrap();
+
+    let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+
+    // Regex search respects .gitignore exclusions.
+    let regex_res = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "grep-regex".to_string(),
+                tool_name: "search_text".to_string(),
+                arguments: serde_json::json!({
+                    "query": r"compute_\d+",
+                    "is_regex": true
+                }),
+                access_mode: axon_protocol::ToolAccessMode::ReadOnly,
+                timeout_ms: None,
+            },
+            16 * 1024,
+        )
+        .unwrap();
+    assert!(regex_res.ok, "search_text failed: {:?}", regex_res.error);
+    assert!(regex_res.output_preview.contains("src/app.rs:1:"));
+    assert!(regex_res.output_preview.contains("src/app_test.rs:1:"));
+    assert!(regex_res.output_preview.contains("docs/notes.md:1:"));
+    assert!(!regex_res.output_preview.contains("ignored_dir/secret.rs"));
+    assert!(!regex_res.output_preview.contains("debug.log"));
+
+    // include_glob filters to matching files only.
+    let inc_res = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "grep-inc".to_string(),
+                tool_name: "search_text".to_string(),
+                arguments: serde_json::json!({
+                    "query": r"compute_\d+",
+                    "is_regex": true,
+                    "include_glob": "*.rs"
+                }),
+                access_mode: axon_protocol::ToolAccessMode::ReadOnly,
+                timeout_ms: None,
+            },
+            16 * 1024,
+        )
+        .unwrap();
+    assert!(inc_res.ok);
+    assert!(inc_res.output_preview.contains("src/app.rs:1:"));
+    assert!(inc_res.output_preview.contains("src/app_test.rs:1:"));
+    assert!(!inc_res.output_preview.contains("docs/notes.md"));
+
+    // exclude_glob excludes matching paths even when matched by include_glob.
+    let exc_res = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "grep-exc".to_string(),
+                tool_name: "search_text".to_string(),
+                arguments: serde_json::json!({
+                    "query": r"compute_\d+",
+                    "is_regex": true,
+                    "include_glob": "*.rs",
+                    "exclude_glob": "*_test.rs"
+                }),
+                access_mode: axon_protocol::ToolAccessMode::ReadOnly,
+                timeout_ms: None,
+            },
+            16 * 1024,
+        )
+        .unwrap();
+    assert!(exc_res.ok);
+    assert!(exc_res.output_preview.contains("src/app.rs:1:"));
+    assert!(!exc_res.output_preview.contains("src/app_test.rs"));
+    assert!(!exc_res.output_preview.contains("docs/notes.md"));
+}
+
+#[test]
+fn run_command_strips_sensitive_env_streams_chunks_and_cancels() {
+    // 1. Sensitive environment variables are stripped while safe variables survive.
+    assert!(!crate::mcp_runtime::is_sensitive_env_key(
+        "SAFE_WORKSPACE_VAR"
+    ));
+    assert!(crate::mcp_runtime::is_sensitive_env_key("OPENAI_API_KEY"));
+    assert!(crate::mcp_runtime::is_sensitive_env_key("GITHUB_TOKEN"));
+    assert!(crate::mcp_runtime::is_sensitive_env_key(
+        "AWS_SECRET_ACCESS_KEY"
+    ));
+
+    let mut cmd = std::process::Command::new("echo");
+    crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut cmd);
+    let sanitized: std::collections::BTreeMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert!(
+        sanitized
+            .keys()
+            .all(|k| !crate::mcp_runtime::is_sensitive_env_key(k))
+    );
+    assert!(!sanitized.contains_key("OPENAI_API_KEY"));
+    assert!(!sanitized.contains_key("GITHUB_TOKEN"));
+    assert!(!sanitized.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+    // 2. Streaming chunk callback fires during execute_single_approved_with_hooks.
+    let ws = TempDir::new().unwrap();
+    let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+    let chunks = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let chunks_cb = Arc::clone(&chunks);
+    let on_chunk = move |_stream: &str, chunk: &str| {
+        chunks_cb.lock().unwrap().push(chunk.to_string());
+    };
+    let streamed = ops
+        .execute_single_approved_with_hooks(
+            &axon_protocol::ToolCallRequest {
+                call_id: "cmd-stream".to_string(),
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": "echo soma_stream_chunk",
+                    "timeout_ms": 5000
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+            None,
+            Some(&on_chunk),
+        )
+        .unwrap();
+    assert!(streamed.ok, "streamed command failed: {:?}", streamed.error);
+    let joined_chunks = chunks.lock().unwrap().join("");
+    assert!(
+        joined_chunks.contains("soma_stream_chunk"),
+        "expected streaming callback to capture output, got: {joined_chunks:?}"
+    );
+
+    // 3. CancelToken cleanly aborts a sleeping command well before timeout.
+    let slow_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 15"
+    } else {
+        "sleep 15"
+    };
+    let cancel = axon_gateway::CancelToken::new();
+    let cancel_bg = cancel.clone();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        cancel_bg.cancel();
+    });
+    let started = std::time::Instant::now();
+    let cancelled = ops
+        .execute_single_approved_with_hooks(
+            &axon_protocol::ToolCallRequest {
+                call_id: "cmd-cancel".to_string(),
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": slow_cmd,
+                    "timeout_ms": 15_000
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+            Some(&cancel),
+            None,
+        )
+        .unwrap();
+    trigger.join().unwrap();
+    assert!(!cancelled.ok);
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "expected CancelToken abort within 6s, got {:?}",
+        started.elapsed()
+    );
+    assert!(
+        cancelled
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("cancel"),
+        "expected cancellation error message, got {:?}",
+        cancelled.error
+    );
+}
+
+#[tokio::test]
+async fn multi_turn_native_openai_tool_calling_and_doom_loop_guard() {
+    // Part A: Verify second turn payload uses native assistant.tool_calls + role:"tool" messages.
+    let seen_bodies: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_bodies);
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&call_count);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen_clone);
+            let count = Arc::clone(&count_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen);
+                    let count = Arc::clone(&count);
+                    async move {
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let json_body: serde_json::Value =
+                            serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null);
+                        seen.lock().await.push(json_body);
+                        let step = count.fetch_add(1, Ordering::SeqCst);
+                        let sse = if step == 0 {
+                            "data: {\"model\":\"oai-native\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_native_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                        } else {
+                            "data: {\"model\":\"oai-native\",\"choices\":[{\"delta\":{\"content\":\"Native tool call verified\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("hello.txt"), "phase2_native_payload\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-native".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-native".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "native-oai-1".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-native".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let out = bridge
+        .submit_turn(
+            "native-oai-1",
+            SubmitTurnRequest {
+                content: "read hello.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(10),
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.output_text.as_deref(),
+        Some("Native tool call verified")
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+    let bodies = seen_bodies.lock().await;
+    assert_eq!(bodies.len(), 2);
+    let messages = bodies[1]["messages"]
+        .as_array()
+        .expect("second turn messages array");
+    let has_assistant_tool_call = messages.iter().any(|m| {
+        m.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|calls| {
+                    calls.iter().any(|tc| {
+                        tc.get("id").and_then(serde_json::Value::as_str) == Some("call_native_1")
+                            && tc
+                                .pointer("/function/name")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("read_file")
+                    })
+                })
+    });
+    assert!(
+        has_assistant_tool_call,
+        "expected role:'assistant' with tool_calls in second turn payload: {}",
+        bodies[1]
+    );
+    let has_tool_message = messages.iter().any(|m| {
+        m.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+            && m.get("tool_call_id").and_then(serde_json::Value::as_str) == Some("call_native_1")
+            && m.get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .contains("phase2_native_payload")
+    });
+    assert!(
+        has_tool_message,
+        "expected role:'tool' with matching tool_call_id in second turn payload: {}",
+        bodies[1]
+    );
+    let flattened_to_user = messages.iter().any(|m| {
+        m.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            && m.get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .contains("phase2_native_payload")
+    });
+    assert!(
+        !flattened_to_user,
+        "tool output must NOT be flattened into role:'user'"
+    );
+    server_task.abort();
+
+    // Part B: Doom-loop guard terminates repeated identical failing tool calls before 30 rounds.
+    let doom_calls = Arc::new(AtomicUsize::new(0));
+    let doom_clone = Arc::clone(&doom_calls);
+    let doom_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let doom_addr = doom_listener.local_addr().unwrap();
+    let doom_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = doom_listener.accept().await {
+            let c = Arc::clone(&doom_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    async move {
+                        let idx = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = format!(
+                            "data: {{\"model\":\"oai-doom\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_doom_{idx}\",\"function\":{{\"name\":\"read_file\",\"arguments\":\"{{\\\"path\\\":\\\"missing_file.txt\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-doom".to_string()),
+            endpoint_url: Some(format!("http://{doom_addr}")),
+            default_model: Some("oai-doom".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "doom-guard-1".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-doom".to_string(),
+            timestamp_ms: 10,
+        })
+        .unwrap();
+
+    let _ = bridge
+        .submit_turn(
+            "doom-guard-1",
+            SubmitTurnRequest {
+                content: "keep reading missing file".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(30),
+                timestamp_ms: 11,
+            },
+        )
+        .await
+        .unwrap();
+    let total_doom_rounds = doom_calls.load(Ordering::SeqCst);
+    assert!(
+        total_doom_rounds > 0 && total_doom_rounds < 10,
+        "expected doom-loop guard to stop well before 30 rounds, got {total_doom_rounds}"
+    );
+    doom_task.abort();
+}
+
+#[tokio::test]
+async fn concurrent_readonly_tools_preserve_deterministic_order() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&call_count);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count = Arc::clone(&count_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let count = Arc::clone(&count);
+                    async move {
+                        let step = count.fetch_add(1, Ordering::SeqCst);
+                        let sse = if step == 0 {
+                            concat!(
+                                "data: {\"model\":\"oai-par\",\"choices\":[{\"delta\":{\"tool_calls\":[",
+                                "{\"index\":0,\"id\":\"call_par_0\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},",
+                                "{\"index\":1,\"id\":\"call_par_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}},",
+                                "{\"index\":2,\"id\":\"call_par_2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"c.txt\\\"}\"}}",
+                                "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            "data: {\"model\":\"oai-par\",\"choices\":[{\"delta\":{\"content\":\"All three read in order\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "content_alpha\n").unwrap();
+    std::fs::write(ws.path().join("b.txt"), "content_beta\n").unwrap();
+    std::fs::write(ws.path().join("c.txt"), "content_gamma\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-par".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-par".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "par-ro-1".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-par".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let out = bridge
+        .submit_turn(
+            "par-ro-1",
+            SubmitTurnRequest {
+                content: "read a, b, and c in parallel".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: None,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.output_text.as_deref(), Some("All three read in order"));
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+
+    let detail = bridge.resume_session("par-ro-1").unwrap();
+    let recorded: Vec<(&str, bool, String)> = detail
+        .records
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            axon_session::RolloutEvent::ToolResultRecorded { result, .. } => Some((
+                result.call_id.as_str(),
+                result.ok,
+                result
+                    .output
+                    .get("preview")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].0, "call_par_0");
+    assert!(recorded[0].1);
+    assert!(recorded[0].2.contains("content_alpha"));
+    assert_eq!(recorded[1].0, "call_par_1");
+    assert!(recorded[1].1);
+    assert!(recorded[1].2.contains("content_beta"));
+    assert_eq!(recorded[2].0, "call_par_2");
+    assert!(recorded[2].1);
+    assert!(recorded[2].2.contains("content_gamma"));
+
+    server_task.abort();
 }

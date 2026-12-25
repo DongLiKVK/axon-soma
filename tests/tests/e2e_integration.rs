@@ -70,6 +70,9 @@ fn make_fragment(
         source: format!("test:{id}"),
         content: content.into(),
         token_estimate: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
     }
 }
 

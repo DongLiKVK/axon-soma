@@ -16,16 +16,27 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 
 use crate::SomaError;
+use crate::text_match::{GitIgnoreStack, SimpleRegex, build_multi_hunk_unified_diff, glob_matches};
 
 const DEFAULT_INLINE_BUDGET: usize = 4_096;
 const DEFAULT_MAX_LIST_ENTRIES: usize = 200;
+const DEFAULT_READ_FILE_MAX_LINES: usize = 250;
+const MAX_READ_FILE_LINES: usize = 1000;
+const MAX_READ_FILE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_SEARCH_MATCHES: usize = 100;
+const MAX_SEARCH_MATCHES_LIMIT: usize = 500;
+const MAX_SEARCH_FILES: usize = 20_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const DEFAULT_CMD_TIMEOUT_MS: u64 = 15_000;
 const MIN_CMD_TIMEOUT_MS: u64 = 100;
 const MAX_CMD_TIMEOUT_MS: u64 = 120_000;
 const MAX_CMD_STREAM_BYTES: usize = 256 * 1024;
 const CMD_POLL_INTERVAL_MS: u64 = 15;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
+
+/// Streaming output callback receiving `(stream_name, chunk)` from `run_command`.
+pub type CommandChunkFn = dyn Fn(&str, &str) + Send + Sync;
 
 /// Structured result of executing one approved workspace tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +117,15 @@ impl LocalWorkspaceOps {
     pub fn preview_call(&self, call: &ToolCallRequest) -> Result<Option<String>, SomaError> {
         let root = self.workspace_root();
         match call.tool_name.as_str() {
+            "edit_file" => {
+                let prepared = prepare_edit_file(&root, &call.arguments)?;
+                Ok(Some(build_multi_hunk_unified_diff(
+                    &prepared.rel,
+                    &prepared.old_text,
+                    &prepared.new_text,
+                    3,
+                )))
+            }
             "write_file" => {
                 let rel = require_string_arg(&call.arguments, "path")?;
                 let content = require_string_arg(&call.arguments, "content")?;
@@ -134,6 +154,17 @@ impl LocalWorkspaceOps {
         call: &ToolCallRequest,
         inline_byte_budget: usize,
     ) -> Result<ToolExecutionOutput, SomaError> {
+        self.execute_single_approved_with_hooks(call, inline_byte_budget, None, None)
+    }
+
+    /// Executes a single validated/approved tool call with optional cancellation and streaming chunk hooks.
+    pub fn execute_single_approved_with_hooks(
+        &self,
+        call: &ToolCallRequest,
+        inline_byte_budget: usize,
+        cancel: Option<&axon_gateway::CancelToken>,
+        on_chunk: Option<&CommandChunkFn>,
+    ) -> Result<ToolExecutionOutput, SomaError> {
         reject_legacy_ops_api(&call.tool_name)
             .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
         let started = Instant::now();
@@ -152,11 +183,15 @@ impl LocalWorkspaceOps {
                 Ok(text) => (true, text, None, None),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
+            "edit_file" => match exec_edit_file(&root, &call.arguments) {
+                Ok((summary, diff)) => (true, summary, Some(diff), None),
+                Err(err) => (false, String::new(), None, Some(err.to_string())),
+            },
             "write_file" => match exec_write_file(&root, &call.arguments) {
                 Ok((summary, diff)) => (true, summary, Some(diff), None),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
-            "run_command" => match exec_run_command(&root, &call.arguments) {
+            "run_command" => match exec_run_command(&root, &call.arguments, cancel, on_chunk) {
                 Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
@@ -360,60 +395,7 @@ pub fn resolve_safe_path(
 /// Generates a compact, readable unified diff between `old_text` and `new_text`.
 #[must_use]
 pub fn build_unified_diff(path: &str, old_text: &str, new_text: &str) -> String {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-
-    let mut suffix = 0usize;
-    while suffix < old_lines.len().saturating_sub(prefix)
-        && suffix < new_lines.len().saturating_sub(prefix)
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let old_changed_end = old_lines.len() - suffix;
-    let new_changed_end = new_lines.len() - suffix;
-    let ctx = 2usize;
-    let hunk_start = prefix.saturating_sub(ctx);
-    let old_end = (old_changed_end + ctx).min(old_lines.len());
-    let new_end = (new_changed_end + ctx).min(new_lines.len());
-
-    let mut out = format!(
-        "--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n",
-        hunk_start + 1,
-        old_end.saturating_sub(hunk_start),
-        hunk_start + 1,
-        new_end.saturating_sub(hunk_start)
-    );
-    for line in &old_lines[hunk_start..prefix] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in old_lines[prefix..old_changed_end].iter().take(120) {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in new_lines[prefix..new_changed_end].iter().take(120) {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &old_lines[old_changed_end..old_end] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.trim_end_matches('\n').to_string()
+    build_multi_hunk_unified_diff(path, old_text, new_text, 3)
 }
 
 fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirectoryEntry>) {
@@ -455,7 +437,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "search_text".to_string(),
-                description: "Search for a text substring inside workspace files".to_string(),
+                description: "Search for a literal substring or regex inside workspace files with optional glob filtering and .gitignore support".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -463,6 +445,11 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                     "properties": {
                         "query": { "type": "string" },
                         "path": { "type": "string" },
+                        "is_regex": { "type": "boolean" },
+                        "case_sensitive": { "type": "boolean" },
+                        "include_glob": { "type": "string" },
+                        "exclude_glob": { "type": "string" },
+                        "respect_gitignore": { "type": "boolean" },
                         "max_matches": { "type": "integer" }
                     }
                 }),
@@ -472,9 +459,39 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         ),
         (
             ToolSchema {
+                name: "edit_file".to_string(),
+                description: "Apply targeted exact-match string replacement(s) to an existing UTF-8 file inside the workspace (requires approval). Prefer this over write_file for modifying existing files.".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "old_str": { "type": "string" },
+                        "new_str": { "type": "string" },
+                        "replace_all": { "type": "boolean" },
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["old_str", "new_str"],
+                                "properties": {
+                                    "old_str": { "type": "string" },
+                                    "new_str": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["fs".to_string(), "write".to_string(), "edit".to_string()],
+        ),
+        (
+            ToolSchema {
                 name: "write_file".to_string(),
                 description:
-                    "Create or overwrite a UTF-8 file inside the workspace (requires approval)"
+                    "Create a new UTF-8 file or overwrite an entire file inside the workspace (requires approval). Prefer edit_file for targeted edits to existing files."
                         .to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
@@ -581,24 +598,144 @@ fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
     let target = resolve_safe_path(root, &rel, false)?;
     let text = fs::read_to_string(&target)
         .map_err(|err| SomaError::Io(format!("read '{rel}' failed: {err}")))?;
-    let start = args
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return Ok(format!("// {rel} (empty file)"));
+    }
+
+    let start_1 = args
         .get("start_line")
         .and_then(Value::as_u64)
-        .map(|v| (v as usize).max(1));
-    let end = args
+        .map_or(1, |v| (v as usize).max(1));
+    let requested_end_1 = args
         .get("end_line")
         .and_then(Value::as_u64)
         .map(|v| v as usize);
-    if start.is_none() && end.is_none() {
-        return Ok(text);
+
+    if start_1 > total_lines {
+        return Ok(format!(
+            "// {rel} (lines {start_1}..={start_1} out of range; file has {total_lines} lines)"
+        ));
     }
-    let from = start.unwrap_or(1).saturating_sub(1);
-    let lines: Vec<&str> = text.lines().collect();
-    let to = end.unwrap_or(lines.len()).min(lines.len());
-    if from >= to {
-        return Ok(String::new());
+
+    let max_end_1 = match requested_end_1 {
+        Some(end_1) if end_1 < start_1 => {
+            return Ok(format!("// {rel} (empty range of {total_lines} lines)"));
+        }
+        Some(end_1) => end_1
+            .min(start_1.saturating_add(MAX_READ_FILE_LINES - 1))
+            .min(total_lines),
+        None => start_1
+            .saturating_add(DEFAULT_READ_FILE_MAX_LINES - 1)
+            .min(total_lines),
+    };
+
+    let mut body_lines = Vec::new();
+    let mut body_bytes = 0usize;
+    let mut actual_end_1 = start_1.saturating_sub(1);
+    let mut byte_capped = false;
+
+    for line_no in start_1..=max_end_1 {
+        let formatted = format!("L{line_no}: {}", lines[line_no - 1]);
+        let added_bytes = formatted.len() + usize::from(!body_lines.is_empty());
+        if body_bytes + added_bytes > MAX_READ_FILE_BYTES {
+            if body_lines.is_empty() {
+                let cut = floor_char_boundary(&formatted, MAX_READ_FILE_BYTES);
+                body_lines.push(formatted[..cut].to_string());
+                actual_end_1 = line_no;
+            }
+            byte_capped = true;
+            break;
+        }
+        body_bytes += added_bytes;
+        body_lines.push(formatted);
+        actual_end_1 = line_no;
     }
-    Ok(lines[from..to].join("\n"))
+
+    let mut out = format!("// {rel} (lines {start_1}..={actual_end_1} of {total_lines})");
+    if !body_lines.is_empty() {
+        out.push('\n');
+        out.push_str(&body_lines.join("\n"));
+    }
+
+    let truncated = actual_end_1 < total_lines
+        && (byte_capped
+            || requested_end_1.is_none()
+            || requested_end_1.is_some_and(|req_end| req_end.min(total_lines) > actual_end_1));
+    if truncated {
+        let remaining = total_lines - actual_end_1;
+        let next_start = actual_end_1 + 1;
+        out.push_str(&format!(
+            "\n... [{remaining} more lines; pass start_line={next_start} to continue]"
+        ));
+    } else if byte_capped {
+        out.push_str("\n... [line truncated at 64 KiB]");
+    }
+
+    Ok(out)
+}
+
+fn collect_search_files(
+    root: &Path,
+    dir: &Path,
+    limit: usize,
+    mut gitignore: Option<&mut GitIgnoreStack>,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= limit {
+            break;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_dir = path.is_dir();
+        let Ok(rel_path) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if is_dir {
+            if SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            if let Some(ig) = gitignore.as_deref()
+                && ig.is_ignored(&rel, true)
+            {
+                continue;
+            }
+            if let Some(ig) = gitignore.as_deref_mut() {
+                ig.push_dir(root, &path);
+            }
+            collect_search_files(root, &path, limit, gitignore.as_deref_mut(), out);
+        } else {
+            if let Some(ig) = gitignore.as_deref()
+                && ig.is_ignored(&rel, false)
+            {
+                continue;
+            }
+            out.push(rel);
+        }
+    }
+}
+
+fn read_searchable_text(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_SEARCH_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    if bytes[..sniff_len].contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
@@ -609,12 +746,45 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
         ));
     }
     let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let is_regex = args
+        .get("is_regex")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let case_sensitive = args
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_glob = args
+        .get("include_glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exclude_glob = args
+        .get("exclude_glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let respect_gitignore = args
+        .get("respect_gitignore")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let max_matches = args
         .get("max_matches")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_MAX_SEARCH_MATCHES, |v| {
-            (v as usize).clamp(1, DEFAULT_MAX_SEARCH_MATCHES)
+            (v as usize).clamp(1, MAX_SEARCH_MATCHES_LIMIT)
         });
+
+    let regex = if is_regex {
+        Some(
+            SimpleRegex::compile(&query, !case_sensitive).map_err(|err| {
+                SomaError::InvalidRequest(format!("invalid search regex '{query}': {err}"))
+            })?,
+        )
+    } else {
+        None
+    };
+
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
     let mut files = Vec::new();
@@ -625,19 +795,52 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
                 .to_string_lossy()
                 .replace('\\', "/"),
         );
+    } else if respect_gitignore {
+        let mut gitignore = GitIgnoreStack::load_for_root(&canon_root);
+        if let Ok(rel_dir) = dir.strip_prefix(&canon_root) {
+            let mut cur = canon_root.clone();
+            for comp in rel_dir.components() {
+                cur.push(comp);
+                gitignore.push_dir(&canon_root, &cur);
+            }
+        }
+        collect_search_files(
+            &canon_root,
+            &dir,
+            MAX_SEARCH_FILES,
+            Some(&mut gitignore),
+            &mut files,
+        );
     } else {
-        collect_files(&canon_root, &dir, 500, &mut files);
+        collect_search_files(&canon_root, &dir, MAX_SEARCH_FILES, None, &mut files);
     }
 
-    let q_lower = query.to_ascii_lowercase();
+    let q_lower = (!is_regex && !case_sensitive).then(|| query.to_ascii_lowercase());
     let mut hits = Vec::new();
     for rel_file in files {
+        if let Some(pat) = include_glob
+            && !glob_matches(pat, &rel_file)
+        {
+            continue;
+        }
+        if let Some(pat) = exclude_glob
+            && glob_matches(pat, &rel_file)
+        {
+            continue;
+        }
         let full = canon_root.join(&rel_file);
-        let Ok(content) = fs::read_to_string(&full) else {
+        let Some(content) = read_searchable_text(&full) else {
             continue;
         };
         for (idx, line) in content.lines().enumerate() {
-            if line.to_ascii_lowercase().contains(&q_lower) {
+            let matched = if let Some(re) = &regex {
+                re.is_match(line)
+            } else if let Some(ql) = &q_lower {
+                line.to_ascii_lowercase().contains(ql)
+            } else {
+                line.contains(&query)
+            };
+            if matched {
                 hits.push(format!("{rel_file}:{}: {line}", idx + 1));
                 if hits.len() >= max_matches {
                     return Ok(hits.join("\n"));
@@ -650,6 +853,142 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
     } else {
         hits.join("\n")
     })
+}
+
+struct PreparedEdit {
+    rel: String,
+    target: PathBuf,
+    old_text: String,
+    new_text: String,
+    edit_count: usize,
+}
+
+fn prepare_edit_file(root: &Path, args: &Value) -> Result<PreparedEdit, SomaError> {
+    let rel = require_string_arg(args, "path")?;
+    let target = resolve_safe_path(root, &rel, false)?;
+    if !target.is_file() {
+        return Err(SomaError::InvalidRequest(format!(
+            "edit_file target is not a file: {rel}"
+        )));
+    }
+    let old_text = fs::read_to_string(&target)
+        .map_err(|err| SomaError::Io(format!("read '{rel}' failed: {err}")))?;
+
+    if let Some(edits_val) = args.get("edits").filter(|v| !v.is_null()) {
+        let Some(edits_arr) = edits_val.as_array() else {
+            return Err(SomaError::InvalidRequest(
+                "edit_file 'edits' must be an array".to_string(),
+            ));
+        };
+        if edits_arr.is_empty() {
+            return Err(SomaError::InvalidRequest(
+                "edit_file 'edits' array must not be empty".to_string(),
+            ));
+        }
+
+        let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(edits_arr.len());
+        for (idx, item) in edits_arr.iter().enumerate() {
+            let old_str = require_string_arg(item, "old_str")
+                .map_err(|err| SomaError::InvalidRequest(format!("edits[{idx}]: {err}")))?;
+            let new_str = require_string_arg(item, "new_str")
+                .map_err(|err| SomaError::InvalidRequest(format!("edits[{idx}]: {err}")))?;
+            if old_str.is_empty() {
+                return Err(SomaError::InvalidRequest(format!(
+                    "edits[{idx}]: 'old_str' must not be empty"
+                )));
+            }
+            let matches: Vec<usize> = old_text.match_indices(&old_str).map(|(i, _)| i).collect();
+            match matches.len() {
+                0 => {
+                    return Err(SomaError::InvalidRequest(format!(
+                        "edits[{idx}]: 'old_str' not found in '{rel}'"
+                    )));
+                }
+                1 => {
+                    let start = matches[0];
+                    spans.push((start, start + old_str.len(), new_str));
+                }
+                count => {
+                    return Err(SomaError::InvalidRequest(format!(
+                        "edits[{idx}]: 'old_str' matched {count} times in '{rel}'; batch edits must match uniquely"
+                    )));
+                }
+            }
+        }
+
+        spans.sort_by_key(|(start, _, _)| *start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(SomaError::InvalidRequest(format!(
+                    "overlapping edit ranges in '{rel}' at bytes {}..{} and {}..{}",
+                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                )));
+            }
+        }
+
+        let mut new_text = old_text.clone();
+        for (start, end, replacement) in spans.iter().rev() {
+            new_text.replace_range(*start..*end, replacement);
+        }
+
+        return Ok(PreparedEdit {
+            rel,
+            target,
+            old_text,
+            new_text,
+            edit_count: spans.len(),
+        });
+    }
+
+    let old_str = require_string_arg(args, "old_str")?;
+    let new_str = require_string_arg(args, "new_str")?;
+    if old_str.is_empty() {
+        return Err(SomaError::InvalidRequest(
+            "edit_file 'old_str' must not be empty".to_string(),
+        ));
+    }
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let match_count = old_text.match_indices(&old_str).count();
+    if match_count == 0 {
+        return Err(SomaError::InvalidRequest(format!(
+            "'old_str' not found in '{rel}'"
+        )));
+    }
+    if match_count > 1 && !replace_all {
+        return Err(SomaError::InvalidRequest(format!(
+            "'old_str' matched {match_count} times in '{rel}'; provide more context or set replace_all=true"
+        )));
+    }
+
+    let (new_text, edit_count) = if replace_all {
+        (old_text.replace(&old_str, &new_str), match_count)
+    } else {
+        (old_text.replacen(&old_str, &new_str, 1), 1)
+    };
+
+    Ok(PreparedEdit {
+        rel,
+        target,
+        old_text,
+        new_text,
+        edit_count,
+    })
+}
+
+fn exec_edit_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {
+    let prepared = prepare_edit_file(root, args)?;
+    fs::write(&prepared.target, prepared.new_text.as_bytes())
+        .map_err(|err| SomaError::Io(format!("write '{}' failed: {err}", prepared.rel)))?;
+    let diff =
+        build_multi_hunk_unified_diff(&prepared.rel, &prepared.old_text, &prepared.new_text, 3);
+    let summary = format!(
+        "Applied {} edit(s) to {}",
+        prepared.edit_count, prepared.rel
+    );
+    Ok((summary, diff))
 }
 
 fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {
@@ -671,10 +1010,57 @@ fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaEr
     Ok((summary, diff))
 }
 
+fn spawn_sanitized_shell_command(
+    root: &Path,
+    command: &str,
+) -> Result<std::process::Child, SomaError> {
+    if cfg!(windows) {
+        let mut pwsh = Command::new("pwsh");
+        pwsh.args(["-NoProfile", "-Command", command])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut pwsh);
+
+        pwsh.spawn()
+            .or_else(|_| {
+                let mut cmd = Command::new("cmd.exe");
+                cmd.args(["/C", command])
+                    .current_dir(root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut cmd);
+                cmd.spawn()
+            })
+            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))
+    } else {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", command])
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut sh);
+        sh.spawn()
+            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))
+    }
+}
+
 fn exec_run_command(
     root: &Path,
     args: &Value,
+    cancel: Option<&axon_gateway::CancelToken>,
+    on_chunk: Option<&CommandChunkFn>,
 ) -> Result<(bool, String, Option<String>), SomaError> {
+    enum RunOutcome {
+        Exited(std::process::ExitStatus),
+        TimedOut,
+        Cancelled,
+        WaitFailed(SomaError),
+    }
+
     let command = require_string_arg(args, "command")?;
     let timeout_ms = args
         .get("timeout_ms")
@@ -682,86 +1068,74 @@ fn exec_run_command(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_MS)
         .clamp(MIN_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS);
 
-    let mut child = if cfg!(windows) {
-        Command::new("pwsh")
-            .args(["-NoProfile", "-Command", &command])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .or_else(|_| {
-                Command::new("cmd.exe")
-                    .args(["/C", &command])
-                    .current_dir(root)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-            })
-            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))?
-    } else {
-        Command::new("sh")
-            .args(["-c", &command])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))?
-    };
+    let mut child = spawn_sanitized_shell_command(root, &command)?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || read_bounded_stream(stdout_pipe));
-    let stderr_reader = std::thread::spawn(move || read_bounded_stream(stderr_pipe));
 
-    let started = Instant::now();
-    let limit = Duration::from_millis(timeout_ms);
-    let poll = Duration::from_millis(CMD_POLL_INTERVAL_MS);
-    let mut timed_out = false;
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if started.elapsed() >= limit {
-                    timed_out = true;
-                    break None;
+    let (outcome, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
+        let stdout_reader =
+            scope.spawn(move || read_bounded_stream(stdout_pipe, "stdout", on_chunk));
+        let stderr_reader =
+            scope.spawn(move || read_bounded_stream(stderr_pipe, "stderr", on_chunk));
+
+        let started = Instant::now();
+        let limit = Duration::from_millis(timeout_ms);
+        let poll = Duration::from_millis(CMD_POLL_INTERVAL_MS);
+        let outcome = loop {
+            if cancel.is_some_and(axon_gateway::CancelToken::is_cancelled) {
+                break RunOutcome::Cancelled;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break RunOutcome::Exited(status),
+                Ok(None) => {
+                    if started.elapsed() >= limit {
+                        break RunOutcome::TimedOut;
+                    }
+                    std::thread::sleep(poll);
                 }
-                std::thread::sleep(poll);
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break RunOutcome::WaitFailed(SomaError::Io(format!(
+                        "wait command failed: {err}"
+                    )));
+                }
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return Err(SomaError::Io(format!("wait command failed: {err}")));
-            }
+        };
+
+        if matches!(outcome, RunOutcome::TimedOut | RunOutcome::Cancelled) {
+            let pid = child.id();
+            kill_process_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
         }
-    };
 
-    if timed_out {
-        let pid = child.id();
-        kill_process_tree(pid);
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+        let stdout_bytes = stdout_reader.join().unwrap_or_default();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+        (outcome, stdout_bytes, stderr_bytes)
+    });
 
-    let stdout_bytes = stdout_reader.join().unwrap_or_default();
-    let stderr_bytes = stderr_reader.join().unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
 
     let mut text = String::new();
-    let (ok, timeout_err) = if timed_out {
-        let msg = format!("command timed out after {timeout_ms}ms and was terminated");
-        text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
-        (false, Some(msg))
-    } else {
-        let status = exit_status.expect("exit_status present when not timed_out");
-        let code = status.code().unwrap_or(-1);
-        text.push_str(&format!("exit_code={code}\n"));
-        (status.success(), None)
+    let (ok, err_msg) = match outcome {
+        RunOutcome::WaitFailed(err) => return Err(err),
+        RunOutcome::Cancelled => {
+            text.push_str("exit_code=cancelled\n");
+            (false, Some("command cancelled".to_string()))
+        }
+        RunOutcome::TimedOut => {
+            let msg = format!("command timed out after {timeout_ms}ms and was terminated");
+            text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
+            (false, Some(msg))
+        }
+        RunOutcome::Exited(status) => {
+            let code = status.code().unwrap_or(-1);
+            text.push_str(&format!("exit_code={code}\n"));
+            (status.success(), None)
+        }
     };
 
     if !stdout.is_empty() {
@@ -774,10 +1148,14 @@ fn exec_run_command(
         text.push_str("[stderr]\n");
         text.push_str(&stderr);
     }
-    Ok((ok, text.trim_end().to_string(), timeout_err))
+    Ok((ok, text.trim_end().to_string(), err_msg))
 }
 
-fn read_bounded_stream<R: std::io::Read>(reader: Option<R>) -> Vec<u8> {
+fn read_bounded_stream<R: std::io::Read>(
+    reader: Option<R>,
+    stream_name: &str,
+    on_chunk: Option<&CommandChunkFn>,
+) -> Vec<u8> {
     let Some(mut r) = reader else {
         return Vec::new();
     };
@@ -788,6 +1166,10 @@ fn read_bounded_stream<R: std::io::Read>(reader: Option<R>) -> Vec<u8> {
         match r.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(cb) = on_chunk {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    cb(stream_name, &chunk);
+                }
                 if out.len() < MAX_CMD_STREAM_BYTES {
                     let room = MAX_CMD_STREAM_BYTES - out.len();
                     let take = n.min(room);

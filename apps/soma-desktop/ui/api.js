@@ -87,6 +87,8 @@
       }),
     submitTurn: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/turns`, payload),
+    cancelTurn: (sessionId) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, {}),
     dispatchToEngine: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/dispatch`, payload),
 
