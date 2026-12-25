@@ -42,6 +42,14 @@
     getTools: () => requestJson("GET", "/v1/tools"),
     setWorkspace: (workspaceRoot) =>
       requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
+    listExtensions: () => requestJson("GET", "/v1/extensions"),
+    installExtension: (payload) =>
+      requestJson("POST", "/v1/extensions/install", payload),
+    reloadExtensions: () => requestJson("POST", "/v1/extensions/reload"),
+    toggleExtension: (id, payload) =>
+      requestJson("POST", `/v1/extensions/${encodeURIComponent(id)}/toggle`, payload),
+    removeExtension: (id) =>
+      requestJson("DELETE", `/v1/extensions/${encodeURIComponent(id)}`),
     invokeTool: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/tools/invoke`, payload),
     listApprovals: (sessionId) =>

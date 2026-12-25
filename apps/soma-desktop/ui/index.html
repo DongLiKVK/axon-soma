@@ -254,6 +254,7 @@
 
         <div class="drawer-tabs">
           <button type="button" class="drawer-tab is-active" data-drawer-tab="tools">工作区</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="extensions">扩展</button>
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
           <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
@@ -285,6 +286,33 @@
             <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
             <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
           </form>
+        </div>
+
+        <!-- Extensions Tab (Anti-Breakage Contract v1) -->
+        <div class="drawer-pane" id="pane-extensions">
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>扩展管理</h3>
+              <span class="badge badge-emerald" id="ext-contract-badge">Contract v1</span>
+            </div>
+            <div class="honesty-note">进程隔离 · 能力协商 · 只增不改清单。坏插件只会单独隔离，不影响核心与其它扩展。</div>
+            <div class="ext-toolbar">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-reload-extensions">刷新</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-install-sample-ext">安装示例扩展</button>
+            </div>
+          </div>
+
+          <div class="extensions-list" id="extensions-list">
+            <div class="empty-hint">尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。</div>
+          </div>
+
+          <details class="inspector-card ext-import-details">
+            <summary class="ext-import-summary">导入 JSON 清单</summary>
+            <form class="dialog-form" id="extension-install-form">
+              <textarea id="ext-manifest-input" class="mono" rows="7" placeholder='{"manifest_version":1,"id":"my-ext","name":"My Pack","version":"1.0.0","required_capabilities":["skills.v1"]}' required></textarea>
+              <button type="submit" class="btn btn-primary btn-xs full-width">验证并安装</button>
+            </form>
+          </details>
         </div>
 
         <!-- Dispatch / 4771 Tab -->
@@ -429,6 +457,13 @@
           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
         </svg>
         <span class="popover-item-label">工作区与工具</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-extensions">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z"/>
+        </svg>
+        <span class="popover-item-label">扩展插件</span>
         <span class="menu-chevron">›</span>
       </button>
 

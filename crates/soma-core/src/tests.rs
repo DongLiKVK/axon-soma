@@ -1253,9 +1253,11 @@ async fn mutating_write_file_requires_approval_shows_diff_and_applies_only_after
             crate::ResolveApprovalRequest {
                 approve: true,
                 reason: Some("looks good".to_string()),
+                continue_turn: None,
                 timestamp_ms: 3,
             },
         )
+        .await
         .unwrap();
     assert_eq!(done.status, "executed");
     assert!(done.result.unwrap().ok);
@@ -1279,8 +1281,8 @@ async fn mutating_write_file_requires_approval_shows_diff_and_applies_only_after
     assert!(saw_req && saw_res && saw_fin);
 }
 
-#[test]
-fn rejected_approval_leaves_workspace_untouched_and_records_audit() {
+#[tokio::test]
+async fn rejected_approval_leaves_workspace_untouched_and_records_audit() {
     let tmp = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     let target = ws.path().join("keep.txt");
@@ -1321,9 +1323,11 @@ fn rejected_approval_leaves_workspace_untouched_and_records_audit() {
             crate::ResolveApprovalRequest {
                 approve: false,
                 reason: Some("unsafe".to_string()),
+                continue_turn: None,
                 timestamp_ms: 3,
             },
         )
+        .await
         .unwrap();
     assert_eq!(rejected.status, "rejected");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
@@ -1411,5 +1415,706 @@ async fn live_openai_tool_call_queues_approval_without_silent_mutation() {
             .unwrap_or("")
             .contains("+from agent")
     );
+    assert!(pending[0].origin_from_llm);
     server_task.abort();
+}
+
+#[test]
+fn run_command_succeeds_fast_and_hard_kills_on_timeout() {
+    let ws = TempDir::new().unwrap();
+    let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+
+    let fast = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "cmd-fast".to_string(),
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": "echo hello_soma",
+                    "timeout_ms": 5000
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    assert!(fast.ok);
+    assert!(fast.output_preview.contains("hello_soma"));
+    assert!(fast.error.is_none());
+
+    let slow_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 15"
+    } else {
+        "sleep 15"
+    };
+    let started = std::time::Instant::now();
+    let timed_out = ops
+        .execute_single_approved(
+            &axon_protocol::ToolCallRequest {
+                call_id: "cmd-slow".to_string(),
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": slow_cmd,
+                    "timeout_ms": 400
+                }),
+                access_mode: axon_protocol::ToolAccessMode::Mutating,
+                timeout_ms: None,
+            },
+            4_096,
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(!timed_out.ok);
+    assert!(
+        elapsed.as_secs_f32() < 6.0,
+        "expected hard kill within 6s, got {elapsed:?}"
+    );
+    assert!(
+        timed_out
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out")
+    );
+}
+
+#[tokio::test]
+async fn auto_readonly_tool_loop_feeds_result_back_to_llm() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let c_clone = Arc::clone(&call_count);
+    let b_clone = Arc::clone(&seen_bodies);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let c = Arc::clone(&c_clone);
+            let b = Arc::clone(&b_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    let b = Arc::clone(&b);
+                    async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        b.lock()
+                            .await
+                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = if n == 0 {
+                            concat!(
+                                "data: {\"model\":\"oai-loop\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_rd_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"secret_note.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "data: {\"model\":\"oai-loop\",\"choices\":[{\"delta\":{\"content\":\"Found marker: SOMA_TOKEN_42\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: {\"model\":\"oai-loop\",\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":10}}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("secret_note.txt"), "SOMA_TOKEN_42\n").unwrap();
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-loop".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-loop".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "loop-ro".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-loop".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let outcome = bridge
+        .submit_turn(
+            "loop-ro",
+            SubmitTurnRequest {
+                content: "read secret_note.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        outcome.output_text.as_deref(),
+        Some("Found marker: SOMA_TOKEN_42")
+    );
+    let bodies = seen_bodies.lock().await;
+    assert_eq!(bodies.len(), 2);
+    assert!(
+        bodies[1].contains("SOMA_TOKEN_42"),
+        "second LLM request must contain tool output"
+    );
+    assert!(bodies[1].contains("ToolOutput"));
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let c_clone = Arc::clone(&call_count);
+    let b_clone = Arc::clone(&seen_bodies);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let c = Arc::clone(&c_clone);
+            let b = Arc::clone(&b_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    let b = Arc::clone(&b);
+                    async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        b.lock()
+                            .await
+                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = match n {
+                            0 => concat!(
+                                "data: {\"model\":\"oai-appr\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_wr_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"approved text\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                            1 => concat!(
+                                "data: {\"model\":\"oai-appr\",\"choices\":[{\"delta\":{\"content\":\"File updated after approval.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                            2 => concat!(
+                                "data: {\"model\":\"oai-appr\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_wr_2\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                            _ => concat!(
+                                "data: {\"model\":\"oai-appr\",\"choices\":[{\"delta\":{\"content\":\"Understood, cancelled.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            ),
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    let mut rx = bridge.subscribe();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-appr".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-appr".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "appr-cont".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-appr".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    // Case 1: approve -> writes file and continues turn
+    let _ = bridge
+        .submit_turn(
+            "appr-cont",
+            SubmitTurnRequest {
+                content: "write note.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!ws.path().join("note.txt").exists());
+    let appr1 = bridge.list_approvals("appr-cont").unwrap().pop().unwrap();
+    assert!(appr1.origin_from_llm);
+    let res1 = bridge
+        .resolve_approval(
+            "appr-cont",
+            &appr1.approval_id,
+            crate::ResolveApprovalRequest {
+                approve: true,
+                reason: None,
+                continue_turn: None,
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("note.txt")).unwrap(),
+        "approved text"
+    );
+    assert_eq!(
+        res1.continuation
+            .as_ref()
+            .and_then(|c| c.output_text.as_deref()),
+        Some("File updated after approval.")
+    );
+    let mut saw_completed_after_approve = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let BridgeEvent::TurnCompleted { output_text, .. } = ev
+            && output_text == "File updated after approval."
+        {
+            saw_completed_after_approve = true;
+        }
+    }
+    assert!(saw_completed_after_approve);
+
+    // Case 2: reject -> leaves blocked.txt absent and feeds rejection back to LLM
+    let _ = bridge
+        .submit_turn(
+            "appr-cont",
+            SubmitTurnRequest {
+                content: "write blocked.txt".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let appr2 = bridge.list_approvals("appr-cont").unwrap().pop().unwrap();
+    let res2 = bridge
+        .resolve_approval(
+            "appr-cont",
+            &appr2.approval_id,
+            crate::ResolveApprovalRequest {
+                approve: false,
+                reason: Some("no thanks".to_string()),
+                continue_turn: None,
+                timestamp_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!ws.path().join("blocked.txt").exists());
+    assert_eq!(
+        res2.continuation
+            .as_ref()
+            .and_then(|c| c.output_text.as_deref()),
+        Some("Understood, cancelled.")
+    );
+
+    // Case 3: manual invoke_tool approval does NOT call LLM unexpectedly
+    let before_manual = call_count.load(Ordering::SeqCst);
+    let manual = bridge
+        .invoke_tool(
+            "appr-cont",
+            crate::InvokeToolRequest {
+                tool_name: "write_file".to_string(),
+                arguments: serde_json::json!({ "path": "manual.txt", "content": "ok" }),
+                timestamp_ms: 6,
+            },
+        )
+        .unwrap()
+        .approval
+        .unwrap();
+    assert!(!manual.origin_from_llm);
+    let manual_res = bridge
+        .resolve_approval(
+            "appr-cont",
+            &manual.approval_id,
+            crate::ResolveApprovalRequest {
+                approve: true,
+                reason: None,
+                continue_turn: None,
+                timestamp_ms: 7,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(manual_res.continuation.is_none());
+    assert_eq!(call_count.load(Ordering::SeqCst), before_manual);
+
+    let bodies = seen_bodies.lock().await;
+    assert!(bodies[3].contains("no thanks"));
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn infinite_tool_loop_stops_at_max_auto_rounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let c_clone = Arc::clone(&call_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let c = Arc::clone(&c_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    async move {
+                        let idx = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = format!(
+                            "data: {{\"model\":\"oai-inf\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_inf_{idx}\",\"function\":{{\"name\":\"list_files\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-inf".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-inf".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "inf-1".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-inf".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let _ = bridge
+        .submit_turn(
+            "inf-1",
+            SubmitTurnRequest {
+                content: "loop forever".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    // 1 initial round + 4 auto tool follow-up rounds = 5 total requests.
+    assert_eq!(call_count.load(Ordering::SeqCst), 5);
+    server_task.abort();
+}
+
+#[test]
+fn extension_contract_v1_golden_fixtures_ratchet_and_fault_isolation() {
+    let dir = TempDir::new().unwrap();
+    let ext_dir = dir.path().join("extensions");
+
+    let minimal: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/extensions/valid_minimal_v1.json")).unwrap();
+    let full_future: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/extensions/valid_full_v1_with_future_fields.json"
+    ))
+    .unwrap();
+    let unsupported_cap: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/extensions/unsupported_capability_v1.json"
+    ))
+    .unwrap();
+    let major_v99: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/extensions/unsupported_major_v99.json"
+    ))
+    .unwrap();
+
+    // Pre-seed broken raw JSON directly on disk.
+    let broken_dir = ext_dir.join("broken-ext");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(
+        broken_dir.join("soma-extension.json"),
+        include_str!("../fixtures/extensions/broken_json.json"),
+    )
+    .unwrap();
+
+    let mut reg = crate::ExtensionRegistry::open(ext_dir).unwrap();
+    let v_min = reg
+        .install(crate::InstallExtensionRequest {
+            manifest: minimal,
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    assert_eq!(v_min.health, crate::ExtensionHealth::Active);
+
+    let v_full = reg
+        .install(crate::InstallExtensionRequest {
+            manifest: full_future,
+            enable: true,
+            timestamp_ms: 2,
+        })
+        .unwrap();
+    assert_eq!(v_full.health, crate::ExtensionHealth::Active);
+    let initial_scope = v_full.active_scope.as_ref().unwrap().scope_id;
+
+    let v_cap = reg
+        .install(crate::InstallExtensionRequest {
+            manifest: unsupported_cap,
+            enable: true,
+            timestamp_ms: 3,
+        })
+        .unwrap();
+    assert_eq!(v_cap.health, crate::ExtensionHealth::Incompatible);
+    assert!(!v_cap.enabled);
+
+    let v_v99 = reg
+        .install(crate::InstallExtensionRequest {
+            manifest: major_v99,
+            enable: true,
+            timestamp_ms: 4,
+        })
+        .unwrap();
+    assert_eq!(v_v99.health, crate::ExtensionHealth::Incompatible);
+    assert!(!v_v99.enabled);
+
+    // Reload keeps healthy extensions intact and preserves scope_id.
+    let overview = reg.reload();
+    assert_eq!(overview.contract_version, 1);
+    let find = |id: &str| {
+        overview
+            .extensions
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find("broken-ext").health, crate::ExtensionHealth::Degraded);
+    assert_eq!(find("minimal-v1").health, crate::ExtensionHealth::Active);
+    assert_eq!(
+        find("future-compat-v1").active_scope.unwrap().scope_id,
+        initial_scope
+    );
+
+    // Forbidden capability rejected cleanly into Incompatible.
+    let forbidden = reg
+        .install(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "evil-ext",
+                "name": "Evil",
+                "version": "1.0.0",
+                "required_capabilities": ["bypass.approval"]
+            }),
+            enable: true,
+            timestamp_ms: 5,
+        })
+        .unwrap();
+    assert_eq!(forbidden.health, crate::ExtensionHealth::Incompatible);
+    assert!(reg.toggle("evil-ext", true, 6).is_err());
+
+    // Skill fragments injected strictly as Developer + Tool, removed on disable.
+    let frags = reg.active_skill_fragments();
+    assert_eq!(frags.len(), 1);
+    assert_eq!(frags[0].kind, axon_protocol::SegmentKind::Developer);
+    assert_eq!(frags[0].trust_tier, axon_protocol::TrustTier::Tool);
+    assert!(frags[0].content.contains("Concise Rust Review"));
+
+    let disabled = reg.toggle("future-compat-v1", false, 7).unwrap();
+    assert_eq!(disabled.health, crate::ExtensionHealth::Disabled);
+    assert!(disabled.active_scope.is_none());
+    assert!(reg.active_skill_fragments().is_empty());
+}
+
+#[tokio::test]
+async fn extensions_http_crud_and_skill_injection_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    let (st, list_body) = http_call(addr, Method::GET, "/v1/extensions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov: crate::ExtensionsOverview = serde_json::from_slice(&list_body).unwrap();
+    assert_eq!(ov.contract_version, 1);
+
+    let install_payload = serde_json::json!({
+        "manifest": {
+            "manifest_version": 1,
+            "id": "rust-review-helper",
+            "name": "Rust Review Helper",
+            "version": "1.0.0",
+            "required_capabilities": ["skills.v1"],
+            "skills": [{
+                "id": "minimal-diff",
+                "title": "Minimal Diff",
+                "prompt_fragment": "Keep changes tightly scoped and test regressions."
+            }]
+        },
+        "enable": true,
+        "timestamp_ms": 10
+    });
+    let (st, inst_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/extensions/install",
+        Some(install_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(String::from_utf8_lossy(&inst_body).contains("\"active\""));
+
+    let (st, _) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions",
+        Some(serde_json::json!({
+            "session_id": "ext-sess",
+            "model_id": "m",
+            "provider_id": "p",
+            "timestamp_ms": 11
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, turn_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions/ext-sess/turns",
+        Some(serde_json::json!({
+            "content": "hello",
+            "dry_run": true,
+            "timestamp_ms": 12
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&turn_body).contains("Minimal Diff"));
+
+    let (st, tog_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/extensions/rust-review-helper/toggle",
+        Some(serde_json::json!({ "enabled": false, "timestamp_ms": 13 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&tog_body).contains("\"disabled\""));
+
+    let (st, _) = http_call(addr, Method::POST, "/v1/extensions/reload", None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_call(
+        addr,
+        Method::DELETE,
+        "/v1/extensions/rust-review-helper",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list_after) = http_call(addr, Method::GET, "/v1/extensions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov_after: crate::ExtensionsOverview = serde_json::from_slice(&list_after).unwrap();
+    assert!(ov_after.extensions.is_empty());
+
+    handle.shutdown();
 }

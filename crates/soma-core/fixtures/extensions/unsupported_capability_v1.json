@@ -1,0 +1,7 @@
+{
+  "manifest_version": 1,
+  "id": "future-cap-v1",
+  "name": "Needs Future Capability",
+  "version": "0.1.0",
+  "required_capabilities": ["skills.v1", "quantum.teleport.v9"]
+}

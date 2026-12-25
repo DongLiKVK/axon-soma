@@ -1,0 +1,628 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use axon_protocol::{AttributedFragment, SegmentKind, TrustTier};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::SomaError;
+
+/// Current stable major contract version for declarative Axon Soma extensions.
+pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
+
+/// Capabilities guaranteed by this Axon Soma runtime under Contract v1.
+pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &[
+    "skills.v1",
+    "mcp.stdio.v1",
+    "presets.routing.v1",
+    "ui.theme.v1",
+];
+
+/// Security-breaking capabilities that are permanently forbidden from extensions.
+const FORBIDDEN_CAPABILITIES: &[&str] = &[
+    "bypass.approval",
+    "bypass.l0",
+    "override.provenance",
+    "kernel.unsafe",
+];
+
+const STATE_FILE_NAME: &str = "_state.json";
+const MANIFEST_FILE_NAME: &str = "soma-extension.json";
+const SHELL_METACHARS: &[char] = &['|', '&', ';', '`', '$', '>', '<', '\r', '\n'];
+
+fn default_true() -> bool {
+    true
+}
+
+/// Declarative v1 extension manifest.
+///
+/// Additive-only contract: unknown fields from future versions are silently ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionManifestV1 {
+    pub manifest_version: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<ExtensionSkillV1>,
+    #[serde(default)]
+    pub mcp_servers: Vec<ExtensionMcpServerV1>,
+    #[serde(default)]
+    pub policy_hints: Option<ExtensionPolicyHintV1>,
+}
+
+/// Declarative skill prompt fragment provided by a v1 extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSkillV1 {
+    pub id: String,
+    pub title: String,
+    pub prompt_fragment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_hint: Option<String>,
+}
+
+/// Out-of-process MCP stdio server declared by a v1 extension.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionMcpServerV1 {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default)]
+    pub read_only_hint: bool,
+}
+
+/// Advisory routing hints declared by a v1 extension (never overrides user/L0 policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionPolicyHintV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_cost_tier: Option<String>,
+}
+
+/// Isolated health state of an extension record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionHealth {
+    Active,
+    Disabled,
+    Incompatible,
+    Degraded,
+}
+
+/// Temporal activation scope torn down cleanly when an extension is disabled or removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionScope {
+    pub scope_id: Uuid,
+    pub enabled_at_ms: u64,
+    pub active_skills: usize,
+    pub active_mcp_servers: usize,
+}
+
+/// Public status view of one extension entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionRecordView {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub manifest_version: Option<u32>,
+    pub enabled: bool,
+    pub health: ExtensionHealth,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    pub skills_count: usize,
+    pub mcp_servers_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scope: Option<ExtensionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+    pub source_dir: String,
+}
+
+/// Summary returned by `GET /v1/extensions` and `POST /v1/extensions/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionsOverview {
+    pub contract_version: u32,
+    pub supported_capabilities: Vec<String>,
+    pub extensions_dir: String,
+    pub extensions: Vec<ExtensionRecordView>,
+}
+
+/// Request payload for `POST /v1/extensions/install`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstallExtensionRequest {
+    pub manifest: Value,
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Request payload for `POST /v1/extensions/{id}/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleExtensionRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedExtension {
+    view: ExtensionRecordView,
+    manifest: Option<ExtensionManifestV1>,
+}
+
+/// Fault-isolated registry of declarative v1 extensions stored under `<data_dir>/extensions/`.
+#[derive(Debug)]
+pub struct ExtensionRegistry {
+    dir: PathBuf,
+    state_path: PathBuf,
+    enabled_state: BTreeMap<String, bool>,
+    records: BTreeMap<String, LoadedExtension>,
+}
+
+impl ExtensionRegistry {
+    /// Opens or creates the extensions directory and loads every extension in isolation.
+    pub fn open(dir: PathBuf) -> Result<Self, SomaError> {
+        fs::create_dir_all(&dir).map_err(|err| SomaError::Io(err.to_string()))?;
+        let state_path = dir.join(STATE_FILE_NAME);
+        let enabled_state = load_enabled_state(&state_path);
+        let mut registry = Self {
+            dir,
+            state_path,
+            enabled_state,
+            records: BTreeMap::new(),
+        };
+        registry.reload();
+        Ok(registry)
+    }
+
+    /// Scans the extensions directory and reloads every manifest with single-point fault isolation.
+    pub fn reload(&mut self) -> ExtensionsOverview {
+        self.enabled_state = load_enabled_state(&self.state_path);
+        let mut next_records = BTreeMap::new();
+
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(folder_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if folder_name == "_state" || folder_name.starts_with('.') {
+                    continue;
+                }
+                let loaded = load_single_extension(&path, folder_name, &self.enabled_state, 0);
+                next_records.insert(loaded.view.id.clone(), loaded);
+            }
+        }
+
+        // Preserve any previously allocated active scope IDs for extensions that stayed Active.
+        for (id, loaded) in &mut next_records {
+            if loaded.view.health == ExtensionHealth::Active
+                && let Some(prev) = self.records.get(id)
+                && prev.view.health == ExtensionHealth::Active
+                && prev.view.active_scope.is_some()
+            {
+                loaded.view.active_scope = prev.view.active_scope.clone();
+            }
+        }
+
+        self.records = next_records;
+        self.overview()
+    }
+
+    /// Returns a snapshot of the contract version, supported capabilities, and loaded extensions.
+    #[must_use]
+    pub fn overview(&self) -> ExtensionsOverview {
+        ExtensionsOverview {
+            contract_version: EXTENSION_CONTRACT_VERSION,
+            supported_capabilities: SUPPORTED_EXTENSION_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            extensions_dir: self.dir.display().to_string(),
+            extensions: self.records.values().map(|r| r.view.clone()).collect(),
+        }
+    }
+
+    /// Installs a manifest JSON payload into `<dir>/<id>/soma-extension.json`.
+    ///
+    /// Incompatible or degraded manifests are isolated on disk and returned with their diagnostic
+    /// rather than crashing the registry or sibling extensions.
+    pub fn install(
+        &mut self,
+        req: InstallExtensionRequest,
+    ) -> Result<ExtensionRecordView, SomaError> {
+        let raw_id = req
+            .manifest
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                SomaError::InvalidRequest(
+                    "extension manifest must include string field 'id'".into(),
+                )
+            })?;
+        validate_extension_id(raw_id)?;
+
+        let ext_dir = self.dir.join(raw_id);
+        fs::create_dir_all(&ext_dir).map_err(|err| SomaError::Io(err.to_string()))?;
+        let manifest_path = ext_dir.join(MANIFEST_FILE_NAME);
+        let serialized = serde_json::to_vec_pretty(&req.manifest)
+            .map_err(|err| SomaError::Serialization(err.to_string()))?;
+        fs::write(&manifest_path, serialized).map_err(|err| SomaError::Io(err.to_string()))?;
+
+        self.enabled_state.insert(raw_id.to_string(), req.enable);
+        let loaded = load_single_extension(&ext_dir, raw_id, &self.enabled_state, req.timestamp_ms);
+        if loaded.view.health == ExtensionHealth::Incompatible
+            || loaded.view.health == ExtensionHealth::Degraded
+        {
+            self.enabled_state.insert(raw_id.to_string(), false);
+        }
+        save_enabled_state(&self.state_path, &self.enabled_state)?;
+        let view = loaded.view.clone();
+        self.records.insert(raw_id.to_string(), loaded);
+        Ok(view)
+    }
+
+    /// Enables or disables an extension with scoped lifecycle setup/teardown.
+    pub fn toggle(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        timestamp_ms: u64,
+    ) -> Result<ExtensionRecordView, SomaError> {
+        validate_extension_id(id)?;
+        let loaded = self
+            .records
+            .get_mut(id)
+            .ok_or_else(|| SomaError::SessionNotFound(format!("extension not found: {id}")))?;
+
+        if enabled
+            && matches!(
+                loaded.view.health,
+                ExtensionHealth::Incompatible | ExtensionHealth::Degraded
+            )
+        {
+            let detail = loaded
+                .view
+                .diagnostic
+                .clone()
+                .unwrap_or_else(|| "extension failed contract validation".to_string());
+            return Err(SomaError::InvalidRequest(format!(
+                "cannot enable isolated extension '{id}': {detail}"
+            )));
+        }
+
+        self.enabled_state.insert(id.to_string(), enabled);
+        save_enabled_state(&self.state_path, &self.enabled_state)?;
+
+        loaded.view.enabled = enabled;
+        if enabled {
+            loaded.view.health = ExtensionHealth::Active;
+            loaded.view.active_scope = Some(ExtensionScope {
+                scope_id: Uuid::new_v4(),
+                enabled_at_ms: timestamp_ms,
+                active_skills: loaded.view.skills_count,
+                active_mcp_servers: loaded.view.mcp_servers_count,
+            });
+        } else {
+            loaded.view.health = ExtensionHealth::Disabled;
+            loaded.view.active_scope = None;
+        }
+        Ok(loaded.view.clone())
+    }
+
+    /// Removes an extension directory and tears down its active scope cleanly.
+    pub fn remove(&mut self, id: &str) -> Result<ExtensionRecordView, SomaError> {
+        validate_extension_id(id)?;
+        let Some(mut removed) = self.records.remove(id) else {
+            return Err(SomaError::SessionNotFound(format!(
+                "extension not found: {id}"
+            )));
+        };
+        removed.view.enabled = false;
+        removed.view.health = ExtensionHealth::Disabled;
+        removed.view.active_scope = None;
+
+        self.enabled_state.remove(id);
+        save_enabled_state(&self.state_path, &self.enabled_state)?;
+
+        let ext_dir = self.dir.join(id);
+        if ext_dir.exists() {
+            fs::remove_dir_all(&ext_dir).map_err(|err| SomaError::Io(err.to_string()))?;
+        }
+        Ok(removed.view)
+    }
+
+    /// Returns deterministically sorted prompt fragments contributed by active extensions.
+    ///
+    /// Emitted strictly as `SegmentKind::Developer` with `TrustTier::Tool` so extensions can
+    /// never impersonate core `System` instructions or `User` input.
+    #[must_use]
+    pub fn active_skill_fragments(&self) -> Vec<AttributedFragment> {
+        let mut out = Vec::new();
+        for (ext_id, loaded) in &self.records {
+            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                continue;
+            }
+            let Some(manifest) = &loaded.manifest else {
+                continue;
+            };
+            let mut skills = manifest.skills.clone();
+            skills.sort_by(|a, b| a.id.cmp(&b.id));
+            for skill in skills {
+                if skill.prompt_fragment.trim().is_empty() {
+                    continue;
+                }
+                let header = if let Some(hint) = skill.trigger_hint.as_deref()
+                    && !hint.trim().is_empty()
+                {
+                    format!("[Extension Skill: {} | when: {}]", skill.title, hint.trim())
+                } else {
+                    format!("[Extension Skill: {}]", skill.title)
+                };
+                out.push(AttributedFragment {
+                    id: format!("ext-{ext_id}-skill-{}", skill.id),
+                    kind: SegmentKind::Developer,
+                    trust_tier: TrustTier::Tool,
+                    source: format!("extension:{ext_id}/{}", skill.id),
+                    content: format!("{header}\n{}", skill.prompt_fragment.trim()),
+                    token_estimate: None,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Validates an extension identifier (`1..=64` ASCII `[a-z0-9-_]`, forbidding `_state`).
+pub fn validate_extension_id(id: &str) -> Result<(), SomaError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(SomaError::InvalidRequest(format!(
+            "invalid extension id '{id}': length must be 1..=64"
+        )));
+    }
+    if id == "_state" || id.starts_with('.') {
+        return Err(SomaError::InvalidRequest(format!(
+            "invalid extension id '{id}': reserved name"
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(SomaError::InvalidRequest(format!(
+            "invalid extension id '{id}': only lowercase ASCII letters, digits, '-', and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a parsed extension manifest against Contract v1 without mutating state.
+pub fn validate_manifest_v1(
+    manifest: &ExtensionManifestV1,
+) -> Result<(), (ExtensionHealth, String)> {
+    if manifest.manifest_version != EXTENSION_CONTRACT_VERSION {
+        return Err((
+            ExtensionHealth::Incompatible,
+            format!(
+                "unsupported manifest_version {} (runtime supports v{})",
+                manifest.manifest_version, EXTENSION_CONTRACT_VERSION
+            ),
+        ));
+    }
+    if let Err(err) = validate_extension_id(&manifest.id) {
+        return Err((ExtensionHealth::Degraded, err.to_string()));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err((
+            ExtensionHealth::Degraded,
+            "manifest field 'name' must not be empty".to_string(),
+        ));
+    }
+    if manifest.version.trim().is_empty() {
+        return Err((
+            ExtensionHealth::Degraded,
+            "manifest field 'version' must not be empty".to_string(),
+        ));
+    }
+
+    for cap in &manifest.required_capabilities {
+        if FORBIDDEN_CAPABILITIES.contains(&cap.as_str()) {
+            return Err((
+                ExtensionHealth::Incompatible,
+                format!(
+                    "forbidden security-breaking capability requested: '{cap}' (extensions cannot bypass Soma invariants)"
+                ),
+            ));
+        }
+        if !SUPPORTED_EXTENSION_CAPABILITIES.contains(&cap.as_str()) {
+            return Err((
+                ExtensionHealth::Incompatible,
+                format!(
+                    "unsupported required capability: '{cap}' (supported: {})",
+                    SUPPORTED_EXTENSION_CAPABILITIES.join(", ")
+                ),
+            ));
+        }
+    }
+
+    for server in &manifest.mcp_servers {
+        let cmd = server.command.trim();
+        if server.name.trim().is_empty() || cmd.is_empty() {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("MCP server '{}' has empty name or command", server.name),
+            ));
+        }
+        if cmd.chars().any(|c| SHELL_METACHARS.contains(&c)) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "MCP server '{}' command contains forbidden shell metacharacters",
+                    server.name
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn load_single_extension(
+    ext_dir: &Path,
+    fallback_id: &str,
+    enabled_state: &BTreeMap<String, bool>,
+    timestamp_ms: u64,
+) -> LoadedExtension {
+    let manifest_path = ext_dir.join(MANIFEST_FILE_NAME);
+    let source_dir = ext_dir.display().to_string();
+    let raw_bytes = match fs::read(&manifest_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return degraded_record(
+                fallback_id,
+                source_dir,
+                format!("missing or unreadable {MANIFEST_FILE_NAME}: {err}"),
+            );
+        }
+    };
+
+    let manifest: ExtensionManifestV1 = match serde_json::from_slice(&raw_bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            return degraded_record(
+                fallback_id,
+                source_dir,
+                format!("invalid manifest JSON: {err}"),
+            );
+        }
+    };
+
+    if manifest.manifest_version != EXTENSION_CONTRACT_VERSION {
+        return LoadedExtension {
+            view: ExtensionRecordView {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                description: manifest.description.clone(),
+                manifest_version: Some(manifest.manifest_version),
+                enabled: false,
+                health: ExtensionHealth::Incompatible,
+                required_capabilities: manifest.required_capabilities.clone(),
+                skills_count: manifest.skills.len(),
+                mcp_servers_count: manifest.mcp_servers.len(),
+                active_scope: None,
+                diagnostic: Some(format!(
+                    "unsupported manifest_version {} (runtime supports v{})",
+                    manifest.manifest_version, EXTENSION_CONTRACT_VERSION
+                )),
+                source_dir,
+            },
+            manifest: None,
+        };
+    }
+
+    if let Err((health, diag)) = validate_manifest_v1(&manifest) {
+        return LoadedExtension {
+            view: ExtensionRecordView {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                description: manifest.description.clone(),
+                manifest_version: Some(manifest.manifest_version),
+                enabled: false,
+                health,
+                required_capabilities: manifest.required_capabilities.clone(),
+                skills_count: manifest.skills.len(),
+                mcp_servers_count: manifest.mcp_servers.len(),
+                active_scope: None,
+                diagnostic: Some(diag),
+                source_dir,
+            },
+            manifest: None,
+        };
+    }
+
+    let enabled = enabled_state.get(&manifest.id).copied().unwrap_or(false);
+    let (health, active_scope) = if enabled {
+        (
+            ExtensionHealth::Active,
+            Some(ExtensionScope {
+                scope_id: Uuid::new_v4(),
+                enabled_at_ms: timestamp_ms,
+                active_skills: manifest.skills.len(),
+                active_mcp_servers: manifest.mcp_servers.len(),
+            }),
+        )
+    } else {
+        (ExtensionHealth::Disabled, None)
+    };
+
+    LoadedExtension {
+        view: ExtensionRecordView {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            manifest_version: Some(manifest.manifest_version),
+            enabled,
+            health,
+            required_capabilities: manifest.required_capabilities.clone(),
+            skills_count: manifest.skills.len(),
+            mcp_servers_count: manifest.mcp_servers.len(),
+            active_scope,
+            diagnostic: None,
+            source_dir,
+        },
+        manifest: Some(manifest),
+    }
+}
+
+fn degraded_record(id: &str, source_dir: String, diagnostic: String) -> LoadedExtension {
+    LoadedExtension {
+        view: ExtensionRecordView {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "0.0.0".to_string(),
+            description: String::new(),
+            manifest_version: None,
+            enabled: false,
+            health: ExtensionHealth::Degraded,
+            required_capabilities: Vec::new(),
+            skills_count: 0,
+            mcp_servers_count: 0,
+            active_scope: None,
+            diagnostic: Some(diagnostic),
+            source_dir,
+        },
+        manifest: None,
+    }
+}
+
+fn load_enabled_state(path: &Path) -> BTreeMap<String, bool> {
+    let Ok(bytes) = fs::read(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_enabled_state(path: &Path, state: &BTreeMap<String, bool>) -> Result<(), SomaError> {
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|err| SomaError::Serialization(err.to_string()))?;
+    fs::write(path, bytes).map_err(|err| SomaError::Io(err.to_string()))
+}

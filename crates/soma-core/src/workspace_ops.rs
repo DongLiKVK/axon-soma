@@ -23,6 +23,10 @@ const DEFAULT_INLINE_BUDGET: usize = 4_096;
 const DEFAULT_MAX_LIST_ENTRIES: usize = 200;
 const DEFAULT_MAX_SEARCH_MATCHES: usize = 100;
 const DEFAULT_CMD_TIMEOUT_MS: u64 = 15_000;
+const MIN_CMD_TIMEOUT_MS: u64 = 100;
+const MAX_CMD_TIMEOUT_MS: u64 = 120_000;
+const MAX_CMD_STREAM_BYTES: usize = 256 * 1024;
+const CMD_POLL_INTERVAL_MS: u64 = 15;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 
 /// Structured result of executing one approved workspace tool call.
@@ -155,7 +159,7 @@ impl LocalWorkspaceOps {
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
             "run_command" => match exec_run_command(&root, &call.arguments) {
-                Ok((cmd_ok, text)) => (cmd_ok, text, None, None),
+                Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
             other => (
@@ -749,24 +753,33 @@ fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaEr
     Ok((summary, diff))
 }
 
-fn exec_run_command(root: &Path, args: &Value) -> Result<(bool, String), SomaError> {
+fn exec_run_command(
+    root: &Path,
+    args: &Value,
+) -> Result<(bool, String, Option<String>), SomaError> {
     let command = require_string_arg(args, "command")?;
-    let _timeout_ms = args
+    let timeout_ms = args
         .get("timeout_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CMD_TIMEOUT_MS);
-    let output = if cfg!(windows) {
+        .unwrap_or(DEFAULT_CMD_TIMEOUT_MS)
+        .clamp(MIN_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS);
+
+    let mut child = if cfg!(windows) {
         Command::new("pwsh")
             .args(["-NoProfile", "-Command", &command])
             .current_dir(root)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .or_else(|_| {
                 Command::new("cmd.exe")
                     .args(["/C", &command])
                     .current_dir(root)
                     .stdin(Stdio::null())
-                    .output()
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
             })
             .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))?
     } else {
@@ -774,15 +787,65 @@ fn exec_run_command(root: &Path, args: &Value) -> Result<(bool, String), SomaErr
             .args(["-c", &command])
             .current_dir(root)
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))?
     };
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || read_bounded_stream(stdout_pipe));
+    let stderr_reader = std::thread::spawn(move || read_bounded_stream(stderr_pipe));
+
+    let started = Instant::now();
+    let limit = Duration::from_millis(timeout_ms);
+    let poll = Duration::from_millis(CMD_POLL_INTERVAL_MS);
+    let mut timed_out = false;
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= limit {
+                    timed_out = true;
+                    break None;
+                }
+                std::thread::sleep(poll);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(SomaError::Io(format!("wait command failed: {err}")));
+            }
+        }
+    };
+
+    if timed_out {
+        let pid = child.id();
+        kill_process_tree(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+
     let mut text = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let code = output.status.code().unwrap_or(-1);
-    text.push_str(&format!("exit_code={code}\n"));
+    let (ok, timeout_err) = if timed_out {
+        let msg = format!("command timed out after {timeout_ms}ms and was terminated");
+        text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
+        (false, Some(msg))
+    } else {
+        let status = exit_status.expect("exit_status present when not timed_out");
+        let code = status.code().unwrap_or(-1);
+        text.push_str(&format!("exit_code={code}\n"));
+        (status.success(), None)
+    };
+
     if !stdout.is_empty() {
         text.push_str(&stdout);
     }
@@ -793,8 +856,54 @@ fn exec_run_command(root: &Path, args: &Value) -> Result<(bool, String), SomaErr
         text.push_str("[stderr]\n");
         text.push_str(&stderr);
     }
-    let _ = Duration::from_millis(_timeout_ms);
-    Ok((output.status.success(), text.trim_end().to_string()))
+    Ok((ok, text.trim_end().to_string(), timeout_err))
+}
+
+fn read_bounded_stream<R: std::io::Read>(reader: Option<R>) -> Vec<u8> {
+    let Some(mut r) = reader else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < MAX_CMD_STREAM_BYTES {
+                    let room = MAX_CMD_STREAM_BYTES - out.len();
+                    let take = n.min(room);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        out.extend_from_slice(b"\n...[truncated]");
+    }
+    out
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {

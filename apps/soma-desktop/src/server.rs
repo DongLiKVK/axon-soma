@@ -28,7 +28,7 @@ use crate::{
 };
 
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10_000;
-const UPSTREAM_BODY_TIMEOUT_MS: u64 = 30_000;
+const UPSTREAM_BODY_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Debug, Default)]
 struct WindowLifecycle {
@@ -62,8 +62,7 @@ impl WindowLifecycle {
 
     async fn wait_for_all_windows_closed(&self, grace_period: Duration, stale_after: Duration) {
         loop {
-            while !self.ever_connected.load(Ordering::Acquire)
-                || self.active_count(stale_after) > 0
+            while !self.ever_connected.load(Ordering::Acquire) || self.active_count(stale_after) > 0
             {
                 let notified = self.changed.notified();
                 let _ = timeout(Duration::from_secs(1), notified).await;
@@ -107,11 +106,7 @@ impl DesktopServerHandle {
 
     /// Resolves once at least one desktop window has connected and all windows remain closed
     /// (or stale past `stale_after`) for `grace_period`.
-    pub async fn wait_for_all_windows_closed(
-        &self,
-        grace_period: Duration,
-        stale_after: Duration,
-    ) {
+    pub async fn wait_for_all_windows_closed(&self, grace_period: Duration, stale_after: Duration) {
         self.lifecycle
             .wait_for_all_windows_closed(grace_period, stale_after)
             .await;

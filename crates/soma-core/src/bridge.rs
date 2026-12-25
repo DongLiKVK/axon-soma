@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,13 +25,15 @@ use uuid::Uuid;
 use crate::{
     AttachClientRequest, AttachedClient, AxonDispatchParams, AxonEngineClient, AxonEngineConfig,
     AxonEngineHealth, AxonEngineStatus, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest,
-    GatewayApiFormat, GatewayStatusView, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps,
-    PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail, SessionSummary,
-    SomaError, SubmitTurnRequest, ToolsOverview, TurnOutcome, ViewMode, WorkspaceConfigView,
-    WriteMemoryRequest,
+    ExtensionRecordView, ExtensionRegistry, ExtensionsOverview, GatewayApiFormat,
+    GatewayStatusView, InstallExtensionRequest, InvokeToolRequest, InvokeToolResponse,
+    LocalWorkspaceOps, PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail,
+    SessionSummary, SomaError, SubmitTurnRequest, ToggleExtensionRequest, ToolsOverview,
+    TurnOutcome, ViewMode, WorkspaceConfigView, WriteMemoryRequest,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
+const MAX_AUTO_TOOL_ROUNDS: usize = 4;
 
 /// Configuration for opening a [`SessionBridge`].
 #[derive(Debug, Clone)]
@@ -94,18 +96,37 @@ impl ActiveSession {
 
     fn history_fragments(&self) -> Vec<AttributedFragment> {
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for rec in self.ledger.records() {
-            if let RolloutEvent::TurnAppended { segments, .. } = &rec.event {
-                for seg in segments {
-                    out.push(AttributedFragment {
-                        id: seg.segment_id.clone(),
-                        kind: seg.kind,
-                        trust_tier: seg.trust_tier,
-                        source: format!("rollout:seq-{}", rec.seq),
-                        content: seg.content.clone(),
-                        token_estimate: None,
-                    });
+            match &rec.event {
+                RolloutEvent::TurnAppended { segments, .. } => {
+                    for seg in segments {
+                        if seen.insert(seg.segment_id.clone()) {
+                            out.push(AttributedFragment {
+                                id: seg.segment_id.clone(),
+                                kind: seg.kind,
+                                trust_tier: seg.trust_tier,
+                                source: format!("rollout:seq-{}", rec.seq),
+                                content: seg.content.clone(),
+                                token_estimate: None,
+                            });
+                        }
+                    }
                 }
+                RolloutEvent::ToolResultRecorded { result, .. } => {
+                    let id = format!("tool-result-{}", result.call_id);
+                    if seen.insert(id.clone()) {
+                        out.push(AttributedFragment {
+                            id,
+                            kind: SegmentKind::ToolOutput,
+                            trust_tier: TrustTier::Tool,
+                            source: format!("tool:{}", result.tool_name),
+                            content: format_tool_result_for_llm(result),
+                            token_estimate: None,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
         out
@@ -142,7 +163,8 @@ pub struct SessionBridge {
     sessions: RwLock<BTreeMap<String, ActiveSession>>,
     memory: RwLock<JsonlMemoryStore>,
     attachments: FileAttachmentStore,
-    ops: LocalWorkspaceOps,
+    ops: Arc<LocalWorkspaceOps>,
+    extensions: RwLock<ExtensionRegistry>,
     orchestrator: ContextOrchestrator,
     gateway: RwLock<Option<RuntimeGateway>>,
     engine: Option<AxonEngineClient>,
@@ -156,8 +178,15 @@ impl SessionBridge {
         let memory_dir = config.data_dir.join("memory");
         let attachments_dir = config.data_dir.join("attachments");
         let traces_dir = config.data_dir.join("traces");
+        let extensions_dir = config.data_dir.join("extensions");
 
-        for dir in [&sessions_dir, &memory_dir, &attachments_dir, &traces_dir] {
+        for dir in [
+            &sessions_dir,
+            &memory_dir,
+            &attachments_dir,
+            &traces_dir,
+            &extensions_dir,
+        ] {
             fs::create_dir_all(dir).map_err(|err| SomaError::Io(err.to_string()))?;
         }
 
@@ -173,7 +202,8 @@ impl SessionBridge {
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| config.data_dir.clone());
-        let ops = LocalWorkspaceOps::new(workspace_root)?;
+        let ops = Arc::new(LocalWorkspaceOps::new(workspace_root)?);
+        let extensions = RwLock::new(ExtensionRegistry::open(extensions_dir)?);
         let gateway = match &config.gateway {
             Some(gw_cfg) => Some(RuntimeGateway {
                 client: GatewayClient::new(gw_cfg.clone())?,
@@ -195,6 +225,7 @@ impl SessionBridge {
             memory: RwLock::new(memory),
             attachments,
             ops,
+            extensions,
             orchestrator: ContextOrchestrator::default(),
             gateway: RwLock::new(gateway),
             engine,
@@ -528,7 +559,7 @@ impl SessionBridge {
         Ok(summary)
     }
 
-    /// Runs L3 context assembly and optionally executes a live gateway call without holding locks across `.await`.
+    /// Runs L3 context assembly and optionally executes a bounded multi-turn tool loop without holding locks across `.await`.
     pub async fn submit_turn(
         &self,
         session_id: &str,
@@ -536,7 +567,78 @@ impl SessionBridge {
     ) -> Result<TurnOutcome, SomaError> {
         validate_session_id(session_id)?;
         require_non_empty("content", &req.content)?;
-        let active_gateway = if req.dry_run {
+
+        let (mut outcome, mut tool_calls) = self
+            .execute_llm_round(
+                session_id,
+                Some(req.content),
+                req.requested_tool_names.clone(),
+                req.memory_query.clone(),
+                req.dry_run,
+                req.stream,
+                req.timestamp_ms,
+            )
+            .await?;
+
+        if req.dry_run || tool_calls.is_empty() {
+            return Ok(outcome);
+        }
+
+        let mut round = 0usize;
+        while !tool_calls.is_empty() && round < MAX_AUTO_TOOL_ROUNDS {
+            let mut any_pending_approval = false;
+            for call in tool_calls {
+                match self
+                    .process_tool_call_async(
+                        session_id,
+                        outcome.turn_index,
+                        call,
+                        true,
+                        req.timestamp_ms,
+                    )
+                    .await
+                {
+                    Ok(res) if res.status == "approval_required" => {
+                        any_pending_approval = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            if any_pending_approval {
+                break;
+            }
+            round += 1;
+            let (next_outcome, next_calls) = self
+                .execute_llm_round(
+                    session_id,
+                    None,
+                    req.requested_tool_names.clone(),
+                    None,
+                    false,
+                    req.stream,
+                    req.timestamp_ms,
+                )
+                .await?;
+            outcome = next_outcome;
+            tool_calls = next_calls;
+        }
+
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_llm_round(
+        &self,
+        session_id: &str,
+        user_content: Option<String>,
+        requested_tool_names: Vec<String>,
+        memory_query: Option<MemoryQuery>,
+        dry_run: bool,
+        stream: bool,
+        timestamp_ms: u64,
+    ) -> Result<(TurnOutcome, Vec<ToolCallRequest>), SomaError> {
+        let active_gateway = if dry_run {
             None
         } else {
             let guard = self.gateway.read().clone();
@@ -550,13 +652,18 @@ impl SessionBridge {
         };
 
         let (_, _) = self.ensure_loaded(session_id)?;
+        let ext_fragments = self.extensions.read().active_skill_fragments();
         let (turn_index, assembly, gw_req_model) = {
             let mut sessions = self.sessions.write();
             let active = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
             let snap = active.ledger.snapshot().clone();
-            let turn_index = active.turn_count() + 1;
+            let prev_wm_turn = snap
+                .confirmed_watermark
+                .as_ref()
+                .map_or(0, |w| w.turn_index);
+            let turn_index = active.turn_count().max(prev_wm_turn) + 1;
             let model_for_gw = active_gateway
                 .as_ref()
                 .map(|gw| {
@@ -567,24 +674,27 @@ impl SessionBridge {
                     }
                 })
                 .unwrap_or_else(|| snap.model_id.clone());
-            let mut fragments = active.history_fragments();
-            fragments.push(AttributedFragment {
-                id: format!("user-t{turn_index}"),
-                kind: SegmentKind::UserMessage,
-                trust_tier: TrustTier::User,
-                source: "user".to_string(),
-                content: req.content.clone(),
-                token_estimate: None,
-            });
-            let requested_tools = if !req.dry_run
-                && req.requested_tool_names.is_empty()
+            let mut fragments = ext_fragments;
+            fragments.extend(active.history_fragments());
+            if let Some(ref content) = user_content {
+                fragments.push(AttributedFragment {
+                    id: format!("user-t{turn_index}"),
+                    kind: SegmentKind::UserMessage,
+                    trust_tier: TrustTier::User,
+                    source: "user".to_string(),
+                    content: content.clone(),
+                    token_estimate: None,
+                });
+            }
+            let requested_tools = if !dry_run
+                && requested_tool_names.is_empty()
                 && active_gateway
                     .as_ref()
                     .is_some_and(|gw| gw.api_format == GatewayApiFormat::OpenaiCompat)
             {
                 self.ops.all_schemas().into_iter().map(|s| s.name).collect()
             } else {
-                req.requested_tool_names.clone()
+                requested_tool_names
             };
             let assemble_req = ContextAssemblyRequest {
                 session_id: snap.session_id.clone(),
@@ -596,7 +706,7 @@ impl SessionBridge {
                 attachments: Vec::new(),
                 requested_tool_names: requested_tools,
                 result_handles: Vec::new(),
-                memory_query: req.memory_query.clone(),
+                memory_query,
                 confirmed_watermark: snap.confirmed_watermark.clone(),
                 capabilities: None,
                 previous_plan_id: active.last_plan_id,
@@ -607,22 +717,24 @@ impl SessionBridge {
                 .assemble(
                     &assemble_req,
                     &self.attachments,
-                    &self.ops,
+                    self.ops.as_ref(),
                     Some(&*memory_guard),
                     Some(&active.budget),
                 )
                 .map_err(|err| SomaError::Context(err.to_string()))?;
             drop(memory_guard);
 
-            let mut all_segments = outcome.plan.stable_prefix_segments.clone();
-            all_segments.extend(outcome.plan.dynamic_suffix_segments.clone());
-            active.ledger.append_event(
-                req.timestamp_ms,
-                RolloutEvent::TurnAppended {
-                    turn_index,
-                    segments: all_segments,
-                },
-            )?;
+            if user_content.is_some() {
+                let mut all_segments = outcome.plan.stable_prefix_segments.clone();
+                all_segments.extend(outcome.plan.dynamic_suffix_segments.clone());
+                active.ledger.append_event(
+                    timestamp_ms,
+                    RolloutEvent::TurnAppended {
+                        turn_index,
+                        segments: all_segments,
+                    },
+                )?;
+            }
             active.last_plan_id = Some(outcome.plan.plan_id);
             (turn_index, outcome, model_for_gw)
         };
@@ -638,16 +750,19 @@ impl SessionBridge {
         });
 
         let compacted = assembly.compaction_report.folded_segment_count > 0;
-        if req.dry_run {
-            return Ok(TurnOutcome {
-                turn_index,
-                plan: assembly.plan,
-                output_text: None,
-                usage: None,
-                confirmed_watermark: None,
-                compacted,
-                recalled_memory_ids: assembly.recalled_memory_ids,
-            });
+        if dry_run {
+            return Ok((
+                TurnOutcome {
+                    turn_index,
+                    plan: assembly.plan,
+                    output_text: None,
+                    usage: None,
+                    confirmed_watermark: None,
+                    compacted,
+                    recalled_memory_ids: assembly.recalled_memory_ids,
+                },
+                Vec::new(),
+            ));
         }
 
         let gw = active_gateway
@@ -657,7 +772,7 @@ impl SessionBridge {
             request_id: Uuid::new_v4(),
             model: gw_req_model,
             plan: assembly.plan.clone(),
-            stream: req.stream || gw.api_format == GatewayApiFormat::OpenaiCompat,
+            stream: stream || gw.api_format == GatewayApiFormat::OpenaiCompat,
             max_output_tokens: None,
             temperature: None,
         };
@@ -676,7 +791,7 @@ impl SessionBridge {
                     })
                     .await
             }
-            GatewayApiFormat::AxonProtocol if req.stream => {
+            GatewayApiFormat::AxonProtocol if stream => {
                 gw.client
                     .send_stream_with_callback(&gw_req, |chunk| {
                         let _ = delta_tx.send(BridgeEvent::TurnDelta {
@@ -719,7 +834,7 @@ impl SessionBridge {
                 .map_err(|err| SomaError::Budget(err.to_string()))?;
             active.trace.emit(
                 TraceLevel::Info,
-                req.timestamp_ms,
+                timestamp_ms,
                 TraceEventKind::UsageObserved {
                     provider_id: gw.client.config().provider_id.clone(),
                     model_id: resp.model.clone(),
@@ -737,7 +852,7 @@ impl SessionBridge {
                     Vec::new(),
                 );
                 active.ledger.append_event(
-                    req.timestamp_ms,
+                    timestamp_ms,
                     RolloutEvent::TurnAppended {
                         turn_index,
                         segments: vec![assistant_seg],
@@ -745,14 +860,14 @@ impl SessionBridge {
                 )?;
             }
             active.ledger.append_event(
-                req.timestamp_ms,
+                timestamp_ms,
                 RolloutEvent::UsageRecorded {
                     turn_index,
                     receipt: resp.usage.clone(),
                 },
             )?;
             active.ledger.append_event(
-                req.timestamp_ms,
+                timestamp_ms,
                 RolloutEvent::WatermarkConfirmed {
                     watermark: watermark.clone(),
                 },
@@ -767,19 +882,18 @@ impl SessionBridge {
             confirmed_watermark: watermark.clone(),
         });
 
-        for call in resp.tool_calls {
-            let _ = self.process_tool_call(session_id, turn_index, call, req.timestamp_ms);
-        }
-
-        Ok(TurnOutcome {
-            turn_index,
-            plan: assembly.plan,
-            output_text: Some(resp.output_text),
-            usage: Some(resp.usage),
-            confirmed_watermark: Some(watermark),
-            compacted,
-            recalled_memory_ids: assembly.recalled_memory_ids,
-        })
+        Ok((
+            TurnOutcome {
+                turn_index,
+                plan: assembly.plan,
+                output_text: Some(resp.output_text),
+                usage: Some(resp.usage),
+                confirmed_watermark: Some(watermark),
+                compacted,
+                recalled_memory_ids: assembly.recalled_memory_ids,
+            },
+            resp.tool_calls,
+        ))
     }
 
     /// Writes a durable memory entry into the shared JSONL store.
@@ -880,7 +994,11 @@ impl SessionBridge {
     }
 
     /// Approves or rejects a pending mutating tool call by `approval_id`.
-    pub fn resolve_approval(
+    ///
+    /// When the tool call originated from a live LLM turn (or `continue_turn` is `true`) and no
+    /// sibling approvals remain pending, automatically feeds the recorded tool result back to the
+    /// configured gateway and attaches the resulting [`TurnOutcome`] in `continuation`.
+    pub async fn resolve_approval(
         &self,
         session_id: &str,
         approval_id: &str,
@@ -888,7 +1006,7 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
-        let (approval, turn_index) = {
+        let (approval, turn_index, has_remaining_approvals) = {
             let mut sessions = self.sessions.write();
             let active = sessions
                 .get_mut(session_id)
@@ -900,7 +1018,8 @@ impl SessionBridge {
                     SomaError::SessionNotFound(format!("approval not found: {approval_id}"))
                 })?;
             let turn_idx = active.turn_count();
-            (found, turn_idx)
+            let remaining = !active.pending_approvals.is_empty();
+            (found, turn_idx, remaining)
         };
 
         self.emit(BridgeEvent::ApprovalResolved {
@@ -910,7 +1029,7 @@ impl SessionBridge {
             reason: req.reason.clone(),
         });
 
-        if !req.approve {
+        let mut response = if !req.approve {
             let reject_msg = req.reason.unwrap_or_else(|| "rejected by user".to_string());
             let result = ToolCallResult {
                 call_id: approval.call.call_id.clone(),
@@ -942,25 +1061,185 @@ impl SessionBridge {
                 offloaded_handle: None,
                 unified_diff: None,
             });
-            return Ok(InvokeToolResponse {
+            InvokeToolResponse {
                 status: "rejected".to_string(),
                 result: Some(result),
                 offloaded_handle: None,
                 unified_diff: None,
                 approval: None,
-            });
+                continuation: None,
+            }
+        } else {
+            self.execute_and_record_tool_async(
+                session_id,
+                turn_index,
+                approval.call.clone(),
+                req.timestamp_ms,
+            )
+            .await?
+        };
+
+        let want_continue = req.continue_turn.unwrap_or(approval.origin_from_llm);
+        if want_continue && !has_remaining_approvals && self.gateway.read().is_some() {
+            let mut round = 0usize;
+            let (mut cont_outcome, mut next_calls) = self
+                .execute_llm_round(
+                    session_id,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    req.timestamp_ms,
+                )
+                .await?;
+            while !next_calls.is_empty() && round < MAX_AUTO_TOOL_ROUNDS {
+                let mut any_pending = false;
+                for call in next_calls {
+                    match self
+                        .process_tool_call_async(
+                            session_id,
+                            cont_outcome.turn_index,
+                            call,
+                            true,
+                            req.timestamp_ms,
+                        )
+                        .await
+                    {
+                        Ok(res) if res.status == "approval_required" => any_pending = true,
+                        Ok(_) => {}
+                        Err(_) => {}
+                    }
+                }
+                if any_pending {
+                    break;
+                }
+                round += 1;
+                let (next_outcome, calls) = self
+                    .execute_llm_round(
+                        session_id,
+                        None,
+                        Vec::new(),
+                        None,
+                        false,
+                        true,
+                        req.timestamp_ms,
+                    )
+                    .await?;
+                cont_outcome = next_outcome;
+                next_calls = calls;
+            }
+            response.continuation = Some(cont_outcome);
         }
 
-        self.execute_and_record_tool(session_id, turn_index, &approval.call, req.timestamp_ms)
+        Ok(response)
+    }
+
+    /// Returns the contract version, supported capabilities, and all loaded extensions.
+    #[must_use]
+    pub fn extensions_overview(&self) -> ExtensionsOverview {
+        self.extensions.read().overview()
+    }
+
+    /// Installs a declarative v1 extension manifest (isolating invalid/incompatible entries).
+    pub fn install_extension(
+        &self,
+        req: InstallExtensionRequest,
+    ) -> Result<ExtensionRecordView, SomaError> {
+        let view = self.extensions.write().install(req)?;
+        self.emit(BridgeEvent::ExtensionStateChanged {
+            session_id: "*".to_string(),
+            extension_id: view.id.clone(),
+            enabled: view.enabled,
+            status: format!("{:?}", view.health).to_ascii_lowercase(),
+        });
+        Ok(view)
+    }
+
+    /// Reloads all extensions from disk with single-point fault isolation.
+    pub fn reload_extensions(&self) -> ExtensionsOverview {
+        let overview = self.extensions.write().reload();
+        self.emit(BridgeEvent::ExtensionStateChanged {
+            session_id: "*".to_string(),
+            extension_id: "*".to_string(),
+            enabled: true,
+            status: "reloaded".to_string(),
+        });
+        overview
+    }
+
+    /// Enables or disables a loaded extension, allocating or tearing down its scope cleanly.
+    pub fn toggle_extension(
+        &self,
+        id: &str,
+        req: ToggleExtensionRequest,
+    ) -> Result<ExtensionRecordView, SomaError> {
+        let view = self
+            .extensions
+            .write()
+            .toggle(id, req.enabled, req.timestamp_ms)?;
+        self.emit(BridgeEvent::ExtensionStateChanged {
+            session_id: "*".to_string(),
+            extension_id: view.id.clone(),
+            enabled: view.enabled,
+            status: format!("{:?}", view.health).to_ascii_lowercase(),
+        });
+        Ok(view)
+    }
+
+    /// Removes an extension and tears down its active scope.
+    pub fn remove_extension(&self, id: &str) -> Result<ExtensionRecordView, SomaError> {
+        let view = self.extensions.write().remove(id)?;
+        self.emit(BridgeEvent::ExtensionStateChanged {
+            session_id: "*".to_string(),
+            extension_id: view.id.clone(),
+            enabled: false,
+            status: "removed".to_string(),
+        });
+        Ok(view)
     }
 
     fn process_tool_call(
         &self,
         session_id: &str,
         turn_index: u64,
-        mut call: ToolCallRequest,
+        call: ToolCallRequest,
         timestamp_ms: u64,
     ) -> Result<InvokeToolResponse, SomaError> {
+        match self.prepare_tool_call(session_id, turn_index, call, false, timestamp_ms)? {
+            PreparedToolCall::Pending(resp) => Ok(*resp),
+            PreparedToolCall::Execute(call) => {
+                let exec = self.ops.execute_single_approved(&call, 4_096)?;
+                self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
+            }
+        }
+    }
+
+    async fn process_tool_call_async(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        call: ToolCallRequest,
+        origin_from_llm: bool,
+        timestamp_ms: u64,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        match self.prepare_tool_call(session_id, turn_index, call, origin_from_llm, timestamp_ms)? {
+            PreparedToolCall::Pending(resp) => Ok(*resp),
+            PreparedToolCall::Execute(call) => {
+                self.execute_and_record_tool_async(session_id, turn_index, call, timestamp_ms)
+                    .await
+            }
+        }
+    }
+
+    fn prepare_tool_call(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        mut call: ToolCallRequest,
+        origin_from_llm: bool,
+        timestamp_ms: u64,
+    ) -> Result<PreparedToolCall, SomaError> {
         call.access_mode = self.ops.lookup_access_mode(&call.tool_name)?;
         let decision = self.ops.evaluate(&call);
         let args_preview = serde_json::to_string(&call.arguments).unwrap_or_default();
@@ -1008,6 +1287,7 @@ impl SessionBridge {
                     summary,
                     unified_diff: unified_diff.clone(),
                     created_at_ms: timestamp_ms,
+                    origin_from_llm,
                 };
                 {
                     let mut sessions = self.sessions.write();
@@ -1022,28 +1302,43 @@ impl SessionBridge {
                     session_id: session_id.to_string(),
                     approval: approval.clone(),
                 });
-                Ok(InvokeToolResponse {
+                Ok(PreparedToolCall::Pending(Box::new(InvokeToolResponse {
                     status: "approval_required".to_string(),
                     result: None,
                     offloaded_handle: None,
                     unified_diff,
                     approval: Some(approval),
-                })
+                    continuation: None,
+                })))
             }
-            ExecDecision::Allow { .. } => {
-                self.execute_and_record_tool(session_id, turn_index, &call, timestamp_ms)
-            }
+            ExecDecision::Allow { .. } => Ok(PreparedToolCall::Execute(call)),
         }
     }
 
-    fn execute_and_record_tool(
+    async fn execute_and_record_tool_async(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        call: ToolCallRequest,
+        timestamp_ms: u64,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        let ops = Arc::clone(&self.ops);
+        let call_clone = call.clone();
+        let exec =
+            tokio::task::spawn_blocking(move || ops.execute_single_approved(&call_clone, 4_096))
+                .await
+                .map_err(|err| SomaError::Io(format!("tool execution join failed: {err}")))??;
+        self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
+    }
+
+    fn record_tool_execution(
         &self,
         session_id: &str,
         turn_index: u64,
         call: &ToolCallRequest,
+        exec: crate::ToolExecutionOutput,
         timestamp_ms: u64,
     ) -> Result<InvokeToolResponse, SomaError> {
-        let exec = self.ops.execute_single_approved(call, 4_096)?;
         let result = ToolCallResult {
             call_id: call.call_id.clone(),
             tool_name: call.tool_name.clone(),
@@ -1088,6 +1383,7 @@ impl SessionBridge {
             offloaded_handle: exec.offloaded_handle,
             unified_diff: exec.unified_diff,
             approval: None,
+            continuation: None,
         })
     }
 
@@ -1248,6 +1544,35 @@ pub fn validate_session_id(session_id: &str) -> Result<(), SomaError> {
         )));
     }
     Ok(())
+}
+
+enum PreparedToolCall {
+    Pending(Box<InvokeToolResponse>),
+    Execute(ToolCallRequest),
+}
+
+fn format_tool_result_for_llm(result: &ToolCallResult) -> String {
+    let status = if result.ok { "ok" } else { "error" };
+    let mut text = format!(
+        "tool={} call_id={} status={status}",
+        result.tool_name, result.call_id
+    );
+    if let Some(err) = result.error.as_deref()
+        && !err.is_empty()
+    {
+        text.push_str(&format!("\nerror={err}"));
+    }
+    if let Some(preview) = result
+        .output
+        .get("preview")
+        .and_then(serde_json::Value::as_str)
+        && !preview.is_empty()
+    {
+        text.push_str(&format!("\n{preview}"));
+    } else if !result.output.is_null() {
+        text.push_str(&format!("\n{}", result.output));
+    }
+    text
 }
 
 fn require_non_empty(label: &str, value: &str) -> Result<(), SomaError> {

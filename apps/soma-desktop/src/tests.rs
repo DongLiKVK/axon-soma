@@ -610,7 +610,10 @@ async fn window_lifecycle_grace_period_survives_reload_and_exits_on_close() {
         handle.wait_for_all_windows_closed(Duration::from_millis(180), Duration::from_secs(5)),
     )
     .await;
-    assert!(still_open.is_err(), "server must stay alive while win-2 is active");
+    assert!(
+        still_open.is_err(),
+        "server must stay alive while win-2 is active"
+    );
 
     // Closing the last tab resolves after the grace period.
     let (st, _, _) = send_http(
@@ -628,6 +631,62 @@ async fn window_lifecycle_grace_period_survives_reload_and_exits_on_close() {
     )
     .await;
     assert!(exited.is_ok(), "server must exit once all windows close");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn extensions_endpoints_and_ui_markers_are_wired() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let (st, _, html) = send_http(addr, Method::GET, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let html_str = String::from_utf8_lossy(&html);
+    assert!(html_str.contains("pane-extensions"));
+    assert!(html_str.contains("extension-install-form"));
+
+    let (st, _, api_js) = send_http(addr, Method::GET, "/api.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&api_js).contains("listExtensions"));
+
+    let (st, _, list_bytes) = send_http(addr, Method::GET, "/v1/extensions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&list_bytes).contains("\"contract_version\":1"));
+
+    let install_req = serde_json::json!({
+        "manifest": {
+            "manifest_version": 1,
+            "id": "ui-ext",
+            "name": "UI Extension",
+            "version": "1.0.0",
+            "required_capabilities": ["skills.v1"]
+        },
+        "enable": true,
+        "timestamp_ms": 100
+    });
+    let (st, _, inst_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/extensions/install",
+        Some(install_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(String::from_utf8_lossy(&inst_bytes).contains("\"active\""));
 
     handle.shutdown();
 }

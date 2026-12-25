@@ -279,7 +279,7 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
             );
             false
         }
@@ -347,6 +347,7 @@ async fn execute_command(
                         &ResolveApprovalRequest {
                             approve: true,
                             reason: None,
+                            continue_turn: None,
                             timestamp_ms: now_ms(),
                         },
                     )
@@ -374,6 +375,7 @@ async fn execute_command(
                         &ResolveApprovalRequest {
                             approve: false,
                             reason: Some("rejected in soma-tui".to_string()),
+                            continue_turn: None,
                             timestamp_ms: now_ms(),
                         },
                     )
@@ -575,6 +577,59 @@ async fn execute_command(
             match client.write_memory(&req).await {
                 Ok(entry) => state.push_feed(FeedKind::Memory, "MEMORY SAVED", entry.entry_id),
                 Err(err) => state.push_feed(FeedKind::Error, "MEMORY ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::ExtensionsList => {
+            match client.list_extensions().await {
+                Ok(ov) => {
+                    let body = if ov.extensions.is_empty() {
+                        "(no extensions installed)".to_string()
+                    } else {
+                        ov.extensions
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "{} [{:?}] v{}{}",
+                                    e.id,
+                                    e.health,
+                                    e.version,
+                                    e.diagnostic
+                                        .as_deref()
+                                        .map(|d| format!(" ({d})"))
+                                        .unwrap_or_default()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.push_feed(
+                        FeedKind::System,
+                        format!("EXTENSIONS · Contract v{}", ov.contract_version),
+                        body,
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "EXT ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::ExtensionToggle { id, enabled } => {
+            match client
+                .toggle_extension(
+                    &id,
+                    &soma_core::ToggleExtensionRequest {
+                        enabled,
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(view) => state.push_feed(
+                    FeedKind::System,
+                    format!("EXT · {}", view.id),
+                    format!("health={:?} enabled={}", view.health, view.enabled),
+                ),
+                Err(err) => state.push_feed(FeedKind::Error, "EXT ERROR", err.to_string()),
             }
             false
         }

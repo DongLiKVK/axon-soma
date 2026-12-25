@@ -21,8 +21,9 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AttachClientRequest, AxonDispatchParams, ConfigureGatewayRequest, CreateSessionRequest,
-    InvokeToolRequest, ResolveApprovalRequest, SOMA_CORE_VERSION, SessionBridge, SomaError,
-    SubmitTurnRequest, SwitchViewModeRequest, WorkspaceConfigRequest, WriteMemoryRequest,
+    InstallExtensionRequest, InvokeToolRequest, ResolveApprovalRequest, SOMA_CORE_VERSION,
+    SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest, ToggleExtensionRequest,
+    WorkspaceConfigRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -159,7 +160,7 @@ fn spawn_sse_body(
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    if event.session_id() != session_id.as_str() {
+                    if event.session_id() != session_id.as_str() && event.session_id() != "*" {
                         continue;
                     }
                     if let Ok(json) = serde_json::to_string(&event) {
@@ -298,13 +299,42 @@ pub async fn route_bridge_request(
             let id = (*id).to_string();
             let approval_id = (*approval_id).to_string();
             match read_json::<ResolveApprovalRequest>(req).await {
-                Ok(body) => match bridge.resolve_approval(&id, &approval_id, body) {
+                Ok(body) => match bridge.resolve_approval(&id, &approval_id, body).await {
                     Ok(res) => json_response(StatusCode::OK, &res),
                     Err(err) => error_response(err),
                 },
                 Err(err) => error_response(err),
             }
         }
+        (Method::GET, ["v1", "extensions"]) => {
+            json_response(StatusCode::OK, &bridge.extensions_overview())
+        }
+        (Method::POST, ["v1", "extensions", "install"]) => {
+            match read_json::<InstallExtensionRequest>(req).await {
+                Ok(body) => match bridge.install_extension(body) {
+                    Ok(view) => json_response(StatusCode::CREATED, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "extensions", "reload"]) => {
+            json_response(StatusCode::OK, &bridge.reload_extensions())
+        }
+        (Method::POST, ["v1", "extensions", id, "toggle"]) => {
+            let id = (*id).to_string();
+            match read_json::<ToggleExtensionRequest>(req).await {
+                Ok(body) => match bridge.toggle_extension(&id, body) {
+                    Ok(view) => json_response(StatusCode::OK, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::DELETE, ["v1", "extensions", id]) => match bridge.remove_extension(id) {
+            Ok(view) => json_response(StatusCode::OK, &view),
+            Err(err) => error_response(err),
+        },
         (Method::GET, ["v1", "gateway"]) => json_response(StatusCode::OK, &bridge.gateway_status()),
         (Method::POST, ["v1", "gateway"]) => {
             match read_json::<ConfigureGatewayRequest>(req).await {

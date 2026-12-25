@@ -4,6 +4,7 @@
 
 mod bridge;
 mod engine;
+mod extensions;
 mod server;
 mod workspace_ops;
 
@@ -12,6 +13,7 @@ mod tests;
 
 pub use bridge::*;
 pub use engine::*;
+pub use extensions::*;
 pub use server::*;
 pub use workspace_ops::*;
 
@@ -205,6 +207,12 @@ pub enum BridgeEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unified_diff: Option<String>,
     },
+    ExtensionStateChanged {
+        session_id: String,
+        extension_id: String,
+        enabled: bool,
+        status: String,
+    },
 }
 
 impl BridgeEvent {
@@ -226,7 +234,8 @@ impl BridgeEvent {
             | Self::ToolCallProposed { session_id, .. }
             | Self::ApprovalRequested { session_id, .. }
             | Self::ApprovalResolved { session_id, .. }
-            | Self::ToolCallFinished { session_id, .. } => session_id,
+            | Self::ToolCallFinished { session_id, .. }
+            | Self::ExtensionStateChanged { session_id, .. } => session_id,
         }
     }
 }
@@ -357,6 +366,8 @@ pub struct PendingToolApproval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unified_diff: Option<String>,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub origin_from_llm: bool,
 }
 
 /// Request payload for `POST /v1/sessions/{id}/tools/invoke`.
@@ -380,6 +391,8 @@ pub struct InvokeToolResponse {
     pub unified_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<PendingToolApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<TurnOutcome>,
 }
 
 /// Request payload for `POST /v1/sessions/{id}/approvals/{approval_id}`.
@@ -388,6 +401,8 @@ pub struct ResolveApprovalRequest {
     pub approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_turn: Option<bool>,
     pub timestamp_ms: u64,
 }
 

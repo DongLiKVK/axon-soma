@@ -1,0 +1,33 @@
+{
+  "manifest_version": 1,
+  "id": "future-compat-v1",
+  "name": "Future Forward-Compatible Pack",
+  "version": "1.2.3",
+  "description": "Includes unknown future fields to verify additive-only schema evolution.",
+  "required_capabilities": ["skills.v1", "mcp.stdio.v1"],
+  "skills": [
+    {
+      "id": "concise-rust",
+      "title": "Concise Rust Review",
+      "prompt_fragment": "Prefer minimal diffs and preserve existing error invariants.",
+      "trigger_hint": "reviewing Rust code",
+      "future_skill_badge": "beta"
+    }
+  ],
+  "mcp_servers": [
+    {
+      "name": "echo-tool",
+      "command": "node",
+      "args": ["server.js"],
+      "env_keys": ["DEMO_API_KEY"],
+      "read_only_hint": true,
+      "future_transport_hint": "stdio"
+    }
+  ],
+  "policy_hints": {
+    "preferred_cost_tier": "free_pool",
+    "future_policy_flag": true
+  },
+  "future_experimental_flag": true,
+  "future_nested": { "x": 1, "tags": ["v2-preview"] }
+}

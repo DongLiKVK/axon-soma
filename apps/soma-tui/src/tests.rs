@@ -423,6 +423,7 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         summary: "write_file(a.txt)".to_string(),
         unified_diff: Some("--- a/a.txt\n+++ b/a.txt\n+hi".to_string()),
         created_at_ms: 1,
+        origin_from_llm: false,
     };
     state.apply_bridge_event(BridgeEvent::ApprovalRequested {
         session_id: "s1".to_string(),
@@ -449,6 +450,24 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
     assert_eq!(
         SlashCommand::parse("/read a.txt"),
         Some(SlashCommand::ReadFile("a.txt".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/ext"),
+        Some(SlashCommand::ExtensionsList)
+    );
+    assert_eq!(
+        SlashCommand::parse("/ext on rust-review-helper"),
+        Some(SlashCommand::ExtensionToggle {
+            id: "rust-review-helper".to_string(),
+            enabled: true
+        })
+    );
+    assert_eq!(
+        SlashCommand::parse("/ext off rust-review-helper"),
+        Some(SlashCommand::ExtensionToggle {
+            id: "rust-review-helper".to_string(),
+            enabled: false
+        })
     );
     assert_eq!(
         SlashCommand::parse("/grep needle"),

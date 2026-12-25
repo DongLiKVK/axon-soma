@@ -51,6 +51,8 @@ pub enum SlashCommand {
     SearchText(String),
     Approve(Option<String>),
     Reject(Option<String>),
+    ExtensionsList,
+    ExtensionToggle { id: String, enabled: bool },
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
@@ -106,6 +108,26 @@ impl SlashCommand {
             } else {
                 Some(rest.to_string())
             })),
+            "/ext" => {
+                if rest.is_empty() {
+                    Some(Self::ExtensionsList)
+                } else if let Some((action, id)) = rest.split_once(char::is_whitespace) {
+                    let id = id.trim();
+                    match (action, id.is_empty()) {
+                        ("on", false) => Some(Self::ExtensionToggle {
+                            id: id.to_string(),
+                            enabled: true,
+                        }),
+                        ("off", false) => Some(Self::ExtensionToggle {
+                            id: id.to_string(),
+                            enabled: false,
+                        }),
+                        _ => Some(Self::Help),
+                    }
+                } else {
+                    Some(Self::Help)
+                }
+            }
             "/mem" => {
                 if let Some((topic, content)) = rest.split_once(' ') {
                     let topic = topic.trim();
@@ -388,6 +410,18 @@ impl AppState {
                     },
                     format!("TOOL RESULT · {tool_name}"),
                     output_preview,
+                );
+            }
+            BridgeEvent::ExtensionStateChanged {
+                extension_id,
+                enabled,
+                status,
+                ..
+            } => {
+                self.push_feed(
+                    FeedKind::System,
+                    format!("EXT · {extension_id}"),
+                    format!("enabled={enabled} status={status}"),
                 );
             }
         }

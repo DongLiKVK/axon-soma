@@ -785,6 +785,12 @@
       case "session_created":
         refreshSessions();
         break;
+      case "extension_state_changed":
+        refreshExtensions();
+        if (ev.extension_id && ev.extension_id !== "*") {
+          showToast(`扩展 ${ev.extension_id} 状态：${ev.status}`);
+        }
+        break;
       default:
         break;
     }
@@ -942,10 +948,13 @@
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
       try {
-        await API.resolveApproval(state.activeSessionId, approval.approval_id, {
+        const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
           approve: true,
           timestamp_ms: Date.now(),
         });
+        if (res && res.continuation) {
+          showToast("已确认执行并完成后续回复");
+        }
       } catch (err) {
         showToast(`确认失败: ${err.message}`, true);
         approveBtn.disabled = false;
@@ -957,11 +966,14 @@
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
       try {
-        await API.resolveApproval(state.activeSessionId, approval.approval_id, {
+        const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
           approve: false,
           reason: "已取消",
           timestamp_ms: Date.now(),
         });
+        if (res && res.continuation) {
+          showToast("已取消操作并同步后续回复");
+        }
       } catch (err) {
         showToast(`取消失败: ${err.message}`, true);
         approveBtn.disabled = false;
@@ -1013,6 +1025,137 @@
     } catch {
       // ignore
     }
+  }
+
+  function extensionHealthMeta(health) {
+    if (health === "active") return { text: "已启用", cls: "badge-emerald", isolated: false };
+    if (health === "disabled") return { text: "已停用", cls: "badge-subtle", isolated: false };
+    if (health === "incompatible") return { text: "不兼容", cls: "badge-rose", isolated: true };
+    return { text: "已隔离", cls: "badge-amber", isolated: true };
+  }
+
+  async function refreshExtensions() {
+    const list = $("extensions-list");
+    if (!list) return;
+    try {
+      const ov = await API.listExtensions();
+      const badge = $("ext-contract-badge");
+      if (badge) badge.textContent = `Contract v${ov.contract_version || 1}`;
+      const items = Array.isArray(ov.extensions) ? ov.extensions : [];
+      list.replaceChildren();
+      if (!items.length) {
+        list.appendChild(
+          el("div", {
+            className: "empty-hint",
+            text: "尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。",
+          })
+        );
+        return;
+      }
+      for (const ext of items) {
+        const meta = extensionHealthMeta(ext.health);
+        const caps = Array.isArray(ext.required_capabilities) ? ext.required_capabilities : [];
+        const cardChildren = [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "ext-title", text: `${ext.name} (${ext.version})` }),
+            el("span", { className: `badge ${meta.cls}`, text: meta.text }),
+          ]),
+        ];
+        if (ext.description) {
+          cardChildren.push(el("div", { className: "ext-desc", text: ext.description }));
+        }
+        const metaLine = `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count}`;
+        cardChildren.push(el("div", { className: "ext-desc mono", text: metaLine }));
+        if (caps.length) {
+          cardChildren.push(
+            el(
+              "div",
+              { className: "ext-caps" },
+              caps.map((cap) => el("span", { className: "ext-cap-chip", text: cap }))
+            )
+          );
+        }
+        if (ext.diagnostic) {
+          cardChildren.push(el("div", { className: "ext-diag", text: ext.diagnostic }));
+        }
+
+        const actions = el("div", { className: "ext-actions" });
+        if (!meta.isolated) {
+          const toggleBtn = el("button", {
+            type: "button",
+            className: ext.enabled ? "btn btn-secondary btn-xs" : "btn btn-primary btn-xs",
+            text: ext.enabled ? "停用" : "启用",
+          });
+          toggleBtn.addEventListener("click", async () => {
+            try {
+              await API.toggleExtension(ext.id, {
+                enabled: !ext.enabled,
+                timestamp_ms: Date.now(),
+              });
+              await refreshExtensions();
+              showToast(`${ext.id} 已${ext.enabled ? "停用" : "启用"}`);
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+          actions.appendChild(toggleBtn);
+        }
+        const removeBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "移除",
+        });
+        removeBtn.addEventListener("click", async () => {
+          try {
+            await API.removeExtension(ext.id);
+            await refreshExtensions();
+            showToast(`已移除扩展 ${ext.id}`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        actions.appendChild(removeBtn);
+        cardChildren.push(actions);
+
+        list.appendChild(
+          el(
+            "article",
+            { className: `ext-card${meta.isolated ? " is-isolated" : ""}` },
+            cardChildren
+          )
+        );
+      }
+    } catch (err) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: `加载扩展失败: ${err.message}` })
+      );
+    }
+  }
+
+  async function installSampleExtension() {
+    const manifest = {
+      manifest_version: 1,
+      id: "rust-review-helper",
+      name: "Rust 审阅助手",
+      version: "1.0.0",
+      description: "声明式 Skill 包示例：提供克制、最小改动的代码审阅指引。",
+      required_capabilities: ["skills.v1"],
+      skills: [
+        {
+          id: "minimal-diff",
+          title: "最小改动与回归意识",
+          prompt_fragment: "优先给出最小修复差异，并补充一条针对根因的回归测试。",
+          trigger_hint: "审阅或修复 Rust 代码",
+        },
+      ],
+    };
+    const res = await API.installExtension({
+      manifest,
+      enable: true,
+      timestamp_ms: Date.now(),
+    });
+    await refreshExtensions();
+    showToast(`示例扩展 ${res.id} 状态：${res.health}`);
   }
 
   function syncToolFormFields() {
@@ -1272,6 +1415,18 @@
         case "/tui":
           await runOpenNativeTui();
           break;
+        case "/ext": {
+          const ov = await API.listExtensions();
+          const lines = (ov.extensions || []).map(
+            (e) => `${e.id} [${e.health}] v${e.version}${e.diagnostic ? ` - ${e.diagnostic}` : ""}`
+          );
+          appendFeed(
+            "system",
+            `EXTENSIONS (Contract v${ov.contract_version})`,
+            lines.length ? lines.join("\n") : "(none installed)"
+          );
+          break;
+        }
         case "/audit":
           await runExportAudit();
           break;
@@ -1406,6 +1561,8 @@
     if (menuGw) menuGw.addEventListener("click", openGatewayDialog);
     const menuTools = $("menu-open-tools");
     if (menuTools) menuTools.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "tools"); });
+    const menuExtensions = $("menu-open-extensions");
+    if (menuExtensions) menuExtensions.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "extensions"); refreshExtensions(); });
     const menuMemory = $("menu-open-memory");
     if (menuMemory) menuMemory.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "memory"); });
     const menuDispatch = $("menu-open-dispatch");
@@ -1494,6 +1651,54 @@
     $("btn-load-older").addEventListener("click", loadOlderRecords);
     $("tool-name-select").addEventListener("change", syncToolFormFields);
     syncToolFormFields();
+
+    const reloadExtBtn = $("btn-reload-extensions");
+    if (reloadExtBtn) {
+      reloadExtBtn.addEventListener("click", async () => {
+        try {
+          await API.reloadExtensions();
+          await refreshExtensions();
+          showToast("已重新加载扩展清单");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+    const sampleExtBtn = $("btn-install-sample-ext");
+    if (sampleExtBtn) {
+      sampleExtBtn.addEventListener("click", () => {
+        installSampleExtension().catch((err) => showToast(err.message, true));
+      });
+    }
+    const extForm = $("extension-install-form");
+    if (extForm) {
+      extForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const raw = $("ext-manifest-input").value.trim();
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (err) {
+          showToast(`JSON 格式错误: ${err.message}`, true);
+          return;
+        }
+        try {
+          const view = await API.installExtension({
+            manifest: parsed,
+            enable: true,
+            timestamp_ms: Date.now(),
+          });
+          await refreshExtensions();
+          if (view.health === "incompatible" || view.health === "degraded") {
+            showToast(`已隔离扩展 ${view.id}：${view.diagnostic || view.health}`, true);
+          } else {
+            showToast(`已安装扩展 ${view.id}`);
+          }
+        } catch (err) {
+          showToast(`安装失败: ${err.message}`, true);
+        }
+      });
+    }
 
     $("workspace-root-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1854,6 +2059,7 @@
 
     await refreshGatewayStatus();
     await refreshToolsOverview();
+    await refreshExtensions();
     await refreshEngine();
     state.engineTimer = setInterval(refreshEngine, 10000);
   }

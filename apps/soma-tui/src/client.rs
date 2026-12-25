@@ -12,9 +12,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
     AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
-    GatewayStatusView, InvokeToolRequest, InvokeToolResponse, PendingToolApproval,
-    ResolveApprovalRequest, RolloutPage, SessionDetail, SessionSummary, SubmitTurnRequest,
-    SwitchViewModeRequest, ToolsOverview, TurnOutcome, ViewMode, WriteMemoryRequest,
+    ExtensionRecordView, ExtensionsOverview, GatewayStatusView, InvokeToolRequest,
+    InvokeToolResponse, PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail,
+    SessionSummary, SubmitTurnRequest, SwitchViewModeRequest, ToggleExtensionRequest,
+    ToolsOverview, TurnOutcome, ViewMode, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -24,7 +25,7 @@ use url::Url;
 
 use crate::TuiError;
 
-const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 
 /// Loopback-only HTTP/1.1 + SSE client connecting `soma-tui` to `soma-core`.
 #[derive(Debug, Clone)]
@@ -89,6 +90,19 @@ impl BridgeHttpClient {
 
     pub async fn tools_overview(&self) -> Result<ToolsOverview, TuiError> {
         self.get_json("/v1/tools").await
+    }
+
+    pub async fn list_extensions(&self) -> Result<ExtensionsOverview, TuiError> {
+        self.get_json("/v1/extensions").await
+    }
+
+    pub async fn toggle_extension(
+        &self,
+        id: &str,
+        req: &ToggleExtensionRequest,
+    ) -> Result<ExtensionRecordView, TuiError> {
+        self.post_json(&format!("/v1/extensions/{id}/toggle"), req)
+            .await
     }
 
     pub async fn invoke_tool(
