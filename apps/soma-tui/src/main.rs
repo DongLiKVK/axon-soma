@@ -279,7 +279,7 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
             );
             false
         }
@@ -289,7 +289,14 @@ async fn execute_command(
                     let body = ov
                         .tools
                         .iter()
-                        .map(|t| format!("{} ({:?}): {}", t.name, t.access_mode, t.summary))
+                        .map(|t| {
+                            let tag = if t.name.starts_with("ext.") {
+                                " [mcp]"
+                            } else {
+                                ""
+                            };
+                            format!("{}{tag} ({:?}): {}", t.name, t.access_mode, t.summary)
+                        })
                         .collect::<Vec<_>>()
                         .join("\n");
                     state.push_feed(
@@ -353,7 +360,19 @@ async fn execute_command(
                     )
                     .await
                 {
-                    Ok(res) => state.push_feed(FeedKind::System, "APPROVED", res.status),
+                    Ok(res) => {
+                        let detail = match res
+                            .continuation
+                            .as_ref()
+                            .and_then(|c| c.output_text.as_deref())
+                        {
+                            Some(text) if !text.is_empty() => {
+                                format!("{} | next: {text}", res.status)
+                            }
+                            _ => res.status,
+                        };
+                        state.push_feed(FeedKind::System, "APPROVED", detail);
+                    }
                     Err(err) => state.push_feed(FeedKind::Error, "APPROVE ERROR", err.to_string()),
                 },
                 None => state.push_feed(FeedKind::System, "APPROVALS", "No pending approvals."),
@@ -589,8 +608,20 @@ async fn execute_command(
                         ov.extensions
                             .iter()
                             .map(|e| {
+                                let mcp_info = if e.mcp_servers_count > 0 {
+                                    let st = match e.mcp_runtime_status {
+                                        Some(soma_core::McpRuntimeStatus::Running) => "running",
+                                        Some(soma_core::McpRuntimeStatus::Degraded) => "degraded",
+                                        Some(soma_core::McpRuntimeStatus::Stopped) | None => {
+                                            "stopped"
+                                        }
+                                    };
+                                    format!(" mcp={st}({} tools)", e.mcp_tools_count)
+                                } else {
+                                    String::new()
+                                };
                                 format!(
-                                    "{} [{:?}] v{}{}",
+                                    "{} [{:?}]{mcp_info} v{}{}",
                                     e.id,
                                     e.health,
                                     e.version,
@@ -627,7 +658,24 @@ async fn execute_command(
                 Ok(view) => state.push_feed(
                     FeedKind::System,
                     format!("EXT · {}", view.id),
-                    format!("health={:?} enabled={}", view.health, view.enabled),
+                    format!(
+                        "health={:?} enabled={} tools={}",
+                        view.health, view.enabled, view.mcp_tools_count
+                    ),
+                ),
+                Err(err) => state.push_feed(FeedKind::Error, "EXT ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::ExtensionRestart(id) => {
+            match client.restart_extension(&id).await {
+                Ok(view) => state.push_feed(
+                    FeedKind::System,
+                    format!("EXT RESTART · {}", view.id),
+                    format!(
+                        "health={:?} mcp={:?} tools={}",
+                        view.health, view.mcp_runtime_status, view.mcp_tools_count
+                    ),
                 ),
                 Err(err) => state.push_feed(FeedKind::Error, "EXT ERROR", err.to_string()),
             }

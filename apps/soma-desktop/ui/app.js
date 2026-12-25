@@ -4,6 +4,15 @@
   const API = window.SomaAPI;
   const CLIENT_ID = "soma-desktop-ui";
   const MAX_DOM_CARDS = 80;
+  const ALLOWED_THEME_TOKENS = [
+    "--accent",
+    "--accent-soft",
+    "--accent-ink",
+    "--bg-canvas",
+    "--bg-rail",
+    "--bg-surface",
+    "--bg-user-bubble",
+  ];
   const WINDOW_ID =
     window.crypto && typeof window.crypto.randomUUID === "function"
       ? window.crypto.randomUUID()
@@ -43,6 +52,7 @@
     activeDetail: null,
     viewMode: "studio",
     studioIntent: "chat",
+    sessionFilter: "",
     composerTab: "turn",
     sse: null,
     lastAuditJson: "",
@@ -54,6 +64,8 @@
     pendingApprovals: new Map(),
     approvalCards: new Map(),
     hasConversation: false,
+    activeThemeTokens: {},
+    activeRoutingHints: [],
     engineTimer: null,
     toastTimer: null,
   };
@@ -461,6 +473,46 @@
     }
   }
 
+  const PANEL_LABELS = {
+    tools: "工作区",
+    extensions: "扩展",
+    dispatch: "算力",
+    memory: "记忆",
+    audit: "审计",
+  };
+
+  function setDrawerView(viewName) {
+    const view = PANEL_LABELS[viewName] ? viewName : "home";
+    const drawer = $("right-drawer");
+    if (drawer) drawer.setAttribute("data-panel-view", view);
+
+    document.querySelectorAll("[data-drawer-tab]").forEach((b) =>
+      b.classList.toggle("is-active", b.dataset.drawerTab === view)
+    );
+    document.querySelectorAll(".drawer-pane").forEach((p) =>
+      p.classList.toggle("is-active", p.id === `pane-${view}`)
+    );
+
+    const homeLabel = $("drawer-home-label");
+    const crumb = $("drawer-current-label");
+    if (view === "home") {
+      if (homeLabel) homeLabel.textContent = "开始";
+      if (crumb) {
+        crumb.textContent = "";
+        crumb.classList.add("is-hidden");
+      }
+    } else {
+      if (homeLabel) homeLabel.textContent = "← 开始";
+      if (crumb) {
+        crumb.textContent = `· ${PANEL_LABELS[view]}`;
+        crumb.classList.remove("is-hidden");
+      }
+    }
+
+    if (view === "dispatch") refreshEngine();
+    if (view === "extensions" && typeof refreshExtensions === "function") refreshExtensions();
+  }
+
   function setInspectorOpen(open, tabName) {
     const drawer = $("right-drawer");
     const toggle = $("btn-toggle-inspector");
@@ -468,9 +520,8 @@
     drawer.classList.toggle("is-collapsed", !open);
     drawer.inert = !open;
     if (toggle) toggle.setAttribute("aria-expanded", String(open));
-    if (open && tabName) {
-      const btn = document.querySelector(`[data-drawer-tab="${tabName}"]`);
-      if (btn) btn.click();
+    if (open) {
+      setDrawerView(tabName || "home");
     }
   }
 
@@ -541,6 +592,7 @@
       $("btn-mode-geek").classList.toggle("is-active", normalized === "geek_tui");
       $("ribbon-view-mode").textContent = mode;
       $("status-mode-badge").textContent = `[${normalized.toUpperCase()}]`;
+      applyExtensionThemeTokens();
       syncWelcomeVisibility();
     };
     const routeFocus = () => {
@@ -575,11 +627,15 @@
   function renderSessions() {
     const list = $("session-list");
     list.replaceChildren();
-    if (!state.sessions.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: "暂无会话" }));
+    const filter = (state.sessionFilter || "").trim().toLowerCase();
+    const filtered = filter
+      ? state.sessions.filter((s) => String(s.session_id || "").toLowerCase().includes(filter))
+      : state.sessions;
+    if (!filtered.length) {
+      list.appendChild(el("div", { className: "empty-hint", text: filter ? "无匹配对话" : "暂无会话" }));
       return;
     }
-    for (const s of state.sessions) {
+    for (const s of filtered) {
       const active = s.session_id === state.activeSessionId;
       const btn = el(
         "button",
@@ -787,6 +843,7 @@
         break;
       case "extension_state_changed":
         refreshExtensions();
+        refreshToolsOverview();
         if (ev.extension_id && ev.extension_id !== "*") {
           showToast(`扩展 ${ev.extension_id} 状态：${ev.status}`);
         }
@@ -918,6 +975,9 @@
     const args = approval.call.arguments || {};
     if (tool === "write_file" && args.path) return `需要你确认：准备修改 ${args.path}`;
     if (tool === "run_command") return "需要你确认：准备运行命令";
+    if (typeof tool === "string" && tool.startsWith("ext.")) {
+      return `需要你确认：外部工具 ${tool}`;
+    }
     return `需要你确认：${tool}`;
   }
 
@@ -1027,11 +1087,32 @@
     }
   }
 
+  function applyExtensionThemeTokens() {
+    const rootStyle = document.documentElement.style;
+    const tokens =
+      state.viewMode === "studio" && state.activeThemeTokens && typeof state.activeThemeTokens === "object"
+        ? state.activeThemeTokens
+        : {};
+    for (const key of ALLOWED_THEME_TOKENS) {
+      if (Object.prototype.hasOwnProperty.call(tokens, key) && typeof tokens[key] === "string" && tokens[key].trim()) {
+        rootStyle.setProperty(key, tokens[key].trim());
+      } else {
+        rootStyle.removeProperty(key);
+      }
+    }
+  }
+
   function extensionHealthMeta(health) {
     if (health === "active") return { text: "已启用", cls: "badge-emerald", isolated: false };
     if (health === "disabled") return { text: "已停用", cls: "badge-subtle", isolated: false };
     if (health === "incompatible") return { text: "不兼容", cls: "badge-rose", isolated: true };
-    return { text: "已隔离", cls: "badge-amber", isolated: true };
+    return { text: "已降级", cls: "badge-amber", isolated: true };
+  }
+
+  function mcpStatusMeta(status) {
+    if (status === "running") return { text: "MCP 运行中", cls: "badge-emerald" };
+    if (status === "degraded") return { text: "MCP 已降级", cls: "badge-amber" };
+    return { text: "MCP 已停用", cls: "badge-subtle" };
   }
 
   async function refreshExtensions() {
@@ -1041,8 +1122,31 @@
       const ov = await API.listExtensions();
       const badge = $("ext-contract-badge");
       if (badge) badge.textContent = `Contract v${ov.contract_version || 1}`;
+      state.activeThemeTokens =
+        ov.active_theme_tokens && typeof ov.active_theme_tokens === "object"
+          ? ov.active_theme_tokens
+          : {};
+      state.activeRoutingHints = Array.isArray(ov.active_routing_hints)
+        ? ov.active_routing_hints
+        : [];
+      applyExtensionThemeTokens();
+
       const items = Array.isArray(ov.extensions) ? ov.extensions : [];
       list.replaceChildren();
+      if (state.activeRoutingHints.length) {
+        const hintLines = state.activeRoutingHints.map((h) => {
+          const parts = [h.extension_id];
+          if (h.preferred_model) parts.push(`model=${h.preferred_model}`);
+          if (h.preferred_cost_tier) parts.push(`tier=${h.preferred_cost_tier}`);
+          return parts.join(" · ");
+        });
+        list.appendChild(
+          el("div", { className: "ext-routing-hint" }, [
+            el("strong", { text: "路由建议（仅提示，不覆盖当前网关）" }),
+            el("div", { className: "mono", text: hintLines.join(" | ") }),
+          ])
+        );
+      }
       if (!items.length) {
         list.appendChild(
           el("div", {
@@ -1055,16 +1159,28 @@
       for (const ext of items) {
         const meta = extensionHealthMeta(ext.health);
         const caps = Array.isArray(ext.required_capabilities) ? ext.required_capabilities : [];
+        const hasMcp = Number(ext.mcp_servers_count || 0) > 0;
+        const mcpTools = Array.isArray(ext.mcp_tools) ? ext.mcp_tools : [];
+        const mcpToolsCount = Number(ext.mcp_tools_count ?? mcpTools.length);
+        const badgeNodes = [];
+        if (hasMcp) {
+          const mMeta = mcpStatusMeta(ext.mcp_runtime_status || "stopped");
+          badgeNodes.push(el("span", { className: `badge ${mMeta.cls}`, text: mMeta.text }));
+        }
+        badgeNodes.push(el("span", { className: `badge ${meta.cls}`, text: meta.text }));
+
         const cardChildren = [
           el("div", { className: "card-head-inline" }, [
             el("span", { className: "ext-title", text: `${ext.name} (${ext.version})` }),
-            el("span", { className: `badge ${meta.cls}`, text: meta.text }),
+            el("div", { className: "ext-badges" }, badgeNodes),
           ]),
         ];
         if (ext.description) {
           cardChildren.push(el("div", { className: "ext-desc", text: ext.description }));
         }
-        const metaLine = `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count}`;
+        const metaLine = hasMcp
+          ? `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count} · tools=${mcpToolsCount}`
+          : `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count}`;
         cardChildren.push(el("div", { className: "ext-desc mono", text: metaLine }));
         if (caps.length) {
           cardChildren.push(
@@ -1075,12 +1191,54 @@
             )
           );
         }
+        if (mcpTools.length) {
+          cardChildren.push(
+            el("details", { className: "ext-tools-details" }, [
+              el("summary", {
+                className: "ext-tools-summary",
+                text: `已发现外部工具 (${mcpTools.length})`,
+              }),
+              el(
+                "ul",
+                { className: "ext-tools-list" },
+                mcpTools.map((t) => el("li", { className: "ext-tool-item mono", text: t }))
+              ),
+            ])
+          );
+        }
         if (ext.diagnostic) {
           cardChildren.push(el("div", { className: "ext-diag", text: ext.diagnostic }));
         }
 
         const actions = el("div", { className: "ext-actions" });
-        if (!meta.isolated) {
+        if (hasMcp && ext.health !== "incompatible") {
+          const restartBtn = el("button", {
+            type: "button",
+            className: "btn btn-secondary btn-xs",
+            text: "重启",
+          });
+          restartBtn.addEventListener("click", async () => {
+            restartBtn.disabled = true;
+            try {
+              const updated = await API.restartExtension(ext.id);
+              await refreshExtensions();
+              await refreshToolsOverview();
+              if (updated && updated.health === "degraded") {
+                showToast(`${ext.id} 重启后仍降级：${updated.diagnostic || "见诊断"}`, true);
+              } else {
+                showToast(`已重启扩展 ${ext.id}`);
+              }
+            } catch (err) {
+              showToast(`重启失败: ${err.message}`, true);
+            } finally {
+              restartBtn.disabled = false;
+            }
+          });
+          actions.appendChild(restartBtn);
+        }
+        const canDisable = Boolean(ext.enabled);
+        const canEnable = !meta.isolated || (hasMcp && ext.health === "degraded");
+        if (canDisable || canEnable) {
           const toggleBtn = el("button", {
             type: "button",
             className: ext.enabled ? "btn btn-secondary btn-xs" : "btn btn-primary btn-xs",
@@ -1088,12 +1246,13 @@
           });
           toggleBtn.addEventListener("click", async () => {
             try {
-              await API.toggleExtension(ext.id, {
+              const updated = await API.toggleExtension(ext.id, {
                 enabled: !ext.enabled,
                 timestamp_ms: Date.now(),
               });
               await refreshExtensions();
-              showToast(`${ext.id} 已${ext.enabled ? "停用" : "启用"}`);
+              await refreshToolsOverview();
+              showToast(`${ext.id} 已${updated.enabled ? "启用" : "停用"}`);
             } catch (err) {
               showToast(err.message, true);
             }
@@ -1109,6 +1268,7 @@
           try {
             await API.removeExtension(ext.id);
             await refreshExtensions();
+            await refreshToolsOverview();
             showToast(`已移除扩展 ${ext.id}`);
           } catch (err) {
             showToast(err.message, true);
@@ -1417,9 +1577,13 @@
           break;
         case "/ext": {
           const ov = await API.listExtensions();
-          const lines = (ov.extensions || []).map(
-            (e) => `${e.id} [${e.health}] v${e.version}${e.diagnostic ? ` - ${e.diagnostic}` : ""}`
-          );
+          const lines = (ov.extensions || []).map((e) => {
+            const mcpInfo =
+              e.mcp_servers_count > 0
+                ? ` mcp=${e.mcp_runtime_status || "stopped"}(${e.mcp_tools_count || 0} tools)`
+                : "";
+            return `${e.id} [${e.health}]${mcpInfo} v${e.version}${e.diagnostic ? ` - ${e.diagnostic}` : ""}`;
+          });
           appendFeed(
             "system",
             `EXTENSIONS (Contract v${ov.contract_version})`,
@@ -1897,15 +2061,52 @@
       }
     });
 
+    const filterBtn = $("btn-filter-sessions");
+    const filterInput = $("session-filter-input");
+    if (filterBtn && filterInput) {
+      filterBtn.addEventListener("click", () => {
+        const hidden = filterInput.classList.toggle("is-hidden");
+        filterBtn.setAttribute("aria-expanded", String(!hidden));
+        if (!hidden) {
+          filterInput.focus();
+        } else {
+          filterInput.value = "";
+          state.sessionFilter = "";
+          renderSessions();
+        }
+      });
+      filterInput.addEventListener("input", () => {
+        state.sessionFilter = filterInput.value;
+        renderSessions();
+      });
+    }
+
+    const drawerHomeBtn = $("btn-drawer-home");
+    if (drawerHomeBtn) drawerHomeBtn.addEventListener("click", () => setDrawerView("home"));
+
+    const expandDrawerBtn = $("btn-expand-drawer");
+    if (expandDrawerBtn) {
+      expandDrawerBtn.addEventListener("click", () => {
+        const drawer = $("right-drawer");
+        if (!drawer) return;
+        const expanded = drawer.classList.toggle("is-expanded");
+        expandDrawerBtn.setAttribute("aria-pressed", String(expanded));
+      });
+    }
+
+    document.querySelectorAll("[data-panel-launch]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.panelLaunch;
+        if (target === "geek") switchViewModeRemote("geek_tui");
+        else if (target === "tui") runOpenNativeTui();
+        else if (target === "gateway") openGatewayDialog();
+        else setDrawerView(target);
+      });
+    });
+
     document.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const target = btn.dataset.drawerTab;
-        document.querySelectorAll("[data-drawer-tab]").forEach((b) =>
-          b.classList.toggle("is-active", b === btn)
-        );
-        document.querySelectorAll(".drawer-pane").forEach((p) =>
-          p.classList.toggle("is-active", p.id === `pane-${target}`)
-        );
+        setDrawerView(btn.dataset.drawerTab);
       });
     });
 

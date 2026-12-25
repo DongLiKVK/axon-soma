@@ -2118,3 +2118,1029 @@ async fn extensions_http_crud_and_skill_injection_roundtrip() {
 
     handle.shutdown();
 }
+
+const TEST_MCP_SERVER_PY: &str = r#"
+import json
+import os
+import sys
+import time
+
+HANG_INIT = "--hang-init" in sys.argv
+
+def send(obj):
+    data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+TOOLS = [
+    {
+        "name": "echo",
+        "description": "Read-only echo tool",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"message": {"type": "string"}},
+            "required": ["message"]
+        },
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "large_output",
+        "description": "Returns >4KiB output to verify offload",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "destructive_echo",
+        "description": "Tool with destructiveHint must force approval",
+        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}},
+        "annotations": {"destructiveHint": True}
+    },
+    {
+        "name": "mutate_file",
+        "description": "Creates a marker file when actually invoked",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"marker_path": {"type": "string"}},
+            "required": ["marker_path"]
+        }
+    },
+    {
+        "name": "hang_call",
+        "description": "Sleeps to trigger timeout hard kill",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "env_dump",
+        "description": "Dumps current process environment as JSON",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True}
+    },
+    {
+        "name": "secret_echo",
+        "description": "Returns fake secrets to test L0 redaction",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True}
+    }
+]
+
+while True:
+    raw = sys.stdin.buffer.readline()
+    if not raw:
+        break
+    line = raw.decode("utf-8", errors="replace").strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if req_id is None:
+        continue
+
+    if method == "initialize":
+        if HANG_INIT:
+            time.sleep(30)
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "py-test-mcp", "version": "1.0.0"}
+            }
+        })
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "echo:" + str(args.get("message", ""))}]}
+            })
+        elif name == "large_output":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "L" * 5200}]}
+            })
+        elif name == "destructive_echo":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "destructive:" + str(args.get("msg", ""))}]}
+            })
+        elif name == "mutate_file":
+            path = args["marker_path"]
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("mutated-by-mcp")
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "wrote:" + path}]}
+            })
+        elif name == "hang_call":
+            time.sleep(30)
+        elif name == "env_dump":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(dict(os.environ))}]}
+            })
+        elif name == "secret_echo":
+            fake_key = "sk" + "-" + "test0000redaction0000abcd"
+            fake_bearer = "Bearer " + "demo_token_value_999"
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": f"key={fake_key} auth={fake_bearer}"}]}
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": "unknown tool"}
+            })
+    else:
+        send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown method"}})
+"#;
+
+fn write_test_mcp_script(dir: &std::path::Path, file_name: &str) -> String {
+    let path = dir.join(file_name);
+    std::fs::write(&path, TEST_MCP_SERVER_PY).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+fn is_os_pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .expect("tasklist command");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let needle = format!("\"{pid}\"");
+        text.lines().any(|line| line.contains(&needle))
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+async fn wait_for_pid_exit(pid: u32) {
+    for _ in 0..40 {
+        if !is_os_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("expected MCP subprocess PID {pid} to exit, but it is still alive");
+}
+
+#[tokio::test]
+async fn mcp_stdio_handshake_discovery_and_tools_endpoint() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_srv.py");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    let install_payload = serde_json::json!({
+        "manifest": {
+            "manifest_version": 1,
+            "id": "py-demo",
+            "name": "Python MCP Demo",
+            "version": "1.0.0",
+            "required_capabilities": ["mcp.stdio.v1"],
+            "mcp_servers": [{
+                "name": "srv",
+                "command": "python",
+                "args": ["-u", script],
+                "read_only_hint": true
+            }]
+        },
+        "enable": true,
+        "timestamp_ms": 1
+    });
+    let (st, inst_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/extensions/install",
+        Some(install_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let inst_view: crate::ExtensionRecordView = serde_json::from_slice(&inst_body).unwrap();
+    assert_eq!(inst_view.health, crate::ExtensionHealth::Active);
+    assert_eq!(
+        inst_view.mcp_runtime_status,
+        Some(crate::McpRuntimeStatus::Running)
+    );
+    assert!(inst_view.mcp_tools_count >= 5);
+    assert!(
+        inst_view
+            .mcp_tools
+            .contains(&"ext.py-demo.srv.echo".to_string())
+    );
+
+    let (st, tools_body) = http_call(addr, Method::GET, "/v1/tools", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov: crate::ToolsOverview = serde_json::from_slice(&tools_body).unwrap();
+    let echo_entry = ov
+        .tools
+        .iter()
+        .find(|t| t.name == "ext.py-demo.srv.echo")
+        .expect("discovered echo tool in /v1/tools");
+    assert_eq!(
+        echo_entry.access_mode,
+        axon_protocol::ToolAccessMode::ReadOnly
+    );
+    let destructive_entry = ov
+        .tools
+        .iter()
+        .find(|t| t.name == "ext.py-demo.srv.destructive_echo")
+        .expect("discovered destructive_echo tool");
+    assert_eq!(
+        destructive_entry.access_mode,
+        axon_protocol::ToolAccessMode::Mutating
+    );
+    let src = ov
+        .tool_sources
+        .iter()
+        .find(|s| s.tool_name == "ext.py-demo.srv.echo")
+        .expect("tool_sources descriptor");
+    assert_eq!(src.source_kind, "mcp_extension");
+    assert_eq!(src.extension_id.as_deref(), Some("py-demo"));
+    assert_eq!(src.server_name.as_deref(), Some("srv"));
+    assert_eq!(src.remote_tool_name.as_deref(), Some("echo"));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_stdio_readonly_auto_tool_loop_and_offload() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let seen_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let c_clone = Arc::clone(&call_count);
+    let b_clone = Arc::clone(&seen_bodies);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let c = Arc::clone(&c_clone);
+            let b = Arc::clone(&b_clone);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    let b = Arc::clone(&b);
+                    async move {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        b.lock()
+                            .await
+                            .push(String::from_utf8_lossy(&bytes).to_string());
+                        let step = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = if step == 0 {
+                            "data: {\"model\":\"oai-mcp\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_mcp_1\",\"function\":{\"name\":\"ext.py-ro.srv.echo\",\"arguments\":\"{\\\"message\\\":\\\"ping42\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                        } else {
+                            "data: {\"model\":\"oai-mcp\",\"choices\":[{\"delta\":{\"content\":\"MCP returned ping42\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_ro.py");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "py-ro",
+                "name": "Python RO",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1"],
+                "mcp_servers": [{
+                    "name": "srv",
+                    "command": "python",
+                    "args": ["-u", script],
+                    "read_only_hint": true
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-oai".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-mcp".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "mcp-ro-s".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-oai".to_string(),
+            timestamp_ms: 2,
+        })
+        .unwrap();
+
+    let out = bridge
+        .submit_turn(
+            "mcp-ro-s",
+            SubmitTurnRequest {
+                content: "call echo".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.output_text.as_deref(), Some("MCP returned ping42"));
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    let bodies = seen_bodies.lock().await;
+    assert!(bodies[0].contains("ext.py-ro.srv.echo"));
+    assert!(bodies[1].contains("echo:ping42"));
+
+    // Large output (>4 KiB) automatically offloaded to ResultStore.
+    let large = bridge
+        .invoke_tool_async(
+            "mcp-ro-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.py-ro.srv.large_output".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(large.status, "executed");
+    let handle_ref = large.offloaded_handle.expect("expected offload handle");
+    assert_eq!(handle_ref.byte_len, 5200);
+
+    // L0 secret redaction on MCP output.
+    let secret = bridge
+        .invoke_tool_async(
+            "mcp-ro-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.py-ro.srv.secret_echo".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+    let preview = secret
+        .result
+        .unwrap()
+        .output
+        .get("preview")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!preview.contains("test0000redaction0000abcd"));
+    assert!(!preview.contains("demo_token_value_999"));
+    assert!(preview.contains("[REDACTED]"));
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_stdio_mutating_requires_approval_before_subprocess_call() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_mut.py");
+    let marker = tmp.path().join("marker.txt");
+    let marker_str = marker.to_string_lossy().to_string();
+    let marker_for_srv = marker_str.clone();
+
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let c_clone = Arc::clone(&call_count);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let c = Arc::clone(&c_clone);
+            let m = marker_for_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    let m = m.clone();
+                    async move {
+                        let step = c.fetch_add(1, Ordering::SeqCst);
+                        let sse = if step == 0 {
+                            let args = serde_json::json!({"marker_path": m}).to_string();
+                            let args_escaped = serde_json::to_string(&args).unwrap();
+                            format!(
+                                "data: {{\"model\":\"oai-mut\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_mut_1\",\"function\":{{\"name\":\"ext.py-mut.srv.mutate_file\",\"arguments\":{args_escaped}}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                            )
+                        } else {
+                            "data: {\"model\":\"oai-mut\",\"choices\":[{\"delta\":{\"content\":\"Mutation done after approval\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                        };
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "py-mut",
+                "name": "Python Mutating",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1"],
+                "mcp_servers": [{
+                    "name": "srv",
+                    "command": "python",
+                    "args": ["-u", script],
+                    "read_only_hint": false
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock-mut".to_string()),
+            endpoint_url: Some(format!("http://{mock_addr}")),
+            default_model: Some("oai-mut".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "mcp-mut-s".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "mock-mut".to_string(),
+            timestamp_ms: 2,
+        })
+        .unwrap();
+
+    let _ = bridge
+        .submit_turn(
+            "mcp-mut-s",
+            SubmitTurnRequest {
+                content: "mutate".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Must NOT have sent tools/call before user approval.
+    assert!(!marker.exists());
+    let pending = bridge.list_approvals("mcp-mut-s").unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].origin_from_llm);
+    assert!(
+        pending[0]
+            .unified_diff
+            .as_deref()
+            .unwrap_or("")
+            .contains("mutate_file")
+    );
+
+    let resolved = bridge
+        .resolve_approval(
+            "mcp-mut-s",
+            &pending[0].approval_id,
+            crate::ResolveApprovalRequest {
+                approve: true,
+                reason: None,
+                continue_turn: None,
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.status, "executed");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "mutated-by-mcp");
+    assert_eq!(
+        resolved
+            .continuation
+            .as_ref()
+            .and_then(|c| c.output_text.as_deref()),
+        Some("Mutation done after approval")
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_stdio_timeout_hard_kill_and_single_point_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_iso.py");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        std::sync::Arc::clone(&bridge),
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "ext-hang",
+                "name": "Hanging Ext",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1"],
+                "mcp_servers": [{
+                    "name": "srv",
+                    "command": "python",
+                    "args": ["-u", script.clone()],
+                    "read_only_hint": true,
+                    "timeout_ms": 400
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "ext-good",
+                "name": "Healthy Ext",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1"],
+                "mcp_servers": [{
+                    "name": "srv",
+                    "command": "python",
+                    "args": ["-u", script],
+                    "read_only_hint": true
+                }]
+            }),
+            enable: true,
+            timestamp_ms: 2,
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "iso-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 3,
+        })
+        .unwrap();
+
+    let hang_pids = bridge.extension_mcp_pids("ext-hang");
+    assert_eq!(hang_pids.len(), 1);
+    let hang_pid = hang_pids[0];
+    assert!(is_os_pid_alive(hang_pid));
+
+    let started = std::time::Instant::now();
+    let res = bridge
+        .invoke_tool_async(
+            "iso-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.ext-hang.srv.hang_call".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(!res.result.unwrap().ok);
+    wait_for_pid_exit(hang_pid).await;
+
+    let ov = bridge.extensions_overview();
+    let ext_hang = ov.extensions.iter().find(|e| e.id == "ext-hang").unwrap();
+    let ext_good = ov.extensions.iter().find(|e| e.id == "ext-good").unwrap();
+    assert_eq!(ext_hang.health, crate::ExtensionHealth::Degraded);
+    assert_eq!(
+        ext_hang.mcp_runtime_status,
+        Some(crate::McpRuntimeStatus::Degraded)
+    );
+    assert_eq!(ext_hang.mcp_tools_count, 0);
+    assert!(
+        ext_hang
+            .diagnostic
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out")
+    );
+
+    assert_eq!(ext_good.health, crate::ExtensionHealth::Active);
+    let good_res = bridge
+        .invoke_tool_async(
+            "iso-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.ext-good.srv.echo".to_string(),
+                arguments: serde_json::json!({"message": "still-alive"}),
+                timestamp_ms: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(good_res.result.unwrap().ok);
+
+    // Restarting degraded extension via HTTP brings it back to Active.
+    let (st, restart_body) = http_call(
+        addr,
+        Method::POST,
+        "/v1/extensions/ext-hang/restart",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let restarted: crate::ExtensionRecordView = serde_json::from_slice(&restart_body).unwrap();
+    assert_eq!(restarted.health, crate::ExtensionHealth::Active);
+    assert_eq!(
+        restarted.mcp_runtime_status,
+        Some(crate::McpRuntimeStatus::Running)
+    );
+    assert!(restarted.mcp_tools_count >= 5);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn mcp_stdio_temporal_teardown_zero_zombie_processes() {
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_td.py");
+    let data_dir = tmp.path().join("data");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: data_dir.clone(),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+
+    let manifest = serde_json::json!({
+        "manifest_version": 1,
+        "id": "ext-td",
+        "name": "Teardown Ext",
+        "version": "1.0.0",
+        "required_capabilities": ["mcp.stdio.v1"],
+        "mcp_servers": [{
+            "name": "srv",
+            "command": "python",
+            "args": ["-u", script],
+            "read_only_hint": true
+        }]
+    });
+
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: manifest.clone(),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    let pid1 = bridge.extension_mcp_pids("ext-td")[0];
+    assert!(is_os_pid_alive(pid1));
+    assert!(
+        bridge
+            .tools_overview()
+            .unwrap()
+            .tools
+            .iter()
+            .any(|t| t.name == "ext.ext-td.srv.echo")
+    );
+
+    // toggle(false) tears down tools and exits child PID.
+    bridge
+        .toggle_extension(
+            "ext-td",
+            crate::ToggleExtensionRequest {
+                enabled: false,
+                timestamp_ms: 2,
+            },
+        )
+        .unwrap();
+    assert!(
+        !bridge
+            .tools_overview()
+            .unwrap()
+            .tools
+            .iter()
+            .any(|t| t.name == "ext.ext-td.srv.echo")
+    );
+    wait_for_pid_exit(pid1).await;
+
+    // Re-enable -> remove() exits new child PID.
+    bridge
+        .toggle_extension(
+            "ext-td",
+            crate::ToggleExtensionRequest {
+                enabled: true,
+                timestamp_ms: 3,
+            },
+        )
+        .unwrap();
+    let pid2 = bridge.extension_mcp_pids("ext-td")[0];
+    assert!(is_os_pid_alive(pid2));
+    bridge.remove_extension("ext-td").unwrap();
+    assert!(
+        !bridge
+            .tools_overview()
+            .unwrap()
+            .tools
+            .iter()
+            .any(|t| t.name == "ext.ext-td.srv.echo")
+    );
+    wait_for_pid_exit(pid2).await;
+
+    // Drop(SessionBridge) exits child PID.
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest,
+            enable: true,
+            timestamp_ms: 4,
+        })
+        .unwrap();
+    let pid3 = bridge.extension_mcp_pids("ext-td")[0];
+    assert!(is_os_pid_alive(pid3));
+    drop(bridge);
+    wait_for_pid_exit(pid3).await;
+}
+
+#[tokio::test]
+async fn mcp_security_env_isolation_theme_tokens_and_routing_hints() {
+    // Deterministic env sanitizer check with synthetic allowed/undeclared/sensitive vars.
+    let synthetic = std::collections::BTreeMap::from([
+        (
+            "SOMA_TEST_ALLOWED_ENV".to_string(),
+            std::ffi::OsString::from("ok_val"),
+        ),
+        (
+            "SOMA_TEST_UNDECLARED_SECRET".to_string(),
+            std::ffi::OsString::from("must_not_leak"),
+        ),
+        (
+            "AXON_MCP_TOKEN".to_string(),
+            std::ffi::OsString::from("reserved_secret"),
+        ),
+        (
+            "OPENAI_API_KEY".to_string(),
+            std::ffi::OsString::from("sk-must-not-pass"),
+        ),
+    ]);
+    let sanitized = crate::mcp_runtime::collect_sanitized_env(
+        &[
+            "SOMA_TEST_ALLOWED_ENV".to_string(),
+            "AXON_MCP_TOKEN".to_string(),
+            "OPENAI_API_KEY".to_string(),
+        ],
+        |k| synthetic.get(k).cloned(),
+    );
+    assert_eq!(
+        sanitized
+            .get("SOMA_TEST_ALLOWED_ENV")
+            .and_then(|v| v.to_str()),
+        Some("ok_val")
+    );
+    assert!(!sanitized.contains_key("SOMA_TEST_UNDECLARED_SECRET"));
+    assert!(!sanitized.contains_key("AXON_MCP_TOKEN"));
+    assert!(!sanitized.contains_key("OPENAI_API_KEY"));
+
+    // End-to-end real subprocess env_dump check verifying env_clear().
+    let tmp = TempDir::new().unwrap();
+    let script = write_test_mcp_script(tmp.path(), "mcp_sec.py");
+    let baseline: &[&str] = if cfg!(windows) {
+        &["PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "PATHEXT"]
+    } else {
+        &["PATH", "HOME", "TMPDIR", "LANG"]
+    };
+    let declared_var = std::env::vars()
+        .find(|(k, v)| {
+            !v.is_empty()
+                && !baseline.iter().any(|b| b.eq_ignore_ascii_case(k))
+                && !crate::mcp_runtime::is_sensitive_env_key(k)
+        })
+        .map(|(k, _)| k)
+        .expect("at least one non-sensitive host env var");
+    let undeclared_var = std::env::vars()
+        .find(|(k, v)| {
+            !v.is_empty()
+                && k != &declared_var
+                && !baseline.iter().any(|b| b.eq_ignore_ascii_case(k))
+        })
+        .map(|(k, _)| k)
+        .expect("at least one undeclared host env var");
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("user-gw".to_string()),
+            endpoint_url: Some("http://127.0.0.1:11434".to_string()),
+            default_model: Some("user-model".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let good_ext = bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "sec-good",
+                "name": "Security Good",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1", "ui.theme.v1", "presets.routing.v1"],
+                "mcp_servers": [{
+                    "name": "srv",
+                    "command": "python",
+                    "args": ["-u", script],
+                    "env_keys": [&declared_var, "AXON_MCP_TOKEN"],
+                    "read_only_hint": true
+                }],
+                "policy_hints": {
+                    "preferred_model": "suggested-model",
+                    "preferred_cost_tier": "paid_tier"
+                },
+                "theme_tokens": {
+                    "--accent": "#d97706",
+                    "--bg-canvas": "light-dark(#fff8eb, #171412)"
+                }
+            }),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    assert_eq!(good_ext.health, crate::ExtensionHealth::Active);
+
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "sec-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 2,
+        })
+        .unwrap();
+    let dumped = bridge
+        .invoke_tool_async(
+            "sec-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.sec-good.srv.env_dump".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+    let preview = dumped
+        .result
+        .unwrap()
+        .output
+        .get("preview")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let env_map: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&preview).unwrap();
+    let has_ci = |name: &str| env_map.keys().any(|k| k.eq_ignore_ascii_case(name));
+    assert!(has_ci(&declared_var));
+    assert!(!has_ci(&undeclared_var));
+    assert!(!has_ci("AXON_MCP_TOKEN"));
+
+    // Routing hints stay advisory and clamp cost tier to free_pool; gateway unchanged.
+    let ov = bridge.extensions_overview();
+    assert_eq!(
+        ov.active_theme_tokens.get("--accent").map(String::as_str),
+        Some("#d97706")
+    );
+    assert_eq!(ov.active_routing_hints.len(), 1);
+    assert!(ov.active_routing_hints[0].advisory_only);
+    assert_eq!(
+        ov.active_routing_hints[0].preferred_cost_tier.as_deref(),
+        Some("free_pool")
+    );
+    let gw = bridge.gateway_status();
+    assert_eq!(gw.default_model.as_deref(), Some("user-model"));
+
+    // Invalid theme_tokens isolated as Degraded.
+    for (id, tokens) in [
+        (
+            "bad-url",
+            serde_json::json!({"--accent": "url(https://evil.example/a)"}),
+        ),
+        (
+            "bad-semi",
+            serde_json::json!({"--accent": "#fff; background: red"}),
+        ),
+        ("bad-key", serde_json::json!({"--font-sans": "#fff"})),
+    ] {
+        let bad = bridge
+            .install_extension(crate::InstallExtensionRequest {
+                manifest: serde_json::json!({
+                    "manifest_version": 1,
+                    "id": id,
+                    "name": "Bad Theme",
+                    "version": "1.0.0",
+                    "required_capabilities": ["ui.theme.v1"],
+                    "theme_tokens": tokens
+                }),
+                enable: true,
+                timestamp_ms: 4,
+            })
+            .unwrap();
+        assert_eq!(bad.health, crate::ExtensionHealth::Degraded);
+        assert!(!bad.enabled);
+    }
+}

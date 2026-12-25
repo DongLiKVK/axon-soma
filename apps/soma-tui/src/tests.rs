@@ -470,6 +470,10 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         })
     );
     assert_eq!(
+        SlashCommand::parse("/ext restart py-demo"),
+        Some(SlashCommand::ExtensionRestart("py-demo".to_string()))
+    );
+    assert_eq!(
         SlashCommand::parse("/grep needle"),
         Some(SlashCommand::SearchText("needle".to_string()))
     );

@@ -13,9 +13,20 @@
 ## 受支持的 v1 能力
 
 - `skills.v1`：声明式提示词片段，统一以 `SegmentKind::Developer` + `TrustTier::Tool` 注入（按 `(ext_id, skill_id)` 确定性排序以保持 KV-Cache 前缀稳定，绝不冒充 `System` 或 `User`）。
-- `mcp.stdio.v1`：声明式进程外 MCP stdio 服务（命令禁止包含 shell 元字符，密钥仅声明环境变量名 `env_keys`，永不落盘明文）。
-- `presets.routing.v1`：建议性路由与成本档位提示（不可覆盖用户设置或免费池约束）。
-- `ui.theme.v1`：保留给声明式主题扩展。
+- `mcp.stdio.v1`：进程外 MCP stdio JSON-RPC 2.0 运行时（纯 Rust 零新依赖实现）：
+  - 启动前 `env_clear()`，仅保留最小系统基础变量（Windows：`PATH`/`SYSTEMROOT`/`COMSPEC`/`TEMP`/`TMP`/`PATHEXT`；非 Windows：`PATH`/`HOME`/`TMPDIR`/`LANG`），并仅透传 `env_keys` 中明确声明且不含敏感保留前缀（`AXON_`、`SOMA_INTERNAL_`、`AWS_SECRET_`、`AWS_SESSION_`、`LD_`、`DYLD_` 等）与敏感密钥名的变量。
+  - 禁止空命令、shell 元字符（`| & ; \` $ > < \r \n`）、重复 server 名及参数中的 NUL 字节。
+  - 外部工具统一命名空间化为 `ext.<ext_id>.<server_name>.<tool_name>`，严禁覆盖内置工具名（`list_files`/`read_file`/`search_text`/`write_file`/`run_command`）。
+  - 权限判定：仅当 server 声明 `read_only_hint: true` **且**工具未声明 `destructiveHint: true` 或 `readOnlyHint: false` 时允许映射为 `ReadOnly`；其余一律强制映射为 `Mutating`，进入 `PendingToolApproval` 等待用户显式确认后才发送 `tools/call`。
+  - 默认超时 `15_000 ms`（可通过 `mcp_servers[].timeout_ms` 按 server 配置，范围 `100..=120_000 ms`），输出执行 L0 密钥脱敏，超过 `4 KiB` 自动卸载到 `ResultStore`。
+  - 任一子进程启动失败、握手超时、运行中崩溃或返回非法 JSON-RPC 帧时，仅将该扩展隔离为 `degraded` 并硬杀整棵进程树（Windows：`taskkill /PID <pid> /T /F` + `kill()`/`wait()`）。
+  - 每个子进程绑定 `ExtensionScope.scope_id`：停用、卸载、`reload()` 清单变更或 `SessionBridge` 析构时立即彻底回收。
+- `presets.routing.v1`：建议性路由与成本档位提示（`ExtensionsOverview.active_routing_hints`，`advisory_only: true`）；成本档位强制收敛为 `free_pool`，永不覆盖用户 `/v1/gateway` 配置或自动升级付费档位。
+- `ui.theme.v1`：白名单 CSS 主题变量（`theme_tokens`）：
+  - 仅允许键：`--accent`、`--accent-soft`、`--accent-ink`、`--bg-canvas`、`--bg-rail`、`--bg-surface`、`--bg-user-bubble`。
+  - 仅允许安全颜色字面量（`#hex`、`rgb()`、`rgba()`、`hsl()`、`hsla()`、`light-dark()`），严禁 `url(`、`expression(`、`@import`、`var(`、`;`、`{`、`}`、注释及引号等。
+  - 违规 Token 仅将该扩展隔离为 `degraded`。
+  - 仅在 Studio 桌面模式动态生效，停用/卸载或切入 Geek TUI 时立刻 `removeProperty` 还原默认主题。
 
 ## 永久禁止的安全破坏能力
 
@@ -28,11 +39,13 @@
 
 ## HTTP 管理接口
 
-- `GET /v1/extensions` — 查看契约版本、支持能力及所有已加载扩展。
-- `POST /v1/extensions/install` — 安装清单 JSON（不兼容清单会安全隔离保存并返回诊断）。
-- `POST /v1/extensions/reload` — 从磁盘重新扫描并隔离加载（保留健康扩展原有 `scope_id`）。
-- `POST /v1/extensions/{id}/toggle` — 启用或停用扩展（启用分配新 `ExtensionScope`，停用立即回收作用域）。
-- `DELETE /v1/extensions/{id}` — 卸载扩展、回收作用域并删除目录。
+- `GET /v1/extensions` — 查看契约版本、支持能力、已加载扩展（含 MCP 运行态、工具数与诊断）、`active_routing_hints` 与 `active_theme_tokens`。
+- `POST /v1/extensions/install` — 安装清单 JSON（不兼容/违规清单会安全隔离保存并返回诊断；健康 MCP 扩展即时握手启动）。
+- `POST /v1/extensions/reload` — 从磁盘重新扫描并隔离加载（保留未变更健康扩展原有 `scope_id`，变更清单则重建作用域并重启 MCP 进程）。
+- `POST /v1/extensions/{id}/toggle` — 启用或停用扩展（启用分配新 `ExtensionScope` 并启动 MCP，停用立即终止进程树并回收工具与主题）。
+- `POST /v1/extensions/{id}/restart` — 仅重启单个已降级或运行中扩展的 MCP 子进程并刷新其导出工具目录。
+- `DELETE /v1/extensions/{id}` — 先终止 MCP 子进程释放目录句柄，再回收作用域并删除扩展目录。
+- `GET /v1/tools` — 同时返回内置工具与活跃 MCP 扩展导出工具（附加 `tool_sources` 溯源描述）。
 
 ## 清单示例 (`soma-extension.json`)
 
@@ -43,7 +56,7 @@
   "name": "Rust 审阅助手",
   "version": "1.0.0",
   "description": "提供克制、可回归的 Rust 代码审阅指引。",
-  "required_capabilities": ["skills.v1"],
+  "required_capabilities": ["skills.v1", "ui.theme.v1"],
   "skills": [
     {
       "id": "minimal-diff",
@@ -51,6 +64,9 @@
       "prompt_fragment": "优先给出最小修复差异，并补充一条针对根因的回归测试。",
       "trigger_hint": "审阅或修复 Rust 代码"
     }
-  ]
+  ],
+  "theme_tokens": {
+    "--accent": "#d97706"
+  }
 }
 ```

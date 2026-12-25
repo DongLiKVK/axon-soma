@@ -48,6 +48,8 @@
     reloadExtensions: () => requestJson("POST", "/v1/extensions/reload"),
     toggleExtension: (id, payload) =>
       requestJson("POST", `/v1/extensions/${encodeURIComponent(id)}/toggle`, payload),
+    restartExtension: (id) =>
+      requestJson("POST", `/v1/extensions/${encodeURIComponent(id)}/restart`),
     removeExtension: (id) =>
       requestJson("DELETE", `/v1/extensions/${encodeURIComponent(id)}`),
     invokeTool: (sessionId, payload) =>

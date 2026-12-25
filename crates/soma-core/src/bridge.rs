@@ -12,10 +12,15 @@ use axon_memory::{
 use axon_observability::{
     JsonlTraceSink, RolloutAuditExport, TraceEventKind, TraceLevel, TraceSink,
 };
-use axon_ops_adapter::{ExecutorPolicy, ToolDirectory};
+use axon_ops_adapter::{
+    BatchExecutor, BatchOutcome, BatchRequest, CapabilityProbe, ExecutorPolicy, LoadedToolSchema,
+    OpsCapabilities, OpsError, PinnedCompatibilityReport, ResultHandle, ResultStore, SchemaLoader,
+    ToolDirectory, ToolDirectoryEntry,
+};
 use axon_protocol::{
     AttributedFragment, CanonicalSegment, ConfirmedWatermark, ExecDecision, GatewayRequest,
-    ProtocolVersion, SegmentKind, ToolCallRequest, ToolCallResult, TrustTier, UsageProvenance,
+    ProtocolVersion, SegmentKind, ToolAccessMode, ToolCallRequest, ToolCallResult, TrustTier,
+    UsageProvenance,
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
@@ -27,13 +32,15 @@ use crate::{
     AxonEngineHealth, AxonEngineStatus, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest,
     ExtensionRecordView, ExtensionRegistry, ExtensionsOverview, GatewayApiFormat,
     GatewayStatusView, InstallExtensionRequest, InvokeToolRequest, InvokeToolResponse,
-    LocalWorkspaceOps, PendingToolApproval, ResolveApprovalRequest, RolloutPage, SessionDetail,
-    SessionSummary, SomaError, SubmitTurnRequest, ToggleExtensionRequest, ToolsOverview,
-    TurnOutcome, ViewMode, WorkspaceConfigView, WriteMemoryRequest,
+    LocalWorkspaceOps, McpCallError, McpRuntime, PendingToolApproval, ResolveApprovalRequest,
+    RolloutPage, SessionDetail, SessionSummary, SomaError, SubmitTurnRequest,
+    ToggleExtensionRequest, ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview, TurnOutcome,
+    ViewMode, WorkspaceConfigView, WriteMemoryRequest,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
 const MAX_AUTO_TOOL_ROUNDS: usize = 4;
+const DEFAULT_INLINE_TOOL_BUDGET: usize = 4_096;
 
 /// Configuration for opening a [`SessionBridge`].
 #[derive(Debug, Clone)]
@@ -164,11 +171,18 @@ pub struct SessionBridge {
     memory: RwLock<JsonlMemoryStore>,
     attachments: FileAttachmentStore,
     ops: Arc<LocalWorkspaceOps>,
+    mcp: Arc<McpRuntime>,
     extensions: RwLock<ExtensionRegistry>,
     orchestrator: ContextOrchestrator,
     gateway: RwLock<Option<RuntimeGateway>>,
     engine: Option<AxonEngineClient>,
     events: broadcast::Sender<BridgeEvent>,
+}
+
+impl Drop for SessionBridge {
+    fn drop(&mut self) {
+        self.mcp.shutdown_all();
+    }
 }
 
 impl SessionBridge {
@@ -203,6 +217,7 @@ impl SessionBridge {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| config.data_dir.clone());
         let ops = Arc::new(LocalWorkspaceOps::new(workspace_root)?);
+        let mcp = Arc::new(McpRuntime::new());
         let extensions = RwLock::new(ExtensionRegistry::open(extensions_dir)?);
         let gateway = match &config.gateway {
             Some(gw_cfg) => Some(RuntimeGateway {
@@ -217,7 +232,7 @@ impl SessionBridge {
         };
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
 
-        Ok(Self {
+        let bridge = Self {
             config,
             sessions_dir,
             traces_dir,
@@ -225,12 +240,15 @@ impl SessionBridge {
             memory: RwLock::new(memory),
             attachments,
             ops,
+            mcp,
             extensions,
             orchestrator: ContextOrchestrator::default(),
             gateway: RwLock::new(gateway),
             engine,
             events,
-        })
+        };
+        bridge.reconcile_mcp_runtime();
+        Ok(bridge)
     }
 
     /// Returns the redacted status of the active in-memory LLM gateway.
@@ -692,7 +710,10 @@ impl SessionBridge {
                     .as_ref()
                     .is_some_and(|gw| gw.api_format == GatewayApiFormat::OpenaiCompat)
             {
-                self.ops.all_schemas().into_iter().map(|s| s.name).collect()
+                let mut names: Vec<String> =
+                    self.ops.all_schemas().into_iter().map(|s| s.name).collect();
+                names.extend(self.mcp.all_schemas().into_iter().map(|s| s.name));
+                names
             } else {
                 requested_tool_names
             };
@@ -711,13 +732,17 @@ impl SessionBridge {
                 capabilities: None,
                 previous_plan_id: active.last_plan_id,
             };
+            let ops_view = BridgeOpsView {
+                workspace: self.ops.as_ref(),
+                mcp: self.mcp.as_ref(),
+            };
             let memory_guard = self.memory.read();
             let outcome = self
                 .orchestrator
                 .assemble(
                     &assemble_req,
                     &self.attachments,
-                    self.ops.as_ref(),
+                    &ops_view,
                     Some(&*memory_guard),
                     Some(&active.budget),
                 )
@@ -929,15 +954,31 @@ impl SessionBridge {
         Ok(active.trace.export_rollout_audit()?)
     }
 
-    /// Returns the built-in tool directory and active sandboxed workspace root.
+    /// Returns the built-in and active MCP extension tool directory plus sandboxed workspace root.
     pub fn tools_overview(&self) -> Result<ToolsOverview, SomaError> {
-        let tools = self
+        let builtin = self
             .ops
             .list_directory()
             .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
+        let mut tool_sources: Vec<ToolSourceDescriptor> = builtin
+            .iter()
+            .map(|entry| ToolSourceDescriptor {
+                tool_name: entry.name.clone(),
+                source_kind: "builtin".to_string(),
+                extension_id: None,
+                server_name: None,
+                remote_tool_name: None,
+            })
+            .collect();
+        let mcp_tools = self.mcp.list_directory();
+        tool_sources.extend(self.mcp.tool_sources());
+
+        let mut tools = builtin;
+        tools.extend(mcp_tools);
         Ok(ToolsOverview {
             workspace_root: self.ops.workspace_root().display().to_string(),
             tools,
+            tool_sources,
         })
     }
 
@@ -968,7 +1009,7 @@ impl SessionBridge {
         Ok(active.pending_approvals.values().cloned().collect())
     }
 
-    /// Invokes a built-in workspace tool through the policy gate (queuing mutating calls for approval).
+    /// Invokes a built-in or active MCP extension tool through the policy gate.
     pub fn invoke_tool(
         &self,
         session_id: &str,
@@ -976,7 +1017,7 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
-        let access_mode = self.ops.lookup_access_mode(&req.tool_name)?;
+        let access_mode = self.lookup_tool_access_mode(&req.tool_name)?;
         let call = ToolCallRequest {
             call_id: format!("call_{}", Uuid::new_v4().simple()),
             tool_name: req.tool_name,
@@ -991,6 +1032,32 @@ impl SessionBridge {
                 .map_or(1, ActiveSession::turn_count)
         };
         self.process_tool_call(session_id, turn_index, call, req.timestamp_ms)
+    }
+
+    /// Async wrapper executing built-in or MCP tool calls off the Tokio worker thread.
+    pub async fn invoke_tool_async(
+        &self,
+        session_id: &str,
+        req: InvokeToolRequest,
+    ) -> Result<InvokeToolResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let access_mode = self.lookup_tool_access_mode(&req.tool_name)?;
+        let call = ToolCallRequest {
+            call_id: format!("call_{}", Uuid::new_v4().simple()),
+            tool_name: req.tool_name,
+            arguments: req.arguments,
+            access_mode,
+            timeout_ms: None,
+        };
+        let turn_index = {
+            let sessions = self.sessions.read();
+            sessions
+                .get(session_id)
+                .map_or(1, ActiveSession::turn_count)
+        };
+        self.process_tool_call_async(session_id, turn_index, call, false, req.timestamp_ms)
+            .await
     }
 
     /// Approves or rejects a pending mutating tool call by `approval_id`.
@@ -1141,12 +1208,24 @@ impl SessionBridge {
         self.extensions.read().overview()
     }
 
+    /// Returns active OS PIDs for an extension's live MCP subprocesses.
+    #[must_use]
+    pub fn extension_mcp_pids(&self, id: &str) -> Vec<u32> {
+        self.mcp.extension_pids(id)
+    }
+
     /// Installs a declarative v1 extension manifest (isolating invalid/incompatible entries).
     pub fn install_extension(
         &self,
         req: InstallExtensionRequest,
     ) -> Result<ExtensionRecordView, SomaError> {
-        let view = self.extensions.write().install(req)?;
+        let initial = self.extensions.write().install(req)?;
+        self.reconcile_mcp_runtime();
+        let view = self
+            .extensions
+            .read()
+            .record_view(&initial.id)
+            .unwrap_or(initial);
         self.emit(BridgeEvent::ExtensionStateChanged {
             session_id: "*".to_string(),
             extension_id: view.id.clone(),
@@ -1156,9 +1235,11 @@ impl SessionBridge {
         Ok(view)
     }
 
-    /// Reloads all extensions from disk with single-point fault isolation.
+    /// Reloads all extensions from disk with single-point fault isolation and MCP reconciliation.
     pub fn reload_extensions(&self) -> ExtensionsOverview {
-        let overview = self.extensions.write().reload();
+        let _ = self.extensions.write().reload();
+        self.reconcile_mcp_runtime();
+        let overview = self.extensions.read().overview();
         self.emit(BridgeEvent::ExtensionStateChanged {
             session_id: "*".to_string(),
             extension_id: "*".to_string(),
@@ -1168,16 +1249,22 @@ impl SessionBridge {
         overview
     }
 
-    /// Enables or disables a loaded extension, allocating or tearing down its scope cleanly.
+    /// Enables or disables a loaded extension, allocating or tearing down its scope and MCP servers cleanly.
     pub fn toggle_extension(
         &self,
         id: &str,
         req: ToggleExtensionRequest,
     ) -> Result<ExtensionRecordView, SomaError> {
-        let view = self
+        let initial = self
             .extensions
             .write()
             .toggle(id, req.enabled, req.timestamp_ms)?;
+        self.reconcile_mcp_runtime();
+        let view = self
+            .extensions
+            .read()
+            .record_view(&initial.id)
+            .unwrap_or(initial);
         self.emit(BridgeEvent::ExtensionStateChanged {
             session_id: "*".to_string(),
             extension_id: view.id.clone(),
@@ -1187,9 +1274,38 @@ impl SessionBridge {
         Ok(view)
     }
 
-    /// Removes an extension and tears down its active scope.
+    /// Restarts a single extension's MCP subprocesses and refreshes its discovered tool catalog.
+    pub fn restart_extension(
+        &self,
+        id: &str,
+        timestamp_ms: u64,
+    ) -> Result<ExtensionRecordView, SomaError> {
+        let _spec = self.extensions.write().prepare_restart(id, timestamp_ms)?;
+        self.mcp.shutdown_extension(id);
+        self.reconcile_mcp_runtime();
+        let view = self
+            .extensions
+            .read()
+            .record_view(id)
+            .ok_or_else(|| SomaError::SessionNotFound(format!("extension not found: {id}")))?;
+        self.emit(BridgeEvent::ExtensionStateChanged {
+            session_id: "*".to_string(),
+            extension_id: view.id.clone(),
+            enabled: view.enabled,
+            status: format!("{:?}", view.health).to_ascii_lowercase(),
+        });
+        Ok(view)
+    }
+
+    /// Removes an extension and tears down its active scope and MCP subprocesses.
     pub fn remove_extension(&self, id: &str) -> Result<ExtensionRecordView, SomaError> {
+        crate::validate_extension_id(id)?;
+        if self.extensions.read().record_view(id).is_some() {
+            // Stop child processes first so Windows releases current_dir handles before removal.
+            self.mcp.shutdown_extension(id);
+        }
         let view = self.extensions.write().remove(id)?;
+        self.reconcile_mcp_runtime();
         self.emit(BridgeEvent::ExtensionStateChanged {
             session_id: "*".to_string(),
             extension_id: view.id.clone(),
@@ -1197,6 +1313,61 @@ impl SessionBridge {
             status: "removed".to_string(),
         });
         Ok(view)
+    }
+
+    fn reconcile_mcp_runtime(&self) {
+        let desired = self.extensions.read().active_mcp_specs();
+        let failures = self.mcp.reconcile(&desired);
+        let snapshots = self.mcp.runtime_snapshots();
+
+        let mut degraded_events = Vec::new();
+        {
+            let mut reg = self.extensions.write();
+            for (ext_id, diag) in failures {
+                if let Some(view) = reg.mark_runtime_degraded(&ext_id, diag) {
+                    degraded_events.push(view);
+                }
+            }
+            reg.sync_mcp_runtime_views(&snapshots);
+        }
+
+        for view in degraded_events {
+            self.emit(BridgeEvent::ExtensionStateChanged {
+                session_id: "*".to_string(),
+                extension_id: view.id,
+                enabled: view.enabled,
+                status: format!("{:?}", view.health).to_ascii_lowercase(),
+            });
+        }
+    }
+
+    fn handle_mcp_degraded(&self, ext_id: &str, diagnostic: String) {
+        let degraded = {
+            let mut reg = self.extensions.write();
+            let view = reg.mark_runtime_degraded(ext_id, diagnostic);
+            reg.sync_mcp_runtime_views(&self.mcp.runtime_snapshots());
+            view
+        };
+        if let Some(view) = degraded {
+            self.emit(BridgeEvent::ExtensionStateChanged {
+                session_id: "*".to_string(),
+                extension_id: view.id,
+                enabled: view.enabled,
+                status: format!("{:?}", view.health).to_ascii_lowercase(),
+            });
+        }
+    }
+
+    fn lookup_tool_access_mode(&self, tool_name: &str) -> Result<ToolAccessMode, SomaError> {
+        if let Ok(mode) = self.ops.lookup_access_mode(tool_name) {
+            return Ok(mode);
+        }
+        if let Some(mcp_tool) = self.mcp.lookup_tool(tool_name) {
+            return Ok(mcp_tool.loaded.schema.access_mode);
+        }
+        Err(SomaError::InvalidRequest(format!(
+            "unknown tool: {tool_name}"
+        )))
     }
 
     fn process_tool_call(
@@ -1209,7 +1380,15 @@ impl SessionBridge {
         match self.prepare_tool_call(session_id, turn_index, call, false, timestamp_ms)? {
             PreparedToolCall::Pending(resp) => Ok(*resp),
             PreparedToolCall::Execute(call) => {
-                let exec = self.ops.execute_single_approved(&call, 4_096)?;
+                let (exec, degraded) = execute_tool_call_blocking(
+                    self.ops.as_ref(),
+                    self.mcp.as_ref(),
+                    &call,
+                    DEFAULT_INLINE_TOOL_BUDGET,
+                )?;
+                if let Some((ext_id, diag)) = degraded {
+                    self.handle_mcp_degraded(&ext_id, diag);
+                }
                 self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
             }
         }
@@ -1240,7 +1419,7 @@ impl SessionBridge {
         origin_from_llm: bool,
         timestamp_ms: u64,
     ) -> Result<PreparedToolCall, SomaError> {
-        call.access_mode = self.ops.lookup_access_mode(&call.tool_name)?;
+        call.access_mode = self.lookup_tool_access_mode(&call.tool_name)?;
         let decision = self.ops.evaluate(&call);
         let args_preview = serde_json::to_string(&call.arguments).unwrap_or_default();
         let args_preview_short = args_preview.chars().take(180).collect::<String>();
@@ -1278,7 +1457,20 @@ impl SessionBridge {
         match decision {
             ExecDecision::Deny { reason } => Err(SomaError::InvalidRequest(reason)),
             ExecDecision::PromptUser { reason, summary } => {
-                let unified_diff = self.ops.preview_call(&call)?;
+                let mut unified_diff = self.ops.preview_call(&call)?;
+                if unified_diff.is_none()
+                    && let Some(mcp_tool) = self.mcp.lookup_tool(&call.tool_name)
+                {
+                    let args_pretty = serde_json::to_string_pretty(&call.arguments)
+                        .unwrap_or_else(|_| call.arguments.to_string());
+                    unified_diff = Some(format!(
+                        "--- mcp: {}/{}\n+++ tool: {}\n{}",
+                        mcp_tool.extension_id,
+                        mcp_tool.server_name,
+                        mcp_tool.remote_tool_name,
+                        args_pretty
+                    ));
+                }
                 let approval = PendingToolApproval {
                     approval_id: format!("appr_{}", Uuid::new_v4().simple()),
                     session_id: session_id.to_string(),
@@ -1323,11 +1515,21 @@ impl SessionBridge {
         timestamp_ms: u64,
     ) -> Result<InvokeToolResponse, SomaError> {
         let ops = Arc::clone(&self.ops);
+        let mcp = Arc::clone(&self.mcp);
         let call_clone = call.clone();
-        let exec =
-            tokio::task::spawn_blocking(move || ops.execute_single_approved(&call_clone, 4_096))
-                .await
-                .map_err(|err| SomaError::Io(format!("tool execution join failed: {err}")))??;
+        let (exec, degraded) = tokio::task::spawn_blocking(move || {
+            execute_tool_call_blocking(
+                ops.as_ref(),
+                mcp.as_ref(),
+                &call_clone,
+                DEFAULT_INLINE_TOOL_BUDGET,
+            )
+        })
+        .await
+        .map_err(|err| SomaError::Io(format!("tool execution join failed: {err}")))??;
+        if let Some((ext_id, diag)) = degraded {
+            self.handle_mcp_degraded(&ext_id, diag);
+        }
         self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
     }
 
@@ -1549,6 +1751,157 @@ pub fn validate_session_id(session_id: &str) -> Result<(), SomaError> {
 enum PreparedToolCall {
     Pending(Box<InvokeToolResponse>),
     Execute(ToolCallRequest),
+}
+
+#[derive(Debug)]
+struct BridgeOpsView<'a> {
+    workspace: &'a LocalWorkspaceOps,
+    mcp: &'a McpRuntime,
+}
+
+impl ToolDirectory for BridgeOpsView<'_> {
+    fn list_directory(&self) -> Result<Vec<ToolDirectoryEntry>, OpsError> {
+        let mut out = self.workspace.list_directory()?;
+        out.extend(self.mcp.list_directory());
+        Ok(out)
+    }
+
+    fn search_tools(&self, query: &str) -> Result<Vec<ToolDirectoryEntry>, OpsError> {
+        let mut out = self.workspace.search_tools(query)?;
+        let q = query.trim().to_ascii_lowercase();
+        for entry in self.mcp.list_directory() {
+            if q.is_empty()
+                || entry.name.to_ascii_lowercase().contains(&q)
+                || entry.summary.to_ascii_lowercase().contains(&q)
+                || entry
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_ascii_lowercase().contains(&q))
+            {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl SchemaLoader for BridgeOpsView<'_> {
+    fn load_schemas(&self, names: &[String]) -> Result<Vec<LoadedToolSchema>, OpsError> {
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Ok(mut loaded) = self.workspace.load_schemas(std::slice::from_ref(name)) {
+                out.append(&mut loaded);
+            } else if let Some(mcp_schema) = self.mcp.load_schema(name) {
+                out.push(mcp_schema);
+            } else {
+                return Err(OpsError::UnknownTool(name.clone()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl ExecutorPolicy for BridgeOpsView<'_> {
+    fn evaluate(&self, call: &ToolCallRequest) -> ExecDecision {
+        self.workspace.evaluate(call)
+    }
+}
+
+impl ResultStore for BridgeOpsView<'_> {
+    fn put(&self, payload: String) -> Result<ResultHandle, OpsError> {
+        self.workspace.put(payload)
+    }
+
+    fn read_range(
+        &self,
+        handle: &ResultHandle,
+        offset: usize,
+        limit: usize,
+    ) -> Result<String, OpsError> {
+        self.workspace.read_range(handle, offset, limit)
+    }
+
+    fn preview(&self, handle: &ResultHandle, max_bytes: usize) -> Result<String, OpsError> {
+        self.workspace.preview(handle, max_bytes)
+    }
+}
+
+impl CapabilityProbe for BridgeOpsView<'_> {
+    fn probe_capabilities(&self) -> Result<OpsCapabilities, OpsError> {
+        self.workspace.probe_capabilities()
+    }
+
+    fn verify_pinned_compatibility(&self) -> Result<PinnedCompatibilityReport, OpsError> {
+        self.workspace.verify_pinned_compatibility()
+    }
+}
+
+impl BatchExecutor for BridgeOpsView<'_> {
+    fn execute_batch(
+        &self,
+        req: BatchRequest,
+        policy: &dyn ExecutorPolicy,
+    ) -> Result<BatchOutcome, OpsError> {
+        self.workspace.execute_batch(req, policy)
+    }
+}
+
+fn execute_tool_call_blocking(
+    ops: &LocalWorkspaceOps,
+    mcp: &McpRuntime,
+    call: &ToolCallRequest,
+    inline_byte_budget: usize,
+) -> Result<(ToolExecutionOutput, Option<(String, String)>), SomaError> {
+    if ops.lookup_access_mode(&call.tool_name).is_ok() {
+        let out = ops.execute_single_approved(call, inline_byte_budget)?;
+        return Ok((out, None));
+    }
+    match mcp.call_tool(&call.tool_name, &call.arguments, call.timeout_ms) {
+        Ok(res) => {
+            let budget = if inline_byte_budget == 0 {
+                DEFAULT_INLINE_TOOL_BUDGET
+            } else {
+                inline_byte_budget
+            };
+            let (output_preview, offloaded_handle) = if res.output_text.len() > budget {
+                let handle = ResultStore::put(ops, res.output_text)
+                    .map_err(|err| SomaError::Io(err.to_string()))?;
+                let preview = ResultStore::preview(ops, &handle, budget)
+                    .map_err(|err| SomaError::Io(err.to_string()))?;
+                (preview, Some(handle))
+            } else {
+                (res.output_text, None)
+            };
+            Ok((
+                ToolExecutionOutput {
+                    ok: res.ok,
+                    output_preview,
+                    offloaded_handle,
+                    unified_diff: None,
+                    error: res.error,
+                    duration_ms: res.duration_ms,
+                },
+                None,
+            ))
+        }
+        Err(McpCallError::Degraded {
+            extension_id,
+            diagnostic,
+        }) => Ok((
+            ToolExecutionOutput {
+                ok: false,
+                output_preview: String::new(),
+                offloaded_handle: None,
+                unified_diff: None,
+                error: Some(diagnostic.clone()),
+                duration_ms: 0,
+            },
+            Some((extension_id, diagnostic)),
+        )),
+        Err(McpCallError::NotFound(name)) => {
+            Err(SomaError::InvalidRequest(format!("unknown tool: {name}")))
+        }
+    }
 }
 
 fn format_tool_result_for_llm(result: &ToolCallResult) -> String {

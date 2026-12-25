@@ -5,6 +5,7 @@
 mod bridge;
 mod engine;
 mod extensions;
+mod mcp_runtime;
 mod server;
 mod workspace_ops;
 
@@ -14,6 +15,7 @@ mod tests;
 pub use bridge::*;
 pub use engine::*;
 pub use extensions::*;
+pub use mcp_runtime::*;
 pub use server::*;
 pub use workspace_ops::*;
 
@@ -406,11 +408,26 @@ pub struct ResolveApprovalRequest {
     pub timestamp_ms: u64,
 }
 
+/// Provenance descriptor for a tool returned in [`ToolsOverview`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSourceDescriptor {
+    pub tool_name: String,
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_tool_name: Option<String>,
+}
+
 /// Tool catalog and active sandbox root exposed at `GET /v1/tools`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolsOverview {
     pub workspace_root: String,
     pub tools: Vec<ToolDirectoryEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_sources: Vec<ToolSourceDescriptor>,
 }
 
 /// Request payload for `POST /v1/workspace`.

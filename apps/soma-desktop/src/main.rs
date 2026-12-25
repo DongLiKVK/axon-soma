@@ -111,7 +111,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     if !cli.no_launch || cli.auto_exit {
-        wait_for_desktop_exit(&handle, Duration::from_millis(1200), Duration::from_secs(12)).await;
+        wait_for_desktop_exit(
+            &handle,
+            Duration::from_millis(1200),
+            Duration::from_secs(12),
+        )
+        .await;
     } else {
         let mut buf = String::new();
         let _ = std::io::stdin().read_line(&mut buf);
@@ -384,11 +389,16 @@ mod tests {
             let addr = handle.addr();
 
             let hb = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
-            let _ = http_call(addr, Method::POST, "/desktop/heartbeat", Some(hb)).await.unwrap();
+            let _ = http_call(addr, Method::POST, "/desktop/heartbeat", Some(hb))
+                .await
+                .unwrap();
             let cl = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
-            let _ = http_call(addr, Method::POST, "/desktop/window-closed", Some(cl)).await.unwrap();
+            let _ = http_call(addr, Method::POST, "/desktop/window-closed", Some(cl))
+                .await
+                .unwrap();
 
-            wait_for_desktop_exit(&handle, Duration::from_millis(120), Duration::from_secs(5)).await;
+            wait_for_desktop_exit(&handle, Duration::from_millis(120), Duration::from_secs(5))
+                .await;
             handle.shutdown();
             let _ = std::fs::remove_dir_all(&tmp);
         });

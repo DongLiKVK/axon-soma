@@ -53,6 +53,7 @@ pub enum SlashCommand {
     Reject(Option<String>),
     ExtensionsList,
     ExtensionToggle { id: String, enabled: bool },
+    ExtensionRestart(String),
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
@@ -122,6 +123,7 @@ impl SlashCommand {
                             id: id.to_string(),
                             enabled: false,
                         }),
+                        ("restart", false) => Some(Self::ExtensionRestart(id.to_string())),
                         _ => Some(Self::Help),
                     }
                 } else {

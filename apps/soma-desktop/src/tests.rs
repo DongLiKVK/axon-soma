@@ -661,7 +661,16 @@ async fn extensions_endpoints_and_ui_markers_are_wired() {
 
     let (st, _, api_js) = send_http(addr, Method::GET, "/api.js", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&api_js).contains("listExtensions"));
+    let api_js_str = String::from_utf8_lossy(&api_js);
+    assert!(api_js_str.contains("listExtensions"));
+    assert!(api_js_str.contains("restartExtension"));
+
+    let (st, _, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let app_js_str = String::from_utf8_lossy(&app_js);
+    assert!(app_js_str.contains("applyExtensionThemeTokens"));
+    assert!(app_js_str.contains("MCP 运行中"));
+    assert!(app_js_str.contains("active_routing_hints"));
 
     let (st, _, list_bytes) = send_http(addr, Method::GET, "/v1/extensions", None).await;
     assert_eq!(st, StatusCode::OK);

@@ -284,7 +284,7 @@ pub async fn route_bridge_request(
         (Method::POST, ["v1", "sessions", id, "tools", "invoke"]) => {
             let id = (*id).to_string();
             match read_json::<InvokeToolRequest>(req).await {
-                Ok(body) => match bridge.invoke_tool(&id, body) {
+                Ok(body) => match bridge.invoke_tool_async(&id, body).await {
                     Ok(res) => json_response(StatusCode::OK, &res),
                     Err(err) => error_response(err),
                 },
@@ -311,30 +311,67 @@ pub async fn route_bridge_request(
         }
         (Method::POST, ["v1", "extensions", "install"]) => {
             match read_json::<InstallExtensionRequest>(req).await {
-                Ok(body) => match bridge.install_extension(body) {
-                    Ok(view) => json_response(StatusCode::CREATED, &view),
-                    Err(err) => error_response(err),
-                },
+                Ok(body) => {
+                    let b = Arc::clone(&bridge);
+                    match tokio::task::spawn_blocking(move || b.install_extension(body)).await {
+                        Ok(Ok(view)) => json_response(StatusCode::CREATED, &view),
+                        Ok(Err(err)) => error_response(err),
+                        Err(err) => {
+                            error_response(SomaError::Io(format!("extension task failed: {err}")))
+                        }
+                    }
+                }
                 Err(err) => error_response(err),
             }
         }
         (Method::POST, ["v1", "extensions", "reload"]) => {
-            json_response(StatusCode::OK, &bridge.reload_extensions())
+            let b = Arc::clone(&bridge);
+            match tokio::task::spawn_blocking(move || b.reload_extensions()).await {
+                Ok(overview) => json_response(StatusCode::OK, &overview),
+                Err(err) => {
+                    error_response(SomaError::Io(format!("extension reload failed: {err}")))
+                }
+            }
         }
         (Method::POST, ["v1", "extensions", id, "toggle"]) => {
             let id = (*id).to_string();
             match read_json::<ToggleExtensionRequest>(req).await {
-                Ok(body) => match bridge.toggle_extension(&id, body) {
-                    Ok(view) => json_response(StatusCode::OK, &view),
-                    Err(err) => error_response(err),
-                },
+                Ok(body) => {
+                    let b = Arc::clone(&bridge);
+                    match tokio::task::spawn_blocking(move || b.toggle_extension(&id, body)).await {
+                        Ok(Ok(view)) => json_response(StatusCode::OK, &view),
+                        Ok(Err(err)) => error_response(err),
+                        Err(err) => {
+                            error_response(SomaError::Io(format!("extension toggle failed: {err}")))
+                        }
+                    }
+                }
                 Err(err) => error_response(err),
             }
         }
-        (Method::DELETE, ["v1", "extensions", id]) => match bridge.remove_extension(id) {
-            Ok(view) => json_response(StatusCode::OK, &view),
-            Err(err) => error_response(err),
-        },
+        (Method::POST, ["v1", "extensions", id, "restart"]) => {
+            let id = (*id).to_string();
+            let b = Arc::clone(&bridge);
+            let ts = now_ms();
+            match tokio::task::spawn_blocking(move || b.restart_extension(&id, ts)).await {
+                Ok(Ok(view)) => json_response(StatusCode::OK, &view),
+                Ok(Err(err)) => error_response(err),
+                Err(err) => {
+                    error_response(SomaError::Io(format!("extension restart failed: {err}")))
+                }
+            }
+        }
+        (Method::DELETE, ["v1", "extensions", id]) => {
+            let id = (*id).to_string();
+            let b = Arc::clone(&bridge);
+            match tokio::task::spawn_blocking(move || b.remove_extension(&id)).await {
+                Ok(Ok(view)) => json_response(StatusCode::OK, &view),
+                Ok(Err(err)) => error_response(err),
+                Err(err) => {
+                    error_response(SomaError::Io(format!("extension remove failed: {err}")))
+                }
+            }
+        }
         (Method::GET, ["v1", "gateway"]) => json_response(StatusCode::OK, &bridge.gateway_status()),
         (Method::POST, ["v1", "gateway"]) => {
             match read_json::<ConfigureGatewayRequest>(req).await {
@@ -391,6 +428,12 @@ pub async fn route_bridge_request(
             "route not found: {path}"
         ))),
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn parse_records_query(query: &str) -> (Option<u64>, usize) {

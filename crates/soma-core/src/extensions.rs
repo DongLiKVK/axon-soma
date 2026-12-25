@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,17 @@ pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &[
     "ui.theme.v1",
 ];
 
+/// Allowlisted CSS custom property keys that `ui.theme.v1` extensions may customize.
+pub const ALLOWED_THEME_TOKEN_KEYS: &[&str] = &[
+    "--accent",
+    "--accent-soft",
+    "--accent-ink",
+    "--bg-canvas",
+    "--bg-rail",
+    "--bg-surface",
+    "--bg-user-bubble",
+];
+
 /// Security-breaking capabilities that are permanently forbidden from extensions.
 const FORBIDDEN_CAPABILITIES: &[&str] = &[
     "bypass.approval",
@@ -30,7 +41,8 @@ const FORBIDDEN_CAPABILITIES: &[&str] = &[
 
 const STATE_FILE_NAME: &str = "_state.json";
 const MANIFEST_FILE_NAME: &str = "soma-extension.json";
-const SHELL_METACHARS: &[char] = &['|', '&', ';', '`', '$', '>', '<', '\r', '\n'];
+pub(crate) const SHELL_METACHARS: &[char] = &['|', '&', ';', '`', '$', '>', '<', '\r', '\n'];
+const MAX_THEME_TOKEN_VALUE_BYTES: usize = 128;
 
 fn default_true() -> bool {
     true
@@ -55,6 +67,8 @@ pub struct ExtensionManifestV1 {
     pub mcp_servers: Vec<ExtensionMcpServerV1>,
     #[serde(default)]
     pub policy_hints: Option<ExtensionPolicyHintV1>,
+    #[serde(default)]
+    pub theme_tokens: BTreeMap<String, String>,
 }
 
 /// Declarative skill prompt fragment provided by a v1 extension.
@@ -78,6 +92,45 @@ pub struct ExtensionMcpServerV1 {
     pub env_keys: Vec<String>,
     #[serde(default)]
     pub read_only_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Runtime state of an extension's out-of-process MCP servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRuntimeStatus {
+    Running,
+    Degraded,
+    Stopped,
+}
+
+/// Advisory routing hint contributed by an active `presets.routing.v1` extension.
+///
+/// Never overrides explicit user `/v1/gateway` settings or elevates `free_pool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRoutingHint {
+    pub extension_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_cost_tier: Option<String>,
+    pub advisory_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveMcpExtensionSpec {
+    pub extension_id: String,
+    pub scope_id: Uuid,
+    pub source_dir: PathBuf,
+    pub servers: Vec<ExtensionMcpServerV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct McpExtensionRuntimeSnapshot {
+    pub status: McpRuntimeStatus,
+    pub tools: Vec<String>,
+    pub diagnostic: Option<String>,
 }
 
 /// Advisory routing hints declared by a v1 extension (never overrides user/L0 policy).
@@ -123,6 +176,14 @@ pub struct ExtensionRecordView {
     pub skills_count: usize,
     pub mcp_servers_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_runtime_status: Option<McpRuntimeStatus>,
+    #[serde(default)]
+    pub mcp_tools_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub theme_tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_scope: Option<ExtensionScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
@@ -136,6 +197,10 @@ pub struct ExtensionsOverview {
     pub supported_capabilities: Vec<String>,
     pub extensions_dir: String,
     pub extensions: Vec<ExtensionRecordView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_routing_hints: Vec<ActiveRoutingHint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_theme_tokens: BTreeMap<String, String>,
 }
 
 /// Request payload for `POST /v1/extensions/install`.
@@ -210,11 +275,13 @@ impl ExtensionRegistry {
             }
         }
 
-        // Preserve any previously allocated active scope IDs for extensions that stayed Active.
+        // Preserve any previously allocated active scope IDs for extensions that stayed Active
+        // with an identical manifest; manifest changes force a new scope so MCP processes restart.
         for (id, loaded) in &mut next_records {
             if loaded.view.health == ExtensionHealth::Active
                 && let Some(prev) = self.records.get(id)
                 && prev.view.health == ExtensionHealth::Active
+                && prev.manifest == loaded.manifest
                 && prev.view.active_scope.is_some()
             {
                 loaded.view.active_scope = prev.view.active_scope.clone();
@@ -236,7 +303,204 @@ impl ExtensionRegistry {
                 .collect(),
             extensions_dir: self.dir.display().to_string(),
             extensions: self.records.values().map(|r| r.view.clone()).collect(),
+            active_routing_hints: self.active_routing_hints(),
+            active_theme_tokens: self.active_theme_tokens(),
         }
+    }
+
+    /// Returns advisory routing hints from active extensions, clamping cost tiers to `free_pool`.
+    #[must_use]
+    pub fn active_routing_hints(&self) -> Vec<ActiveRoutingHint> {
+        let mut hints = Vec::new();
+        for (ext_id, loaded) in &self.records {
+            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                continue;
+            }
+            let Some(manifest) = &loaded.manifest else {
+                continue;
+            };
+            let Some(policy) = &manifest.policy_hints else {
+                continue;
+            };
+            let preferred_model = policy
+                .preferred_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let preferred_cost_tier = policy
+                .preferred_cost_tier
+                .as_deref()
+                .map(|_| "free_pool".to_string());
+            if preferred_model.is_some() || preferred_cost_tier.is_some() {
+                hints.push(ActiveRoutingHint {
+                    extension_id: ext_id.clone(),
+                    preferred_model,
+                    preferred_cost_tier,
+                    advisory_only: true,
+                });
+            }
+        }
+        hints
+    }
+
+    /// Returns allowlisted `ui.theme.v1` tokens deterministically merged across active extensions.
+    #[must_use]
+    pub fn active_theme_tokens(&self) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        for loaded in self.records.values() {
+            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                continue;
+            }
+            let Some(manifest) = &loaded.manifest else {
+                continue;
+            };
+            if validate_theme_tokens(&manifest.theme_tokens).is_err() {
+                continue;
+            }
+            for (k, v) in &manifest.theme_tokens {
+                merged.insert(k.clone(), v.trim().to_string());
+            }
+        }
+        merged
+    }
+
+    pub(crate) fn active_mcp_specs(&self) -> Vec<ActiveMcpExtensionSpec> {
+        let mut out = Vec::new();
+        for (ext_id, loaded) in &self.records {
+            if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                continue;
+            }
+            let (Some(manifest), Some(scope)) = (&loaded.manifest, &loaded.view.active_scope)
+            else {
+                continue;
+            };
+            if manifest.mcp_servers.is_empty() {
+                continue;
+            }
+            out.push(ActiveMcpExtensionSpec {
+                extension_id: ext_id.clone(),
+                scope_id: scope.scope_id,
+                source_dir: PathBuf::from(&loaded.view.source_dir),
+                servers: manifest.mcp_servers.clone(),
+            });
+        }
+        out
+    }
+
+    pub(crate) fn mark_runtime_degraded(
+        &mut self,
+        id: &str,
+        diagnostic: String,
+    ) -> Option<ExtensionRecordView> {
+        let loaded = self.records.get_mut(id)?;
+        loaded.view.health = ExtensionHealth::Degraded;
+        loaded.view.active_scope = None;
+        loaded.view.diagnostic = Some(diagnostic);
+        loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Degraded);
+        loaded.view.mcp_tools.clear();
+        loaded.view.mcp_tools_count = 0;
+        Some(loaded.view.clone())
+    }
+
+    pub(crate) fn prepare_restart(
+        &mut self,
+        id: &str,
+        timestamp_ms: u64,
+    ) -> Result<ActiveMcpExtensionSpec, SomaError> {
+        validate_extension_id(id)?;
+        let loaded = self
+            .records
+            .get_mut(id)
+            .ok_or_else(|| SomaError::SessionNotFound(format!("extension not found: {id}")))?;
+        if loaded.view.health == ExtensionHealth::Incompatible {
+            let detail = loaded
+                .view
+                .diagnostic
+                .clone()
+                .unwrap_or_else(|| "extension is incompatible".to_string());
+            return Err(SomaError::InvalidRequest(format!(
+                "cannot restart incompatible extension '{id}': {detail}"
+            )));
+        }
+        let Some(manifest) = loaded.manifest.clone() else {
+            let detail = loaded
+                .view
+                .diagnostic
+                .clone()
+                .unwrap_or_else(|| "extension failed manifest validation".to_string());
+            return Err(SomaError::InvalidRequest(format!(
+                "cannot restart isolated extension '{id}': {detail}"
+            )));
+        };
+        if manifest.mcp_servers.is_empty() {
+            return Err(SomaError::InvalidRequest(format!(
+                "extension '{id}' does not declare any mcp_servers"
+            )));
+        }
+
+        self.enabled_state.insert(id.to_string(), true);
+        save_enabled_state(&self.state_path, &self.enabled_state)?;
+
+        let scope_id = Uuid::new_v4();
+        loaded.view.enabled = true;
+        loaded.view.health = ExtensionHealth::Active;
+        loaded.view.diagnostic = None;
+        loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Stopped);
+        loaded.view.mcp_tools.clear();
+        loaded.view.mcp_tools_count = 0;
+        loaded.view.active_scope = Some(ExtensionScope {
+            scope_id,
+            enabled_at_ms: timestamp_ms,
+            active_skills: loaded.view.skills_count,
+            active_mcp_servers: loaded.view.mcp_servers_count,
+        });
+
+        Ok(ActiveMcpExtensionSpec {
+            extension_id: id.to_string(),
+            scope_id,
+            source_dir: PathBuf::from(&loaded.view.source_dir),
+            servers: manifest.mcp_servers,
+        })
+    }
+
+    pub(crate) fn sync_mcp_runtime_views(
+        &mut self,
+        snapshots: &BTreeMap<String, McpExtensionRuntimeSnapshot>,
+    ) {
+        for (ext_id, loaded) in &mut self.records {
+            if loaded.view.mcp_servers_count == 0 {
+                loaded.view.mcp_runtime_status = None;
+                loaded.view.mcp_tools.clear();
+                loaded.view.mcp_tools_count = 0;
+                continue;
+            }
+            if let Some(snap) = snapshots.get(ext_id) {
+                loaded.view.mcp_runtime_status = Some(snap.status);
+                loaded.view.mcp_tools = snap.tools.clone();
+                loaded.view.mcp_tools_count = snap.tools.len();
+                if snap.status == McpRuntimeStatus::Running
+                    && loaded.view.health == ExtensionHealth::Active
+                {
+                    loaded.view.diagnostic = None;
+                } else if let Some(diag) = &snap.diagnostic {
+                    loaded.view.diagnostic = Some(diag.clone());
+                }
+            } else if loaded.view.health == ExtensionHealth::Degraded {
+                loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Degraded);
+                loaded.view.mcp_tools.clear();
+                loaded.view.mcp_tools_count = 0;
+            } else {
+                loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Stopped);
+                loaded.view.mcp_tools.clear();
+                loaded.view.mcp_tools_count = 0;
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn record_view(&self, id: &str) -> Option<ExtensionRecordView> {
+        self.records.get(id).map(|r| r.view.clone())
     }
 
     /// Installs a manifest JSON payload into `<dir>/<id>/soma-extension.json`.
@@ -292,10 +556,8 @@ impl ExtensionRegistry {
             .ok_or_else(|| SomaError::SessionNotFound(format!("extension not found: {id}")))?;
 
         if enabled
-            && matches!(
-                loaded.view.health,
-                ExtensionHealth::Incompatible | ExtensionHealth::Degraded
-            )
+            && (loaded.view.health == ExtensionHealth::Incompatible
+                || (loaded.view.health == ExtensionHealth::Degraded && loaded.manifest.is_none()))
         {
             let detail = loaded
                 .view
@@ -307,12 +569,22 @@ impl ExtensionRegistry {
             )));
         }
 
+        if !enabled && loaded.view.health == ExtensionHealth::Degraded && loaded.manifest.is_none()
+        {
+            self.enabled_state.insert(id.to_string(), false);
+            save_enabled_state(&self.state_path, &self.enabled_state)?;
+            loaded.view.enabled = false;
+            loaded.view.active_scope = None;
+            return Ok(loaded.view.clone());
+        }
+
         self.enabled_state.insert(id.to_string(), enabled);
         save_enabled_state(&self.state_path, &self.enabled_state)?;
 
         loaded.view.enabled = enabled;
         if enabled {
             loaded.view.health = ExtensionHealth::Active;
+            loaded.view.diagnostic = None;
             loaded.view.active_scope = Some(ExtensionScope {
                 scope_id: Uuid::new_v4(),
                 enabled_at_ms: timestamp_ms,
@@ -322,6 +594,11 @@ impl ExtensionRegistry {
         } else {
             loaded.view.health = ExtensionHealth::Disabled;
             loaded.view.active_scope = None;
+            loaded.view.diagnostic = None;
+            loaded.view.mcp_tools.clear();
+            loaded.view.mcp_tools_count = 0;
+            loaded.view.mcp_runtime_status =
+                (loaded.view.mcp_servers_count > 0).then_some(McpRuntimeStatus::Stopped);
         }
         Ok(loaded.view.clone())
     }
@@ -461,12 +738,32 @@ pub fn validate_manifest_v1(
         }
     }
 
+    let mut seen_servers = BTreeSet::new();
     for server in &manifest.mcp_servers {
+        let srv_name = server.name.trim();
         let cmd = server.command.trim();
-        if server.name.trim().is_empty() || cmd.is_empty() {
+        if srv_name.is_empty() || cmd.is_empty() {
             return Err((
                 ExtensionHealth::Degraded,
                 format!("MCP server '{}' has empty name or command", server.name),
+            ));
+        }
+        if srv_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "MCP server '{}' name must not contain whitespace or control characters",
+                    server.name
+                ),
+            ));
+        }
+        if !seen_servers.insert(srv_name.to_string()) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("duplicate MCP server name '{}' in manifest", server.name),
             ));
         }
         if cmd.chars().any(|c| SHELL_METACHARS.contains(&c)) {
@@ -478,9 +775,138 @@ pub fn validate_manifest_v1(
                 ),
             ));
         }
+        if server.args.iter().any(|arg| arg.contains('\0')) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "MCP server '{}' arguments must not contain NUL bytes",
+                    server.name
+                ),
+            ));
+        }
+    }
+
+    if let Err(diag) = validate_theme_tokens(&manifest.theme_tokens) {
+        return Err((ExtensionHealth::Degraded, diag));
     }
 
     Ok(())
+}
+
+/// Validates allowlisted `ui.theme.v1` CSS variable keys and safe color literal values.
+pub fn validate_theme_tokens(tokens: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, raw_val) in tokens {
+        if !ALLOWED_THEME_TOKEN_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "disallowed theme token key '{key}' (allowed: {})",
+                ALLOWED_THEME_TOKEN_KEYS.join(", ")
+            ));
+        }
+        let val = raw_val.trim();
+        if val.is_empty() || val.len() > MAX_THEME_TOKEN_VALUE_BYTES {
+            return Err(format!(
+                "theme token '{key}' value must be 1..={MAX_THEME_TOKEN_VALUE_BYTES} bytes"
+            ));
+        }
+        let lower = val.to_ascii_lowercase();
+        for banned in [
+            "url(",
+            "expression(",
+            "@import",
+            "var(",
+            ";",
+            "{",
+            "}",
+            "/*",
+            "*/",
+            "\n",
+            "\r",
+            "\0",
+            "<",
+            ">",
+            "\"",
+            "'",
+            "\\",
+        ] {
+            if lower.contains(banned) {
+                return Err(format!(
+                    "theme token '{key}' contains forbidden pattern '{banned}'"
+                ));
+            }
+        }
+        if !is_safe_color_literal(val) {
+            return Err(format!(
+                "theme token '{key}' value '{val}' is not an allowed color literal"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_color_literal(val: &str) -> bool {
+    let trimmed = val.trim();
+    if is_simple_color_literal(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("light-dark(")
+        && let Some(inner_lower) = rest.strip_suffix(')')
+    {
+        let offset = "light-dark(".len();
+        let inner = &trimmed[offset..trimmed.len() - 1];
+        if inner_lower.len() != inner.len() {
+            return false;
+        }
+        if let Some((a, b)) = split_top_level_comma(inner) {
+            return is_simple_color_literal(a.trim()) && is_simple_color_literal(b.trim());
+        }
+    }
+    false
+}
+
+fn is_simple_color_literal(val: &str) -> bool {
+    let trimmed = val.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["rgb(", "rgba(", "hsl(", "hsla("] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix(')')
+        {
+            return !inner.is_empty()
+                && !inner.contains('(')
+                && !inner.contains(')')
+                && inner.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'%' | b' ' | b',' | b'/' | b'+' | b'-')
+                });
+        }
+    }
+    false
+}
+
+fn split_top_level_comma(input: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut split_idx = None;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                if split_idx.is_some() {
+                    return None;
+                }
+                split_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let idx = split_idx?;
+    Some((&input[..idx], &input[idx + 1..]))
 }
 
 fn load_single_extension(
@@ -526,6 +952,11 @@ fn load_single_extension(
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
                 mcp_servers_count: manifest.mcp_servers.len(),
+                mcp_runtime_status: (!manifest.mcp_servers.is_empty())
+                    .then_some(McpRuntimeStatus::Stopped),
+                mcp_tools_count: 0,
+                mcp_tools: Vec::new(),
+                theme_tokens: BTreeMap::new(),
                 active_scope: None,
                 diagnostic: Some(format!(
                     "unsupported manifest_version {} (runtime supports v{})",
@@ -550,6 +981,11 @@ fn load_single_extension(
                 required_capabilities: manifest.required_capabilities.clone(),
                 skills_count: manifest.skills.len(),
                 mcp_servers_count: manifest.mcp_servers.len(),
+                mcp_runtime_status: (!manifest.mcp_servers.is_empty())
+                    .then_some(McpRuntimeStatus::Degraded),
+                mcp_tools_count: 0,
+                mcp_tools: Vec::new(),
+                theme_tokens: BTreeMap::new(),
                 active_scope: None,
                 diagnostic: Some(diag),
                 source_dir,
@@ -572,6 +1008,9 @@ fn load_single_extension(
     } else {
         (ExtensionHealth::Disabled, None)
     };
+    let mcp_runtime_status =
+        (!manifest.mcp_servers.is_empty()).then_some(McpRuntimeStatus::Stopped);
+    let theme_tokens = manifest.theme_tokens.clone();
 
     LoadedExtension {
         view: ExtensionRecordView {
@@ -585,6 +1024,10 @@ fn load_single_extension(
             required_capabilities: manifest.required_capabilities.clone(),
             skills_count: manifest.skills.len(),
             mcp_servers_count: manifest.mcp_servers.len(),
+            mcp_runtime_status,
+            mcp_tools_count: 0,
+            mcp_tools: Vec::new(),
+            theme_tokens,
             active_scope,
             diagnostic: None,
             source_dir,
@@ -606,6 +1049,10 @@ fn degraded_record(id: &str, source_dir: String, diagnostic: String) -> LoadedEx
             required_capabilities: Vec::new(),
             skills_count: 0,
             mcp_servers_count: 0,
+            mcp_runtime_status: None,
+            mcp_tools_count: 0,
+            mcp_tools: Vec::new(),
+            theme_tokens: BTreeMap::new(),
             active_scope: None,
             diagnostic: Some(diagnostic),
             source_dir,

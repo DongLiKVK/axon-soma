@@ -105,6 +105,14 @@ impl BridgeHttpClient {
             .await
     }
 
+    pub async fn restart_extension(&self, id: &str) -> Result<ExtensionRecordView, TuiError> {
+        self.post_json(
+            &format!("/v1/extensions/{id}/restart"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     pub async fn invoke_tool(
         &self,
         session_id: &str,
