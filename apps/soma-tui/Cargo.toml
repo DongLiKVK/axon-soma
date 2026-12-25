@@ -1,0 +1,32 @@
+[package]
+name = "soma-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+soma-core.workspace = true
+axon-protocol.workspace = true
+axon-budget.workspace = true
+axon-memory.workspace = true
+axon-observability.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

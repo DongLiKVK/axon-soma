@@ -1,0 +1,285 @@
+use std::time::Duration;
+
+use axon_memory::{MemoryEntry, MemoryQuery, MemoryRecallHit};
+use axon_observability::RolloutAuditExport;
+use http::header::{ACCEPT, CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use soma_core::{
+    AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
+    SessionDetail, SessionSummary, SubmitTurnRequest, SwitchViewModeRequest, TurnOutcome, ViewMode,
+    WriteMemoryRequest,
+};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use url::Url;
+
+use crate::TuiError;
+
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+/// Loopback-only HTTP/1.1 + SSE client connecting `soma-tui` to `soma-core`.
+#[derive(Debug, Clone)]
+pub struct BridgeHttpClient {
+    base_url: Url,
+    timeout_ms: u64,
+}
+
+impl BridgeHttpClient {
+    /// Validates that `base_url` uses `http` over a loopback host and constructs the client.
+    pub fn new(base_url: &str) -> Result<Self, TuiError> {
+        let parsed = Url::parse(base_url.trim())
+            .map_err(|err| TuiError::InvalidUrl(format!("invalid URL '{base_url}': {err}")))?;
+        if parsed.scheme() != "http" {
+            return Err(TuiError::InvalidUrl(format!(
+                "unsupported scheme '{}'; loopback http is required",
+                parsed.scheme()
+            )));
+        }
+        match parsed.host_str() {
+            Some("127.0.0.1" | "::1" | "[::1]" | "localhost") => Ok(Self {
+                base_url: parsed,
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+            }),
+            Some(host) => Err(TuiError::InvalidUrl(format!(
+                "non-loopback bridge host forbidden: '{host}'"
+            ))),
+            None => Err(TuiError::InvalidUrl("bridge URL missing host".to_string())),
+        }
+    }
+
+    /// Returns the normalized base URL string.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        self.base_url.as_str().trim_end_matches('/')
+    }
+
+    pub async fn health(&self) -> Result<serde_json::Value, TuiError> {
+        self.get_json("/health").await
+    }
+
+    pub async fn engine_status(&self) -> Result<AxonEngineStatus, TuiError> {
+        self.get_json("/v1/engine/status").await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, TuiError> {
+        self.get_json("/v1/sessions").await
+    }
+
+    pub async fn create_session(
+        &self,
+        req: &CreateSessionRequest,
+    ) -> Result<SessionSummary, TuiError> {
+        self.post_json("/v1/sessions", req).await
+    }
+
+    pub async fn attach_client(
+        &self,
+        session_id: &str,
+        req: &AttachClientRequest,
+    ) -> Result<SessionDetail, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/attach"), req)
+            .await
+    }
+
+    pub async fn switch_view_mode(
+        &self,
+        session_id: &str,
+        view_mode: ViewMode,
+    ) -> Result<SessionSummary, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/view-mode"),
+            &SwitchViewModeRequest { view_mode },
+        )
+        .await
+    }
+
+    pub async fn submit_turn(
+        &self,
+        session_id: &str,
+        req: &SubmitTurnRequest,
+    ) -> Result<TurnOutcome, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/turns"), req)
+            .await
+    }
+
+    pub async fn dispatch_to_engine(
+        &self,
+        session_id: &str,
+        params: &AxonDispatchParams,
+    ) -> Result<serde_json::Value, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/dispatch"), params)
+            .await
+    }
+
+    pub async fn write_memory(&self, req: &WriteMemoryRequest) -> Result<MemoryEntry, TuiError> {
+        self.post_json("/v1/memory", req).await
+    }
+
+    pub async fn recall_memory(
+        &self,
+        query: &MemoryQuery,
+    ) -> Result<Vec<MemoryRecallHit>, TuiError> {
+        self.post_json("/v1/memory/recall", query).await
+    }
+
+    pub async fn export_audit(&self, session_id: &str) -> Result<RolloutAuditExport, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/audit"))
+            .await
+    }
+
+    /// Subscribes to `GET /v1/sessions/{id}/events` and forwards decoded [`BridgeEvent`] records.
+    pub fn spawn_sse_listener(
+        &self,
+        session_id: String,
+        tx: mpsc::UnboundedSender<BridgeEvent>,
+    ) -> JoinHandle<()> {
+        let base_url = self.base_url.clone();
+        tokio::spawn(async move {
+            let Ok((connect_host, port, host_header)) = host_parts(&base_url) else {
+                return;
+            };
+            let Ok(tcp) = TcpStream::connect((connect_host.as_str(), port)).await else {
+                return;
+            };
+            let Ok((mut sender, conn)) = http1::handshake(TokioIo::new(tcp)).await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let Ok(req) = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/sessions/{session_id}/events"))
+                .header(HOST, host_header)
+                .header(ACCEPT, "text/event-stream")
+                .body(Full::new(Bytes::new()))
+            else {
+                return;
+            };
+            let Ok(resp) = sender.send_request(req).await else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let mut body = resp.into_body();
+            let mut line_buf = Vec::<u8>::new();
+            while let Some(Ok(frame)) = body.frame().await {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                line_buf.extend_from_slice(&data);
+                while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
+                    let trimmed = raw_line
+                        .strip_suffix(b"\n")
+                        .unwrap_or(&raw_line)
+                        .strip_suffix(b"\r")
+                        .unwrap_or(raw_line.strip_suffix(b"\n").unwrap_or(&raw_line));
+                    if let Ok(text) = std::str::from_utf8(trimmed)
+                        && let Some(json) = text.strip_prefix("data: ")
+                        && let Ok(event) = serde_json::from_str::<BridgeEvent>(json)
+                        && tx.send(event).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, TuiError> {
+        let (status, bytes) = self.raw_request(Method::GET, path, None).await?;
+        decode_json(status, &bytes, path)
+    }
+
+    async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, TuiError> {
+        let payload = serde_json::to_vec(body).map_err(|err| TuiError::Decode(err.to_string()))?;
+        let (status, bytes) = self.raw_request(Method::POST, path, Some(payload)).await?;
+        decode_json(status, &bytes, path)
+    }
+
+    async fn raw_request(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, Bytes), TuiError> {
+        let (connect_host, port, host_header) = host_parts(&self.base_url)?;
+        let deadline = Duration::from_millis(self.timeout_ms);
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, host_header);
+        if json_body.is_some() {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        let req = builder
+            .body(Full::new(json_body.map(Bytes::from).unwrap_or_default()))
+            .map_err(|err| TuiError::Http(err.to_string()))?;
+
+        timeout(deadline, async move {
+            let tcp = TcpStream::connect((connect_host.as_str(), port))
+                .await
+                .map_err(|err| TuiError::Http(format!("connect {connect_host}:{port}: {err}")))?;
+            let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
+                .await
+                .map_err(|err| TuiError::Http(err.to_string()))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|err| TuiError::Http(err.to_string()))?;
+            let status = resp.status();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|err| TuiError::Http(err.to_string()))?
+                .to_bytes();
+            Ok((status, body))
+        })
+        .await
+        .map_err(|_| TuiError::Http(format!("request to {path} timed out")))?
+    }
+}
+
+fn host_parts(url: &Url) -> Result<(String, u16, String), TuiError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| TuiError::InvalidUrl("missing host".to_string()))?;
+    let port = url.port_or_known_default().unwrap_or(4780);
+    let connect_host = host.trim_matches(['[', ']']).to_string();
+    let host_header = format!("{host}:{port}");
+    Ok((connect_host, port, host_header))
+}
+
+fn decode_json<T: DeserializeOwned>(
+    status: StatusCode,
+    bytes: &[u8],
+    path: &str,
+) -> Result<T, TuiError> {
+    if !status.is_success() {
+        return Err(TuiError::HttpStatus {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(bytes).into_owned(),
+        });
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|err| TuiError::Decode(format!("decode {path} failed: {err}")))
+}

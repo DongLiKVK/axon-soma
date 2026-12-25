@@ -1,0 +1,452 @@
+#![forbid(unsafe_code)]
+
+use std::io;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axon_budget::BudgetLimits;
+use axon_memory::{MemoryQuery, MemoryScope};
+use axon_protocol::TrustTier;
+use clap::Parser;
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::{CrosstermBackend, TestBackend};
+use soma_core::{
+    AttachClientRequest, AxonDispatchParams, AxonEngineConfig, BridgeConfig, BridgeEvent,
+    BridgeServerConfig, BridgeServerHandle, CreateSessionRequest, DEFAULT_AXON_ENGINE_URL,
+    DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, SessionBridge, SubmitTurnRequest, ViewMode,
+    WriteMemoryRequest, start_bridge_server,
+};
+use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand, render};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Parser)]
+#[command(name = "soma-tui", about = "Axon Soma native pure-Rust terminal UI")]
+struct Cli {
+    #[arg(long, default_value_t = format!("http://{DEFAULT_BRIDGE_HOST}:{DEFAULT_BRIDGE_PORT}"))]
+    bridge_url: String,
+    #[arg(long, default_value = DEFAULT_AXON_ENGINE_URL)]
+    engine_url: String,
+    #[arg(long, default_value = ".soma")]
+    data_dir: PathBuf,
+    #[arg(long, default_value = "default")]
+    session: String,
+    #[arg(long)]
+    embedded: bool,
+    #[arg(long)]
+    check: bool,
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let (client, _embedded_guard) = init_bridge(&cli).await?;
+    let mut state = AppState::new(client.base_url(), "soma-tui-local");
+
+    bootstrap_session(&client, &mut state, &cli.session).await?;
+
+    if cli.check {
+        let report = run_headless_check(&client, &mut state, &cli.session).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    run_interactive_loop(&client, &mut state).await?;
+    Ok(())
+}
+
+async fn init_bridge(
+    cli: &Cli,
+) -> Result<(BridgeHttpClient, Option<BridgeServerHandle>), Box<dyn std::error::Error>> {
+    if cli.embedded {
+        let data_dir = if cli.check {
+            std::env::temp_dir().join(format!("axon-soma-tui-check-{}", now_ms()))
+        } else {
+            cli.data_dir.clone()
+        };
+        let bridge = SessionBridge::open(BridgeConfig {
+            data_dir,
+            gateway: None,
+            engine: Some(AxonEngineConfig {
+                base_url: cli.engine_url.clone(),
+                mcp_token: std::env::var("AXON_MCP_TOKEN").ok(),
+                ..AxonEngineConfig::default()
+            }),
+            budget_limits: BudgetLimits::default(),
+        })?
+        .into_shared();
+        let handle = start_bridge_server(
+            bridge,
+            BridgeServerConfig {
+                host: DEFAULT_BRIDGE_HOST.to_string(),
+                port: 0,
+            },
+        )
+        .await?;
+        let client = BridgeHttpClient::new(&handle.base_url())?;
+        return Ok((client, Some(handle)));
+    }
+    let client = BridgeHttpClient::new(&cli.bridge_url)?;
+    Ok((client, None))
+}
+
+async fn bootstrap_session(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sessions = client.list_sessions().await.unwrap_or_default();
+    if !sessions.iter().any(|s| s.session_id == session_id) {
+        let _ = client
+            .create_session(&CreateSessionRequest {
+                session_id: session_id.to_string(),
+                model_id: "unconfigured".to_string(),
+                provider_id: "axon-rs".to_string(),
+                timestamp_ms: now_ms(),
+            })
+            .await?;
+    }
+    let detail = client
+        .attach_client(
+            session_id,
+            &AttachClientRequest {
+                client_id: state.client_id.clone(),
+                surface: ViewMode::NativeTui,
+                attached_at_ms: now_ms(),
+                switch_view_mode: true,
+            },
+        )
+        .await?;
+    state.apply_session_detail(detail);
+    state.sessions = client.list_sessions().await.unwrap_or_default();
+    state.engine_status = client.engine_status().await.ok();
+    Ok(())
+}
+
+async fn run_headless_check(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let switched = client
+        .switch_view_mode(session_id, ViewMode::Studio)
+        .await?;
+    assert_eq!(switched.view_mode, ViewMode::Studio);
+    let back = client
+        .switch_view_mode(session_id, ViewMode::NativeTui)
+        .await?;
+    assert_eq!(back.view_mode, ViewMode::NativeTui);
+    state.active_session = Some(back);
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|f| render(f, state))?;
+    let engine_online = state.engine_status.as_ref().is_some_and(|e| e.ok);
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "bridge_url": client.base_url(),
+        "session_id": session_id,
+        "view_mode_roundtrip": "native_tui -> studio -> native_tui",
+        "rendered_frame": "120x36",
+        "engine_online": engine_online,
+        "engine_pid": state.engine_status.as_ref().map(|e| e.pid),
+        "free_writer_idle": state.engine_status.as_ref().map(|e| e.free_writer_idle),
+    }))
+}
+
+async fn run_interactive_loop(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+) -> Result<(), Box<dyn std::error::Error>> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    let _guard = TerminalGuard;
+
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BridgeEvent>();
+    let mut sse_task = state
+        .active_session
+        .as_ref()
+        .map(|s| client.spawn_sse_listener(s.session_id.clone(), ev_tx.clone()));
+
+    while !state.should_quit {
+        while let Ok(ev) = ev_rx.try_recv() {
+            state.apply_bridge_event(ev);
+        }
+        terminal.draw(|f| render(f, state))?;
+
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+        {
+            match (key.modifiers, key.code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('c')) | (_, KeyCode::Esc) => {
+                    state.should_quit = true;
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
+                    state.show_sidebar = !state.show_sidebar;
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
+                    let next = state.next_view_mode();
+                    if let Some(id) = state.active_session.as_ref().map(|s| s.session_id.clone()) {
+                        match client.switch_view_mode(&id, next).await {
+                            Ok(sum) => {
+                                state.active_session = Some(sum);
+                                state.status_line = format!("Switched to {next:?}");
+                            }
+                            Err(err) => {
+                                state.push_feed(FeedKind::Error, "MODE ERROR", err.to_string())
+                            }
+                        }
+                    }
+                }
+                (_, KeyCode::PageUp) => state.scroll = state.scroll.saturating_sub(5),
+                (_, KeyCode::PageDown) => state.scroll = state.scroll.saturating_add(5),
+                (_, KeyCode::Backspace) => state.handle_backspace(),
+                (_, KeyCode::Enter) => {
+                    let raw = state.take_input();
+                    if let Some(cmd) = SlashCommand::parse(&raw) {
+                        let switched = execute_command(client, state, cmd).await;
+                        if switched {
+                            if let Some(old) = sse_task.take() {
+                                old.abort();
+                            }
+                            sse_task = state.active_session.as_ref().map(|s| {
+                                client.spawn_sse_listener(s.session_id.clone(), ev_tx.clone())
+                            });
+                        }
+                    }
+                }
+                (_, KeyCode::Char(ch)) => state.handle_input_char(ch),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(task) = sse_task {
+        task.abort();
+    }
+    Ok(())
+}
+
+async fn execute_command(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    cmd: SlashCommand,
+) -> bool {
+    let session_id = state
+        .active_session
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    match cmd {
+        SlashCommand::Quit => {
+            state.should_quit = true;
+            false
+        }
+        SlashCommand::Help => {
+            state.push_feed(
+                FeedKind::System,
+                "COMMANDS",
+                "/new <id> | /mode <studio|geek|tui> | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+            );
+            false
+        }
+        SlashCommand::EngineRefresh => {
+            match client.engine_status().await {
+                Ok(st) => {
+                    state.push_feed(
+                        FeedKind::Engine,
+                        "ENGINE 4771",
+                        format!(
+                            "ok={} pid={} run={} queued={} free_wr={}",
+                            st.ok, st.pid, st.running_jobs, st.queued_jobs, st.free_writer_idle
+                        ),
+                    );
+                    state.engine_status = Some(st);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "ENGINE ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::NewSession(id) => {
+            match client
+                .create_session(&CreateSessionRequest {
+                    session_id: id.clone(),
+                    model_id: "unconfigured".to_string(),
+                    provider_id: "axon-rs".to_string(),
+                    timestamp_ms: now_ms(),
+                })
+                .await
+            {
+                Ok(_) => match client
+                    .attach_client(
+                        &id,
+                        &AttachClientRequest {
+                            client_id: state.client_id.clone(),
+                            surface: ViewMode::NativeTui,
+                            attached_at_ms: now_ms(),
+                            switch_view_mode: true,
+                        },
+                    )
+                    .await
+                {
+                    Ok(detail) => {
+                        state.apply_session_detail(detail);
+                        state.push_feed(FeedKind::System, "NEW SESSION", id);
+                        true
+                    }
+                    Err(err) => {
+                        state.push_feed(FeedKind::Error, "ATTACH ERROR", err.to_string());
+                        false
+                    }
+                },
+                Err(err) => {
+                    state.push_feed(FeedKind::Error, "CREATE ERROR", err.to_string());
+                    false
+                }
+            }
+        }
+        SlashCommand::SwitchMode(mode) => {
+            match client.switch_view_mode(&session_id, mode).await {
+                Ok(sum) => {
+                    state.active_session = Some(sum);
+                    state.status_line = format!("Switched to {mode:?}");
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "MODE ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Dispatch(prompt) => {
+            let params = AxonDispatchParams {
+                prompt,
+                ..AxonDispatchParams::default()
+            };
+            match client.dispatch_to_engine(&session_id, &params).await {
+                Ok(res) => state.push_feed(
+                    FeedKind::Engine,
+                    "DISPATCHED",
+                    serde_json::to_string_pretty(&res).unwrap_or_default(),
+                ),
+                Err(err) => state.push_feed(FeedKind::Error, "DISPATCH ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::WriteMemory { topic, content } => {
+            let req = WriteMemoryRequest {
+                entry_id: format!("mem-{}", now_ms()),
+                topic,
+                scope: MemoryScope::Project,
+                content,
+                source: "soma-tui".to_string(),
+                session_id: Some(session_id),
+                recorded_at_ms: now_ms(),
+                trust_tier: TrustTier::User,
+                verified: true,
+                tags: Vec::new(),
+            };
+            match client.write_memory(&req).await {
+                Ok(entry) => state.push_feed(FeedKind::Memory, "MEMORY SAVED", entry.entry_id),
+                Err(err) => state.push_feed(FeedKind::Error, "MEMORY ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::RecallMemory(query) => {
+            let q = MemoryQuery {
+                query,
+                scope: None,
+                tags: Vec::new(),
+                min_trust: None,
+                include_superseded: false,
+                limit: 5,
+                max_total_bytes: None,
+            };
+            match client.recall_memory(&q).await {
+                Ok(hits) => {
+                    let body = if hits.is_empty() {
+                        "(no matches)".to_string()
+                    } else {
+                        hits.iter()
+                            .map(|h| format!("[{}] {}", h.entry.topic, h.entry.content))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    state.push_feed(FeedKind::Memory, "MEMORY RECALL", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "RECALL ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Audit => {
+            match client.export_audit(&session_id).await {
+                Ok(audit) => state.push_feed(
+                    FeedKind::System,
+                    "AUDIT",
+                    format!(
+                        "records={} real={} sim={} sha={}",
+                        audit.record_count,
+                        audit.provenance_audit.real_provider.receipt_count,
+                        audit.provenance_audit.simulated_mock.receipt_count,
+                        audit
+                            .export_sha256
+                            .get(..12)
+                            .unwrap_or(&audit.export_sha256)
+                    ),
+                ),
+                Err(err) => state.push_feed(FeedKind::Error, "AUDIT ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::SendTurn(content) => {
+            state.push_feed(FeedKind::User, "YOU", content.clone());
+            match client
+                .submit_turn(
+                    &session_id,
+                    &SubmitTurnRequest {
+                        content,
+                        requested_tool_names: Vec::new(),
+                        memory_query: None,
+                        dry_run: true,
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(out) => {
+                    let short_hash = out
+                        .plan
+                        .prefix_sha256
+                        .get(..8)
+                        .unwrap_or(&out.plan.prefix_sha256);
+                    state.push_feed(
+                        FeedKind::Plan,
+                        format!("DRY-RUN PLAN #{}", out.turn_index),
+                        format!("prefix={short_hash} bytes={}", out.plan.prefix_bytes),
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "TURN ERROR", err.to_string()),
+            }
+            false
+        }
+    }
+}

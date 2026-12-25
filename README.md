@@ -34,10 +34,15 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run --locked -p soma-core -- version
+cargo run --locked -p soma-core -- engine-status
+cargo run --locked -p soma-tui -- --embedded --check
+cargo run --locked -p soma-tui -- --embedded
 ```
 
 ## Roadmap
 
 1. **Foundation (Done)**: 11/11 pure-Rust crates migrated from `axon-rs/axon-client-foundation` with 83 offline tests.
-2. **Session Bridge (Current)**: Loopback-only `soma-core` daemon enabling hot handoff between native TUI and desktop views without dropping context, prompt-cache watermarks, or audit logs.
-3. **Dual Surfaces (Next)**: `apps/soma-tui` (`ratatui`) + `apps/soma-desktop` (Tauri with Studio ↔ Geek TUI toggle).
+2. **Session Bridge + Engine Link (Done)**: Loopback-only `soma-core` daemon connected directly to `axon-rs` (`127.0.0.1:4771`) with 14 tests.
+3. **Dual Surfaces (In Progress)**:
+   - **3A (`apps/soma-tui`, Done)**: Native `ratatui` + `crossterm` TUI with live SSE hot-handoff, slash commands (`/new`, `/mode`, `/dispatch`, `/engine`, `/mem`, `/recall`, `/audit`, `/help`, `/quit`), and `--check` headless rendering smoke.
+   - **3B (`apps/soma-desktop`, Next)**: Tauri desktop workbench with in-window **Studio ↔ Geek TUI** toggle.

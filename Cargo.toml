@@ -12,6 +12,7 @@ members = [
     "crates/axon-client-context",
     "crates/axon-gateway",
     "crates/soma-core",
+    "apps/soma-tui",
     "tests",
 ]
 
@@ -42,11 +43,13 @@ axon-gateway = { path = "crates/axon-gateway" }
 soma-core = { path = "crates/soma-core" }
 
 clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.28"
 http = "1.6"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 parking_lot = "0.12"
+ratatui = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
