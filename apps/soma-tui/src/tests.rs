@@ -183,7 +183,7 @@ fn ui_renders_header_sidebar_feed_and_compact_layout_without_panic() {
 
 #[test]
 fn non_loopback_bridge_url_rejected() {
-    let err = BridgeHttpClient::new("http://192.168.1.9:4780").unwrap_err();
+    let err = BridgeHttpClient::new("http://203.0.113.9:4780").unwrap_err();
     assert!(matches!(err, TuiError::InvalidUrl(_)));
     let bad_scheme = BridgeHttpClient::new("https://127.0.0.1:4780").unwrap_err();
     assert!(matches!(bad_scheme, TuiError::InvalidUrl(_)));
@@ -485,4 +485,441 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         SlashCommand::parse("/reject appr_1"),
         Some(SlashCommand::Reject(Some("appr_1".to_string())))
     );
+}
+
+#[test]
+fn side_by_side_diff_renders_two_columns_wide_and_unified_narrow() {
+    let diff = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,3 @@\n fn greet() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n";
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    state.push_feed_with_diff(
+        FeedKind::Engine,
+        "APPROVAL DIFF",
+        "Check both columns",
+        Some(diff.to_string()),
+    );
+
+    let wide = sample_buffer_text(120, 36, &state);
+    assert!(wide.contains("Old"));
+    assert!(wide.contains("New"));
+    assert!(wide.contains("│"));
+    assert!(wide.contains("11 -"));
+    assert!(wide.contains("11 +"));
+
+    let narrow = sample_buffer_text(80, 24, &state);
+    assert!(narrow.contains("--- a/src/lib.rs"));
+    assert!(narrow.contains("-    println!(\"old\");"));
+    assert!(narrow.contains("+    println!(\"new\");"));
+    assert!(!narrow.contains("Old                                │ New"));
+}
+
+#[test]
+fn telemetry_cache_hit_rate_is_honest_and_tracks_live_streaming_speed() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    assert_eq!(state.telemetry.cache_hit_label(), "Cache: n/a");
+    assert_eq!(state.telemetry.token_summary_label(), "Tok: n/a");
+    assert_eq!(state.telemetry.speed_label(), "Idle");
+
+    state.apply_bridge_event(BridgeEvent::PromptPlanned {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        plan_id: Uuid::new_v4(),
+        prefix_sha256: "1234567890abcdef".to_string(),
+        prefix_bytes: 16_384,
+        compacted: true,
+        folded_segments: 4,
+    });
+    assert_eq!(state.telemetry.prefix_bytes, 16_384);
+    assert!(state.telemetry.compacted);
+    assert_eq!(state.telemetry.folded_segments, 4);
+
+    state.apply_bridge_event(BridgeEvent::TurnDelta {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        delta: "Streaming tokens...".to_string(),
+    });
+    assert!(state.telemetry.is_streaming);
+    assert!(state.telemetry.speed_label().starts_with("Live: "));
+
+    state.apply_bridge_event(BridgeEvent::TurnCompleted {
+        session_id: "s1".to_string(),
+        turn_index: 1,
+        output_text: "Streaming tokens...".to_string(),
+        usage: axon_protocol::ProviderUsageReceipt {
+            total_input_tokens: Some(200),
+            cached_input_tokens: Some(150),
+            uncached_input_tokens: Some(50),
+            cache_creation_input_tokens: None,
+            output_tokens: Some(40),
+            provenance: axon_protocol::UsageProvenance::RealProviderReceipt,
+            raw_source: Some("real-test".to_string()),
+        },
+        confirmed_watermark: ConfirmedWatermark {
+            turn_index: 1,
+            prefix_sha256: "12345678".to_string(),
+            confirmed_segment_count: 2,
+        },
+    });
+    assert!(!state.telemetry.is_streaming);
+    assert!(state.telemetry.speed_label().starts_with("Last: "));
+    assert_eq!(state.telemetry.cache_hit_label(), "Cache: 75.0% (real)");
+    assert_eq!(state.telemetry.token_summary_label(), "Tok: 200/40");
+    assert_eq!(state.real_billed_receipts, 1);
+
+    // Missing cached_input_tokens or EstimatedUnavailable MUST remain Cache: n/a.
+    state.apply_bridge_event(BridgeEvent::TurnCompleted {
+        session_id: "s1".to_string(),
+        turn_index: 2,
+        output_text: "No receipt".to_string(),
+        usage: axon_protocol::ProviderUsageReceipt {
+            total_input_tokens: Some(100),
+            cached_input_tokens: None,
+            uncached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            output_tokens: Some(10),
+            provenance: axon_protocol::UsageProvenance::SimulatedMockServer,
+            raw_source: None,
+        },
+        confirmed_watermark: ConfirmedWatermark {
+            turn_index: 2,
+            prefix_sha256: "12345678".to_string(),
+            confirmed_segment_count: 2,
+        },
+    });
+    assert_eq!(state.telemetry.cache_hit_label(), "Cache: n/a");
+    assert_eq!(state.simulated_receipts, 1);
+
+    state.apply_bridge_event(BridgeEvent::TurnCompleted {
+        session_id: "s1".to_string(),
+        turn_index: 3,
+        output_text: "Estimated".to_string(),
+        usage: axon_protocol::ProviderUsageReceipt {
+            total_input_tokens: Some(100),
+            cached_input_tokens: Some(80),
+            uncached_input_tokens: None,
+            cache_creation_input_tokens: None,
+            output_tokens: Some(20),
+            provenance: axon_protocol::UsageProvenance::EstimatedUnavailable,
+            raw_source: None,
+        },
+        confirmed_watermark: ConfirmedWatermark {
+            turn_index: 3,
+            prefix_sha256: "12345678".to_string(),
+            confirmed_segment_count: 2,
+        },
+    });
+    assert_eq!(state.telemetry.cache_hit_label(), "Cache: n/a");
+    assert_eq!(state.telemetry.token_summary_label(), "Tok: n/a");
+    assert_eq!(state.telemetry.context_gauge_bar(8).chars().count(), 8);
+}
+
+#[test]
+fn at_file_ref_parsing_truncation_and_tab_completion() {
+    let refs = crate::parse_at_file_refs(
+        "inspect @src/main.rs, @src/app.rs#L12-24 and @a.rs#L5 ignore user@example.com @bad.rs#L20-10",
+    );
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[0].path, "src/main.rs");
+    assert_eq!(refs[0].start_line, None);
+    assert_eq!(refs[1].path, "src/app.rs");
+    assert_eq!(refs[1].start_line, Some(12));
+    assert_eq!(refs[1].end_line, Some(24));
+    assert_eq!(refs[2].path, "a.rs");
+    assert_eq!(refs[2].start_line, Some(5));
+    assert_eq!(refs[2].end_line, Some(5));
+
+    // UTF-8 safe truncation > 4 KiB
+    let large_utf8 = "中".repeat(2000); // 6000 bytes
+    let (clipped, was_truncated) = crate::truncate_utf8_bytes(&large_utf8, crate::MAX_AT_REF_BYTES);
+    assert!(was_truncated);
+    assert!(clipped.len() <= crate::MAX_AT_REF_BYTES);
+    assert!(std::str::from_utf8(clipped.as_bytes()).is_ok());
+
+    // Tab completion cycling and reset on typing
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    state.workspace_files_cache = Some(vec![
+        "src/app.rs".to_string(),
+        "src/ui.rs".to_string(),
+        "src/assets.rs".to_string(),
+        "README.md".to_string(),
+    ]);
+    state.input = "check @src/a".to_string();
+    assert!(state.complete_at_file());
+    assert_eq!(state.input, "check @src/app.rs");
+    assert!(state.complete_at_file());
+    assert_eq!(state.input, "check @src/assets.rs");
+    assert!(state.complete_at_file());
+    assert_eq!(state.input, "check @src/app.rs");
+
+    state.handle_input_char(' ');
+    assert!(crate::extract_trailing_at_fragment(&state.input).is_none());
+    assert!(!state.complete_at_file());
+}
+
+#[tokio::test]
+async fn bang_command_parses_and_routes_through_soma_core_approval_gate() {
+    assert_eq!(
+        SlashCommand::parse("!cargo --version"),
+        Some(SlashCommand::RunCommand("cargo --version".to_string()))
+    );
+    assert_eq!(SlashCommand::parse("!   "), Some(SlashCommand::Help));
+
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let client = BridgeHttpClient::new(&handle.base_url()).unwrap();
+    client
+        .create_session(&CreateSessionRequest {
+            session_id: "bang-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .await
+        .unwrap();
+
+    let res = client
+        .invoke_tool(
+            "bang-s",
+            &soma_core::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "echo should_wait_for_approval" }),
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, "approval_required");
+    assert!(res.approval.is_some());
+    assert!(res.result.is_none());
+
+    handle.shutdown();
+}
+
+#[test]
+fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
+    assert_eq!(SlashCommand::parse("/doctor"), Some(SlashCommand::Doctor));
+
+    let health = serde_json::json!({
+        "ok": true,
+        "version": "0.1.0",
+        "protocol_version": "1.0.0",
+        "active_sessions": 2
+    });
+    let engine = AxonEngineStatus {
+        ok: true,
+        mode: "rust_daemon".to_string(),
+        port: 4771,
+        pid: 4321,
+        writer_enabled: true,
+        active_jobs: 1,
+        running_jobs: 1,
+        queued_jobs: 0,
+        active_missions: 0,
+        free_readonly_idle: 4,
+        free_writer_idle: 3,
+        healthy_free_writer_idle: 3,
+        pool: serde_json::Value::Null,
+    };
+    let gw = soma_core::GatewayStatusView {
+        configured: true,
+        provider_id: Some("openai".to_string()),
+        endpoint_url: Some("http://127.0.0.1:11434".to_string()),
+        default_model: Some("qwen3:8b".to_string()),
+        api_format: Some(soma_core::GatewayApiFormat::OpenaiCompat),
+        has_auth: true,
+        expected_provenance: None,
+    };
+    let tools: soma_core::ToolsOverview = serde_json::from_value(serde_json::json!({
+        "workspace_root": "D:/repo",
+        "tools": [
+            {
+                "name": "read_file",
+                "summary": "Read",
+                "access_mode": "read_only",
+                "tags": []
+            },
+            {
+                "name": "ext.demo.srv.ping",
+                "summary": "Ping",
+                "access_mode": "read_only",
+                "tags": ["mcp"]
+            }
+        ]
+    }))
+    .unwrap();
+    let exts = soma_core::ExtensionsOverview {
+        contract_version: 1,
+        supported_capabilities: vec!["skills.v1".to_string()],
+        extensions_dir: "D:/repo/.soma/extensions".to_string(),
+        extensions: vec![
+            soma_core::ExtensionRecordView {
+                id: "ok-ext".to_string(),
+                name: "OK".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                manifest_version: Some(1),
+                enabled: true,
+                health: soma_core::ExtensionHealth::Active,
+                required_capabilities: vec![],
+                skills_count: 1,
+                mcp_servers_count: 0,
+                mcp_runtime_status: None,
+                mcp_tools_count: 0,
+                mcp_tools: vec![],
+                theme_tokens: Default::default(),
+                active_scope: None,
+                diagnostic: None,
+                source_dir: "x".to_string(),
+            },
+            soma_core::ExtensionRecordView {
+                id: "bad-ext".to_string(),
+                name: "Bad".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                manifest_version: Some(1),
+                enabled: false,
+                health: soma_core::ExtensionHealth::Degraded,
+                required_capabilities: vec!["mcp.stdio.v1".to_string()],
+                skills_count: 0,
+                mcp_servers_count: 1,
+                mcp_runtime_status: Some(soma_core::McpRuntimeStatus::Degraded),
+                mcp_tools_count: 0,
+                mcp_tools: vec![],
+                theme_tokens: Default::default(),
+                active_scope: None,
+                diagnostic: Some("MCP handshake timeout".to_string()),
+                source_dir: "y".to_string(),
+            },
+        ],
+        active_routing_hints: vec![],
+        active_theme_tokens: Default::default(),
+    };
+
+    let report =
+        crate::format_doctor_report(Ok(&health), Ok(&engine), Ok(&gw), Ok(&tools), Ok(&exts));
+    assert!(report.contains("Bridge:   OK"));
+    assert!(report.contains("Engine:   ONLINE | :4771 pid=4321"));
+    assert!(report.contains("Gateway:  LIVE"));
+    assert!(report.contains("builtin=1, mcp=1"));
+    assert!(report.contains("active=1"));
+    assert!(report.contains("degraded=1"));
+    assert!(report.contains("bad-ext"));
+    assert!(report.contains("MCP handshake timeout"));
+}
+
+#[test]
+fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
+    assert_eq!(
+        SlashCommand::parse("/panel ext"),
+        Some(SlashCommand::SwitchPanel(crate::SidebarPanel::Extensions))
+    );
+    assert_eq!(
+        SlashCommand::parse("/panel approvals"),
+        Some(SlashCommand::SwitchPanel(crate::SidebarPanel::Approvals))
+    );
+    assert_eq!(
+        SlashCommand::parse("/panel jobs"),
+        Some(SlashCommand::SwitchPanel(crate::SidebarPanel::Jobs))
+    );
+    assert_eq!(
+        SlashCommand::parse("/panel sessions"),
+        Some(SlashCommand::SwitchPanel(crate::SidebarPanel::Sessions))
+    );
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-1");
+    state.resize_sidebar(-100);
+    assert_eq!(state.sidebar_width, crate::MIN_SIDEBAR_WIDTH);
+    state.resize_sidebar(100);
+    assert_eq!(state.sidebar_width, crate::MAX_SIDEBAR_WIDTH);
+
+    state.apply_bridge_event(BridgeEvent::ExtensionStateChanged {
+        session_id: "*".to_string(),
+        extension_id: "ext-a".to_string(),
+        enabled: true,
+        status: "active".to_string(),
+    });
+    assert!(state.extensions_dirty);
+
+    state.apply_extensions_overview(soma_core::ExtensionsOverview {
+        contract_version: 1,
+        supported_capabilities: vec![],
+        extensions_dir: ".".to_string(),
+        extensions: vec![
+            soma_core::ExtensionRecordView {
+                id: "ext-a".to_string(),
+                name: "A".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                manifest_version: Some(1),
+                enabled: true,
+                health: soma_core::ExtensionHealth::Active,
+                required_capabilities: vec![],
+                skills_count: 1,
+                mcp_servers_count: 1,
+                mcp_runtime_status: Some(soma_core::McpRuntimeStatus::Running),
+                mcp_tools_count: 2,
+                mcp_tools: vec![],
+                theme_tokens: Default::default(),
+                active_scope: None,
+                diagnostic: None,
+                source_dir: "a".to_string(),
+            },
+            soma_core::ExtensionRecordView {
+                id: "ext-b".to_string(),
+                name: "B".to_string(),
+                version: "1.0.0".to_string(),
+                description: String::new(),
+                manifest_version: Some(99),
+                enabled: false,
+                health: soma_core::ExtensionHealth::Incompatible,
+                required_capabilities: vec![],
+                skills_count: 0,
+                mcp_servers_count: 0,
+                mcp_runtime_status: None,
+                mcp_tools_count: 0,
+                mcp_tools: vec![],
+                theme_tokens: Default::default(),
+                active_scope: None,
+                diagnostic: Some("major v99 unsupported".to_string()),
+                source_dir: "b".to_string(),
+            },
+        ],
+        active_routing_hints: vec![],
+        active_theme_tokens: Default::default(),
+    });
+    assert!(!state.extensions_dirty);
+
+    for panel in [
+        crate::SidebarPanel::Sessions,
+        crate::SidebarPanel::Approvals,
+        crate::SidebarPanel::Jobs,
+        crate::SidebarPanel::Extensions,
+    ] {
+        state.set_panel(panel);
+        let wide = sample_buffer_text(120, 36, &state);
+        assert!(wide.contains("1:Sess"));
+        if panel == crate::SidebarPanel::Extensions {
+            assert!(wide.contains("ext-a"));
+            assert!(wide.contains("Active"));
+            assert!(wide.contains("Incompatible"));
+        }
+        let narrow = sample_buffer_text(80, 24, &state);
+        assert!(narrow.contains("AXON SOMA"));
+    }
 }

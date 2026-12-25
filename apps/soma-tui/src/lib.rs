@@ -4,6 +4,8 @@
 
 mod app;
 mod client;
+mod diff;
+mod refs;
 mod ui;
 
 #[cfg(test)]
@@ -11,6 +13,8 @@ mod tests;
 
 pub use app::*;
 pub use client::*;
+pub use diff::*;
+pub use refs::*;
 pub use ui::*;
 
 use thiserror::Error;

@@ -1,10 +1,163 @@
+use std::time::Instant;
+
+use axon_protocol::UsageProvenance;
 use soma_core::{
-    AxonEngineStatus, BridgeEvent, GatewayStatusView, PendingToolApproval, SessionDetail,
-    SessionSummary, ViewMode,
+    AxonEngineStatus, BridgeEvent, ExtensionRecordView, ExtensionsOverview, GatewayStatusView,
+    PendingToolApproval, SessionDetail, SessionSummary, ViewMode,
 };
+
+use crate::{extract_trailing_at_fragment, filter_workspace_completions};
 
 /// Maximum feed entries retained in memory for O(1) TUI footprint.
 pub const MAX_FEED_ENTRIES: usize = 200;
+
+/// Minimum width (columns) allowed for the resizable right workspace panel.
+pub const MIN_SIDEBAR_WIDTH: u16 = 24;
+
+/// Maximum width (columns) allowed for the resizable right workspace panel.
+pub const MAX_SIDEBAR_WIDTH: u16 = 48;
+
+/// Default width (columns) for the right workspace panel.
+pub const DEFAULT_SIDEBAR_WIDTH: u16 = 32;
+
+const CONTEXT_GAUGE_TARGET_BYTES: u64 = 64 * 1024;
+
+/// Active tab shown inside the resizable right workspace panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarPanel {
+    Sessions,
+    Approvals,
+    Jobs,
+    Extensions,
+}
+
+impl SidebarPanel {
+    /// Short tab label displayed in the right panel header bar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Sess",
+            Self::Approvals => "Appr",
+            Self::Jobs => "Jobs",
+            Self::Extensions => "Ext",
+        }
+    }
+
+    /// Parses `/panel <name>` arguments into a [`SidebarPanel`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sessions" | "session" | "sess" | "1" => Some(Self::Sessions),
+            "approvals" | "approval" | "appr" | "2" => Some(Self::Approvals),
+            "jobs" | "engine" | "4771" | "3" => Some(Self::Jobs),
+            "ext" | "extensions" | "extension" | "4" => Some(Self::Extensions),
+            _ => None,
+        }
+    }
+}
+
+/// Real, provenance-tagged context, cache, and streaming throughput telemetry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TelemetryState {
+    pub prefix_bytes: u64,
+    pub compacted: bool,
+    pub folded_segments: usize,
+    pub last_plan_turn: Option<u64>,
+    pub is_streaming: bool,
+    pub streaming_started_at: Option<Instant>,
+    pub streaming_bytes: usize,
+    pub streaming_chars: usize,
+    pub last_stream_chars_per_sec: Option<f64>,
+    pub last_total_input_tokens: Option<u64>,
+    pub last_cached_input_tokens: Option<u64>,
+    pub last_output_tokens: Option<u64>,
+    pub last_provenance: Option<UsageProvenance>,
+}
+
+impl TelemetryState {
+    /// Computes cache hit percentage ONLY from real/simulated receipts with `total > 0` and `cached.is_some()`.
+    #[must_use]
+    pub fn cache_hit_rate_pct(&self) -> Option<f64> {
+        if matches!(
+            self.last_provenance,
+            Some(UsageProvenance::EstimatedUnavailable) | None
+        ) {
+            return None;
+        }
+        let total = self.last_total_input_tokens?;
+        let cached = self.last_cached_input_tokens?;
+        if total == 0 {
+            return None;
+        }
+        Some((cached as f64 / total as f64) * 100.0)
+    }
+
+    /// Honest cache hit rate label (`Cache: 75.0% (real)` / `(sim)` / `Cache: n/a`).
+    #[must_use]
+    pub fn cache_hit_label(&self) -> String {
+        match (self.cache_hit_rate_pct(), self.last_provenance) {
+            (Some(pct), Some(UsageProvenance::RealProviderReceipt)) => {
+                format!("Cache: {pct:.1}% (real)")
+            }
+            (Some(pct), Some(UsageProvenance::SimulatedMockServer)) => {
+                format!("Cache: {pct:.1}% (sim)")
+            }
+            _ => "Cache: n/a".to_string(),
+        }
+    }
+
+    /// Compact observed token usage summary (`Tok: in/out` or `Tok: n/a`).
+    #[must_use]
+    pub fn token_summary_label(&self) -> String {
+        if matches!(
+            self.last_provenance,
+            Some(UsageProvenance::EstimatedUnavailable) | None
+        ) {
+            return "Tok: n/a".to_string();
+        }
+        match (self.last_total_input_tokens, self.last_output_tokens) {
+            (Some(inp), Some(out)) => format!("Tok: {inp}/{out}"),
+            (Some(inp), None) => format!("Tok: {inp}/-"),
+            (None, Some(out)) => format!("Tok: -/{out}"),
+            (None, None) => "Tok: n/a".to_string(),
+        }
+    }
+
+    /// Streaming speed label (`Live: X ch/s`, `Last: X ch/s`, or `Idle`).
+    #[must_use]
+    pub fn speed_label(&self) -> String {
+        if self.is_streaming {
+            let elapsed = self
+                .streaming_started_at
+                .map_or(0.001, |t| t.elapsed().as_secs_f64().max(0.001));
+            let rate = self.streaming_chars as f64 / elapsed;
+            format!("Live: {rate:.0} ch/s ({}B)", self.streaming_bytes)
+        } else if let Some(rate) = self.last_stream_chars_per_sec {
+            format!("Last: {rate:.0} ch/s")
+        } else {
+            "Idle".to_string()
+        }
+    }
+
+    /// Segmented block bar visualizing stable prompt prefix occupancy relative to a 64 KiB window.
+    #[must_use]
+    pub fn context_gauge_bar(&self, width: usize) -> String {
+        if width == 0 {
+            return String::new();
+        }
+        let ratio = (self.prefix_bytes as f64 / CONTEXT_GAUGE_TARGET_BYTES as f64).clamp(0.0, 1.0);
+        let filled = (ratio * width as f64).round() as usize;
+        let filled = filled.min(width);
+        let mut out = String::with_capacity(width * 3);
+        for _ in 0..filled {
+            out.push('█');
+        }
+        for _ in filled..width {
+            out.push('░');
+        }
+        out
+    }
+}
 
 /// Compact summary of a job reported by `axon-rs :4771`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +185,7 @@ pub struct FeedEntry {
     pub kind: FeedKind,
     pub title: String,
     pub body: String,
+    pub diff: Option<String>,
 }
 
 /// Parsed command entered in the TUI prompt bar.
@@ -40,15 +194,18 @@ pub enum SlashCommand {
     NewSession(String),
     SwitchSession(String),
     SwitchMode(ViewMode),
+    SwitchPanel(SidebarPanel),
     LiveTurn(String),
     Dispatch(String),
     EngineRefresh,
     JobsRefresh,
     GatewayInfo,
+    Doctor,
     ToolsList,
     ListFiles(Option<String>),
     ReadFile(String),
     SearchText(String),
+    RunCommand(String),
     Approve(Option<String>),
     Reject(Option<String>),
     ExtensionsList,
@@ -70,6 +227,14 @@ impl SlashCommand {
         if trimmed.is_empty() {
             return None;
         }
+        if let Some(cmd) = trimmed.strip_prefix('!') {
+            let cmd = cmd.trim();
+            return if cmd.is_empty() {
+                Some(Self::Help)
+            } else {
+                Some(Self::RunCommand(cmd.to_string()))
+            };
+        }
         if !trimmed.starts_with('/') {
             return Some(Self::SendTurn(trimmed.to_string()));
         }
@@ -86,11 +251,15 @@ impl SlashCommand {
                 "tui" | "native_tui" => Some(Self::SwitchMode(ViewMode::NativeTui)),
                 _ => Some(Self::Help),
             },
+            "/panel" => SidebarPanel::parse(rest)
+                .map(Self::SwitchPanel)
+                .or(Some(Self::Help)),
             "/live" if !rest.is_empty() => Some(Self::LiveTurn(rest.to_string())),
             "/dispatch" if !rest.is_empty() => Some(Self::Dispatch(rest.to_string())),
             "/engine" => Some(Self::EngineRefresh),
             "/jobs" => Some(Self::JobsRefresh),
             "/gateway" => Some(Self::GatewayInfo),
+            "/doctor" => Some(Self::Doctor),
             "/tools" => Some(Self::ToolsList),
             "/ls" => Some(Self::ListFiles(if rest.is_empty() {
                 None
@@ -162,15 +331,24 @@ pub struct AppState {
     pub engine_jobs: Vec<EngineJobSummary>,
     pub gateway_status: Option<GatewayStatusView>,
     pub pending_approvals: Vec<PendingToolApproval>,
+    pub extensions: Vec<ExtensionRecordView>,
+    pub extensions_dirty: bool,
+    pub telemetry: TelemetryState,
+    pub workspace_files_cache: Option<Vec<String>>,
     pub feed: Vec<FeedEntry>,
     pub input: String,
     pub scroll: u16,
     pub show_sidebar: bool,
+    pub sidebar_width: u16,
+    pub active_panel: SidebarPanel,
     pub status_line: String,
     pub real_billed_receipts: u64,
     pub simulated_receipts: u64,
     pub should_quit: bool,
     streaming_turn_index: Option<u64>,
+    at_complete_prefix_idx: Option<usize>,
+    at_complete_matches: Vec<String>,
+    at_complete_idx: usize,
 }
 
 impl AppState {
@@ -186,20 +364,30 @@ impl AppState {
             engine_jobs: Vec::new(),
             gateway_status: None,
             pending_approvals: Vec::new(),
+            extensions: Vec::new(),
+            extensions_dirty: false,
+            telemetry: TelemetryState::default(),
+            workspace_files_cache: None,
             feed: vec![FeedEntry {
                 kind: FeedKind::System,
                 title: "AXON SOMA READY".to_string(),
-                body: "Connected to local soma-core bridge. Type a message or /help for commands."
+                body: "Connected to local soma-core bridge. Type a message, @file#L1-20, !cmd, or /help."
                     .to_string(),
+                diff: None,
             }],
             input: String::new(),
             scroll: 0,
             show_sidebar: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            active_panel: SidebarPanel::Sessions,
             status_line: "Ready".to_string(),
             real_billed_receipts: 0,
             simulated_receipts: 0,
             should_quit: false,
             streaming_turn_index: None,
+            at_complete_prefix_idx: None,
+            at_complete_matches: Vec::new(),
+            at_complete_idx: 0,
         }
     }
 
@@ -210,6 +398,76 @@ impl AppState {
         let summary = detail.summary;
         self.upsert_session(summary.clone());
         self.active_session = Some(summary);
+    }
+
+    /// Replaces the cached extension catalog and clears the dirty flag.
+    pub fn apply_extensions_overview(&mut self, ov: ExtensionsOverview) {
+        self.extensions = ov.extensions;
+        self.extensions_dirty = false;
+    }
+
+    /// Adjusts the right workspace panel width, clamped to `24..=48` columns.
+    pub fn resize_sidebar(&mut self, delta: i16) {
+        let next = i32::from(self.sidebar_width) + i32::from(delta);
+        self.sidebar_width =
+            next.clamp(i32::from(MIN_SIDEBAR_WIDTH), i32::from(MAX_SIDEBAR_WIDTH)) as u16;
+        self.status_line = format!("Panel width: {}", self.sidebar_width);
+    }
+
+    /// Switches the active tab in the right workspace panel.
+    pub fn set_panel(&mut self, panel: SidebarPanel) {
+        self.active_panel = panel;
+        self.status_line = format!("Panel: {}", panel.label());
+    }
+
+    /// Adds or replaces a pending approval without duplicating entries.
+    pub fn upsert_pending_approval(&mut self, approval: PendingToolApproval) {
+        if let Some(existing) = self
+            .pending_approvals
+            .iter_mut()
+            .find(|a| a.approval_id == approval.approval_id)
+        {
+            *existing = approval;
+        } else {
+            self.pending_approvals.push(approval);
+        }
+    }
+
+    /// Cycles Tab completion for a trailing `@<fragment>` token using cached workspace files.
+    pub fn complete_at_file(&mut self) -> bool {
+        let Some((at_idx, fragment)) = extract_trailing_at_fragment(&self.input) else {
+            self.reset_at_completion();
+            return false;
+        };
+        let Some(files) = self.workspace_files_cache.as_deref() else {
+            return false;
+        };
+
+        let same_cycle =
+            self.at_complete_prefix_idx == Some(at_idx) && !self.at_complete_matches.is_empty();
+        if same_cycle {
+            self.at_complete_idx = (self.at_complete_idx + 1) % self.at_complete_matches.len();
+        } else {
+            let matches = filter_workspace_completions(files, fragment);
+            if matches.is_empty() {
+                self.reset_at_completion();
+                return false;
+            }
+            self.at_complete_prefix_idx = Some(at_idx);
+            self.at_complete_matches = matches;
+            self.at_complete_idx = 0;
+        }
+
+        let chosen = self.at_complete_matches[self.at_complete_idx].clone();
+        self.input.truncate(at_idx);
+        self.input.push('@');
+        self.input.push_str(&chosen);
+        self.status_line = format!(
+            "Complete {}/{}: {chosen}",
+            self.at_complete_idx + 1,
+            self.at_complete_matches.len()
+        );
+        true
     }
 
     /// Merges a real-time SSE [`BridgeEvent`] into UI state and appends a feed entry when relevant.
@@ -289,6 +547,10 @@ impl AppState {
                 folded_segments,
                 ..
             } => {
+                self.telemetry.prefix_bytes = prefix_bytes;
+                self.telemetry.compacted = compacted;
+                self.telemetry.folded_segments = folded_segments;
+                self.telemetry.last_plan_turn = Some(turn_index);
                 let short_hash = prefix_sha256.get(..8).unwrap_or(&prefix_sha256);
                 let comp = if compacted {
                     format!(" | live-cut folded {folded_segments}")
@@ -304,6 +566,15 @@ impl AppState {
             BridgeEvent::TurnDelta {
                 turn_index, delta, ..
             } => {
+                if !self.telemetry.is_streaming || self.streaming_turn_index != Some(turn_index) {
+                    self.telemetry.is_streaming = true;
+                    self.telemetry.streaming_started_at = Some(Instant::now());
+                    self.telemetry.streaming_bytes = 0;
+                    self.telemetry.streaming_chars = 0;
+                }
+                self.telemetry.streaming_bytes += delta.len();
+                self.telemetry.streaming_chars += delta.chars().count();
+
                 if self.streaming_turn_index == Some(turn_index)
                     && let Some(last) = self.feed.last_mut()
                 {
@@ -320,9 +591,34 @@ impl AppState {
             BridgeEvent::TurnCompleted {
                 turn_index,
                 output_text,
+                usage,
                 confirmed_watermark,
                 ..
             } => {
+                if self.telemetry.is_streaming {
+                    let elapsed = self
+                        .telemetry
+                        .streaming_started_at
+                        .map_or(0.001, |t| t.elapsed().as_secs_f64().max(0.001));
+                    self.telemetry.last_stream_chars_per_sec =
+                        Some(self.telemetry.streaming_chars as f64 / elapsed);
+                    self.telemetry.is_streaming = false;
+                    self.telemetry.streaming_started_at = None;
+                }
+                self.telemetry.last_total_input_tokens = usage.total_input_tokens;
+                self.telemetry.last_cached_input_tokens = usage.cached_input_tokens;
+                self.telemetry.last_output_tokens = usage.output_tokens;
+                self.telemetry.last_provenance = Some(usage.provenance);
+                match usage.provenance {
+                    UsageProvenance::RealProviderReceipt => {
+                        self.real_billed_receipts = self.real_billed_receipts.saturating_add(1);
+                    }
+                    UsageProvenance::SimulatedMockServer => {
+                        self.simulated_receipts = self.simulated_receipts.saturating_add(1);
+                    }
+                    UsageProvenance::EstimatedUnavailable => {}
+                }
+
                 if let Some(active) = self.active_session.as_mut() {
                     active.turn_count = confirmed_watermark.turn_index;
                     active.confirmed_watermark = Some(confirmed_watermark);
@@ -344,6 +640,10 @@ impl AppState {
             BridgeEvent::TurnFailed {
                 turn_index, error, ..
             } => {
+                self.telemetry.is_streaming = false;
+                self.telemetry.streaming_started_at = None;
+                self.telemetry.streaming_bytes = 0;
+                self.telemetry.streaming_chars = 0;
                 self.streaming_turn_index = None;
                 self.push_feed(FeedKind::Error, format!("TURN {turn_index} FAILED"), error);
             }
@@ -372,16 +672,13 @@ impl AppState {
                 );
             }
             BridgeEvent::ApprovalRequested { approval, .. } => {
-                let mut body = format!(
+                let body = format!(
                     "id={} | {}\n{}",
                     approval.approval_id, approval.reason, approval.summary
                 );
-                if let Some(diff) = &approval.unified_diff {
-                    body.push('\n');
-                    body.push_str(diff);
-                }
-                self.pending_approvals.push(approval);
-                self.push_feed(FeedKind::Engine, "APPROVAL REQUIRED", body);
+                let diff = approval.unified_diff.clone();
+                self.upsert_pending_approval(approval);
+                self.push_feed_with_diff(FeedKind::Engine, "APPROVAL REQUIRED", body, diff);
             }
             BridgeEvent::ApprovalResolved {
                 approval_id,
@@ -402,9 +699,10 @@ impl AppState {
                 tool_name,
                 ok,
                 output_preview,
+                unified_diff,
                 ..
             } => {
-                self.push_feed(
+                self.push_feed_with_diff(
                     if ok {
                         FeedKind::Assistant
                     } else {
@@ -412,6 +710,7 @@ impl AppState {
                     },
                     format!("TOOL RESULT · {tool_name}"),
                     output_preview,
+                    unified_diff,
                 );
             }
             BridgeEvent::ExtensionStateChanged {
@@ -420,6 +719,7 @@ impl AppState {
                 status,
                 ..
             } => {
+                self.extensions_dirty = true;
                 self.push_feed(
                     FeedKind::System,
                     format!("EXT · {extension_id}"),
@@ -430,10 +730,21 @@ impl AppState {
     }
 
     pub fn push_feed(&mut self, kind: FeedKind, title: impl Into<String>, body: impl Into<String>) {
+        self.push_feed_with_diff(kind, title, body, None);
+    }
+
+    pub fn push_feed_with_diff(
+        &mut self,
+        kind: FeedKind,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        diff: Option<String>,
+    ) {
         self.feed.push(FeedEntry {
             kind,
             title: title.into(),
             body: body.into(),
+            diff,
         });
         if self.feed.len() > MAX_FEED_ENTRIES {
             let drain = self.feed.len() - MAX_FEED_ENTRIES;
@@ -451,15 +762,24 @@ impl AppState {
     }
 
     pub fn handle_input_char(&mut self, ch: char) {
+        self.reset_at_completion();
         self.input.push(ch);
     }
 
     pub fn handle_backspace(&mut self) {
+        self.reset_at_completion();
         self.input.pop();
     }
 
     pub fn take_input(&mut self) -> String {
+        self.reset_at_completion();
         std::mem::take(&mut self.input)
+    }
+
+    fn reset_at_completion(&mut self) {
+        self.at_complete_prefix_idx = None;
+        self.at_complete_matches.clear();
+        self.at_complete_idx = 0;
     }
 
     fn upsert_session(&mut self, summary: SessionSummary) {

@@ -3,8 +3,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
+use soma_core::{ExtensionHealth, McpRuntimeStatus};
 
-use crate::{AppState, FeedKind, view_mode_label};
+use crate::{
+    AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel, render_diff_lines,
+    view_mode_label,
+};
 
 const ACCENT: Color = Color::Cyan;
 const OK: Color = Color::Green;
@@ -20,13 +24,15 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
+            Constraint::Length(1),
             Constraint::Length(4),
         ])
         .split(frame.area());
 
     render_header(frame, outer[0], state);
-    render_body(frame, outer[1], state);
-    render_footer(frame, outer[2], state);
+    render_body(frame, outer[1], frame.area().width, state);
+    render_telemetry_bar(frame, outer[2], state);
+    render_footer(frame, outer[3], state);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -112,9 +118,8 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ),
         Style::default().fg(MUTED),
     ));
-    let line = Line::from(spans);
 
-    let header = Paragraph::new(line).block(
+    let header = Paragraph::new(Line::from(spans)).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -123,29 +128,78 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(header, area);
 }
 
-fn render_body(frame: &mut Frame, area: Rect, state: &AppState) {
-    if state.show_sidebar && area.width >= 72 {
+fn render_body(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppState) {
+    if state.show_sidebar && area.width >= 68 {
+        let max_safe = area.width.saturating_sub(36).max(MIN_SIDEBAR_WIDTH);
+        let panel_w = state
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+            .min(max_safe);
         let split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(28), Constraint::Min(40)])
+            .constraints([Constraint::Min(36), Constraint::Length(panel_w)])
             .split(area);
-        render_sidebar(frame, split[0], state);
-        render_feed(frame, split[1], state);
+        render_feed(frame, split[0], terminal_width, state);
+        render_right_panel(frame, split[1], state);
     } else {
-        render_feed(frame, area, state);
+        render_feed(frame, area, terminal_width, state);
     }
 }
 
-fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
-    let chunks = Layout::default()
+fn render_right_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(4),
-            Constraint::Length(5),
-            Constraint::Length(5),
-            Constraint::Length(7),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(4)])
         .split(area);
+
+    let tabs = [
+        (SidebarPanel::Sessions, "1:Sess"),
+        (SidebarPanel::Approvals, "2:Appr"),
+        (SidebarPanel::Jobs, "3:Jobs"),
+        (SidebarPanel::Extensions, "4:Ext"),
+    ];
+    let mut tab_spans = Vec::with_capacity(tabs.len() * 2);
+    for (idx, (panel, label)) in tabs.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw(" "));
+        }
+        let style = if *panel == state.active_panel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        tab_spans.push(Span::styled(*label, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), layout[0]);
+
+    match state.active_panel {
+        SidebarPanel::Sessions => render_sessions_panel(frame, layout[1], state),
+        SidebarPanel::Approvals => render_approvals_panel(frame, layout[1], state),
+        SidebarPanel::Jobs => render_jobs_panel(frame, layout[1], state),
+        SidebarPanel::Extensions => render_extensions_panel(frame, layout[1], state),
+    }
+}
+
+fn render_sessions_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let show_compact_jobs = !state.engine_jobs.is_empty() && area.height >= 14;
+    let chunks = if show_compact_jobs {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Length(5),
+                Constraint::Length(6),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4), Constraint::Length(5)])
+            .split(area)
+    };
 
     let active_id = state.active_session.as_ref().map(|s| s.session_id.as_str());
     let session_items: Vec<ListItem> = if state.sessions.is_empty() {
@@ -158,12 +212,9 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .sessions
             .iter()
             .map(|s| {
-                let marker = if Some(s.session_id.as_str()) == active_id {
-                    "▸ "
-                } else {
-                    "  "
-                };
-                let style = if Some(s.session_id.as_str()) == active_id {
+                let is_active = Some(s.session_id.as_str()) == active_id;
+                let marker = if is_active { "▸ " } else { "  " };
+                let style = if is_active {
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(FG)
@@ -194,7 +245,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             })
             .collect(),
         _ => vec![ListItem::new(Line::styled(
-            "(none)",
+            "(no surfaces)",
             Style::default().fg(MUTED),
         ))],
     };
@@ -206,6 +257,55 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .border_style(Style::default().fg(MUTED)),
     );
     frame.render_widget(surfaces_list, chunks[1]);
+
+    if show_compact_jobs {
+        render_jobs_list_box(frame, chunks[2], state, 4);
+    }
+}
+
+fn render_approvals_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let items: Vec<ListItem> = if state.pending_approvals.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no pending approvals)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        let mut list = Vec::new();
+        for appr in &state.pending_approvals {
+            let short_id = appr.approval_id.get(..12).unwrap_or(&appr.approval_id);
+            list.push(ListItem::new(Line::from(vec![
+                Span::styled("● ", Style::default().fg(WARN)),
+                Span::styled(
+                    appr.call.tool_name.clone(),
+                    Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                ),
+            ])));
+            list.push(ListItem::new(Line::styled(
+                format!("  {short_id} | /approve | /reject"),
+                Style::default().fg(MUTED),
+            )));
+        }
+        list
+    };
+    let box_widget = List::new(items).block(
+        Block::default()
+            .title(format!(" Approvals ({}) ", state.pending_approvals.len()))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if state.pending_approvals.is_empty() {
+                MUTED
+            } else {
+                WARN
+            })),
+    );
+    frame.render_widget(box_widget, area);
+}
+
+fn render_jobs_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(5), Constraint::Min(4)])
+        .split(area);
 
     let eng_lines = match &state.engine_status {
         Some(st) => vec![
@@ -228,8 +328,11 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MUTED)),
     );
-    frame.render_widget(eng_box, chunks[2]);
+    frame.render_widget(eng_box, chunks[0]);
+    render_jobs_list_box(frame, chunks[1], state, 6);
+}
 
+fn render_jobs_list_box(frame: &mut Frame, area: Rect, state: &AppState, limit: usize) {
     let job_items: Vec<ListItem> = if state.engine_jobs.is_empty() {
         vec![ListItem::new(Line::styled(
             "(no jobs)",
@@ -239,7 +342,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         state
             .engine_jobs
             .iter()
-            .take(5)
+            .take(limit)
             .map(|j| {
                 let short_id = j.job_id.get(..14).unwrap_or(&j.job_id);
                 let color = match j.status.as_str() {
@@ -262,10 +365,64 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MUTED)),
     );
-    frame.render_widget(jobs_box, chunks[3]);
+    frame.render_widget(jobs_box, area);
 }
 
-fn render_feed(frame: &mut Frame, area: Rect, state: &AppState) {
+fn render_extensions_panel(frame: &mut Frame, area: Rect, state: &AppState) {
+    let items: Vec<ListItem> = if state.extensions.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no extensions)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        let mut rows = Vec::new();
+        for ext in &state.extensions {
+            let (badge, color) = match ext.health {
+                ExtensionHealth::Active => ("Active", OK),
+                ExtensionHealth::Disabled => ("Disabled", MUTED),
+                ExtensionHealth::Incompatible => ("Incompatible", ERR),
+                ExtensionHealth::Degraded => ("Degraded", WARN),
+            };
+            rows.push(ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{} ", ext.id),
+                    Style::default().fg(FG).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(badge, Style::default().fg(color)),
+            ])));
+            if ext.mcp_servers_count > 0 {
+                let mcp_txt = match ext.mcp_runtime_status {
+                    Some(McpRuntimeStatus::Running) => "running",
+                    Some(McpRuntimeStatus::Degraded) => "degraded",
+                    Some(McpRuntimeStatus::Stopped) | None => "stopped",
+                };
+                rows.push(ListItem::new(Line::styled(
+                    format!("  mcp={mcp_txt} ({} tools)", ext.mcp_tools_count),
+                    Style::default().fg(MUTED),
+                )));
+            }
+            if let Some(diag) = &ext.diagnostic {
+                let short: String = diag.chars().take(36).collect();
+                rows.push(ListItem::new(Line::styled(
+                    format!("  ! {short}"),
+                    Style::default().fg(WARN),
+                )));
+            }
+        }
+        rows
+    };
+
+    let ext_box = List::new(items).block(
+        Block::default()
+            .title(format!(" Extensions ({}) ", state.extensions.len()))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    frame.render_widget(ext_box, area);
+}
+
+fn render_feed(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppState) {
     let mut lines = Vec::new();
     for entry in &state.feed {
         let color = match entry.kind {
@@ -284,6 +441,9 @@ fn render_feed(frame: &mut Frame, area: Rect, state: &AppState) {
         for body_line in entry.body.lines() {
             lines.push(Line::raw(format!("  {body_line}")));
         }
+        if let Some(diff) = &entry.diff {
+            lines.extend(render_diff_lines(diff, terminal_width, area.width));
+        }
         lines.push(Line::raw(""));
     }
 
@@ -298,6 +458,47 @@ fn render_feed(frame: &mut Frame, area: Rect, state: &AppState) {
                 .border_style(Style::default().fg(MUTED)),
         );
     frame.render_widget(feed, area);
+}
+
+fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let t = &state.telemetry;
+    let bar = t.context_gauge_bar(8);
+    let prefix_kb = t.prefix_bytes as f64 / 1024.0;
+    let fold_note = if t.compacted {
+        format!(" folded:{}", t.folded_segments)
+    } else {
+        String::new()
+    };
+    let speed_color = if t.is_streaming { ACCENT } else { MUTED };
+    let cache_color = if t.cache_hit_rate_pct().is_some() {
+        OK
+    } else {
+        MUTED
+    };
+
+    let line = Line::from(vec![
+        Span::styled(" Ctx:[", Style::default().fg(MUTED)),
+        Span::styled(bar, Style::default().fg(ACCENT)),
+        Span::styled(
+            format!("] {prefix_kb:.1}KB{fold_note}"),
+            Style::default().fg(MUTED),
+        ),
+        Span::raw(" │ "),
+        Span::styled(t.cache_hit_label(), Style::default().fg(cache_color)),
+        Span::raw(" │ "),
+        Span::styled(t.token_summary_label(), Style::default().fg(FG)),
+        Span::raw(" │ "),
+        Span::styled(t.speed_label(), Style::default().fg(speed_color)),
+        Span::raw(" │ "),
+        Span::styled(
+            format!(
+                "Real:{} Sim:{}",
+                state.real_billed_receipts, state.simulated_receipts
+            ),
+            Style::default().fg(MUTED),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -317,7 +518,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send Ctrl+T:Mode /tools /ls /read /grep /approve /reject /switch /live /jobs /engine /help Esc:Quit",
+        " Enter:Send Tab:@file !cmd /doctor Ctrl+B:Panel Alt+1-4 Alt+[/] Ctrl+T:Mode Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

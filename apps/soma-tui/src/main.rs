@@ -21,7 +21,11 @@ use soma_core::{
     DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, InvokeToolRequest, ResolveApprovalRequest,
     SessionBridge, SubmitTurnRequest, ViewMode, WriteMemoryRequest, start_bridge_server,
 };
-use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand, parse_engine_jobs, render};
+use soma_tui::{
+    AppState, BridgeHttpClient, FeedKind, MAX_AT_REF_BYTES, MAX_AT_REFS_PER_TURN, SidebarPanel,
+    SlashCommand, extract_trailing_at_fragment, format_doctor_report, parse_at_file_refs,
+    parse_engine_jobs, render, truncate_utf8_bytes,
+};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -150,6 +154,9 @@ async fn bootstrap_session(
         .unwrap_or_default();
     state.gateway_status = client.gateway_status().await.ok();
     state.pending_approvals = client.list_approvals(session_id).await.unwrap_or_default();
+    if let Ok(ov) = client.list_extensions().await {
+        state.apply_extensions_overview(ov);
+    }
     Ok(())
 }
 
@@ -167,10 +174,22 @@ async fn run_headless_check(
         .await?;
     assert_eq!(back.view_mode, ViewMode::NativeTui);
     state.active_session = Some(back);
+    state.telemetry.prefix_bytes = 8192;
+    state.push_feed_with_diff(
+        FeedKind::Plan,
+        "CHECK DIFF SAMPLE",
+        "Rendering side-by-side & unified diff paths",
+        Some(
+            "--- a/demo.rs\n+++ b/demo.rs\n@@ -1,2 +1,2 @@\n-let x = 1;\n+let x = 2;\n".to_string(),
+        ),
+    );
 
-    let backend = TestBackend::new(120, 36);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.draw(|f| render(f, state))?;
+    let mut term_wide = Terminal::new(TestBackend::new(120, 36))?;
+    term_wide.draw(|f| render(f, state))?;
+
+    let mut term_narrow = Terminal::new(TestBackend::new(80, 24))?;
+    term_narrow.draw(|f| render(f, state))?;
+
     let engine_online = state.engine_status.as_ref().is_some_and(|e| e.ok);
 
     Ok(serde_json::json!({
@@ -178,7 +197,7 @@ async fn run_headless_check(
         "bridge_url": client.base_url(),
         "session_id": session_id,
         "view_mode_roundtrip": "native_tui -> studio -> native_tui",
-        "rendered_frame": "120x36",
+        "rendered_frames": ["120x36", "80x24"],
         "engine_online": engine_online,
         "engine_pid": state.engine_status.as_ref().map(|e| e.pid),
         "free_writer_idle": state.engine_status.as_ref().map(|e| e.free_writer_idle),
@@ -204,6 +223,11 @@ async fn run_interactive_loop(
         while let Ok(ev) = ev_rx.try_recv() {
             state.apply_bridge_event(ev);
         }
+        if state.extensions_dirty
+            && let Ok(ov) = client.list_extensions().await
+        {
+            state.apply_extensions_overview(ov);
+        }
         terminal.draw(|f| render(f, state))?;
 
         if event::poll(Duration::from_millis(50))?
@@ -228,6 +252,31 @@ async fn run_interactive_loop(
                                 state.push_feed(FeedKind::Error, "MODE ERROR", err.to_string())
                             }
                         }
+                    }
+                }
+                (KeyModifiers::ALT, KeyCode::Char('[')) => state.resize_sidebar(-2),
+                (KeyModifiers::ALT, KeyCode::Char(']')) => state.resize_sidebar(2),
+                (KeyModifiers::NONE, KeyCode::Char('[')) if state.input.is_empty() => {
+                    state.resize_sidebar(-2)
+                }
+                (KeyModifiers::NONE, KeyCode::Char(']')) if state.input.is_empty() => {
+                    state.resize_sidebar(2)
+                }
+                (KeyModifiers::ALT, KeyCode::Char('1')) => state.set_panel(SidebarPanel::Sessions),
+                (KeyModifiers::ALT, KeyCode::Char('2')) => state.set_panel(SidebarPanel::Approvals),
+                (KeyModifiers::ALT, KeyCode::Char('3')) => state.set_panel(SidebarPanel::Jobs),
+                (KeyModifiers::ALT, KeyCode::Char('4')) => {
+                    state.set_panel(SidebarPanel::Extensions);
+                    if let Ok(ov) = client.list_extensions().await {
+                        state.apply_extensions_overview(ov);
+                    }
+                }
+                (_, KeyCode::Tab) => {
+                    if extract_trailing_at_fragment(&state.input).is_some() {
+                        if state.workspace_files_cache.is_none() {
+                            refresh_workspace_files_cache(client, state).await;
+                        }
+                        let _ = state.complete_at_file();
                     }
                 }
                 (_, KeyCode::PageUp) => state.scroll = state.scroll.saturating_sub(5),
@@ -259,6 +308,114 @@ async fn run_interactive_loop(
     Ok(())
 }
 
+async fn refresh_workspace_files_cache(client: &BridgeHttpClient, state: &mut AppState) {
+    let session_id = state
+        .active_session
+        .as_ref()
+        .map(|s| s.session_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+    if let Ok(res) = client
+        .invoke_tool(
+            &session_id,
+            &InvokeToolRequest {
+                tool_name: "list_files".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: now_ms(),
+            },
+        )
+        .await
+        && let Some(r) = res.result
+        && r.ok
+        && let Some(preview) = r.output.get("preview").and_then(serde_json::Value::as_str)
+    {
+        let files: Vec<String> = preview
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "(empty)")
+            .map(ToString::to_string)
+            .collect();
+        state.workspace_files_cache = Some(files);
+    }
+}
+
+async fn expand_at_file_refs(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: &str,
+    content: &str,
+) -> String {
+    let refs = parse_at_file_refs(content);
+    if refs.is_empty() {
+        return content.to_string();
+    }
+
+    let mut sections = Vec::new();
+    for file_ref in refs.iter().take(MAX_AT_REFS_PER_TURN) {
+        let mut args = serde_json::json!({ "path": file_ref.path });
+        if let Some(s) = file_ref.start_line {
+            args["start_line"] = serde_json::json!(s);
+        }
+        if let Some(e) = file_ref.end_line {
+            args["end_line"] = serde_json::json!(e);
+        }
+        match client
+            .invoke_tool(
+                session_id,
+                &InvokeToolRequest {
+                    tool_name: "read_file".to_string(),
+                    arguments: args,
+                    timestamp_ms: now_ms(),
+                },
+            )
+            .await
+        {
+            Ok(res) if res.result.as_ref().is_some_and(|r| r.ok) => {
+                let raw = res
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.output.get("preview"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let (snippet, truncated) = truncate_utf8_bytes(raw, MAX_AT_REF_BYTES);
+                let note = if truncated {
+                    " [truncated at 4 KiB]"
+                } else {
+                    ""
+                };
+                sections.push(format!("[ref {}{note}]\n{snippet}", file_ref.raw));
+            }
+            Ok(res) => {
+                let err = res
+                    .result
+                    .and_then(|r| r.error)
+                    .unwrap_or_else(|| "read_file failed".to_string());
+                state.push_feed(FeedKind::Error, format!("REF {}", file_ref.raw), err);
+            }
+            Err(err) => {
+                state.push_feed(
+                    FeedKind::Error,
+                    format!("REF {}", file_ref.raw),
+                    err.to_string(),
+                );
+            }
+        }
+    }
+    if refs.len() > MAX_AT_REFS_PER_TURN {
+        let skipped = refs.len() - MAX_AT_REFS_PER_TURN;
+        state.push_feed(
+            FeedKind::System,
+            "REF LIMIT",
+            format!("Expanded first {MAX_AT_REFS_PER_TURN} @file refs ({skipped} skipped)."),
+        );
+    }
+
+    if sections.is_empty() {
+        content.to_string()
+    } else {
+        format!("{content}\n\n{}", sections.join("\n\n"))
+    }
+}
+
 async fn execute_command(
     client: &BridgeHttpClient,
     state: &mut AppState,
@@ -279,8 +436,101 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /quit",
             );
+            false
+        }
+        SlashCommand::SwitchPanel(panel) => {
+            state.show_sidebar = true;
+            state.set_panel(panel);
+            if panel == SidebarPanel::Extensions
+                && let Ok(ov) = client.list_extensions().await
+            {
+                state.apply_extensions_overview(ov);
+            }
+            false
+        }
+        SlashCommand::Doctor => {
+            let health = client.health().await;
+            let engine = client.engine_status().await;
+            let gateway = client.gateway_status().await;
+            let tools = client.tools_overview().await;
+            let extensions = client.list_extensions().await;
+
+            if let Ok(st) = &engine {
+                state.engine_status = Some(st.clone());
+            }
+            if let Ok(gw) = &gateway {
+                state.gateway_status = Some(gw.clone());
+            }
+            if let Ok(ov) = &extensions {
+                state.apply_extensions_overview(ov.clone());
+            }
+
+            let h_err = health.as_ref().err().map(ToString::to_string);
+            let e_err = engine.as_ref().err().map(ToString::to_string);
+            let g_err = gateway.as_ref().err().map(ToString::to_string);
+            let t_err = tools.as_ref().err().map(ToString::to_string);
+            let x_err = extensions.as_ref().err().map(ToString::to_string);
+
+            let report = format_doctor_report(
+                health.as_ref().map_err(|_| h_err.as_deref().unwrap_or("")),
+                engine.as_ref().map_err(|_| e_err.as_deref().unwrap_or("")),
+                gateway.as_ref().map_err(|_| g_err.as_deref().unwrap_or("")),
+                tools.as_ref().map_err(|_| t_err.as_deref().unwrap_or("")),
+                extensions
+                    .as_ref()
+                    .map_err(|_| x_err.as_deref().unwrap_or("")),
+            );
+            state.push_feed(FeedKind::System, "DOCTOR REPORT", report);
+            false
+        }
+        SlashCommand::RunCommand(shell_cmd) => {
+            match client
+                .invoke_tool(
+                    &session_id,
+                    &InvokeToolRequest {
+                        tool_name: "run_command".to_string(),
+                        arguments: serde_json::json!({ "command": shell_cmd }),
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(res) => {
+                    if let Some(approval) = res.approval {
+                        let id = approval.approval_id.clone();
+                        let diff = approval.unified_diff.clone().or(res.unified_diff);
+                        state.upsert_pending_approval(approval);
+                        state.push_feed_with_diff(
+                            FeedKind::Engine,
+                            "COMMAND APPROVAL REQUIRED",
+                            format!(
+                                "Queued '{shell_cmd}' (id={id}). Run /approve {id} to execute or /reject {id} to cancel."
+                            ),
+                            diff,
+                        );
+                    } else if let Some(r) = res.result {
+                        let text = r
+                            .output
+                            .get("preview")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        state.push_feed_with_diff(
+                            if r.ok {
+                                FeedKind::Assistant
+                            } else {
+                                FeedKind::Error
+                            },
+                            "COMMAND RESULT",
+                            if r.ok { text } else { r.error.unwrap_or(text) },
+                            res.unified_diff,
+                        );
+                    }
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "COMMAND ERROR", err.to_string()),
+            }
             false
         }
         SlashCommand::ToolsList => {
@@ -473,11 +723,12 @@ async fn execute_command(
         }
         SlashCommand::LiveTurn(content) => {
             state.push_feed(FeedKind::User, "YOU (LIVE)", content.clone());
+            let expanded = expand_at_file_refs(client, state, &session_id, &content).await;
             match client
                 .submit_turn(
                     &session_id,
                     &SubmitTurnRequest {
-                        content,
+                        content: expanded,
                         requested_tool_names: Vec::new(),
                         memory_query: None,
                         dry_run: false,
@@ -634,9 +885,11 @@ async fn execute_command(
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
+                    let contract_ver = ov.contract_version;
+                    state.apply_extensions_overview(ov);
                     state.push_feed(
                         FeedKind::System,
-                        format!("EXTENSIONS · Contract v{}", ov.contract_version),
+                        format!("EXTENSIONS · Contract v{contract_ver}"),
                         body,
                     );
                 }
@@ -729,11 +982,12 @@ async fn execute_command(
         }
         SlashCommand::SendTurn(content) => {
             state.push_feed(FeedKind::User, "YOU", content.clone());
+            let expanded = expand_at_file_refs(client, state, &session_id, &content).await;
             match client
                 .submit_turn(
                     &session_id,
                     &SubmitTurnRequest {
-                        content,
+                        content: expanded,
                         requested_tool_names: Vec::new(),
                         memory_query: None,
                         dry_run: true,
@@ -749,6 +1003,7 @@ async fn execute_command(
                         .prefix_sha256
                         .get(..8)
                         .unwrap_or(&out.plan.prefix_sha256);
+                    state.telemetry.prefix_bytes = out.plan.prefix_bytes;
                     state.push_feed(
                         FeedKind::Plan,
                         format!("DRY-RUN PLAN #{}", out.turn_index),
@@ -793,16 +1048,21 @@ async fn invoke_and_report(
                 } else {
                     FeedKind::Error
                 };
-                state.push_feed(
+                state.push_feed_with_diff(
                     kind,
                     format!("TOOL · {tool_name}"),
                     if r.ok { text } else { r.error.unwrap_or(text) },
+                    res.unified_diff,
                 );
             } else {
-                state.push_feed(
+                if let Some(appr) = res.approval {
+                    state.upsert_pending_approval(appr);
+                }
+                state.push_feed_with_diff(
                     FeedKind::Engine,
                     format!("APPROVAL REQUIRED · {tool_name}"),
-                    res.unified_diff.unwrap_or(res.status),
+                    "Pending user confirmation. Run /approve or /reject.",
+                    res.unified_diff,
                 );
             }
         }
