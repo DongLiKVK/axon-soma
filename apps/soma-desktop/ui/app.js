@@ -83,6 +83,7 @@
   }
 
   function syncWelcomeVisibility() {
+    document.documentElement.setAttribute("data-empty", String(!state.hasConversation));
     const hero = $("welcome-hero");
     const stream = $("event-stream");
     if (!hero || !stream) return;
@@ -395,14 +396,24 @@
 
   function setInspectorOpen(open, tabName) {
     const drawer = $("right-drawer");
+    const backdrop = $("drawer-backdrop");
     const toggle = $("btn-toggle-inspector");
     if (!drawer) return;
     drawer.classList.toggle("is-collapsed", !open);
+    if (backdrop) backdrop.classList.toggle("is-hidden", !open);
     if (toggle) toggle.setAttribute("aria-expanded", String(open));
     if (open && tabName) {
       const btn = document.querySelector(`[data-drawer-tab="${tabName}"]`);
       if (btn) btn.click();
     }
+  }
+
+  function toggleSidebar() {
+    const rail = $("left-rail");
+    const toggle = $("btn-toggle-sidebar");
+    if (!rail) return;
+    const collapsed = rail.classList.toggle("is-collapsed");
+    if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
   }
 
   function applyViewMode(mode, silent) {
@@ -777,8 +788,7 @@
     if (!badge) return;
     const count = state.pendingApprovals.size;
     badge.textContent = String(count);
-    badge.classList.toggle("is-hidden", count === 0);
-    badge.className = count > 0 ? "badge badge-amber" : "badge badge-subtle is-hidden";
+    badge.className = count > 0 ? "icon-dot" : "icon-dot is-hidden";
   }
 
   function friendlyApprovalTitle(approval) {
@@ -1241,18 +1251,52 @@
       }
     });
 
-    $("btn-toggle-sidebar").addEventListener("click", () => {
-      $("left-rail").classList.toggle("is-collapsed");
-    });
-    $("btn-toggle-inspector").addEventListener("click", () => {
-      const collapsed = $("right-drawer").classList.contains("is-collapsed");
-      setInspectorOpen(collapsed);
-    });
-    $("btn-close-inspector").addEventListener("click", () => setInspectorOpen(false));
-    $("engine-chip").addEventListener("click", () => setInspectorOpen(true, "dispatch"));
+    const sidebarBtn = $("btn-toggle-sidebar");
+    if (sidebarBtn) sidebarBtn.addEventListener("click", toggleSidebar);
+
+    const quickNewBtn = $("btn-quick-new-chat");
+    if (quickNewBtn) {
+      quickNewBtn.addEventListener("click", async () => {
+        const sid = `chat-${String(Date.now()).slice(-6)}`;
+        try {
+          await API.createSession({
+            session_id: sid,
+            model_id: "axon-default",
+            provider_id: "axon-local",
+            timestamp_ms: Date.now(),
+          });
+          await selectSession(sid);
+          const input = $("studio-input");
+          if (input) input.focus();
+        } catch (err) {
+          showToast(`新建对话失败: ${err.message}`, true);
+        }
+      });
+    }
+
+    const inspectorBtn = $("btn-toggle-inspector");
+    if (inspectorBtn) {
+      inspectorBtn.addEventListener("click", () => {
+        const collapsed = $("right-drawer").classList.contains("is-collapsed");
+        setInspectorOpen(collapsed);
+      });
+    }
+    const closeInspectorBtn = $("btn-close-inspector");
+    if (closeInspectorBtn) closeInspectorBtn.addEventListener("click", () => setInspectorOpen(false));
+    const backdrop = $("drawer-backdrop");
+    if (backdrop) backdrop.addEventListener("click", () => setInspectorOpen(false));
+    const engineChip = $("engine-chip");
+    if (engineChip) engineChip.addEventListener("click", () => setInspectorOpen(true, "dispatch"));
     const railSettings = $("btn-rail-settings");
     if (railSettings) {
       railSettings.addEventListener("click", () => setInspectorOpen(true, "gateway"));
+    }
+    const drawerGeekBtn = $("btn-drawer-geek-mode");
+    if (drawerGeekBtn) {
+      drawerGeekBtn.addEventListener("click", () => {
+        setInspectorOpen(false);
+        switchViewModeRemote("geek_tui");
+      });
     }
 
     document.querySelectorAll("[data-starter]").forEach((btn) => {
@@ -1280,7 +1324,8 @@
 
     $("btn-mode-studio").addEventListener("click", () => switchViewModeRemote("studio"));
     $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
-    $("btn-open-tui").addEventListener("click", runOpenNativeTui);
+    const openTuiBtn = $("btn-open-tui");
+    if (openTuiBtn) openTuiBtn.addEventListener("click", runOpenNativeTui);
     $("btn-refresh-engine").addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1444,12 +1489,10 @@
       if (!text.trim()) return;
       $("studio-input").value = "";
       try {
-        if (state.composerTab === "slash" || text.trim().startsWith("/")) {
+        if (text.trim().startsWith("/")) {
           await executeSlashCommand(text);
-        } else if (state.composerTab === "live") {
+        } else if (state.gateway && state.gateway.configured) {
           await runLiveTurn(text);
-        } else if (state.composerTab === "dispatch") {
-          await runDispatch(text, "readonly", null);
         } else {
           await runDryTurn(text);
         }
@@ -1573,6 +1616,16 @@
     });
 
     window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const drawer = $("right-drawer");
+        if (drawer && !drawer.classList.contains("is-collapsed")) {
+          e.preventDefault();
+          setInspectorOpen(false);
+          const trigger = $("btn-toggle-inspector") || $("studio-input");
+          if (trigger) trigger.focus();
+          return;
+        }
+      }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
         switchViewModeRemote(state.viewMode === "studio" ? "geek_tui" : "studio");
@@ -1582,7 +1635,7 @@
         else $("studio-input").focus();
       } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        $("left-rail").classList.toggle("is-collapsed");
+        toggleSidebar();
       }
     });
   }

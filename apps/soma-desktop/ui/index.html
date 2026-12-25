@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-mode="studio">
+<html lang="zh-CN" data-mode="studio" data-empty="true">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -18,22 +18,27 @@
 </head>
 <body>
   <div class="shell">
-    <!-- Spacious Minimal Top Bar -->
+    <!-- Whisper-Quiet Minimal Top Bar -->
     <header class="topbar">
       <div class="topbar-left">
-        <button type="button" class="icon-btn studio-only" id="btn-toggle-sidebar" title="收起或展开侧栏 (Ctrl+B)" aria-label="Toggle sidebar">
+        <button type="button" class="icon-btn studio-only" id="btn-toggle-sidebar" title="历史对话 (Ctrl+B)" aria-label="展开或收起历史对话" aria-expanded="false" aria-controls="left-rail">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
             <line x1="4" y1="7" x2="20" y2="7"/>
             <line x1="4" y1="12" x2="20" y2="12"/>
             <line x1="4" y1="17" x2="20" y2="17"/>
           </svg>
         </button>
-        <div class="brand">
+        <button type="button" class="icon-btn studio-only chat-only" id="btn-quick-new-chat" title="新对话" aria-label="新对话">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19"/>
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+        </button>
+        <div class="brand geek-only">
           <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="24" height="24">
           <span class="brand-name">Axon Soma</span>
-          <span class="is-hidden" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
         </div>
-        <div class="session-crumb" id="active-session-pill" title="当前对话">
+        <div class="session-crumb geek-only" id="active-session-pill" title="当前对话">
           <span class="crumb-sep">·</span>
           <span class="crumb-id" id="pill-session-id">default</span>
           <span class="is-hidden" id="pill-model-id">axon-default</span>
@@ -43,21 +48,24 @@
 
       <div class="topbar-right">
         <span class="is-hidden" id="sse-chip"><span class="status-dot" id="sse-dot"></span><span id="sse-label">SSE</span></span>
-        <div class="mode-switch" role="group" aria-label="视图模式切换" title="快捷键 Ctrl+Shift+T">
+        <div class="mode-switch geek-only" role="group" aria-label="视图模式切换" title="快捷键 Ctrl+Shift+T">
           <button type="button" class="mode-btn is-active" data-switch-mode="studio" id="btn-mode-studio">标准模式</button>
           <button type="button" class="mode-btn" data-switch-mode="geek_tui" id="btn-mode-geek">极客终端</button>
         </div>
-        <button type="button" class="pill-btn studio-only" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="打开工作台与设置">
-          <span>工作台</span>
-          <span class="badge badge-amber is-hidden" id="ribbon-approvals">0</span>
+        <button type="button" class="icon-btn studio-only inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="设置" aria-label="设置">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.41 1.1H21a2 2 0 1 1 0 4h-.09c-.64.08-1.15.5-1.51 1.1z"/>
+          </svg>
+          <span class="icon-dot is-hidden" id="ribbon-approvals">0</span>
         </button>
       </div>
     </header>
 
     <!-- Main Layout -->
     <div class="workbench" id="workbench">
-      <!-- Gemini-Style Soft Left Sidebar -->
-      <aside class="left-rail" id="left-rail">
+      <!-- Collapsible Left Sidebar (Collapsed by Default in Studio) -->
+      <aside class="left-rail is-collapsed" id="left-rail">
         <div class="rail-top">
           <button type="button" class="btn-new-chat" id="btn-toggle-new-session">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -87,24 +95,21 @@
         </section>
 
         <div class="rail-bottom">
-          <button type="button" class="rail-action" id="engine-chip" title="查看本地算力池与任务状态">
+          <button type="button" class="rail-action geek-only" id="engine-chip" title="查看本地算力池与任务状态">
             <span class="status-dot" id="engine-dot"></span>
             <span class="rail-action-label" id="engine-label">算力引擎 · 检测中</span>
           </button>
-          <button type="button" class="rail-action studio-only" id="btn-rail-settings" title="连接模型或调整工具">
+          <button type="button" class="rail-action studio-only" id="btn-rail-settings" title="打开设置">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3"/>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.41 1.1H21a2 2 0 1 1 0 4h-.09c-.64.08-1.15.5-1.51 1.1z"/>
             </svg>
-            <span class="rail-action-label">模型与设置</span>
+            <span class="rail-action-label">设置</span>
           </button>
           <div class="rail-utility-row">
             <button type="button" class="rail-mini-btn" id="btn-theme-toggle" title="切换浅色 / 深色" aria-label="Toggle color scheme">
               <span id="theme-glyph">☾</span>
               <span id="theme-label">深色</span>
-            </button>
-            <button type="button" class="rail-mini-btn" id="btn-open-tui" title="热切换到原生 ratatui 终端">
-              <span>原生终端</span>
             </button>
           </div>
         </div>
@@ -117,30 +122,11 @@
           <span class="paging-info mono" id="paging-info"></span>
         </div>
 
-        <!-- Warm Welcome Hero (shown on empty Studio sessions) -->
+        <!-- Google-Style Minimal Centered Mark (Empty Studio Session) -->
         <section class="welcome-hero studio-only" id="welcome-hero">
           <div class="hero-inner">
-            <img src="/favicon.svg" alt="" class="hero-logo" width="44" height="44">
-            <h1 class="hero-title">你好，今天想推进什么？</h1>
-            <p class="hero-subtitle">直接说出你的想法；涉及修改文件或运行命令时，都会先展示清晰对比并等你确认。</p>
-            <div class="starter-grid">
-              <button type="button" class="starter-card" data-starter="files">
-                <span class="starter-title">浏览工作区文件</span>
-                <span class="starter-desc">查看当前沙箱目录里的文件列表</span>
-              </button>
-              <button type="button" class="starter-card" data-starter="diff">
-                <span class="starter-title">体验改动对比预览</span>
-                <span class="starter-desc">发一段示例补丁，看红绿 Diff 卡片</span>
-              </button>
-              <button type="button" class="starter-card" data-starter="engine">
-                <span class="starter-title">查看本地算力池</span>
-                <span class="starter-desc">检查空闲免费槽位与近期运行任务</span>
-              </button>
-              <button type="button" class="starter-card" data-starter="gateway">
-                <span class="starter-title">连接模型服务</span>
-                <span class="starter-desc">填入本地 Ollama 或 OpenAI 兼容接口</span>
-              </button>
-            </div>
+            <img src="/favicon.svg" alt="" class="hero-logo" width="32" height="32">
+            <h1 class="hero-title">Axon Soma</h1>
           </div>
         </section>
 
@@ -149,29 +135,20 @@
         <!-- Floating Studio Toast -->
         <div class="studio-toast is-hidden studio-only" id="studio-toast" role="status"></div>
 
-        <!-- Gemini Floating Pill Composer (Studio Mode) -->
-        <div class="composer-wrap studio-only">
+        <!-- Single Clean Input Capsule (Studio Mode) -->
+        <div class="composer-wrap studio-only" id="composer-wrap">
           <div class="composer-dock">
             <form class="composer-form" id="studio-composer-form">
               <label for="studio-input" class="visually-hidden">输入消息</label>
-              <textarea id="studio-input" rows="1" placeholder="问 Axon Soma，或描述你想做的修改…"></textarea>
-              <div class="composer-footer">
-                <div class="composer-tabs">
-                  <button type="button" class="tab-btn is-active" data-composer-tab="turn">规划预览</button>
-                  <button type="button" class="tab-btn" data-composer-tab="live">实时对话</button>
-                  <button type="button" class="tab-btn" data-composer-tab="dispatch">派发算力</button>
-                  <button type="button" class="tab-btn" data-composer-tab="slash">命令</button>
-                </div>
-                <button type="submit" class="send-btn" id="btn-studio-send" title="发送 (Enter)" aria-label="发送">
-                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="12" y1="19" x2="12" y2="5"/>
-                    <polyline points="5 12 12 5 19 12"/>
-                  </svg>
-                </button>
-              </div>
+              <textarea id="studio-input" rows="1" placeholder="问点什么，或直接交代任务…"></textarea>
+              <button type="submit" class="send-btn" id="btn-studio-send" title="发送 (Enter)" aria-label="发送">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="19" x2="12" y2="5"/>
+                  <polyline points="5 12 12 5 19 12"/>
+                </svg>
+              </button>
             </form>
           </div>
-          <p class="composer-hint">Enter 发送 · Shift+Enter 换行 · 所有写入操作都需你确认后执行</p>
         </div>
 
         <!-- Geek TUI Prompt -->
@@ -182,28 +159,59 @@
         </form>
       </main>
 
-      <!-- On-Demand Right Workbench Drawer (Collapsed by Default in Studio) -->
-      <aside class="right-drawer studio-only is-collapsed" id="right-drawer">
+      <!-- Light-Dismiss Backdrop for Studio Settings Drawer -->
+      <div class="drawer-backdrop is-hidden studio-only" id="drawer-backdrop"></div>
+
+      <!-- On-Demand Right Settings Drawer (Collapsed by Default in Studio) -->
+      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" aria-label="设置">
         <div class="drawer-header">
-          <span class="drawer-title">工作台</span>
+          <span class="drawer-title">设置</span>
           <div class="theme-tri" role="group" aria-label="外观模式">
             <button type="button" class="tri-btn" data-theme-choice="system" title="跟随系统">自动</button>
             <button type="button" class="tri-btn" data-theme-choice="light" title="浅色">浅色</button>
             <button type="button" class="tri-btn" data-theme-choice="dark" title="深色">深色</button>
           </div>
-          <button type="button" class="icon-btn" id="btn-close-inspector" title="关闭工作台" aria-label="Close inspector">×</button>
+          <button type="button" class="icon-btn" id="btn-close-inspector" title="关闭设置" aria-label="关闭设置">×</button>
         </div>
 
         <div class="drawer-tabs">
-          <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">记忆</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="gateway">模型</button>
+          <button type="button" class="drawer-tab is-active" data-drawer-tab="gateway">模型</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
           <button type="button" class="drawer-tab" data-drawer-tab="tools">工具</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
+        </div>
+
+        <!-- Gateway Tab (Default Active) -->
+        <div class="drawer-pane is-active" id="pane-gateway">
+          <form class="inspector-card" id="gateway-config-form">
+            <div class="card-head-inline">
+              <h3>模型连接</h3>
+              <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
+            </div>
+            <div class="quick-chips">
+              <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
+              <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
+              <button type="button" class="chip-btn" data-gw-preset="axon">Axon 协议</button>
+            </div>
+            <select id="gw-api-format" aria-label="API Format">
+              <option value="openai_compat">openai_compat</option>
+              <option value="axon_protocol">axon_protocol</option>
+            </select>
+            <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
+            <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>
+            <input type="text" id="gw-model" placeholder="默认模型（如：gpt-4o-mini）" required>
+            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，不落盘）">
+            <div class="honesty-note">密钥仅保留在当前进程内存中，关闭即清，绝不会写入磁盘。</div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
+              <button type="submit" class="btn btn-primary btn-sm">保存并启用</button>
+            </div>
+          </form>
         </div>
 
         <!-- Memory Tab -->
-        <div class="drawer-pane is-active" id="pane-memory">
+        <div class="drawer-pane" id="pane-memory">
           <form class="inspector-card" id="memory-write-form">
             <h3>保存长期记忆</h3>
             <input type="text" id="mem-topic" placeholder="主题（如：项目约定）" required>
@@ -236,36 +244,32 @@
           </form>
         </div>
 
-        <!-- Audit Tab -->
-        <div class="drawer-pane" id="pane-audit">
-          <div class="inspector-card">
-            <h3>会话状态</h3>
-            <div class="audit-row"><span>缓存水位</span><span class="mono" id="ribbon-watermark">none</span></div>
-            <div class="audit-row"><span>当前视图</span><span class="mono" id="ribbon-view-mode">studio</span></div>
-            <div class="audit-row"><span>真实计费回执</span><span class="mono accent-emerald" id="ribbon-real">0</span></div>
-            <div class="audit-row"><span>模拟 / 预览</span><span class="mono accent-amber" id="ribbon-sim">0</span></div>
-            <div class="audit-row"><span>压缩策略</span><span class="badge badge-subtle" id="ribbon-live-cut">Live-Cut Ready</span></div>
-          </div>
+        <!-- Tools Tab -->
+        <div class="drawer-pane" id="pane-tools">
+          <form class="inspector-card" id="workspace-root-form">
+            <h3>当前工作区</h3>
+            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
+            <button type="submit" class="btn btn-secondary btn-xs full-width">切换目录</button>
+          </form>
 
-          <div class="inspector-card">
+          <form class="inspector-card" id="tool-invoke-form">
             <div class="card-head-inline">
-              <h3>在线终端</h3>
-              <span class="counter-chip" id="surfaces-count">0</span>
+              <h3>运行工具</h3>
+              <span class="badge badge-subtle" id="tool-mode-badge">只读</span>
             </div>
-            <div class="surface-list" id="surfaces-list"></div>
-          </div>
-
-          <div class="inspector-card">
-            <div class="card-head-inline">
-              <h3>审计导出</h3>
-              <button type="button" class="btn btn-primary btn-xs" id="btn-export-audit">生成报告</button>
-            </div>
-            <div class="audit-summary" id="audit-summary">
-              <div class="empty-hint">生成带 SHA-256 校验的账单与来源审计报告。</div>
-            </div>
-            <pre class="code-box is-hidden" id="audit-json-box"></pre>
-            <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">复制 JSON</button>
-          </div>
+            <select id="tool-name-select" aria-label="Tool Name">
+              <option value="list_files">list_files（浏览文件）</option>
+              <option value="read_file">read_file（读取文件）</option>
+              <option value="search_text">search_text（搜索文本）</option>
+              <option value="write_file">write_file（修改文件 · 需确认）</option>
+              <option value="run_command">run_command（运行命令 · 需确认）</option>
+            </select>
+            <input type="text" id="tool-arg-path" placeholder="相对路径（如：hello.txt）">
+            <input type="text" id="tool-arg-query" class="is-hidden" placeholder="搜索关键词或命令">
+            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="要写入的文件内容"></textarea>
+            <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
+            <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
+          </form>
         </div>
 
         <!-- Dispatch / 4771 Tab -->
@@ -327,60 +331,44 @@
           </div>
         </div>
 
-        <!-- Gateway Tab -->
-        <div class="drawer-pane" id="pane-gateway">
-          <form class="inspector-card" id="gateway-config-form">
+        <!-- Audit Tab -->
+        <div class="drawer-pane" id="pane-audit">
+          <div class="inspector-card">
+            <h3>会话状态</h3>
+            <div class="audit-row"><span>缓存水位</span><span class="mono" id="ribbon-watermark">none</span></div>
+            <div class="audit-row"><span>当前视图</span><span class="mono" id="ribbon-view-mode">studio</span></div>
+            <div class="audit-row"><span>真实计费回执</span><span class="mono accent-emerald" id="ribbon-real">0</span></div>
+            <div class="audit-row"><span>模拟 / 预览</span><span class="mono accent-amber" id="ribbon-sim">0</span></div>
+            <div class="audit-row"><span>压缩策略</span><span class="badge badge-subtle" id="ribbon-live-cut">Live-Cut Ready</span></div>
+          </div>
+
+          <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>模型连接</h3>
-              <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
+              <h3>在线终端</h3>
+              <span class="counter-chip" id="surfaces-count">0</span>
             </div>
-            <div class="quick-chips">
-              <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
-              <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
-              <button type="button" class="chip-btn" data-gw-preset="axon">Axon 协议</button>
+            <div class="surface-list" id="surfaces-list"></div>
+          </div>
+
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>审计导出</h3>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-export-audit">生成报告</button>
             </div>
-            <select id="gw-api-format" aria-label="API Format">
-              <option value="openai_compat">openai_compat</option>
-              <option value="axon_protocol">axon_protocol</option>
-            </select>
-            <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
-            <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>
-            <input type="text" id="gw-model" placeholder="默认模型（如：gpt-4o-mini）" required>
-            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，不落盘）">
-            <div class="honesty-note">密钥仅保留在当前进程内存中，关闭即清，绝不会写入磁盘。</div>
-            <div class="form-actions">
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
-              <button type="submit" class="btn btn-primary btn-sm">保存并启用</button>
+            <div class="audit-summary" id="audit-summary">
+              <div class="empty-hint">生成带 SHA-256 校验的账单与来源审计报告。</div>
             </div>
-          </form>
+            <pre class="code-box is-hidden" id="audit-json-box"></pre>
+            <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">复制 JSON</button>
+          </div>
         </div>
 
-        <!-- Tools Tab -->
-        <div class="drawer-pane" id="pane-tools">
-          <form class="inspector-card" id="workspace-root-form">
-            <h3>当前工作区</h3>
-            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
-            <button type="submit" class="btn btn-secondary btn-xs full-width">切换目录</button>
-          </form>
-
-          <form class="inspector-card" id="tool-invoke-form">
-            <div class="card-head-inline">
-              <h3>运行工具</h3>
-              <span class="badge badge-subtle" id="tool-mode-badge">只读</span>
-            </div>
-            <select id="tool-name-select" aria-label="Tool Name">
-              <option value="list_files">list_files（浏览文件）</option>
-              <option value="read_file">read_file（读取文件）</option>
-              <option value="search_text">search_text（搜索文本）</option>
-              <option value="write_file">write_file（修改文件 · 需确认）</option>
-              <option value="run_command">run_command（运行命令 · 需确认）</option>
-            </select>
-            <input type="text" id="tool-arg-path" placeholder="相对路径（如：hello.txt）">
-            <input type="text" id="tool-arg-query" class="is-hidden" placeholder="搜索关键词或命令">
-            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="要写入的文件内容"></textarea>
-            <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
-            <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
-          </form>
+        <div class="drawer-footer">
+          <div class="drawer-footer-actions">
+            <button type="button" class="btn btn-secondary btn-xs full-width" id="btn-drawer-geek-mode" title="快捷键 Ctrl+Shift+T">切换极客终端 · Ctrl+Shift+T</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-open-tui" title="热切换到原生 ratatui 终端">原生终端</button>
+          </div>
+          <span class="drawer-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
         </div>
       </aside>
     </div>
