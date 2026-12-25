@@ -451,7 +451,7 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /cancel | /quit",
+                "/new <id> | /switch <id> | /mode <studio|geek|tui> | /panel <sessions|approvals|jobs|ext> | /doctor | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
             );
             false
         }
@@ -1021,6 +1021,91 @@ async fn execute_command(
                     ),
                 ),
                 Err(err) => state.push_feed(FeedKind::Error, "AUDIT ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::Compact(title) => {
+            match client.compact_session(&session_id, title, now_ms()).await {
+                Ok(res) => {
+                    let folded = res
+                        .get("folded")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let replaced = res
+                        .get("replaced_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let fold_id = res
+                        .get("fold_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("-");
+                    let shadow_ref = res
+                        .get("shadow_ref")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("-");
+                    let preview = res
+                        .get("summary_preview")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let body = if folded {
+                        if preview.is_empty() {
+                            format!(
+                                "folded=true replaced={replaced} fold_id={fold_id} shadow={shadow_ref}"
+                            )
+                        } else {
+                            format!(
+                                "folded=true replaced={replaced} fold_id={fold_id} shadow={shadow_ref} | {preview}"
+                            )
+                        }
+                    } else if preview.is_empty() {
+                        "folded=false (nothing to compact)".to_string()
+                    } else {
+                        format!("folded=false ({preview})")
+                    };
+                    state.push_feed(FeedKind::System, "COMPACT", body);
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "COMPACT ERROR", err.to_string()),
+            }
+            false
+        }
+        SlashCommand::CacheEconomics => {
+            match client.cache_economics(&session_id).await {
+                Ok(val) => {
+                    let real = val
+                        .get("real_receipt_count")
+                        .or_else(|| val.get("real_receipts"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let excluded = val
+                        .get("excluded_non_real_count")
+                        .or_else(|| val.get("excluded_non_real_receipts"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let hit_rate = val
+                        .get("weighted_hit_rate")
+                        .or_else(|| val.get("weighted_cache_hit_rate"))
+                        .and_then(serde_json::Value::as_f64)
+                        .map(|r| {
+                            let pct = if r <= 1.0 { r * 100.0 } else { r };
+                            format!("{pct:.1}%")
+                        })
+                        .unwrap_or_else(|| "n/a".to_string());
+                    let payback = val
+                        .get("payback_count")
+                        .or_else(|| val.get("payback_events"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    state.push_feed(
+                        FeedKind::System,
+                        "CACHE ECONOMICS",
+                        format!(
+                            "real={real} excluded_non_real={excluded} weighted_hit_rate={hit_rate} payback={payback}"
+                        ),
+                    );
+                }
+                Err(err) => {
+                    state.push_feed(FeedKind::Error, "CACHE ECONOMICS ERROR", err.to_string())
+                }
             }
             false
         }

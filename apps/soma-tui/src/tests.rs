@@ -930,3 +930,23 @@ fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
         assert!(narrow.contains("AXON SOMA"));
     }
 }
+
+#[test]
+fn slash_commands_parse_compact_and_cache_economics() {
+    assert_eq!(
+        SlashCommand::parse("/compact"),
+        Some(SlashCommand::Compact(None))
+    );
+    assert_eq!(
+        SlashCommand::parse("/compact phase-a"),
+        Some(SlashCommand::Compact(Some("phase-a".to_string())))
+    );
+    assert_eq!(
+        SlashCommand::parse("/cache"),
+        Some(SlashCommand::CacheEconomics)
+    );
+    assert_eq!(
+        SlashCommand::parse("/economics"),
+        Some(SlashCommand::CacheEconomics)
+    );
+}

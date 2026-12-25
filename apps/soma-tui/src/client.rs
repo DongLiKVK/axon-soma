@@ -217,6 +217,28 @@ impl BridgeHttpClient {
             .await
     }
 
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        title: Option<String>,
+        timestamp_ms: u64,
+    ) -> Result<serde_json::Value, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/compact"),
+            &serde_json::json!({
+                "title": title,
+                "summary": Option::<String>::None,
+                "timestamp_ms": timestamp_ms,
+            }),
+        )
+        .await
+    }
+
+    pub async fn cache_economics(&self, session_id: &str) -> Result<serde_json::Value, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/cache-economics"))
+            .await
+    }
+
     /// Subscribes to `GET /v1/sessions/{id}/events` and forwards decoded [`BridgeEvent`] records.
     pub fn spawn_sse_listener(
         &self,

@@ -10,8 +10,9 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 use crate::{
-    JsonlTraceSink, MemoryTraceSink, ObservabilityError, TraceEventKind, TraceLevel, TraceRecord,
-    TraceSink,
+    CutUsagePair, CutUsageTracker, JsonlSpineDecisionsLog, JsonlTraceSink, MemoryTraceSink,
+    ObservabilityError, SpineDecisionKind, SpineDecisionRecord, TraceEventKind, TraceLevel,
+    TraceRecord, TraceSink,
 };
 
 fn sample_events() -> Vec<(TraceLevel, u64, TraceEventKind)> {
@@ -424,4 +425,203 @@ fn memory_and_jsonl_sinks_produce_identical_export_sha256() {
     )
     .expect("record");
     assert!(rec.verify_digest().is_ok());
+}
+
+#[test]
+fn jsonl_spine_decisions_log_round_trip() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("spine-decisions.jsonl");
+
+    let mut log = JsonlSpineDecisionsLog::open_or_create(&path, "sess-spine").expect("create log");
+    assert_eq!(log.path(), path.as_path());
+    assert_eq!(log.session_id(), "sess-spine");
+    assert!(log.records().is_empty());
+
+    let first = log
+        .append(SpineDecisionRecord {
+            seq: 0,
+            session_id: "sess-spine".to_string(),
+            timestamp_ms: 10_000,
+            turn_index: 3,
+            kind: SpineDecisionKind::IngressOffload,
+            estimated_tokens_before: 12_000,
+            estimated_tokens_after: 8_500,
+            estimated_saved_tokens: 3_500,
+            estimated_rewrite_tokens: 0,
+            shadow_ref: Some("shadow://blob-01".to_string()),
+            reason: "offloaded large tool output".to_string(),
+        })
+        .expect("append first decision");
+    assert_eq!(first.seq, 0);
+
+    let second = log
+        .append(SpineDecisionRecord {
+            seq: 0,
+            session_id: String::new(),
+            timestamp_ms: 10_500,
+            turn_index: 5,
+            kind: SpineDecisionKind::LocalCut,
+            estimated_tokens_before: 18_000,
+            estimated_tokens_after: 13_000,
+            estimated_saved_tokens: 5_000,
+            estimated_rewrite_tokens: 1_200,
+            shadow_ref: None,
+            reason: "cut stale tool span".to_string(),
+        })
+        .expect("append second decision");
+    assert_eq!(second.seq, 1);
+    assert_eq!(second.session_id, "sess-spine");
+
+    let snapshot = log.records().to_vec();
+    drop(log);
+
+    let mut reopened =
+        JsonlSpineDecisionsLog::open_or_create(&path, "sess-spine").expect("reopen log");
+    assert_eq!(reopened.records(), snapshot.as_slice());
+
+    let third = reopened
+        .append(SpineDecisionRecord {
+            seq: 0,
+            session_id: "sess-spine".to_string(),
+            timestamp_ms: 11_000,
+            turn_index: 6,
+            kind: SpineDecisionKind::StageFold,
+            estimated_tokens_before: 15_000,
+            estimated_tokens_after: 9_000,
+            estimated_saved_tokens: 6_000,
+            estimated_rewrite_tokens: 800,
+            shadow_ref: Some("fold-001".to_string()),
+            reason: "folded completed stage".to_string(),
+        })
+        .expect("append after reopen");
+    assert_eq!(third.seq, 2);
+    assert_eq!(reopened.records().len(), 3);
+}
+
+#[test]
+fn cut_usage_tracker_provenance_isolation_pairing_hit_rate_and_payback() {
+    let mut tracker = CutUsageTracker::new();
+
+    // Non-real receipts must be strictly excluded and counted.
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(9_999),
+        cached_input_tokens: Some(9_000),
+        uncached_input_tokens: Some(999),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(500),
+        provenance: UsageProvenance::SimulatedMockServer,
+        raw_source: Some("mock_server".to_string()),
+    });
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(4_444),
+        cached_input_tokens: Some(1_000),
+        uncached_input_tokens: None,
+        cache_creation_input_tokens: None,
+        output_tokens: Some(200),
+        provenance: UsageProvenance::EstimatedUnavailable,
+        raw_source: Some("heuristic".to_string()),
+    });
+
+    let initial_summary = tracker.summary();
+    assert_eq!(initial_summary.real_receipt_count, 0);
+    assert_eq!(initial_summary.excluded_non_real_receipt_count, 2);
+    assert_eq!(initial_summary.total_real_input_tokens, 0);
+    assert_eq!(initial_summary.weighted_cache_hit_rate_pct, None);
+    assert!(tracker.pairs().is_empty());
+
+    // Turn 1: Real pre-cut receipt (10,000 input, 6,000 cached, 200 output).
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(10_000),
+        cached_input_tokens: Some(6_000),
+        uncached_input_tokens: Some(4_000),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(200),
+        provenance: UsageProvenance::RealProviderReceipt,
+        raw_source: Some("openai_responses_v1".to_string()),
+    });
+
+    // Cut 1: Payback achieved (observed drop 3,000 >= rewrite penalty 1,000).
+    tracker.record_cut_event("cut-1", 2, 3_200, 1_000);
+
+    // Intervening non-real receipt must NOT consume the pending cut.
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(1_000),
+        cached_input_tokens: Some(0),
+        uncached_input_tokens: Some(1_000),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(10),
+        provenance: UsageProvenance::SimulatedMockServer,
+        raw_source: Some("local_mock".to_string()),
+    });
+    assert!(tracker.pairs().is_empty());
+
+    // Turn 2: Real post-cut receipt (7,000 input, 5,000 cached, 300 output).
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(7_000),
+        cached_input_tokens: Some(5_000),
+        uncached_input_tokens: Some(2_000),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(300),
+        provenance: UsageProvenance::RealProviderReceipt,
+        raw_source: Some("openai_responses_v1".to_string()),
+    });
+
+    // Cut 2: Payback NOT achieved (observed drop 500 < rewrite penalty 1,500).
+    tracker.record_cut_event("cut-2", 3, 1_000, 1_500);
+
+    // Turn 3: Real post-cut receipt (6,500 input, 5,500 cached, 250 output).
+    tracker.observe_receipt(&ProviderUsageReceipt {
+        total_input_tokens: Some(6_500),
+        cached_input_tokens: Some(5_500),
+        uncached_input_tokens: Some(1_000),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(250),
+        provenance: UsageProvenance::RealProviderReceipt,
+        raw_source: Some("openai_responses_v1".to_string()),
+    });
+
+    assert_eq!(
+        tracker.pairs(),
+        &[
+            CutUsagePair {
+                cut_id: "cut-1".to_string(),
+                turn_index: 2,
+                pre_input_tokens: 10_000,
+                pre_cached_tokens: 6_000,
+                post_input_tokens: 7_000,
+                post_cached_tokens: 5_000,
+                estimated_saved_tokens: 3_200,
+                observed_input_delta: -3_000,
+                rewrite_penalty_tokens: 1_000,
+            },
+            CutUsagePair {
+                cut_id: "cut-2".to_string(),
+                turn_index: 3,
+                pre_input_tokens: 7_000,
+                pre_cached_tokens: 5_000,
+                post_input_tokens: 6_500,
+                post_cached_tokens: 5_500,
+                estimated_saved_tokens: 1_000,
+                observed_input_delta: -500,
+                rewrite_penalty_tokens: 1_500,
+            },
+        ]
+    );
+
+    let summary = tracker.summary();
+    assert_eq!(summary.real_receipt_count, 3);
+    assert_eq!(summary.excluded_non_real_receipt_count, 3);
+    assert_eq!(summary.total_real_input_tokens, 23_500);
+    assert_eq!(summary.total_real_cached_tokens, 16_500);
+    assert_eq!(summary.total_real_output_tokens, 750);
+    assert_eq!(summary.attributed_cut_batches, 2);
+    // (3_200 - 1_000) + (1_000 - 1_500) = 2_200 - 500 = 1_700
+    assert_eq!(summary.estimated_net_saved_tokens, 1_700);
+    assert_eq!(summary.payback_achieved_count, 1);
+
+    let hit_rate = summary
+        .weighted_cache_hit_rate_pct
+        .expect("weighted hit rate present");
+    let expected_hit_rate = (16_500_f64 / 23_500_f64) * 100.0;
+    assert!((hit_rate - expected_hit_rate).abs() < 1e-9);
 }

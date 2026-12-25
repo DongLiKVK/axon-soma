@@ -431,6 +431,7 @@ fn live_cut_watermark_preservation_end_to_end() {
             chars_per_token_estimate: 4,
             max_summary_bytes: 512,
             preserve_confirmed_prefix: true,
+            ..LiveCutPolicy::default()
         },
         CacheBreakpointPolicy::default(),
         4096,

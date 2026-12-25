@@ -337,6 +337,7 @@ async fn live_cut_compaction_preserves_confirmed_watermark_and_calls_gateway() {
             chars_per_token_estimate: 4,
             max_summary_bytes: 512,
             preserve_confirmed_prefix: true,
+            ..LiveCutPolicy::default()
         },
         CacheBreakpointPolicy::default(),
         1024,

@@ -3,8 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    ObservabilityError, RolloutAuditExport, TraceEventKind, TraceLevel, TraceRecord,
-    validate_session_id,
+    ObservabilityError, RolloutAuditExport, SpineDecisionRecord, TraceEventKind, TraceLevel,
+    TraceRecord, validate_session_id,
 };
 
 /// Vendor-neutral trace sink interface for session recording and rollout export.
@@ -215,6 +215,132 @@ impl TraceSink for JsonlTraceSink {
     }
 
     fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+/// Append-only, `sync_data()`-durable JSONL log for [`SpineDecisionRecord`] entries.
+#[derive(Debug)]
+pub struct JsonlSpineDecisionsLog {
+    path: PathBuf,
+    session_id: String,
+    file: File,
+    records: Vec<SpineDecisionRecord>,
+}
+
+impl JsonlSpineDecisionsLog {
+    /// Opens an existing spine decisions JSONL log (replaying its records) or creates a new one.
+    pub fn open_or_create(
+        path: impl AsRef<Path>,
+        session_id: impl Into<String>,
+    ) -> Result<Self, ObservabilityError> {
+        let session_id = session_id.into();
+        validate_session_id(&session_id)?;
+        let path = path.as_ref().to_path_buf();
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| ObservabilityError::Io(err.to_string()))?;
+        }
+
+        let mut records = Vec::new();
+        if path.exists() {
+            let raw = fs::read(&path).map_err(|err| ObservabilityError::Io(err.to_string()))?;
+            let mut offset: u64 = 0;
+
+            for (idx, chunk) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
+                let line_number = idx + 1;
+                let Some(without_lf) = chunk.strip_suffix(b"\n") else {
+                    return Err(ObservabilityError::TruncatedTailLine {
+                        line_number,
+                        byte_offset: offset,
+                    });
+                };
+                let trimmed = without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+                let line = std::str::from_utf8(trimmed).map_err(|err| {
+                    ObservabilityError::CorruptedRecord {
+                        line_number,
+                        reason: format!("invalid UTF-8: {err}"),
+                    }
+                })?;
+                let record: SpineDecisionRecord = serde_json::from_str(line).map_err(|err| {
+                    ObservabilityError::CorruptedRecord {
+                        line_number,
+                        reason: err.to_string(),
+                    }
+                })?;
+                if record.session_id != session_id {
+                    return Err(ObservabilityError::CorruptedRecord {
+                        line_number,
+                        reason: format!(
+                            "session_id mismatch: expected '{session_id}', found '{}'",
+                            record.session_id
+                        ),
+                    });
+                }
+                records.push(record);
+                offset += chunk.len() as u64;
+            }
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|err| ObservabilityError::Io(err.to_string()))?;
+
+        Ok(Self {
+            path,
+            session_id,
+            file,
+            records,
+        })
+    }
+
+    /// Appends a [`SpineDecisionRecord`] durably to the JSONL log.
+    pub fn append(
+        &mut self,
+        mut record: SpineDecisionRecord,
+    ) -> Result<SpineDecisionRecord, ObservabilityError> {
+        if record.session_id.trim().is_empty() {
+            record.session_id = self.session_id.clone();
+        } else if record.session_id != self.session_id {
+            return Err(ObservabilityError::InvalidField(format!(
+                "session_id mismatch: expected '{}', found '{}'",
+                self.session_id, record.session_id
+            )));
+        }
+        record.seq = self.records.len() as u64;
+
+        let mut line = serde_json::to_string(&record)
+            .map_err(|err| ObservabilityError::Serialization(err.to_string()))?;
+        line.push('\n');
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|err| ObservabilityError::Io(err.to_string()))?;
+        self.file
+            .sync_data()
+            .map_err(|err| ObservabilityError::Io(err.to_string()))?;
+        self.records.push(record.clone());
+        Ok(record)
+    }
+
+    /// Returns all committed spine decision records in append order.
+    #[must_use]
+    pub fn records(&self) -> &[SpineDecisionRecord] {
+        &self.records
+    }
+
+    /// Returns the filesystem path of the underlying JSONL file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the session identifier bound to this log.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
         &self.session_id
     }
 }

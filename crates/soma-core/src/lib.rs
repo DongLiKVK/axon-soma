@@ -505,3 +505,27 @@ pub struct WriteMemoryRequest {
     #[serde(default)]
     pub tags: Vec<String>,
 }
+
+/// Request payload for `POST /v1/sessions/{id}/compact`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Response payload for `POST /v1/sessions/{id}/compact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactSessionResponse {
+    pub ok: bool,
+    pub folded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_ref: Option<String>,
+    pub replaced_count: usize,
+    pub summary_preview: String,
+}

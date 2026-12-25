@@ -468,3 +468,76 @@ fn replay_duplicate_idempotency_conflict_and_out_of_order() {
     assert_eq!(replayed.snapshot().last_seq, 3);
     assert_eq!(replayed.snapshot().record_count, 3);
 }
+
+#[test]
+fn context_folded_append_and_replay_round_trip() {
+    let dir = tempdir().expect("create temp dir");
+    let path = dir.path().join("context-folded.jsonl");
+    let mut ledger = SessionLedger::create_new(
+        &path,
+        "sess-fold",
+        ProtocolVersion::CURRENT,
+        "model-alpha",
+        "provider-test",
+        6_000,
+    )
+    .expect("create ledger");
+
+    ledger
+        .append_event(
+            6_010,
+            RolloutEvent::TurnAppended {
+                turn_index: 1,
+                segments: vec![
+                    sample_segment("seg-1", "first message"),
+                    sample_segment("seg-2", "second message"),
+                ],
+            },
+        )
+        .expect("append turn 1");
+
+    let summary_segment = CanonicalSegment::new(
+        "seg-summary-1",
+        SegmentKind::CompactedSummary,
+        TrustTier::Agent,
+        true,
+        "folded summary of turns 1..=2",
+        Vec::new(),
+    );
+    let fold_event = RolloutEvent::ContextFolded {
+        turn_index: 2,
+        fold_id: "fold-001".to_string(),
+        replaced_segment_ids: vec!["seg-1".to_string(), "seg-2".to_string()],
+        summary_segment: summary_segment.clone(),
+    };
+
+    let appended = ledger
+        .append_event(6_020, fold_event.clone())
+        .expect("append context folded event");
+    assert_eq!(appended.seq, 3);
+    assert_eq!(appended.event, fold_event);
+    assert!(appended.verify_digest().is_ok());
+
+    let replayed = SessionLedger::open_replay(&path).expect("replay ledger");
+    assert_eq!(replayed.snapshot().last_seq, 3);
+    assert_eq!(replayed.snapshot().record_count, 3);
+    assert_eq!(replayed.records()[2], appended);
+    match &replayed.records()[2].event {
+        RolloutEvent::ContextFolded {
+            turn_index,
+            fold_id,
+            replaced_segment_ids,
+            summary_segment: replayed_summary,
+        } => {
+            assert_eq!(*turn_index, 2);
+            assert_eq!(fold_id, "fold-001");
+            assert_eq!(
+                replaced_segment_ids,
+                &vec!["seg-1".to_string(), "seg-2".to_string()]
+            );
+            assert_eq!(replayed_summary.kind, SegmentKind::CompactedSummary);
+            assert_eq!(replayed_summary, &summary_segment);
+        }
+        other => panic!("expected ContextFolded event, got {other:?}"),
+    }
+}

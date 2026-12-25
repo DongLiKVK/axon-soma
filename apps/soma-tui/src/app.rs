@@ -214,6 +214,8 @@ pub enum SlashCommand {
     WriteMemory { topic: String, content: String },
     RecallMemory(String),
     Audit,
+    Compact(Option<String>),
+    CacheEconomics,
     Cancel,
     Help,
     Quit,
@@ -315,6 +317,12 @@ impl SlashCommand {
             }
             "/recall" if !rest.is_empty() => Some(Self::RecallMemory(rest.to_string())),
             "/audit" => Some(Self::Audit),
+            "/compact" => Some(Self::Compact(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/cache" | "/economics" => Some(Self::CacheEconomics),
             "/cancel" | "/stop" => Some(Self::Cancel),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),

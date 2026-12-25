@@ -524,6 +524,47 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
             },
             vec!["exec".to_string(), "shell".to_string()],
         ),
+        (
+            ToolSchema {
+                name: "context_recall".to_string(),
+                description: "Recall offloaded or folded content from this session's Shadow archive (single-session only; supports fold:index, fold:<id>:catalog, ingress:<call_id>, cut:<id>, fold:<id>#L1-L50; no file paths or cross-session reads).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["find", "read"] },
+                        "query": { "type": "string" },
+                        "case_sensitive": { "type": "boolean" },
+                        "max_hits": { "type": "integer" },
+                        "target": { "type": "string" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" },
+                        "max_bytes": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["context".to_string(), "shadow".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "compact_context".to_string(),
+                description: "Fold older conversation/tool context into a concise summary after archiving the full original segments into this session's Shadow Vault (Fail-Closed).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["fold"] },
+                        "title": { "type": "string" },
+                        "summary": { "type": "string" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["context".to_string(), "compact".to_string()],
+        ),
     ];
 
     let mut tools = BTreeMap::new();

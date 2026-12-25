@@ -3901,3 +3901,341 @@ async fn concurrent_readonly_tools_preserve_deterministic_order() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn l1_ingress_offload_and_context_recall_isolated_per_session() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+
+    for (sid, ts) in [("recall-a", 1), ("recall-b", 2)] {
+        bridge
+            .create_session(CreateSessionRequest {
+                session_id: sid.to_string(),
+                model_id: "m".to_string(),
+                provider_id: "p".to_string(),
+                timestamp_ms: ts,
+            })
+            .unwrap();
+    }
+
+    let payload = format!(
+        "line1: header\nline2: UNIQUE_SHADOW_NEEDLE_99\nline3: {}\n",
+        "x".repeat(12_500)
+    );
+    assert!(payload.len() > 12_000);
+
+    let vault = axon_live_cut::ShadowVault::open(
+        tmp.path(),
+        "recall-a",
+        axon_live_cut::DEFAULT_SHADOW_MAX_BYTES,
+    )
+    .unwrap();
+    vault
+        .put(
+            axon_live_cut::ShadowKind::Ingress,
+            "big1",
+            "big output",
+            &payload,
+            Vec::new(),
+            1,
+        )
+        .unwrap();
+
+    let found = bridge
+        .invoke_tool(
+            "recall-a",
+            crate::InvokeToolRequest {
+                tool_name: "context_recall".to_string(),
+                arguments: serde_json::json!({
+                    "action": "find",
+                    "query": "UNIQUE_SHADOW_NEEDLE_99"
+                }),
+                timestamp_ms: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(found.status, "executed");
+    let found_res = found.result.expect("find tool result");
+    assert!(found_res.ok, "find failed: {:?}", found_res.error);
+    let found_text = found_res.output.to_string();
+    assert!(
+        found_text.contains("ingress:big1"),
+        "expected ingress:big1 in find output: {found_text}"
+    );
+
+    let read_back = bridge
+        .invoke_tool(
+            "recall-a",
+            crate::InvokeToolRequest {
+                tool_name: "context_recall".to_string(),
+                arguments: serde_json::json!({
+                    "action": "read",
+                    "target": "ingress:big1",
+                    "start_line": 1,
+                    "end_line": 3
+                }),
+                timestamp_ms: 11,
+            },
+        )
+        .unwrap();
+    assert_eq!(read_back.status, "executed");
+    let read_res = read_back.result.expect("read tool result");
+    assert!(read_res.ok, "read failed: {:?}", read_res.error);
+    let read_text = read_res.output.to_string();
+    assert!(
+        read_text.contains("UNIQUE_SHADOW_NEEDLE_99"),
+        "expected archived needle in read output: {read_text}"
+    );
+
+    let traversal = bridge.invoke_tool(
+        "recall-a",
+        crate::InvokeToolRequest {
+            tool_name: "context_recall".to_string(),
+            arguments: serde_json::json!({
+                "action": "read",
+                "target": "../recall-b/ingress_big1"
+            }),
+            timestamp_ms: 12,
+        },
+    );
+    match traversal {
+        Err(_) => {}
+        Ok(resp) => {
+            let res = resp.result.expect("traversal tool result");
+            assert!(
+                !res.ok,
+                "expected path traversal target to fail cleanly, got ok=true: {:?}",
+                res.output
+            );
+        }
+    }
+
+    let isolated = bridge
+        .invoke_tool(
+            "recall-b",
+            crate::InvokeToolRequest {
+                tool_name: "context_recall".to_string(),
+                arguments: serde_json::json!({
+                    "action": "find",
+                    "query": "UNIQUE_SHADOW_NEEDLE_99"
+                }),
+                timestamp_ms: 13,
+            },
+        )
+        .unwrap();
+    let isolated_res = isolated.result.expect("recall-b find result");
+    let isolated_text = isolated_res.output.to_string();
+    assert!(
+        !isolated_text.contains("UNIQUE_SHADOW_NEEDLE_99")
+            && !isolated_text.contains("ingress:big1"),
+        "recall-b must not see recall-a shadow entries: {isolated_text}"
+    );
+
+    let failed_stderr = format!(
+        "exit_code=1\n[stderr]\nerror[E0308]: mismatched types\n{}",
+        "trace_line: failure detail\n".repeat(600)
+    );
+    let offload = axon_live_cut::offload_tool_output(
+        Some(&vault),
+        "call-fail-1",
+        "run_command",
+        false,
+        Some("command failed"),
+        &failed_stderr,
+        &axon_live_cut::IngressPolicy::default(),
+        14,
+    );
+    assert!(
+        offload.content.contains("exit_code=1") && offload.content.contains("[stderr]"),
+        "failed tool offload must keep failure diagnostics inline, got: {}",
+        offload.content
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_folds_context_persists_replay_and_recalls_index() {
+    let tmp = TempDir::new().unwrap();
+    let fold_id;
+    {
+        let bridge = SessionBridge::open(BridgeConfig {
+            data_dir: tmp.path().to_path_buf(),
+            workspace_root: None,
+            gateway: None,
+            engine: None,
+            budget_limits: BudgetLimits::default(),
+        })
+        .unwrap();
+
+        bridge
+            .create_session(CreateSessionRequest {
+                session_id: "compact-s".to_string(),
+                model_id: "m".to_string(),
+                provider_id: "p".to_string(),
+                timestamp_ms: 1,
+            })
+            .unwrap();
+
+        for i in 1..=7u64 {
+            bridge
+                .submit_turn(
+                    "compact-s",
+                    SubmitTurnRequest {
+                        content: format!("dry-run turn {i} with foldable context details"),
+                        requested_tool_names: Vec::new(),
+                        memory_query: None,
+                        dry_run: true,
+                        stream: false,
+                        max_tool_rounds: None,
+                        timestamp_ms: 100 + i,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let resp = bridge
+            .compact_session(
+                "compact-s",
+                crate::CompactSessionRequest {
+                    title: Some("phase-a".to_string()),
+                    summary: None,
+                    timestamp_ms: 500,
+                },
+            )
+            .unwrap();
+        assert!(
+            resp.ok
+                && resp.folded
+                && resp.fold_id.is_some()
+                && resp.shadow_ref.is_some()
+                && resp.replaced_count > 0,
+            "unexpected compact_session response: {resp:?}"
+        );
+        fold_id = resp.fold_id.unwrap();
+    }
+
+    let reopened = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    let detail = reopened.resume_session("compact-s").unwrap();
+    let has_context_folded = detail
+        .records
+        .iter()
+        .any(|rec| matches!(rec.event, axon_session::RolloutEvent::ContextFolded { .. }));
+    assert!(
+        has_context_folded,
+        "expected RolloutEvent::ContextFolded in replayed records"
+    );
+
+    let index_resp = reopened
+        .invoke_tool(
+            "compact-s",
+            crate::InvokeToolRequest {
+                tool_name: "context_recall".to_string(),
+                arguments: serde_json::json!({
+                    "action": "read",
+                    "target": "fold:index"
+                }),
+                timestamp_ms: 501,
+            },
+        )
+        .unwrap();
+    assert_eq!(index_resp.status, "executed");
+    let index_res = index_resp.result.expect("fold:index result");
+    assert!(
+        index_res.ok,
+        "fold:index read failed: {:?}",
+        index_res.error
+    );
+    let index_text = index_res.output.to_string();
+    assert!(
+        index_text.contains(&fold_id),
+        "expected fold_id {fold_id} in fold:index output: {index_text}"
+    );
+
+    let catalog_resp = reopened
+        .invoke_tool(
+            "compact-s",
+            crate::InvokeToolRequest {
+                tool_name: "context_recall".to_string(),
+                arguments: serde_json::json!({
+                    "action": "read",
+                    "target": format!("fold:{fold_id}:catalog")
+                }),
+                timestamp_ms: 502,
+            },
+        )
+        .unwrap();
+    assert_eq!(catalog_resp.status, "executed");
+    let catalog_res = catalog_resp.result.expect("fold catalog result");
+    assert!(
+        catalog_res.ok,
+        "fold catalog read failed: {:?}",
+        catalog_res.error
+    );
+}
+
+#[tokio::test]
+async fn cache_economics_excludes_simulated_receipts_and_tracks_real_pairs() {
+    let tmp = TempDir::new().unwrap();
+    let mock = LoopbackMockGateway::start().await;
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: None,
+        gateway: Some(mock.gateway_config()),
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "econ-s".to_string(),
+            model_id: "mock-model".to_string(),
+            provider_id: "mock-provider".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+
+    let live = bridge
+        .submit_turn(
+            "econ-s",
+            SubmitTurnRequest {
+                content: "check cache economics provenance".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: false,
+                max_tool_rounds: None,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.output_text.as_deref(), Some("mock-soma-reply"));
+
+    let econ = bridge.cache_economics("econ-s").unwrap();
+    assert_eq!(econ.real_receipt_count, 0);
+    assert!(
+        econ.excluded_non_real_receipt_count >= 1,
+        "expected >= 1 excluded non-real receipt, got {}",
+        econ.excluded_non_real_receipt_count
+    );
+    assert!(
+        econ.weighted_cache_hit_rate_pct.is_none(),
+        "expected None weighted_cache_hit_rate_pct when no real receipts exist, got {:?}",
+        econ.weighted_cache_hit_rate_pct
+    );
+}

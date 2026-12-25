@@ -86,6 +86,12 @@ pub enum RolloutEvent {
     WatermarkConfirmed {
         watermark: ConfirmedWatermark,
     },
+    ContextFolded {
+        turn_index: u64,
+        fold_id: String,
+        replaced_segment_ids: Vec<String>,
+        summary_segment: CanonicalSegment,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

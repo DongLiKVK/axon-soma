@@ -65,6 +65,199 @@ pub enum TraceLevel {
     Error,
 }
 
+/// Classification of a context-spine decision event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpineDecisionKind {
+    IngressOffload,
+    LocalCut,
+    LocalCutSkipped,
+    StageFold,
+    HardCapFallback,
+}
+
+/// Append-only audit record for a context-spine decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpineDecisionRecord {
+    pub seq: u64,
+    pub session_id: String,
+    pub timestamp_ms: u64,
+    pub turn_index: u64,
+    pub kind: SpineDecisionKind,
+    pub estimated_tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    pub estimated_saved_tokens: u64,
+    pub estimated_rewrite_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_ref: Option<String>,
+    pub reason: String,
+}
+
+/// Paired pre-cut and post-cut real provider usage measurements for a single cut batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutUsagePair {
+    pub cut_id: String,
+    pub turn_index: u64,
+    pub pre_input_tokens: u64,
+    pub pre_cached_tokens: u64,
+    pub post_input_tokens: u64,
+    pub post_cached_tokens: u64,
+    pub estimated_saved_tokens: u64,
+    pub observed_input_delta: i64,
+    pub rewrite_penalty_tokens: u64,
+}
+
+/// Aggregated cache economics computed exclusively from real provider usage receipts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheEconomicsSummary {
+    pub real_receipt_count: u64,
+    pub excluded_non_real_receipt_count: u64,
+    pub total_real_input_tokens: u64,
+    pub total_real_cached_tokens: u64,
+    pub total_real_output_tokens: u64,
+    pub weighted_cache_hit_rate_pct: Option<f64>,
+    pub attributed_cut_batches: u64,
+    pub estimated_net_saved_tokens: i64,
+    pub payback_achieved_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCut {
+    cut_id: String,
+    turn_index: u64,
+    pre_input_tokens: u64,
+    pre_cached_tokens: u64,
+    estimated_saved_tokens: u64,
+    rewrite_penalty_tokens: u64,
+}
+
+/// Tracks real-provider cache economics and pairs cut events with pre/post usage receipts.
+#[derive(Debug, Clone, Default)]
+pub struct CutUsageTracker {
+    real_receipt_count: u64,
+    excluded_non_real_receipt_count: u64,
+    total_real_input_tokens: u64,
+    total_real_cached_tokens: u64,
+    total_real_output_tokens: u64,
+    last_real_usage: Option<(u64, u64)>,
+    pending_cut: Option<PendingCut>,
+    pairs: Vec<CutUsagePair>,
+}
+
+impl CutUsageTracker {
+    /// Creates an empty [`CutUsageTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a cut event to be paired with the next real provider usage receipt.
+    pub fn record_cut_event(
+        &mut self,
+        cut_id: impl Into<String>,
+        turn_index: u64,
+        estimated_saved_tokens: u64,
+        rewrite_penalty_tokens: u64,
+    ) {
+        let (pre_input_tokens, pre_cached_tokens) = self.last_real_usage.unwrap_or((0, 0));
+        self.pending_cut = Some(PendingCut {
+            cut_id: cut_id.into(),
+            turn_index,
+            pre_input_tokens,
+            pre_cached_tokens,
+            estimated_saved_tokens,
+            rewrite_penalty_tokens,
+        });
+    }
+
+    /// Observes a provider usage receipt.
+    ///
+    /// Non-[`UsageProvenance::RealProviderReceipt`] receipts are strictly excluded:
+    /// `excluded_non_real_receipt_count` is incremented and the method returns immediately.
+    pub fn observe_receipt(&mut self, receipt: &ProviderUsageReceipt) {
+        if receipt.provenance != UsageProvenance::RealProviderReceipt {
+            self.excluded_non_real_receipt_count =
+                self.excluded_non_real_receipt_count.saturating_add(1);
+            return;
+        }
+
+        let input_tokens = receipt.total_input_tokens.unwrap_or(0);
+        let cached_tokens = receipt.cached_input_tokens.unwrap_or(0);
+        let output_tokens = receipt.output_tokens.unwrap_or(0);
+
+        self.real_receipt_count = self.real_receipt_count.saturating_add(1);
+        self.total_real_input_tokens = self.total_real_input_tokens.saturating_add(input_tokens);
+        self.total_real_cached_tokens = self.total_real_cached_tokens.saturating_add(cached_tokens);
+        self.total_real_output_tokens = self.total_real_output_tokens.saturating_add(output_tokens);
+
+        if let Some(pending) = self.pending_cut.take() {
+            let observed_input_delta = i64::try_from(input_tokens)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(pending.pre_input_tokens).unwrap_or(i64::MAX));
+            self.pairs.push(CutUsagePair {
+                cut_id: pending.cut_id,
+                turn_index: pending.turn_index,
+                pre_input_tokens: pending.pre_input_tokens,
+                pre_cached_tokens: pending.pre_cached_tokens,
+                post_input_tokens: input_tokens,
+                post_cached_tokens: cached_tokens,
+                estimated_saved_tokens: pending.estimated_saved_tokens,
+                observed_input_delta,
+                rewrite_penalty_tokens: pending.rewrite_penalty_tokens,
+            });
+        }
+
+        self.last_real_usage = Some((input_tokens, cached_tokens));
+    }
+
+    /// Returns all paired pre/post cut usage observations.
+    #[must_use]
+    pub fn pairs(&self) -> &[CutUsagePair] {
+        &self.pairs
+    }
+
+    /// Computes the current [`CacheEconomicsSummary`].
+    #[must_use]
+    pub fn summary(&self) -> CacheEconomicsSummary {
+        let weighted_cache_hit_rate_pct = if self.total_real_input_tokens == 0 {
+            None
+        } else {
+            Some(
+                (self.total_real_cached_tokens as f64 / self.total_real_input_tokens as f64)
+                    * 100.0,
+            )
+        };
+
+        let mut estimated_net_saved_tokens: i64 = 0;
+        let mut payback_achieved_count: u64 = 0;
+
+        for pair in &self.pairs {
+            let saved = i64::try_from(pair.estimated_saved_tokens).unwrap_or(i64::MAX);
+            let penalty = i64::try_from(pair.rewrite_penalty_tokens).unwrap_or(i64::MAX);
+            estimated_net_saved_tokens =
+                estimated_net_saved_tokens.saturating_add(saved.saturating_sub(penalty));
+
+            if pair.pre_input_tokens > pair.post_input_tokens
+                && pair.pre_input_tokens - pair.post_input_tokens >= pair.rewrite_penalty_tokens
+            {
+                payback_achieved_count = payback_achieved_count.saturating_add(1);
+            }
+        }
+
+        CacheEconomicsSummary {
+            real_receipt_count: self.real_receipt_count,
+            excluded_non_real_receipt_count: self.excluded_non_real_receipt_count,
+            total_real_input_tokens: self.total_real_input_tokens,
+            total_real_cached_tokens: self.total_real_cached_tokens,
+            total_real_output_tokens: self.total_real_output_tokens,
+            weighted_cache_hit_rate_pct,
+            attributed_cut_batches: self.pairs.len() as u64,
+            estimated_net_saved_tokens,
+            payback_achieved_count,
+        }
+    }
+}
+
 /// Structured trace event payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

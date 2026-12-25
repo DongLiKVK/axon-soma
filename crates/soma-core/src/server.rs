@@ -20,10 +20,10 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::{
-    AttachClientRequest, AxonDispatchParams, ConfigureGatewayRequest, CreateSessionRequest,
-    InstallExtensionRequest, InvokeToolRequest, ResolveApprovalRequest, SOMA_CORE_VERSION,
-    SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest, ToggleExtensionRequest,
-    WorkspaceConfigRequest, WriteMemoryRequest,
+    AttachClientRequest, AxonDispatchParams, CompactSessionRequest, ConfigureGatewayRequest,
+    CreateSessionRequest, InstallExtensionRequest, InvokeToolRequest, ResolveApprovalRequest,
+    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest,
+    ToggleExtensionRequest, WorkspaceConfigRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -272,6 +272,22 @@ pub async fn route_bridge_request(
             Ok(audit) => json_response(StatusCode::OK, &audit),
             Err(err) => error_response(err),
         },
+        (Method::POST, ["v1", "sessions", id, "compact"]) => {
+            let id = (*id).to_string();
+            match read_json::<CompactSessionRequest>(req).await {
+                Ok(body) => match bridge.compact_session(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "cache-economics"]) => {
+            match bridge.cache_economics(id) {
+                Ok(summary) => json_response(StatusCode::OK, &summary),
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "tools"]) => match bridge.tools_overview() {
             Ok(overview) => json_response(StatusCode::OK, &overview),
             Err(err) => error_response(err),
