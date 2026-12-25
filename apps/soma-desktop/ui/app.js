@@ -22,6 +22,7 @@
     streamingCard: null,
     pendingApprovals: new Map(),
     approvalCards: new Map(),
+    hasConversation: false,
     engineTimer: null,
     toastTimer: null,
   };
@@ -61,12 +62,33 @@
 
   function showToast(msg, isError) {
     const bar = $("toast-bar");
-    bar.textContent = msg;
-    bar.style.color = isError ? "var(--rose)" : "var(--cyan)";
+    if (bar) {
+      bar.textContent = msg;
+      bar.style.color = isError ? "var(--err)" : "var(--ink)";
+    }
+    const studioToast = $("studio-toast");
+    if (studioToast) {
+      studioToast.textContent = msg;
+      studioToast.classList.remove("is-hidden");
+      studioToast.style.background = isError ? "var(--err)" : "var(--ink)";
+      studioToast.style.color = isError ? "#ffffff" : "var(--bg-canvas)";
+    }
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
-      if (bar.textContent === msg) bar.textContent = "";
-    }, 4500);
+      if (bar && bar.textContent === msg) bar.textContent = "";
+      if (studioToast && studioToast.textContent === msg) {
+        studioToast.classList.add("is-hidden");
+      }
+    }, 3600);
+  }
+
+  function syncWelcomeVisibility() {
+    const hero = $("welcome-hero");
+    const stream = $("event-stream");
+    if (!hero || !stream) return;
+    const showHero = state.viewMode === "studio" && !state.hasConversation;
+    hero.classList.toggle("is-hidden", !showHero);
+    stream.classList.toggle("is-hidden", showHero);
   }
 
   function updateDomCap() {
@@ -163,25 +185,48 @@
   }
 
   function buildFeedCard(item) {
-    const metaNodes = (item.metaItems || []).map((m) => el("span", { text: m }));
+    const metaItems = item.metaItems || [];
     const bodyNode = el("div", { className: "feed-body" });
     if (item.rich !== false && state.viewMode !== "geek_tui") {
       renderRichText(bodyNode, item.body);
     } else {
       bodyNode.textContent = String(item.body || "");
     }
-    return el("article", { className: `feed-card kind-${item.kind}` }, [
+    const techNode = metaItems.length
+      ? el("details", { className: "tech-details" }, [
+          el("summary", { text: "查看技术详情" }),
+          el(
+            "div",
+            { className: "tech-details-body" },
+            metaItems.map((m) => el("span", { text: m }))
+          ),
+        ])
+      : null;
+    const classes = `feed-card kind-${item.kind}${item.isTechLog ? " is-tech-log" : ""}`;
+    return el("article", { className: classes }, [
       el("div", { className: "feed-head" }, [
         el("span", { className: "feed-title", text: item.title }),
         el("span", { className: "feed-time", text: item.time }),
       ]),
       bodyNode,
-      metaNodes.length ? el("div", { className: "feed-meta" }, metaNodes) : null,
+      techNode,
     ]);
   }
 
-  function appendFeed(kind, title, body, metaItems, rich) {
-    const item = { kind, title, body, metaItems: metaItems || [], time: nowTime(), rich: rich !== false };
+  function appendFeed(kind, title, body, metaItems, rich, isTechLog) {
+    const item = {
+      kind,
+      title,
+      body,
+      metaItems: metaItems || [],
+      time: nowTime(),
+      rich: rich !== false,
+      isTechLog: Boolean(isTechLog),
+    };
+    if (!item.isTechLog) {
+      state.hasConversation = true;
+      syncWelcomeVisibility();
+    }
     state.feedItems.push(item);
     const stream = $("event-stream");
     const card = buildFeedCard(item);
@@ -237,9 +282,11 @@
   function resetFeed(detail, page) {
     state.feedItems = [];
     state.streamingCard = null;
+    state.hasConversation = false;
     $("event-stream").replaceChildren();
     if (!detail) {
       updateDomCap();
+      syncWelcomeVisibility();
       return;
     }
     appendFeed(
@@ -247,7 +294,8 @@
       "SESSION READY",
       `Connected to session '${detail.summary.session_id}' (${detail.summary.model_id} · ${detail.summary.provider_id}).`,
       [`mode=${detail.summary.mode}`, `seq=${detail.summary.last_seq}`, `turns=${detail.summary.turn_count}`],
-      false
+      false,
+      true
     );
     const records = page && Array.isArray(page.records) ? page.records : [];
     state.hasMore = Boolean(page && page.has_more);
@@ -256,8 +304,11 @@
     updatePagingBar();
     for (const rec of records) {
       const item = recordToFeedItem(rec);
-      if (item) appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich);
+      if (item) {
+        appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich, false);
+      }
     }
+    syncWelcomeVisibility();
   }
 
   async function loadOlderRecords() {
@@ -335,11 +386,11 @@
     document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.themeChoice === active);
     });
+    const dark = active === "dark" || (active === "system" && osDark);
     const glyph = $("theme-glyph");
-    if (glyph) {
-      const dark = active === "dark" || (active === "system" && osDark);
-      glyph.textContent = dark ? "☾" : "☀";
-    }
+    if (glyph) glyph.textContent = dark ? "☾" : "☀";
+    const label = $("theme-label");
+    if (label) label.textContent = dark ? "深色" : "浅色";
   }
 
   function setInspectorOpen(open, tabName) {
@@ -363,6 +414,7 @@
       $("btn-mode-geek").classList.toggle("is-active", normalized === "geek_tui");
       $("ribbon-view-mode").textContent = mode;
       $("status-mode-badge").textContent = `[${normalized.toUpperCase()}]`;
+      syncWelcomeVisibility();
     };
     const routeFocus = () => {
       if (silent) return;
@@ -495,16 +547,16 @@
         }
         appendFeed("system", "VIEW MODE SWITCHED", `Session switched to ${ev.view_mode}.`, [
           `session=${ev.session_id}`,
-        ]);
+        ], false, true);
         refreshSessions();
         break;
       }
       case "client_attached":
-        appendFeed("system", "CLIENT ATTACHED", `${ev.client.client_id} (${ev.client.surface})`);
+        appendFeed("system", "CLIENT ATTACHED", `${ev.client.client_id} (${ev.client.surface})`, [], false, true);
         refreshActiveDetail();
         break;
       case "client_detached":
-        appendFeed("system", "CLIENT DETACHED", ev.client_id);
+        appendFeed("system", "CLIENT DETACHED", ev.client_id, [], false, true);
         refreshActiveDetail();
         break;
       case "prompt_planned":
@@ -516,7 +568,9 @@
             `bytes=${ev.prefix_bytes}`,
             `compacted=${ev.compacted}`,
             `folded=${ev.folded_segments}`,
-          ]
+          ],
+          false,
+          true
         );
         if (ev.compacted) {
           $("ribbon-live-cut").textContent = `Compacted (${ev.folded_segments})`;
@@ -567,7 +621,8 @@
           `TOOL PROPOSED · ${ev.tool_name}`,
           ev.arguments_preview || "{}",
           [`mode=${ev.access_mode}`, `call=${ev.call_id.slice(0, 14)}`],
-          false
+          false,
+          true
         );
         break;
       case "approval_requested":
@@ -585,7 +640,10 @@
         if (ev.unified_diff) {
           body += `\n\`\`\`diff\n${ev.unified_diff}\n\`\`\``;
         }
-        appendFeed(ev.ok ? "tool" : "error", `TOOL RESULT · ${ev.tool_name}`, body, meta, true);
+        const friendlyTitle = ev.ok
+          ? `已执行：${ev.tool_name}`
+          : `执行失败：${ev.tool_name}`;
+        appendFeed(ev.ok ? "tool" : "error", friendlyTitle, body, meta, true, false);
         break;
       }
       case "engine_dispatched":
@@ -659,8 +717,8 @@
       const status = await API.getEngineStatus();
       $("engine-dot").className = `status-dot ${status.ok ? "is-ok" : "is-warn"}`;
       $("engine-label").textContent = status.ok
-        ? `4771 · PID ${status.pid}`
-        : "4771 · Degraded";
+        ? `算力引擎 · ${status.freeReadonlyIdle ?? 0} 空闲`
+        : "算力引擎 · 异常";
       $("eng-mode-pid").textContent = `${status.mode || "daemon"} · ${status.pid || 0}`;
       $("eng-writer").textContent = status.writerEnabled ? "enabled" : "disabled";
       $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
@@ -669,7 +727,7 @@
       $("eng-queued").textContent = String(status.queuedJobs ?? 0);
     } catch {
       $("engine-dot").className = "status-dot is-err";
-      $("engine-label").textContent = "4771 · Offline";
+      $("engine-label").textContent = "算力引擎 · 离线";
       $("eng-mode-pid").textContent = "offline";
       $("eng-writer").textContent = "—";
     }
@@ -719,24 +777,39 @@
     if (!badge) return;
     const count = state.pendingApprovals.size;
     badge.textContent = String(count);
-    badge.className = count > 0 ? "badge badge-amber" : "badge badge-subtle";
+    badge.classList.toggle("is-hidden", count === 0);
+    badge.className = count > 0 ? "badge badge-amber" : "badge badge-subtle is-hidden";
+  }
+
+  function friendlyApprovalTitle(approval) {
+    const tool = approval.call.tool_name;
+    const args = approval.call.arguments || {};
+    if (tool === "write_file" && args.path) return `需要你确认：准备修改 ${args.path}`;
+    if (tool === "run_command") return "需要你确认：准备运行命令";
+    return `需要你确认：${tool}`;
   }
 
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
+    state.hasConversation = true;
+    syncWelcomeVisibility();
     state.pendingApprovals.set(approval.approval_id, approval);
     updateApprovalsBadge();
 
     const stream = $("event-stream");
-    const statusBadge = el("span", { className: "badge badge-amber", text: "MUTATING · APPROVAL REQUIRED" });
+    const statusBadge = el("span", { className: "badge badge-amber", text: "等待确认" });
     const body = el("div", { className: "feed-body" });
-    body.appendChild(el("p", { className: "rich-p", text: `${approval.reason} — ${approval.summary}` }));
+    const hint =
+      approval.call.tool_name === "write_file"
+        ? "以下是将要应用的改动对比，确认后才会写入文件。"
+        : "请确认以下操作内容是否安全，同意后才会执行。";
+    body.appendChild(el("p", { className: "rich-p", text: hint }));
     if (approval.unified_diff) {
       body.appendChild(buildCodeBlock("diff", approval.unified_diff));
     }
 
-    const approveBtn = el("button", { type: "button", className: "btn btn-sm btn-approve", text: "Approve & Execute" });
-    const rejectBtn = el("button", { type: "button", className: "btn btn-sm btn-reject", text: "Reject" });
+    const approveBtn = el("button", { type: "button", className: "btn btn-sm btn-approve", text: "确认并应用" });
+    const rejectBtn = el("button", { type: "button", className: "btn btn-sm btn-reject", text: "取消" });
     const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
 
     approveBtn.addEventListener("click", async () => {
@@ -748,7 +821,7 @@
           timestamp_ms: Date.now(),
         });
       } catch (err) {
-        showToast(`审批失败: ${err.message}`, true);
+        showToast(`确认失败: ${err.message}`, true);
         approveBtn.disabled = false;
         rejectBtn.disabled = false;
       }
@@ -760,11 +833,11 @@
       try {
         await API.resolveApproval(state.activeSessionId, approval.approval_id, {
           approve: false,
-          reason: "rejected from Studio UI",
+          reason: "已取消",
           timestamp_ms: Date.now(),
         });
       } catch (err) {
-        showToast(`拒绝失败: ${err.message}`, true);
+        showToast(`取消失败: ${err.message}`, true);
         approveBtn.disabled = false;
         rejectBtn.disabled = false;
       }
@@ -772,13 +845,17 @@
 
     const card = el("article", { className: "feed-card kind-approval" }, [
       el("div", { className: "feed-head" }, [
-        el("span", { className: "feed-title", text: `APPROVAL · ${approval.call.tool_name}` }),
+        el("span", { className: "feed-title", text: friendlyApprovalTitle(approval) }),
         statusBadge,
       ]),
       body,
       actions,
-      el("div", { className: "feed-meta" }, [
-        el("span", { text: `id=${approval.approval_id}` }),
+      el("details", { className: "tech-details" }, [
+        el("summary", { text: "查看技术详情" }),
+        el("div", { className: "tech-details-body" }, [
+          el("span", { text: `id=${approval.approval_id}` }),
+          el("span", { text: `tool=${approval.call.tool_name}` }),
+        ]),
       ]),
     ]);
     state.approvalCards.set(approval.approval_id, { card, statusBadge, actions });
@@ -795,8 +872,8 @@
     updateApprovalsBadge();
     const rec = state.approvalCards.get(approvalId);
     if (!rec) return;
-    rec.statusBadge.textContent = approved ? "APPROVED" : `REJECTED${reason ? `: ${reason}` : ""}`;
-    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-rose";
+    rec.statusBadge.textContent = approved ? "已应用" : `已取消${reason ? `（${reason}）` : ""}`;
+    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
     rec.actions.remove();
   }
 
@@ -814,7 +891,7 @@
     const name = $("tool-name-select").value;
     const isMut = name === "write_file" || name === "run_command";
     const badge = $("tool-mode-badge");
-    badge.textContent = isMut ? "mutating" : "read_only";
+    badge.textContent = isMut ? "需确认" : "只读";
     badge.className = isMut ? "badge badge-amber" : "badge badge-cyan";
     $("tool-arg-path").classList.toggle("is-hidden", name === "run_command");
     $("tool-arg-query").classList.toggle("is-hidden", name !== "search_text" && name !== "run_command");
@@ -828,14 +905,14 @@
       state.gateway = gw;
       const badge = $("gw-status-badge");
       if (gw.configured) {
-        badge.textContent = `Live · ${gw.provider_id}`;
+        badge.textContent = `已连接 · ${gw.provider_id}`;
         badge.className = "badge badge-emerald";
         $("gw-api-format").value = gw.api_format || "openai_compat";
         $("gw-provider-id").value = gw.provider_id || "";
         $("gw-endpoint-url").value = gw.endpoint_url || "";
         $("gw-model").value = gw.default_model || "";
       } else {
-        badge.textContent = "Not Configured";
+        badge.textContent = "未配置";
         badge.className = "badge badge-subtle";
       }
     } catch {
@@ -850,7 +927,7 @@
       setInspectorOpen(true, "gateway");
       return;
     }
-    appendFeed("system", "YOU", content.trim(), ["live=true"], true);
+    appendFeed("user", "你", content.trim(), [], false, false);
     await API.submitTurn(state.activeSessionId, {
       content: content.trim(),
       requested_tool_names: [],
@@ -864,6 +941,7 @@
 
   async function runDryTurn(content) {
     if (!state.activeSessionId || !content.trim()) return;
+    appendFeed("user", "你", content.trim(), [], false, false);
     const outcome = await API.submitTurn(state.activeSessionId, {
       content: content.trim(),
       requested_tool_names: [],
@@ -874,14 +952,17 @@
     });
     appendFeed(
       "plan",
-      `DRY-RUN PLAN · TURN #${outcome.turn_index}`,
+      "Axon Soma · 规划预览",
       content.trim(),
       [
+        `turn=#${outcome.turn_index}`,
         `prefix=${shortHash(outcome.plan.prefix_sha256)}`,
         `compacted=${outcome.compacted}`,
         `recalled=${(outcome.recalled_memory_ids || []).length}`,
         "provenance=dry_run",
-      ]
+      ],
+      true,
+      false
     );
     await refreshActiveDetail();
   }
@@ -1169,6 +1250,33 @@
     });
     $("btn-close-inspector").addEventListener("click", () => setInspectorOpen(false));
     $("engine-chip").addEventListener("click", () => setInspectorOpen(true, "dispatch"));
+    const railSettings = $("btn-rail-settings");
+    if (railSettings) {
+      railSettings.addEventListener("click", () => setInspectorOpen(true, "gateway"));
+    }
+
+    document.querySelectorAll("[data-starter]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const kind = btn.dataset.starter;
+        if (!state.activeSessionId) return;
+        if (kind === "files") {
+          await API.invokeTool(state.activeSessionId, {
+            tool_name: "list_files",
+            arguments: {},
+            timestamp_ms: Date.now(),
+          });
+        } else if (kind === "diff") {
+          await runDryTurn(
+            "### 示例改动预览\n```diff\n-const theme = \"stiff-dashboard\";\n+const theme = \"warm-approachable-studio\";\n```"
+          );
+        } else if (kind === "engine") {
+          await refreshEngine();
+          setInspectorOpen(true, "dispatch");
+        } else if (kind === "gateway") {
+          setInspectorOpen(true, "gateway");
+        }
+      });
+    });
 
     $("btn-mode-studio").addEventListener("click", () => switchViewModeRemote("studio"));
     $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
@@ -1313,20 +1421,15 @@
         document.querySelectorAll("[data-composer-tab]").forEach((b) =>
           b.classList.toggle("is-active", b === btn)
         );
-        const send = $("btn-studio-send");
         const input = $("studio-input");
         if (state.composerTab === "turn") {
-          send.textContent = "Plan";
-          input.placeholder = "Message Axon Soma… (Enter send · Shift+Enter newline)";
+          input.placeholder = "问 Axon Soma，或描述你想做的修改…";
         } else if (state.composerTab === "live") {
-          send.textContent = "Send";
-          input.placeholder = "Stream via /v1/gateway… (Enter send · Shift+Enter newline)";
+          input.placeholder = "通过已连接的模型开始实时对话…";
         } else if (state.composerTab === "dispatch") {
-          send.textContent = "Dispatch";
-          input.placeholder = "Task for axon-rs :4771 free_pool…";
+          input.placeholder = "描述要交给本地算力池 (:4771) 的任务…";
         } else {
-          send.textContent = "Run";
-          input.placeholder = "/tools, /ls, /read <path>, /gateway, /mode geek_tui…";
+          input.placeholder = "输入命令，如 /tools、/ls、/read hello.txt…";
         }
       });
     });
