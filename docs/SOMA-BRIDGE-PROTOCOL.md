@@ -17,6 +17,11 @@
 | `GET` | `/v1/sessions/{id}/audit` | Deterministic `RolloutAuditExport` with strict `UsageProvenance` separation |
 | `POST` | `/v1/memory` | Persist a durable `MemoryEntry` (content-addressed JSONL) |
 | `POST` | `/v1/memory/recall` | Lexical recall returning `MemoryRecallHit[]` strictly as `SegmentKind::MemoryRecall` |
+| `GET` | `/v1/engine/health` | Proxy health from local `axon-rs` compute engine (`127.0.0.1:4771`) |
+| `GET` | `/v1/engine/status` | Proxy live slot counts, active jobs, and pool status from `axon-rs` |
+| `GET` | `/v1/engine/jobs` | Proxy job list from `axon-rs` (`GET /api/jobs`) |
+| `GET` | `/v1/engine/jobs/{job_id}` | Query a job receipt from `axon-rs` via MCP `axon_job_status` |
+| `POST` | `/v1/sessions/{id}/dispatch` | Dispatch work to `axon-rs` via MCP `axon_dispatch` (defaults to `free_pool`), trace + broadcast `engine_dispatched` |
 
 ## Invariants
 

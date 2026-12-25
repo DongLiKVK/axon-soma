@@ -3,12 +3,14 @@
 //! Loopback-only local session bridge daemon and hot-handoff runtime for **Axon Soma**.
 
 mod bridge;
+mod engine;
 mod server;
 
 #[cfg(test)]
 mod tests;
 
 pub use bridge::*;
+pub use engine::*;
 pub use server::*;
 
 use axon_gateway::GatewayError;
@@ -159,6 +161,12 @@ pub enum BridgeEvent {
         turn_index: u64,
         error: String,
     },
+    EngineDispatched {
+        session_id: String,
+        job_id: String,
+        role: String,
+        max_cost_tier: String,
+    },
 }
 
 impl BridgeEvent {
@@ -174,7 +182,8 @@ impl BridgeEvent {
             | Self::ViewModeSwitched { session_id, .. }
             | Self::PromptPlanned { session_id, .. }
             | Self::TurnCompleted { session_id, .. }
-            | Self::TurnFailed { session_id, .. } => session_id,
+            | Self::TurnFailed { session_id, .. }
+            | Self::EngineDispatched { session_id, .. } => session_id,
         }
     }
 }

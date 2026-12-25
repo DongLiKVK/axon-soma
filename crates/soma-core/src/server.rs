@@ -20,8 +20,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::{
-    AttachClientRequest, CreateSessionRequest, SOMA_CORE_VERSION, SessionBridge, SomaError,
-    SubmitTurnRequest, SwitchViewModeRequest, WriteMemoryRequest,
+    AttachClientRequest, AxonDispatchParams, CreateSessionRequest, SOMA_CORE_VERSION,
+    SessionBridge, SomaError, SubmitTurnRequest, SwitchViewModeRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -175,6 +175,7 @@ async fn route_request(bridge: Arc<SessionBridge>, req: Request<Incoming>) -> Re
                 "protocol_version": PROTOCOL_VERSION,
                 "license": "AGPL-3.0-only",
                 "active_sessions": bridge.active_session_count(),
+                "engine_configured": bridge.has_engine(),
             }),
         ),
         (Method::GET, ["v1", "sessions"]) => match bridge.list_sessions() {
@@ -248,6 +249,34 @@ async fn route_request(bridge: Arc<SessionBridge>, req: Request<Incoming>) -> Re
             },
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "engine", "health"]) => match bridge.engine_health().await {
+            Ok(health) => json_response(StatusCode::OK, &health),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "engine", "status"]) => match bridge.engine_status().await {
+            Ok(status) => json_response(StatusCode::OK, &status),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "engine", "jobs"]) => match bridge.engine_jobs().await {
+            Ok(jobs) => json_response(StatusCode::OK, &jobs),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "engine", "jobs", job_id]) => {
+            match bridge.engine_job_status(job_id).await {
+                Ok(status) => json_response(StatusCode::OK, &status),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "dispatch"]) => {
+            let id = (*id).to_string();
+            match read_json::<AxonDispatchParams>(req).await {
+                Ok(body) => match bridge.dispatch_to_engine(&id, body).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         _ => error_response(SomaError::SessionNotFound(format!(
             "route not found: {path}"
         ))),

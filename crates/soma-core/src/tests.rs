@@ -25,9 +25,10 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::{
-    AttachClientRequest, BridgeConfig, BridgeEvent, BridgeServerConfig, CreateSessionRequest,
-    SessionBridge, SessionDetail, SessionSummary, SomaError, SubmitTurnRequest,
-    SwitchViewModeRequest, ViewMode, WriteMemoryRequest, start_bridge_server, validate_session_id,
+    AttachClientRequest, AxonDispatchParams, AxonEngineClient, AxonEngineConfig, BridgeConfig,
+    BridgeEvent, BridgeServerConfig, CreateSessionRequest, SessionBridge, SessionDetail,
+    SessionSummary, SomaError, SubmitTurnRequest, SwitchViewModeRequest, ViewMode,
+    WriteMemoryRequest, start_bridge_server, validate_session_id,
 };
 
 struct LoopbackMockGateway {
@@ -141,6 +142,7 @@ async fn create_dry_run_and_live_turn_advance_watermark_and_stay_provenance_hone
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: Some(mock.gateway_config()),
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap();
@@ -202,6 +204,7 @@ async fn hot_handoff_native_tui_to_studio_shares_watermark_and_prefix() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: Some(mock.gateway_config()),
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap();
@@ -268,6 +271,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
         let bridge = SessionBridge::open(BridgeConfig {
             data_dir: tmp.path().to_path_buf(),
             gateway: Some(mock.gateway_config()),
+            engine: None,
             budget_limits: BudgetLimits::default(),
         })
         .unwrap();
@@ -298,6 +302,7 @@ async fn disk_persistence_and_resume_session_replay_to_resumed_mode() {
     let reopened = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap();
@@ -321,6 +326,7 @@ async fn http_api_roundtrip_and_audit_export() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap()
@@ -400,6 +406,7 @@ async fn live_sse_stream_delivers_view_mode_switched_event() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap()
@@ -472,6 +479,7 @@ async fn memory_write_and_recall_preserve_kind_and_never_promote_trust() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap();
@@ -513,6 +521,7 @@ async fn security_rejects_non_loopback_bind_and_path_traversal_session_ids() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap()
@@ -553,6 +562,7 @@ async fn live_turn_without_gateway_config_returns_invalid_request() {
     let bridge = SessionBridge::open(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         gateway: None,
+        engine: None,
         budget_limits: BudgetLimits::default(),
     })
     .unwrap();
@@ -589,4 +599,271 @@ fn switch_view_mode_dto_roundtrip() {
     assert_eq!(json, r#"{"view_mode":"geek_tui"}"#);
     let back: SwitchViewModeRequest = serde_json::from_str(&json).unwrap();
     assert_eq!(back, req);
+}
+
+struct MockAxonEngine {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl MockAxonEngine {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let method = req.method().clone();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        let resp_json = match (method, path.as_str()) {
+                            (Method::GET, "/health") => serde_json::json!({
+                                "ok": true,
+                                "mode": "rust_daemon",
+                                "port": 4771,
+                                "pid": 4242,
+                                "writerEnabled": true
+                            }),
+                            (Method::GET, "/api/status") => serde_json::json!({
+                                "ok": true,
+                                "mode": "rust_daemon",
+                                "port": 4771,
+                                "pid": 4242,
+                                "writerEnabled": true,
+                                "activeJobs": 1,
+                                "runningJobs": 1,
+                                "queuedJobs": 0,
+                                "activeMissions": 0,
+                                "freeReadonlyIdle": 11,
+                                "freeWriterIdle": 11,
+                                "healthyFreeWriterIdle": 11,
+                                "pool": { "summary": { "readyForDispatch": true } }
+                            }),
+                            (Method::GET, "/api/jobs") => serde_json::json!({
+                                "ok": true,
+                                "jobs": [{ "jobId": "job_mock_1", "status": "completed" }]
+                            }),
+                            (Method::POST, "/mcp") => {
+                                let rpc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                                let tool = rpc["params"]["name"].as_str().unwrap_or("");
+                                match tool {
+                                    "axon_dispatch" => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 1,
+                                        "result": {
+                                            "isError": false,
+                                            "structuredContent": {
+                                                "ok": true,
+                                                "jobId": "job_dispatched_99",
+                                                "status": "running"
+                                            }
+                                        }
+                                    }),
+                                    "axon_job_status" => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 1,
+                                        "result": {
+                                            "isError": false,
+                                            "structuredContent": {
+                                                "ok": true,
+                                                "job": { "jobId": rpc["params"]["arguments"]["jobId"], "status": "completed" }
+                                            }
+                                        }
+                                    }),
+                                    "tool_is_error" => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 1,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": "policy blocked" }]
+                                        }
+                                    }),
+                                    _ => serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 1,
+                                        "error": { "code": -32601, "message": "method not found" }
+                                    }),
+                                }
+                            }
+                            _ => serde_json::json!({ "ok": false }),
+                        };
+                        let bytes = serde_json::to_vec(&resp_json).unwrap();
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(bytes)))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        Self { addr, task }
+    }
+
+    fn config(&self) -> AxonEngineConfig {
+        AxonEngineConfig {
+            base_url: format!("http://{}", self.addr),
+            mcp_token: None,
+            timeout_ms: 5000,
+        }
+    }
+}
+
+impl Drop for MockAxonEngine {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[test]
+fn engine_config_rejects_non_loopback_and_redacts_token_in_debug() {
+    let bad = AxonEngineConfig {
+        base_url: "http://192.168.1.5:4771".to_string(),
+        mcp_token: Some("dummy-redaction-sample".to_string()),
+        timeout_ms: 5000,
+    };
+    let dbg = format!("{bad:?}");
+    assert!(!dbg.contains("dummy-redaction-sample"));
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(matches!(
+        bad.validate(),
+        Err(SomaError::NonLoopbackBindForbidden(_))
+    ));
+}
+
+#[tokio::test]
+async fn bridge_proxies_engine_health_status_jobs_and_job_status_over_http() {
+    let tmp = TempDir::new().unwrap();
+    let engine = MockAxonEngine::start().await;
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: Some(engine.config()),
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = handle.addr();
+
+    let (st, health_body) = http_call(addr, Method::GET, "/v1/engine/health", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
+    assert_eq!(health_json["pid"], 4242);
+    assert_eq!(health_json["writerEnabled"], true);
+
+    let (st, status_body) = http_call(addr, Method::GET, "/v1/engine/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+    assert_eq!(status_json["freeWriterIdle"], 11);
+
+    let (st, jobs_body) = http_call(addr, Method::GET, "/v1/engine/jobs", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let jobs_json: serde_json::Value = serde_json::from_slice(&jobs_body).unwrap();
+    assert_eq!(jobs_json["jobs"][0]["jobId"], "job_mock_1");
+
+    let (st, job_body) = http_call(addr, Method::GET, "/v1/engine/jobs/job_mock_1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let job_json: serde_json::Value = serde_json::from_slice(&job_body).unwrap();
+    assert_eq!(job_json["job"]["status"], "completed");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn session_dispatch_forwards_to_engine_broadcasts_event_and_records_audit() {
+    let tmp = TempDir::new().unwrap();
+    let engine = MockAxonEngine::start().await;
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: Some(engine.config()),
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let mut rx = bridge.subscribe();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "eng-1".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    let _ = rx.recv().await.unwrap(); // SessionCreated
+
+    let res = bridge
+        .dispatch_to_engine(
+            "eng-1",
+            AxonDispatchParams {
+                prompt: "inspect repo".to_string(),
+                ..AxonDispatchParams::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["jobId"], "job_dispatched_99");
+
+    let ev = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ev,
+        BridgeEvent::EngineDispatched {
+            session_id: "eng-1".to_string(),
+            job_id: "job_dispatched_99".to_string(),
+            role: "readonly".to_string(),
+            max_cost_tier: "free_pool".to_string(),
+        }
+    );
+    let audit = bridge.export_audit("eng-1").unwrap();
+    assert_eq!(audit.record_count, 2);
+}
+
+#[tokio::test]
+async fn engine_mcp_error_and_is_error_propagate_cleanly() {
+    let engine = MockAxonEngine::start().await;
+    let client = AxonEngineClient::new(engine.config()).unwrap();
+
+    let tool_err = client
+        .call_mcp_tool("tool_is_error", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(tool_err, SomaError::InvalidRequest(_)));
+
+    let rpc_err = client
+        .call_mcp_tool("unknown_tool", serde_json::json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(rpc_err, SomaError::Io(_)));
+}
+
+#[tokio::test]
+async fn unconfigured_engine_returns_invalid_request() {
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    assert!(!bridge.has_engine());
+    let err = bridge.engine_status().await.unwrap_err();
+    assert!(matches!(err, SomaError::InvalidRequest(_)));
 }
