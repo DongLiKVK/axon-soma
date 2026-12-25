@@ -1,0 +1,28 @@
+[package]
+name = "axon-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axon-protocol.workspace = true
+axon-client-context.workspace = true
+axon-cache.workspace = true
+axon-budget.workspace = true
+axon-observability.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-root-certs.workspace = true

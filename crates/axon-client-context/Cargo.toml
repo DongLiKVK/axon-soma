@@ -1,0 +1,25 @@
+[package]
+name = "axon-client-context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axon-protocol.workspace = true
+axon-ops-adapter.workspace = true
+axon-session.workspace = true
+axon-cache.workspace = true
+axon-live-cut.workspace = true
+axon-memory.workspace = true
+axon-budget.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

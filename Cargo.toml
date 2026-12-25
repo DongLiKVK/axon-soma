@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/axon-protocol",
+    "crates/axon-ops-adapter",
+    "crates/axon-cache",
+    "crates/axon-session",
+    "crates/axon-budget",
+    "crates/axon-memory",
+    "crates/axon-observability",
+    "crates/axon-live-cut",
+    "crates/axon-client-context",
+    "crates/axon-gateway",
+    "crates/soma-core",
+    "tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+axon-protocol = { path = "crates/axon-protocol" }
+axon-ops-adapter = { path = "crates/axon-ops-adapter" }
+axon-cache = { path = "crates/axon-cache" }
+axon-session = { path = "crates/axon-session" }
+axon-budget = { path = "crates/axon-budget" }
+axon-memory = { path = "crates/axon-memory" }
+axon-observability = { path = "crates/axon-observability" }
+axon-live-cut = { path = "crates/axon-live-cut" }
+axon-client-context = { path = "crates/axon-client-context" }
+axon-gateway = { path = "crates/axon-gateway" }
+soma-core = { path = "crates/soma-core" }
+
+clap = { version = "4.6", features = ["derive"] }
+http = "1.6"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+parking_lot = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+url = "2.5"
+uuid = { version = "1.26", features = ["v4", "serde"] }
+webpki-root-certs = "1.0"
