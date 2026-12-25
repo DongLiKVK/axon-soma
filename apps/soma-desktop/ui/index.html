@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="studio">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Axon Soma · Dual-Mode Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="26" height="26">
+          <div class="brand-copy">
+            <span class="brand-name">Axon Soma</span>
+            <span class="brand-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
+          </div>
+        </div>
+        <div class="session-pill" id="active-session-pill" title="当前活动会话">
+          <span class="pill-dot"></span>
+          <span class="mono" id="pill-session-id">default</span>
+          <span class="pill-sep">/</span>
+          <span class="pill-sub" id="pill-model-id">axon-default</span>
+          <span class="badge badge-subtle" id="pill-session-mode">cold_start</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="mode-switch" role="group" aria-label="视图模式切换">
+          <button type="button" class="mode-btn is-active" data-switch-mode="studio" id="btn-mode-studio">
+            Studio
+          </button>
+          <button type="button" class="mode-btn" data-switch-mode="geek_tui" id="btn-mode-geek">
+            Geek TUI
+          </button>
+          <span class="kbd-hint" title="全局快捷键切换">Ctrl+Shift+T</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-chip" id="sse-chip" title="soma-core SSE 实时事件流">
+          <span class="status-dot" id="sse-dot"></span>
+          <span id="sse-label">SSE</span>
+        </div>
+        <div class="status-chip" id="engine-chip" title="axon-rs 4771 计算引擎状态">
+          <span class="status-dot" id="engine-dot"></span>
+          <span id="engine-label">4771 · 检测中</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-tui" title="热切换到原生 ratatui 终端">
+          Open Native TUI
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workbench Grid -->
+    <div class="workbench">
+      <!-- Left Rail -->
+      <aside class="left-rail">
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Sessions</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-new-session">+ New</button>
+          </div>
+          <form class="new-session-form is-hidden" id="new-session-form">
+            <input type="text" id="new-session-id" placeholder="session-id" required>
+            <div class="form-row-2">
+              <input type="text" id="new-model-id" value="axon-default" placeholder="model_id" required>
+              <input type="text" id="new-provider-id" value="axon-local" placeholder="provider_id" required>
+            </div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-cancel-new-session">取消</button>
+              <button type="submit" class="btn btn-primary btn-xs">创建并接入</button>
+            </div>
+          </form>
+          <div class="session-list" id="session-list"></div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h2>Attached Surfaces</h2>
+            <span class="counter-chip" id="surfaces-count">0</span>
+          </div>
+          <div class="surface-list" id="surfaces-list"></div>
+        </section>
+
+        <section class="panel-section engine-panel">
+          <div class="section-head">
+            <h2>axon-rs :4771</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-engine">Refresh</button>
+          </div>
+          <div class="engine-grid" id="engine-metrics">
+            <div class="metric-card">
+              <span class="metric-label">Mode / PID</span>
+              <span class="metric-value mono" id="eng-mode-pid">—</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Writer</span>
+              <span class="metric-value mono" id="eng-writer">—</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Free RO Idle</span>
+              <span class="metric-value mono accent-cyan" id="eng-ro-idle">0</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Free WR Idle</span>
+              <span class="metric-value mono accent-emerald" id="eng-wr-idle">0</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Running</span>
+              <span class="metric-value mono" id="eng-running">0</span>
+            </div>
+            <div class="metric-card">
+              <span class="metric-label">Queued</span>
+              <span class="metric-value mono accent-amber" id="eng-queued">0</span>
+            </div>
+          </div>
+          <div class="subhead">Recent Engine Jobs</div>
+          <div class="jobs-list" id="engine-jobs-list">
+            <div class="empty-hint">等待 4771 任务列表…</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Stage -->
+      <main class="center-stage">
+        <div class="telemetry-ribbon">
+          <div class="ribbon-item">
+            <span class="ribbon-label">Watermark</span>
+            <span class="mono ribbon-val" id="ribbon-watermark">none</span>
+          </div>
+          <div class="ribbon-item">
+            <span class="ribbon-label">Real Billed</span>
+            <span class="mono ribbon-val accent-emerald" id="ribbon-real">0</span>
+          </div>
+          <div class="ribbon-item">
+            <span class="ribbon-label">Simulated / Dry-Run</span>
+            <span class="mono ribbon-val accent-amber" id="ribbon-sim">0</span>
+          </div>
+          <div class="ribbon-item">
+            <span class="ribbon-label">Compaction</span>
+            <span class="badge badge-violet" id="ribbon-live-cut">Live-Cut Ready</span>
+          </div>
+          <div class="ribbon-item ribbon-right">
+            <span class="ribbon-label">View</span>
+            <span class="mono ribbon-val" id="ribbon-view-mode">studio</span>
+          </div>
+        </div>
+
+        <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
+
+        <!-- Composer Dock (Studio Mode) -->
+        <div class="composer-dock studio-only">
+          <div class="composer-tabs">
+            <button type="button" class="tab-btn is-active" data-composer-tab="turn">Plan Turn (Dry-Run)</button>
+            <button type="button" class="tab-btn" data-composer-tab="dispatch">Dispatch 4771 (free_pool)</button>
+            <button type="button" class="tab-btn" data-composer-tab="slash">Slash Command</button>
+          </div>
+          <form class="composer-form" id="studio-composer-form">
+            <textarea id="studio-input" rows="2" placeholder="输入对话内容（Dry-Run 将生成真实 PromptPlan / 前缀 SHA-256 指纹与水位校验）…"></textarea>
+            <div class="composer-footer">
+              <div class="quick-chips">
+                <button type="button" class="chip-btn" data-quick="/engine">/engine</button>
+                <button type="button" class="chip-btn" data-quick="/audit">/audit</button>
+                <button type="button" class="chip-btn" data-quick="/help">/help</button>
+                <button type="button" class="chip-btn" data-quick="/mode geek_tui">Geek TUI</button>
+              </div>
+              <div class="composer-submit-row">
+                <span class="kbd-hint">Ctrl+Enter 发送 · Ctrl+K 聚焦</span>
+                <button type="submit" class="btn btn-primary" id="btn-studio-send">执行规划</button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Terminal Prompt (Geek TUI Mode) -->
+        <form class="tui-prompt geek-only" id="geek-prompt-form" autocomplete="off">
+          <span class="prompt-prefix mono" id="geek-prompt-prefix">axon-soma [default] &gt;</span>
+          <input type="text" id="geek-input" class="mono" placeholder="输入消息或命令 (/help /mode /engine /dispatch /mem /recall /audit /tui /new)">
+          <button type="submit" class="btn btn-primary btn-xs">RUN</button>
+        </form>
+      </main>
+
+      <!-- Right Inspector Drawer (Studio Mode) -->
+      <aside class="right-drawer studio-only">
+        <div class="drawer-tabs">
+          <button type="button" class="drawer-tab is-active" data-drawer-tab="memory">Memory</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="audit">Audit</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="dispatch">Dispatch</button>
+        </div>
+
+        <!-- Memory Tab -->
+        <div class="drawer-pane is-active" id="pane-memory">
+          <form class="inspector-card" id="memory-write-form">
+            <h3>Write Memory Entry</h3>
+            <input type="text" id="mem-topic" placeholder="Topic (e.g. architecture)" required>
+            <div class="form-row-2">
+              <select id="mem-scope" aria-label="Memory Scope">
+                <option value="project">project</option>
+                <option value="user">user</option>
+                <option value="session_archive">session_archive</option>
+              </select>
+              <select id="mem-trust" aria-label="Trust Tier">
+                <option value="user">user</option>
+                <option value="tool">tool</option>
+                <option value="agent">agent</option>
+              </select>
+            </div>
+            <input type="text" id="mem-tags" placeholder="tags (逗号分隔，可选)">
+            <textarea id="mem-content" rows="3" placeholder="内容（持久化到 JSONL 并保留来源信任层级）" required></textarea>
+            <button type="submit" class="btn btn-primary btn-sm full-width">写入记忆</button>
+          </form>
+
+          <form class="inspector-card" id="memory-recall-form">
+            <h3>Recall Search</h3>
+            <div class="form-row-inline">
+              <input type="text" id="recall-query" placeholder="检索关键词…" required>
+              <button type="submit" class="btn btn-secondary btn-sm">召回</button>
+            </div>
+            <div class="recall-results" id="recall-results">
+              <div class="empty-hint">输入关键词按信任等级与相关性检索记忆。</div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Audit Tab -->
+        <div class="drawer-pane" id="pane-audit">
+          <div class="inspector-card">
+            <div class="card-head-inline">
+              <h3>Rollout Audit &amp; Provenance</h3>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-export-audit">Export Audit</button>
+            </div>
+            <div class="audit-summary" id="audit-summary">
+              <div class="empty-hint">点击 Export Audit 生成带 SHA-256 的诚实度审计报告（严格区分 Real / Simulated / Estimated）。</div>
+            </div>
+            <pre class="code-box is-hidden" id="audit-json-box"></pre>
+            <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">复制 JSON</button>
+          </div>
+        </div>
+
+        <!-- Dispatch Tab -->
+        <div class="drawer-pane" id="pane-dispatch">
+          <form class="inspector-card" id="inspector-dispatch-form">
+            <h3>Dispatch to axon-rs :4771</h3>
+            <div class="form-row-2">
+              <select id="disp-role" aria-label="Dispatch Role">
+                <option value="readonly">readonly</option>
+                <option value="writer">writer</option>
+              </select>
+              <input type="text" id="disp-tier" value="free_pool" readonly title="安全默认：免费池" aria-label="Cost Tier">
+            </div>
+            <input type="text" id="disp-workspace" placeholder="workspace_key (可选仓库路径)">
+            <textarea id="disp-prompt" rows="4" placeholder="描述要派发给 axon-rs 4771 免费池的任务…" required></textarea>
+            <div class="honesty-note">默认锁定 <code>free_pool</code>；不会自动升级至付费档位。</div>
+            <button type="submit" class="btn btn-primary btn-sm full-width">派发异步任务</button>
+          </form>
+          <div class="inspector-card">
+            <h3>Last Dispatch Result</h3>
+            <pre class="code-box" id="dispatch-result-box">尚未派发任务。</pre>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="mono" id="status-mode-badge">[STUDIO]</span>
+        <span class="mono" id="status-bridge-url">bridge: —</span>
+        <span class="mono" id="status-shell-info">shell: —</span>
+      </div>
+      <div class="status-center" id="toast-bar"></div>
+      <div class="status-right mono">
+        <span>Ctrl+Shift+T: Switch View</span>
+        <span>·</span>
+        <span>AGPL-3.0-only</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/api.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

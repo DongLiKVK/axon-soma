@@ -99,7 +99,7 @@ pub async fn start_bridge_server(
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let req_bridge = Arc::clone(&conn_bridge);
-                    async move { Ok::<_, Infallible>(route_request(req_bridge, req).await) }
+                    async move { Ok::<_, Infallible>(route_bridge_request(req_bridge, req).await) }
                 });
                 let _ = http1::Builder::new().serve_connection(io, svc).await;
             });
@@ -109,9 +109,25 @@ pub async fn start_bridge_server(
     Ok(BridgeServerHandle { addr, task })
 }
 
-enum BridgeBody {
+/// Response body supporting both single-shot payloads and chunked SSE streams.
+#[derive(Debug)]
+pub enum BridgeBody {
     Single(Option<Bytes>),
     Sse(mpsc::UnboundedReceiver<Bytes>),
+}
+
+impl BridgeBody {
+    /// Builds a single-chunk response body.
+    #[must_use]
+    pub fn single_body(bytes: Bytes) -> Self {
+        Self::Single(Some(bytes))
+    }
+
+    /// Builds a streaming SSE response body backed by an unbounded channel.
+    #[must_use]
+    pub fn sse_body(rx: mpsc::UnboundedReceiver<Bytes>) -> Self {
+        Self::Sse(rx)
+    }
 }
 
 impl Body for BridgeBody {
@@ -160,7 +176,11 @@ fn spawn_sse_body(
     BridgeBody::Sse(mpsc_rx)
 }
 
-async fn route_request(bridge: Arc<SessionBridge>, req: Request<Incoming>) -> Response<BridgeBody> {
+/// Routes a single loopback HTTP/1.1 or SSE request against `bridge`.
+pub async fn route_bridge_request(
+    bridge: Arc<SessionBridge>,
+    req: Request<Incoming>,
+) -> Response<BridgeBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();

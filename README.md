@@ -23,6 +23,8 @@ Licensed under **AGPL-3.0-only** — see [LICENSE](LICENSE).
 | L3 | `crates/axon-client-context` | Unified context orchestration, SHA-256 attachments, progressive tools, real-budget gating |
 | L4 | `crates/axon-gateway` | Pure-Rust HTTP/1.1 + `rustls` (`ring` + `webpki-root-certs`) transport, SSE decoder, capability probe |
 | L4.5 | `crates/soma-core` | Loopback-only local session bridge daemon (`127.0.0.1:4780`) & hot-handoff API for TUI + Desktop |
+| L5 | `apps/soma-tui` | Native pure-Rust `ratatui` + `crossterm` terminal UI with live SSE hot-handoff |
+| L5 | `apps/soma-desktop` | Dual-mode desktop workbench (**Studio ↔ Geek TUI** via `Ctrl+Shift+T`) with embedded/attached loopback proxy, `axon-rs 4771` telemetry, and native `soma-tui` handoff |
 | L5 | `tests` (`axon-client-tests`) | Offline loopback mock provider harness & full-stack end-to-end integration tests |
 
 All crates enforce `#![forbid(unsafe_code)]`, `missing_debug_implementations = "warn"`, and `clippy::all = "warn"`.
@@ -31,18 +33,26 @@ All crates enforce `#![forbid(unsafe_code)]`, `missing_debug_implementations = "
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
 cargo run --locked -p soma-core -- version
 cargo run --locked -p soma-core -- engine-status
 cargo run --locked -p soma-tui -- --embedded --check
 cargo run --locked -p soma-tui -- --embedded
+cargo run --locked -p soma-desktop -- --check
+cargo run --locked -p soma-desktop -- --no-launch
+cargo run --locked -p soma-desktop
+cargo run --locked -p soma-desktop -- --bridge-url http://127.0.0.1:4780
 ```
+
+## Desktop Shell Note (`x86_64-pc-windows-gnu`)
+
+On `x86_64-pc-windows-gnu` (MinGW-w64 without MSVC `cl.exe`), `soma-desktop` uses a zero-extra-crate pure-Rust loopback HTTP/1.1 + SSE server and launches a borderless Edge/Chromium `--app=` desktop window (`apps/soma-desktop/src/launcher.rs`). The zero-bundler frontend in `apps/soma-desktop/ui/` is Tauri-v2-ready, accompanied by `apps/soma-desktop/tauri.conf.reference.json` for drop-in native Tauri v2 builds on MSVC/macOS/Linux.
 
 ## Roadmap
 
 1. **Foundation (Done)**: 11/11 pure-Rust crates migrated from `axon-rs/axon-client-foundation` with 83 offline tests.
 2. **Session Bridge + Engine Link (Done)**: Loopback-only `soma-core` daemon connected directly to `axon-rs` (`127.0.0.1:4771`) with 14 tests.
-3. **Dual Surfaces (In Progress)**:
-   - **3A (`apps/soma-tui`, Done)**: Native `ratatui` + `crossterm` TUI with live SSE hot-handoff, slash commands (`/new`, `/mode`, `/dispatch`, `/engine`, `/mem`, `/recall`, `/audit`, `/help`, `/quit`), and `--check` headless rendering smoke.
-   - **3B (`apps/soma-desktop`, Next)**: Tauri desktop workbench with in-window **Studio ↔ Geek TUI** toggle.
+3. **Dual Surfaces (Done)**:
+   - **3A (`apps/soma-tui`, Done)**: Native `ratatui` + `crossterm` TUI with live SSE hot-handoff, slash commands (`/new`, `/mode`, `/dispatch`, `/engine`, `/mem`, `/recall`, `/audit`, `/help`, `/quit`), and `--check` headless rendering smoke (5 tests).
+   - **3B (`apps/soma-desktop`, Done)**: Dual-mode **Studio ↔ Geek TUI** desktop workbench (`Ctrl+Shift+T`), live `axon-rs 4771` pool & jobs telemetry, Memory write/recall, Rollout Audit export, embedded & `--bridge-url` attached streaming SSE proxy, and one-click `Open Native TUI` hot-handoff (6 tests).

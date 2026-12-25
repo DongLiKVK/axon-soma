@@ -1,0 +1,316 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axon_budget::BudgetLimits;
+use clap::Parser;
+use http::header::{CONTENT_TYPE, HOST};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use soma_core::{
+    AttachClientRequest, AxonEngineConfig, BridgeConfig, BridgeEvent, CreateSessionRequest,
+    DEFAULT_AXON_ENGINE_URL, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT, SessionBridge,
+    SwitchViewModeRequest, ViewMode,
+};
+use soma_desktop::{
+    AppWindowSpec, DEFAULT_ATTACHED_DESKTOP_PORT, DesktopBackend, DesktopMeta, DesktopServerConfig,
+    DryRunTuiSpawner, NativeTuiSpawner, OpenTuiRequest, OpenTuiResponse, TuiSpawner,
+    launch_app_window, parse_loopback_http_url, start_desktop_server,
+};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "soma-desktop",
+    about = "Axon Soma dual-mode desktop workbench (Studio + Geek TUI)"
+)]
+struct Cli {
+    #[arg(long, default_value = DEFAULT_BRIDGE_HOST)]
+    host: String,
+    #[arg(long)]
+    port: Option<u16>,
+    #[arg(long)]
+    bridge_url: Option<String>,
+    #[arg(long, default_value = DEFAULT_AXON_ENGINE_URL)]
+    engine_url: String,
+    #[arg(long)]
+    no_engine: bool,
+    #[arg(long, default_value = ".soma")]
+    data_dir: PathBuf,
+    #[arg(long, default_value = "default")]
+    session: String,
+    #[arg(long)]
+    no_launch: bool,
+    #[arg(long)]
+    check: bool,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    if cli.check {
+        let report = run_headless_check(&cli).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let (backend, effective_port) = build_backend(&cli)?;
+    let spawner: Arc<dyn TuiSpawner> = Arc::new(NativeTuiSpawner);
+    let server_cfg = DesktopServerConfig {
+        host: cli.host.clone(),
+        port: effective_port,
+        engine_url: if cli.no_engine {
+            None
+        } else {
+            Some(cli.engine_url.clone())
+        },
+        data_dir: cli.data_dir.clone(),
+    };
+    let handle = start_desktop_server(backend, spawner, server_cfg).await?;
+    let base_url = handle.base_url();
+
+    let shell = if cli.no_launch {
+        "headless".to_string()
+    } else {
+        launch_app_window(&AppWindowSpec {
+            url: base_url.clone(),
+            profile_dir: cli.data_dir.join("webview-profile"),
+            width: 1440,
+            height: 920,
+        })?
+    };
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "name": "axon-soma-desktop",
+            "listening": base_url,
+            "session": cli.session,
+            "shell": shell,
+            "mode": if cli.bridge_url.is_some() { "attached" } else { "embedded" },
+            "engine_configured": !cli.no_engine,
+        })
+    );
+
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    handle.shutdown();
+    Ok(())
+}
+
+fn build_backend(cli: &Cli) -> Result<(DesktopBackend, u16), Box<dyn std::error::Error>> {
+    if let Some(raw_url) = &cli.bridge_url {
+        let bridge_url = parse_loopback_http_url(raw_url)?;
+        let port = cli.port.unwrap_or(DEFAULT_ATTACHED_DESKTOP_PORT);
+        return Ok((DesktopBackend::Attached { bridge_url }, port));
+    }
+
+    let engine = if cli.no_engine {
+        None
+    } else {
+        Some(AxonEngineConfig {
+            base_url: cli.engine_url.clone(),
+            mcp_token: std::env::var("AXON_MCP_TOKEN").ok(),
+            ..AxonEngineConfig::default()
+        })
+    };
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: cli.data_dir.clone(),
+        gateway: None,
+        engine,
+        budget_limits: BudgetLimits::default(),
+    })?
+    .into_shared();
+    let port = cli.port.unwrap_or(DEFAULT_BRIDGE_PORT);
+    Ok((DesktopBackend::Embedded(bridge), port))
+}
+
+async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let temp_dir = std::env::temp_dir().join(format!("axon-soma-desktop-check-{}", now_ms()));
+    let engine = if cli.no_engine {
+        None
+    } else {
+        Some(AxonEngineConfig {
+            base_url: cli.engine_url.clone(),
+            mcp_token: std::env::var("AXON_MCP_TOKEN").ok(),
+            ..AxonEngineConfig::default()
+        })
+    };
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: temp_dir.clone(),
+        gateway: None,
+        engine,
+        budget_limits: BudgetLimits::default(),
+    })?
+    .into_shared();
+    let mut rx = bridge.subscribe();
+
+    let spawner: Arc<dyn TuiSpawner> = Arc::new(DryRunTuiSpawner);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        spawner,
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: if cli.no_engine {
+                None
+            } else {
+                Some(cli.engine_url.clone())
+            },
+            data_dir: temp_dir.clone(),
+        },
+    )
+    .await?;
+    let addr = handle.addr();
+
+    let ui_html = http_call(addr, Method::GET, "/", None).await?;
+    let ui_css = http_call(addr, Method::GET, "/styles.css", None).await?;
+    let ui_js = http_call(addr, Method::GET, "/app.js", None).await?;
+    let ui_assets_ok = ui_html.0 == 200
+        && String::from_utf8_lossy(&ui_html.1).contains("Axon Soma")
+        && ui_css.0 == 200
+        && ui_js.0 == 200;
+
+    let meta_bytes = http_call(addr, Method::GET, "/desktop/meta", None).await?;
+    let meta: DesktopMeta = serde_json::from_slice(&meta_bytes.1)?;
+    let health_bytes = http_call(addr, Method::GET, "/health", None).await?;
+    let health: serde_json::Value = serde_json::from_slice(&health_bytes.1)?;
+
+    let (engine_online, engine_pid) = if cli.no_engine {
+        (false, None)
+    } else {
+        match http_call(addr, Method::GET, "/v1/engine/status", None).await {
+            Ok((200, bytes)) => {
+                let status: serde_json::Value = serde_json::from_slice(&bytes)?;
+                (
+                    status["ok"].as_bool().unwrap_or(false),
+                    status["pid"].as_u64(),
+                )
+            }
+            _ => (false, None),
+        }
+    };
+
+    let session_id = cli.session.as_str();
+    let create_req = serde_json::to_vec(&CreateSessionRequest {
+        session_id: session_id.to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: now_ms(),
+    })?;
+    let _ = http_call(addr, Method::POST, "/v1/sessions", Some(create_req)).await?;
+
+    let attach_req = serde_json::to_vec(&AttachClientRequest {
+        client_id: "soma-desktop-check".to_string(),
+        surface: ViewMode::Studio,
+        attached_at_ms: now_ms(),
+        switch_view_mode: true,
+    })?;
+    let _ = http_call(
+        addr,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/attach"),
+        Some(attach_req),
+    )
+    .await?;
+
+    let to_geek = serde_json::to_vec(&SwitchViewModeRequest {
+        view_mode: ViewMode::GeekTui,
+    })?;
+    let _ = http_call(
+        addr,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/view-mode"),
+        Some(to_geek),
+    )
+    .await?;
+
+    let mut sse_saw_geek = false;
+    while let Ok(Ok(ev)) = timeout(Duration::from_millis(120), rx.recv()).await {
+        if matches!(
+            ev,
+            BridgeEvent::ViewModeSwitched {
+                view_mode: ViewMode::GeekTui,
+                ..
+            }
+        ) {
+            sse_saw_geek = true;
+            break;
+        }
+    }
+
+    let to_studio = serde_json::to_vec(&SwitchViewModeRequest {
+        view_mode: ViewMode::Studio,
+    })?;
+    let _ = http_call(
+        addr,
+        Method::POST,
+        &format!("/v1/sessions/{session_id}/view-mode"),
+        Some(to_studio),
+    )
+    .await?;
+
+    let tui_req = serde_json::to_vec(&OpenTuiRequest {
+        session_id: session_id.to_string(),
+    })?;
+    let tui_res_raw = http_call(addr, Method::POST, "/desktop/open-tui", Some(tui_req)).await?;
+    let tui_res: OpenTuiResponse = serde_json::from_slice(&tui_res_raw.1)?;
+
+    handle.shutdown();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    Ok(serde_json::json!({
+        "ok": ui_assets_ok && health["ok"].as_bool().unwrap_or(false) && sse_saw_geek && tui_res.ok,
+        "ui_assets_ok": ui_assets_ok,
+        "shell_kind": meta.shell_kind,
+        "shell_detected": meta.shell_detected,
+        "tui_binary_detected": meta.tui_binary_detected,
+        "engine_online": engine_online,
+        "engine_pid": engine_pid,
+        "view_mode_roundtrip": "studio -> geek_tui -> studio",
+        "sse_received": sse_saw_geek,
+        "open_tui_preview": tui_res.command_preview,
+    }))
+}
+
+async fn http_call(
+    addr: std::net::SocketAddr,
+    method: Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> Result<(u16, Bytes), Box<dyn std::error::Error>> {
+    let stream = TcpStream::connect(addr).await?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, addr.to_string());
+    let payload = if let Some(raw) = body {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        Bytes::from(raw)
+    } else {
+        Bytes::new()
+    };
+    let req = builder.body(Full::new(payload))?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await?.to_bytes();
+    Ok((status, bytes))
+}

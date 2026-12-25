@@ -1243,6 +1243,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "soma-desktop"
+version = "0.1.0"
+dependencies = [
+ "axon-budget",
+ "axon-memory",
+ "axon-protocol",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "soma-core",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "soma-tui"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,476 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use axon_budget::BudgetLimits;
+use axon_memory::{MemoryQuery, MemoryScope};
+use axon_protocol::TrustTier;
+use http::header::{CONTENT_TYPE, HOST};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use soma_core::{
+    AttachClientRequest, BridgeConfig, BridgeServerConfig, CreateSessionRequest, SessionBridge,
+    SubmitTurnRequest, SwitchViewModeRequest, ViewMode, WriteMemoryRequest, start_bridge_server,
+};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use url::Url;
+
+use crate::{
+    AppWindowSpec, DesktopBackend, DesktopError, DesktopMeta, DesktopServerConfig,
+    DryRunTuiSpawner, OpenTuiRequest, OpenTuiResponse, TuiSpawner, start_desktop_server,
+};
+
+#[derive(Debug, Default)]
+struct CountingTuiSpawner {
+    calls: AtomicUsize,
+}
+
+impl TuiSpawner for CountingTuiSpawner {
+    fn spawn_tui(
+        &self,
+        bridge_url: &str,
+        session_id: &str,
+    ) -> Result<OpenTuiResponse, DesktopError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OpenTuiResponse {
+            ok: true,
+            session_id: session_id.to_string(),
+            bridge_url: bridge_url.to_string(),
+            command_preview: format!("soma-tui --bridge-url {bridge_url} --session {session_id}"),
+            spawned: false,
+        })
+    }
+
+    fn tui_binary_detected(&self) -> bool {
+        true
+    }
+}
+
+fn open_temp_bridge(tmp: &TempDir) -> Arc<SessionBridge> {
+    SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .expect("open temp bridge")
+    .into_shared()
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    json_body: Option<serde_json::Value>,
+) -> (StatusCode, String, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect server");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = http1::handshake(io).await.expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, addr.to_string());
+    let body = if let Some(val) = json_body {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        Bytes::from(serde_json::to_vec(&val).expect("serialize request"))
+    } else {
+        Bytes::new()
+    };
+    let req = builder.body(Full::new(body)).expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, content_type, bytes)
+}
+
+async fn spawn_sse_and_read_first_event(addr: SocketAddr, session_id: &str) -> String {
+    let stream = TcpStream::connect(addr).await.expect("connect SSE");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = http1::handshake(io).await.expect("SSE handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/v1/sessions/{session_id}/events"))
+        .header(HOST, addr.to_string())
+        .body(Full::new(Bytes::new()))
+        .expect("build SSE request");
+    let resp = sender.send_request(req).await.expect("SSE headers");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"));
+
+    let mut body = resp.into_body();
+    let chunk = timeout(Duration::from_secs(3), body.frame())
+        .await
+        .expect("SSE frame timeout")
+        .expect("SSE stream open")
+        .expect("SSE frame ok")
+        .into_data()
+        .expect("SSE data frame");
+    String::from_utf8_lossy(&chunk).to_string()
+}
+
+#[tokio::test]
+async fn rejects_non_loopback_bind_host() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let res = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "0.0.0.0".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await;
+    assert!(matches!(res, Err(DesktopError::NonLoopbackForbidden(_))));
+}
+
+#[tokio::test]
+async fn serves_embedded_ui_assets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let (st, ct, html) = send_http(addr, Method::GET, "/", None).await;
+    let html_str = String::from_utf8_lossy(&html);
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("text/html"));
+    assert!(html_str.contains("Axon Soma"));
+    assert!(html_str.contains("data-mode=\"studio\""));
+    assert!(html_str.contains("Ctrl+Shift+T"));
+
+    let (st, ct, css) = send_http(addr, Method::GET, "/styles.css", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("text/css"));
+    assert!(String::from_utf8_lossy(&css).contains("geek_tui"));
+
+    let (st, ct, api_js) = send_http(addr, Method::GET, "/api.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("javascript"));
+    assert!(String::from_utf8_lossy(&api_js).contains("SomaAPI"));
+
+    let (st, ct, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
+    let app_js_str = String::from_utf8_lossy(&app_js);
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("javascript"));
+    assert!(app_js_str.contains("writerEnabled"));
+    assert!(app_js_str.contains("freeReadonlyIdle"));
+    assert!(app_js_str.contains("freeWriterIdle"));
+    assert!(app_js_str.contains("runningJobs"));
+    assert!(app_js_str.contains("queuedJobs"));
+    assert!(app_js_str.contains("jobsPayload.recent"));
+
+    let (st, ct, svg) = send_http(addr, Method::GET, "/favicon.svg", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("image/svg+xml"));
+    assert!(String::from_utf8_lossy(&svg).contains("<svg"));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn embedded_mode_full_roundtrip_and_sse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: Some("http://127.0.0.1:4771".to_string()),
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let (st, _, meta_bytes) = send_http(addr, Method::GET, "/desktop/meta", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let meta: DesktopMeta = serde_json::from_slice(&meta_bytes).expect("parse meta");
+    assert_eq!(meta.mode, "embedded");
+    assert_eq!(meta.license, "AGPL-3.0-only");
+    assert_eq!(meta.bridge_url, handle.base_url());
+
+    let (st, _, health_bytes) = send_http(addr, Method::GET, "/health", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&health_bytes).contains("\"ok\":true"));
+
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "demo-1".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 100,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let attach = serde_json::to_value(AttachClientRequest {
+        client_id: "desktop-test".to_string(),
+        surface: ViewMode::Studio,
+        attached_at_ms: 101,
+        switch_view_mode: true,
+    })
+    .expect("serialize attach");
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/demo-1/attach",
+        Some(attach),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let sse_task = tokio::spawn(spawn_sse_and_read_first_event(addr, "demo-1"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let switch = serde_json::to_value(SwitchViewModeRequest {
+        view_mode: ViewMode::GeekTui,
+    })
+    .expect("serialize switch");
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/demo-1/view-mode",
+        Some(switch),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let sse_chunk = sse_task.await.expect("sse task");
+    assert!(sse_chunk.contains("event: bridge"));
+    assert!(sse_chunk.contains("geek_tui"));
+
+    let turn = serde_json::to_value(SubmitTurnRequest {
+        content: "hello studio".to_string(),
+        requested_tool_names: Vec::new(),
+        memory_query: None,
+        dry_run: true,
+        timestamp_ms: 105,
+    })
+    .expect("serialize turn");
+    let (st, _, turn_bytes) =
+        send_http(addr, Method::POST, "/v1/sessions/demo-1/turns", Some(turn)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&turn_bytes).contains("prefix_sha256"));
+
+    let mem_write = serde_json::to_value(WriteMemoryRequest {
+        entry_id: "m1".to_string(),
+        topic: "arch".to_string(),
+        scope: MemoryScope::Project,
+        content: "dual mode studio and geek tui".to_string(),
+        source: "test".to_string(),
+        session_id: Some("demo-1".to_string()),
+        recorded_at_ms: 110,
+        trust_tier: TrustTier::User,
+        verified: true,
+        tags: vec!["ui".to_string()],
+    })
+    .expect("serialize mem write");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/memory", Some(mem_write)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let recall = serde_json::to_value(MemoryQuery {
+        query: "geek".to_string(),
+        scope: None,
+        tags: Vec::new(),
+        min_trust: None,
+        include_superseded: false,
+        limit: 5,
+        max_total_bytes: None,
+    })
+    .expect("serialize recall");
+    let (st, _, recall_bytes) =
+        send_http(addr, Method::POST, "/v1/memory/recall", Some(recall)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&recall_bytes).contains("m1"));
+
+    let (st, _, audit_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/demo-1/audit", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&audit_bytes).contains("export_sha256"));
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn attached_mode_proxies_rest_and_streaming_sse() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let upstream = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .expect("start upstream bridge");
+
+    let upstream_url = Url::parse(&upstream.base_url()).expect("parse upstream url");
+    let desktop = start_desktop_server(
+        DesktopBackend::Attached {
+            bridge_url: upstream_url,
+        },
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start attached desktop");
+    let addr = desktop.addr();
+
+    let (st, _, meta_bytes) = send_http(addr, Method::GET, "/desktop/meta", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let meta: DesktopMeta = serde_json::from_slice(&meta_bytes).expect("meta");
+    assert_eq!(meta.mode, "attached");
+    assert_eq!(meta.bridge_url, upstream.base_url());
+
+    let (st, _, health_bytes) = send_http(addr, Method::GET, "/health", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&health_bytes).contains("axon-soma"));
+
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "proxy-1".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 200,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let sse_task = tokio::spawn(spawn_sse_and_read_first_event(addr, "proxy-1"));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let switch = serde_json::to_value(SwitchViewModeRequest {
+        view_mode: ViewMode::NativeTui,
+    })
+    .expect("serialize switch");
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/proxy-1/view-mode",
+        Some(switch),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let sse_chunk = sse_task.await.expect("proxied SSE task");
+    assert!(sse_chunk.contains("event: bridge"));
+    assert!(sse_chunk.contains("native_tui"));
+
+    desktop.shutdown();
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn open_tui_validates_session_id_before_spawning() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let spawner = Arc::new(CountingTuiSpawner::default());
+    let spawner_dyn: Arc<dyn TuiSpawner> = spawner.clone();
+
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        spawner_dyn,
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let bad = serde_json::to_value(OpenTuiRequest {
+        session_id: "foo && calc".to_string(),
+    })
+    .expect("serialize bad");
+    let (st, _, _) = send_http(addr, Method::POST, "/desktop/open-tui", Some(bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(spawner.calls.load(Ordering::SeqCst), 0);
+
+    let good = serde_json::to_value(OpenTuiRequest {
+        session_id: "session_ok-1".to_string(),
+    })
+    .expect("serialize good");
+    let (st, _, body) = send_http(addr, Method::POST, "/desktop/open-tui", Some(good)).await;
+    assert_eq!(st, StatusCode::OK);
+    let parsed: OpenTuiResponse = serde_json::from_slice(&body).expect("parse open-tui response");
+    assert!(parsed.ok);
+    assert_eq!(parsed.session_id, "session_ok-1");
+    assert_eq!(parsed.bridge_url, handle.base_url());
+    assert_eq!(spawner.calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown();
+}
+
+#[test]
+fn app_window_spec_builds_expected_args() {
+    let spec = AppWindowSpec {
+        url: "http://127.0.0.1:4780".to_string(),
+        profile_dir: PathBuf::from("C:/tmp/axon-profile"),
+        width: 1440,
+        height: 920,
+    };
+    let args = spec.build_args();
+    assert!(args.contains(&"--app=http://127.0.0.1:4780".to_string()));
+    assert!(args.contains(&"--window-size=1440,920".to_string()));
+    assert!(
+        args.iter()
+            .any(|a| a.starts_with("--user-data-dir=") && a.contains("axon-profile"))
+    );
+}

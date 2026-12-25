@@ -13,6 +13,7 @@ members = [
     "crates/axon-gateway",
     "crates/soma-core",
     "apps/soma-tui",
+    "apps/soma-desktop",
     "tests",
 ]
 
