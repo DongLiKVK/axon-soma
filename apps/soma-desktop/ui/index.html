@@ -138,12 +138,11 @@
               <span id="theme-glyph">☾</span>
               <span id="theme-label">深色</span>
             </button>
-            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="设置" aria-label="设置">
+            <button type="button" class="icon-btn settings-anchor" id="btn-settings-menu" popovertarget="settings-popover" title="设置" aria-label="设置">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="3"/>
                 <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.41 1.1H21a2 2 0 1 1 0 4h-.09c-.64.08-1.15.5-1.51 1.1z"/>
               </svg>
-              <span class="icon-dot is-hidden" id="ribbon-approvals">0</span>
             </button>
           </div>
         </div>
@@ -166,6 +165,13 @@
                 <path d="M12 20h9"/>
                 <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/>
               </svg>
+            </button>
+            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="打开或收起右侧边栏" aria-label="右侧边栏">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2"/>
+                <line x1="15" y1="4" x2="15" y2="20"/>
+              </svg>
+              <span class="icon-dot is-hidden" id="ribbon-approvals">0</span>
             </button>
           </div>
         </div>
@@ -239,93 +245,22 @@
         </form>
       </main>
 
-      <!-- Light-Dismiss Backdrop for Studio Settings Drawer -->
-      <div class="drawer-backdrop is-hidden studio-only" id="drawer-backdrop"></div>
-
-      <!-- On-Demand Right Settings Drawer (Collapsed by Default in Studio) -->
-      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" aria-label="设置">
+      <!-- Dedicated Docked Right Side Panel (Workspace / Compute / Memory / Audit) -->
+      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" aria-label="右侧边栏">
         <div class="drawer-header">
-          <span class="drawer-title">设置</span>
-          <div class="theme-tri" role="group" aria-label="外观模式">
-            <button type="button" class="tri-btn" data-theme-choice="system" title="跟随系统">自动</button>
-            <button type="button" class="tri-btn" data-theme-choice="light" title="浅色">浅色</button>
-            <button type="button" class="tri-btn" data-theme-choice="dark" title="深色">深色</button>
-          </div>
-          <button type="button" class="icon-btn" id="btn-close-inspector" title="关闭设置" aria-label="关闭设置">×</button>
+          <span class="drawer-title">侧边栏</span>
+          <button type="button" class="icon-btn" id="btn-close-inspector" title="收起侧边栏" aria-label="收起侧边栏">×</button>
         </div>
 
         <div class="drawer-tabs">
-          <button type="button" class="drawer-tab is-active" data-drawer-tab="gateway">模型</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
-          <button type="button" class="drawer-tab" data-drawer-tab="tools">工具</button>
+          <button type="button" class="drawer-tab is-active" data-drawer-tab="tools">工作区</button>
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
         </div>
 
-        <!-- Gateway Tab (Default Active) -->
-        <div class="drawer-pane is-active" id="pane-gateway">
-          <form class="inspector-card" id="gateway-config-form">
-            <div class="card-head-inline">
-              <h3>模型连接</h3>
-              <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
-            </div>
-            <div class="quick-chips">
-              <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
-              <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
-              <button type="button" class="chip-btn" data-gw-preset="axon">Axon 协议</button>
-            </div>
-            <select id="gw-api-format" aria-label="API Format">
-              <option value="openai_compat">openai_compat</option>
-              <option value="axon_protocol">axon_protocol</option>
-            </select>
-            <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
-            <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>
-            <input type="text" id="gw-model" placeholder="默认模型（如：gpt-4o-mini）" required>
-            <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，不落盘）">
-            <div class="honesty-note">密钥仅保留在当前进程内存中，关闭即清，绝不会写入磁盘。</div>
-            <div class="form-actions">
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
-              <button type="submit" class="btn btn-primary btn-sm">保存并启用</button>
-            </div>
-          </form>
-        </div>
-
-        <!-- Memory Tab -->
-        <div class="drawer-pane" id="pane-memory">
-          <form class="inspector-card" id="memory-write-form">
-            <h3>保存长期记忆</h3>
-            <input type="text" id="mem-topic" placeholder="主题（如：项目约定）" required>
-            <div class="form-row-2">
-              <select id="mem-scope" aria-label="Memory Scope">
-                <option value="project">项目级</option>
-                <option value="user">个人偏好</option>
-                <option value="session_archive">会话归档</option>
-              </select>
-              <select id="mem-trust" aria-label="Trust Tier">
-                <option value="user">用户确认</option>
-                <option value="tool">工具输出</option>
-                <option value="agent">助手总结</option>
-              </select>
-            </div>
-            <input type="text" id="mem-tags" placeholder="标签（逗号分隔，可选）">
-            <textarea id="mem-content" rows="3" placeholder="希望 Axon Soma 记住的内容" required></textarea>
-            <button type="submit" class="btn btn-primary btn-sm full-width">保存记忆</button>
-          </form>
-
-          <form class="inspector-card" id="memory-recall-form">
-            <h3>查找记忆</h3>
-            <div class="form-row-inline">
-              <input type="text" id="recall-query" placeholder="输入关键词…" required>
-              <button type="submit" class="btn btn-secondary btn-sm">查找</button>
-            </div>
-            <div class="recall-results" id="recall-results">
-              <div class="empty-hint">按相关性检索已保存的记忆。</div>
-            </div>
-          </form>
-        </div>
-
-        <!-- Tools Tab -->
-        <div class="drawer-pane" id="pane-tools">
+        <!-- Tools Tab (Default Active) -->
+        <div class="drawer-pane is-active" id="pane-tools">
           <form class="inspector-card" id="workspace-root-form">
             <h3>当前工作区</h3>
             <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
@@ -411,6 +346,40 @@
           </div>
         </div>
 
+        <!-- Memory Tab -->
+        <div class="drawer-pane" id="pane-memory">
+          <form class="inspector-card" id="memory-write-form">
+            <h3>保存长期记忆</h3>
+            <input type="text" id="mem-topic" placeholder="主题（如：项目约定）" required>
+            <div class="form-row-2">
+              <select id="mem-scope" aria-label="Memory Scope">
+                <option value="project">项目级</option>
+                <option value="user">个人偏好</option>
+                <option value="session_archive">会话归档</option>
+              </select>
+              <select id="mem-trust" aria-label="Trust Tier">
+                <option value="user">用户确认</option>
+                <option value="tool">工具输出</option>
+                <option value="agent">助手总结</option>
+              </select>
+            </div>
+            <input type="text" id="mem-tags" placeholder="标签（逗号分隔，可选）">
+            <textarea id="mem-content" rows="3" placeholder="希望 Axon Soma 记住的内容" required></textarea>
+            <button type="submit" class="btn btn-primary btn-sm full-width">保存记忆</button>
+          </form>
+
+          <form class="inspector-card" id="memory-recall-form">
+            <h3>查找记忆</h3>
+            <div class="form-row-inline">
+              <input type="text" id="recall-query" placeholder="输入关键词…" required>
+              <button type="submit" class="btn btn-secondary btn-sm">查找</button>
+            </div>
+            <div class="recall-results" id="recall-results">
+              <div class="empty-hint">按相关性检索已保存的记忆。</div>
+            </div>
+          </form>
+        </div>
+
         <!-- Audit Tab -->
         <div class="drawer-pane" id="pane-audit">
           <div class="inspector-card">
@@ -442,16 +411,118 @@
             <button type="button" class="btn btn-ghost btn-xs full-width is-hidden" id="btn-copy-audit">复制 JSON</button>
           </div>
         </div>
-
-        <div class="drawer-footer">
-          <div class="drawer-footer-actions">
-            <button type="button" class="btn btn-secondary btn-xs full-width" id="btn-drawer-geek-mode" title="快捷键 Ctrl+Shift+T">切换极客终端 · Ctrl+Shift+T</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-open-tui" title="热切换到原生 ratatui 终端">原生终端</button>
-          </div>
-          <span class="drawer-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</span>
-        </div>
       </aside>
     </div>
+
+    <!-- Gemini-Style Floating Settings Popover (Anchored to Bottom-Left Gear) -->
+    <div id="settings-popover" class="settings-popover studio-only" popover="auto" aria-label="设置">
+      <div class="popover-group-label">连接与模型</div>
+      <button type="button" class="popover-item" id="menu-open-gateway">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/>
+        </svg>
+        <span class="popover-item-label">模型连接</span>
+        <span class="menu-hint" id="menu-model-hint">未配置</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-tools">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+        </svg>
+        <span class="popover-item-label">工作区与工具</span>
+        <span class="menu-chevron">›</span>
+      </button>
+
+      <div class="popover-group-label">偏好设置</div>
+      <div class="settings-theme-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/>
+        </svg>
+        <span class="popover-item-label">主题</span>
+        <div class="theme-tri" role="group" aria-label="外观模式">
+          <button type="button" class="tri-btn" data-theme-choice="system" title="跟随系统">自动</button>
+          <button type="button" class="tri-btn" data-theme-choice="light" title="浅色">浅色</button>
+          <button type="button" class="tri-btn" data-theme-choice="dark" title="深色">深色</button>
+        </div>
+      </div>
+      <button type="button" class="popover-item" id="btn-drawer-geek-mode" title="快捷键 Ctrl+Shift+T">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="4 17 10 11 4 5"/>
+          <line x1="12" y1="19" x2="20" y2="19"/>
+        </svg>
+        <span class="popover-item-label">极客终端</span>
+        <span class="menu-kbd">Ctrl+Shift+T</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-open-tui" title="热切换到原生 ratatui 终端">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="16" rx="2"/>
+          <path d="m7 9 3 3-3 3"/>
+          <line x1="13" y1="15" x2="17" y2="15"/>
+        </svg>
+        <span class="popover-item-label">打开原生终端</span>
+      </button>
+
+      <div class="popover-group-label">数据与关于</div>
+      <button type="button" class="popover-item" id="menu-open-memory">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+        </svg>
+        <span class="popover-item-label">记忆管理</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-dispatch">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="4" width="16" height="16" rx="2"/>
+          <rect x="9" y="9" width="6" height="6"/>
+        </svg>
+        <span class="popover-item-label">算力池与任务</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="menu-open-audit">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+          <polyline points="14 2 14 8 20 8"/>
+        </svg>
+        <span class="popover-item-label">账单与审计</span>
+        <span class="menu-chevron">›</span>
+      </button>
+
+      <div class="popover-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</div>
+    </div>
+
+    <!-- Centered Model Connection Modal Dialog -->
+    <dialog id="gateway-dialog" class="soma-dialog" closedby="any" aria-labelledby="gateway-dialog-title">
+      <div class="dialog-header">
+        <div class="dialog-title-row">
+          <h2 id="gateway-dialog-title">模型连接</h2>
+          <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-gateway-dialog" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="dialog-body">
+        <form class="dialog-form" id="gateway-config-form">
+          <div class="quick-chips">
+            <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
+            <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
+            <button type="button" class="chip-btn" data-gw-preset="axon">Axon 协议</button>
+          </div>
+          <select id="gw-api-format" aria-label="API Format">
+            <option value="openai_compat">openai_compat</option>
+            <option value="axon_protocol">axon_protocol</option>
+          </select>
+          <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
+          <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>
+          <input type="text" id="gw-model" placeholder="默认模型（如：gpt-4o-mini）" required>
+          <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，不落盘）">
+          <div class="honesty-note">密钥仅保留在当前进程内存中，关闭即清，绝不会写入磁盘。</div>
+          <div class="form-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
+            <button type="submit" class="btn btn-primary btn-sm">保存并启用</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
 
     <!-- Engineering Status Bar (Geek TUI Mode Only) -->
     <footer class="statusbar geek-only">

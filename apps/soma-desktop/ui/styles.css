@@ -1267,25 +1267,15 @@ html[data-mode="studio"][data-empty="false"] .intent-switch {
 }
 .tui-prompt input:focus { outline: none; }
 
-/* Drawer Light-Dismiss Backdrop */
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 35;
-  background: light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.38));
-}
-
-/* On-Demand Right Settings Drawer */
+/* Dedicated Docked Right Side Panel (Workspace / Compute / Memory / Audit) */
 .right-drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(360px, 100vw);
-  z-index: 40;
-  background: var(--bg-rail);
+  position: relative;
+  width: 356px;
+  flex-shrink: 0;
+  height: 100%;
+  background: light-dark(#f7f9fc, #18191b);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.16);
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1297,28 +1287,174 @@ html[data-mode="studio"][data-empty="false"] .intent-switch {
   display: none;
 }
 
-.drawer-footer {
-  margin-top: auto;
-  padding: 12px 14px;
-  border-top: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  background: var(--bg-rail);
-  flex-shrink: 0;
+/* Gemini-Style Floating Settings Popover (Bottom-Left Anchored) */
+.settings-anchor {
+  anchor-name: --settings-trigger;
 }
 
-.drawer-footer-actions {
+.settings-popover {
+  width: 274px;
+  max-height: min(76vh, 560px);
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: light-dark(#ffffff, #1e1f20);
+  color: var(--ink);
+  box-shadow: light-dark(
+    0 10px 32px rgba(0, 0, 0, 0.12),
+    0 12px 36px rgba(0, 0, 0, 0.52)
+  );
+}
+
+@supports (position-area: span-block-start inline-end) {
+  .settings-popover {
+    position-anchor: --settings-trigger;
+    position-area: span-block-start inline-end;
+    inset: auto;
+    margin: 0 0 0 18px;
+    position-try-fallbacks: flip-inline, flip-block;
+  }
+}
+
+@supports not (position-area: span-block-start inline-end) {
+  .settings-popover {
+    position: fixed;
+    inset: auto auto 14px 268px;
+    margin: 0;
+  }
+}
+
+.popover-group-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-dim);
+  padding: 8px 10px 4px;
+}
+
+.popover-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.popover-item:hover {
+  background: var(--bg-hover);
+}
+
+.popover-item svg,
+.settings-theme-row svg {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.popover-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-hint {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.menu-chevron {
+  font-size: 15px;
+  line-height: 1;
+  color: var(--ink-dim);
+}
+
+.settings-theme-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.popover-meta {
+  margin-top: 6px;
+  padding: 8px 10px 4px;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-dim);
+}
+
+/* Centered Modal Dialog (Model Connection) */
+.soma-dialog {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  padding: 0;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  background: light-dark(#ffffff, #1e1f20);
+  color: var(--ink);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.36);
+  overflow: hidden;
+}
+
+.soma-dialog::backdrop {
+  background: light-dark(rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.56));
+  backdrop-filter: blur(2px);
+}
+
+.dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 14px 12px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dialog-title-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.drawer-meta {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--ink-dim);
-  text-align: center;
+.dialog-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.dialog-body {
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+}
+
+.dialog-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .drawer-header {
@@ -1363,7 +1499,7 @@ html[data-mode="studio"][data-empty="false"] .intent-switch {
 
 .drawer-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   border-bottom: 1px solid var(--border);
 }
 
@@ -1712,11 +1848,11 @@ textarea:focus {
 @media (max-width: 1100px) {
   .right-drawer {
     position: fixed;
-    top: 56px;
+    top: 0;
     right: 0;
     bottom: 0;
-    z-index: 30;
-    box-shadow: -12px 0 32px rgba(0, 0, 0, 0.25);
+    z-index: 40;
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.28);
   }
 }
 

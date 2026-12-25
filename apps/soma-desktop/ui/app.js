@@ -396,13 +396,26 @@
     if (label) label.textContent = dark ? "深色" : "浅色";
   }
 
+  function closeSettingsPopover() {
+    const pop = $("settings-popover");
+    if (pop && typeof pop.hidePopover === "function" && pop.matches(":popover-open")) {
+      pop.hidePopover();
+    }
+  }
+
+  function openGatewayDialog() {
+    closeSettingsPopover();
+    const dlg = $("gateway-dialog");
+    if (dlg && typeof dlg.showModal === "function" && !dlg.open) {
+      dlg.showModal();
+    }
+  }
+
   function setInspectorOpen(open, tabName) {
     const drawer = $("right-drawer");
-    const backdrop = $("drawer-backdrop");
     const toggle = $("btn-toggle-inspector");
     if (!drawer) return;
     drawer.classList.toggle("is-collapsed", !open);
-    if (backdrop) backdrop.classList.toggle("is-hidden", !open);
     if (toggle) toggle.setAttribute("aria-expanded", String(open));
     if (open && tabName) {
       const btn = document.querySelector(`[data-drawer-tab="${tabName}"]`);
@@ -968,18 +981,22 @@
       state.gateway = gw;
       const badge = $("gw-status-badge");
       const modelLabel = $("composer-model-label");
+      const menuHint = $("menu-model-hint");
       if (gw.configured) {
+        const displayModel = gw.default_model || gw.provider_id || "已连接";
         badge.textContent = `已连接 · ${gw.provider_id}`;
         badge.className = "badge badge-emerald";
         $("gw-api-format").value = gw.api_format || "openai_compat";
         $("gw-provider-id").value = gw.provider_id || "";
         $("gw-endpoint-url").value = gw.endpoint_url || "";
         $("gw-model").value = gw.default_model || "";
-        if (modelLabel) modelLabel.textContent = gw.default_model || gw.provider_id || "已连接";
+        if (modelLabel) modelLabel.textContent = displayModel;
+        if (menuHint) menuHint.textContent = displayModel;
       } else {
         badge.textContent = "未配置";
         badge.className = "badge badge-subtle";
         if (modelLabel) modelLabel.textContent = "连接模型";
+        if (menuHint) menuHint.textContent = "未配置";
       }
     } catch {
       // ignore transient error
@@ -989,8 +1006,8 @@
   async function runLiveTurn(content) {
     if (!state.activeSessionId || !content.trim()) return;
     if (!state.gateway || !state.gateway.configured) {
-      showToast("请先在 GW 标签配置模型端点", true);
-      setInspectorOpen(true, "gateway");
+      showToast("请先连接模型", true);
+      openGatewayDialog();
       return;
     }
     appendFeed("user", "你", content.trim(), [], false, false);
@@ -1331,7 +1348,36 @@
     const composerWs = $("btn-composer-workspace");
     if (composerWs) composerWs.addEventListener("click", () => setInspectorOpen(true, "tools"));
     const composerModel = $("btn-composer-model");
-    if (composerModel) composerModel.addEventListener("click", () => setInspectorOpen(true, "gateway"));
+    if (composerModel) composerModel.addEventListener("click", openGatewayDialog);
+
+    const menuGw = $("menu-open-gateway");
+    if (menuGw) menuGw.addEventListener("click", openGatewayDialog);
+    const menuTools = $("menu-open-tools");
+    if (menuTools) menuTools.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "tools"); });
+    const menuMemory = $("menu-open-memory");
+    if (menuMemory) menuMemory.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "memory"); });
+    const menuDispatch = $("menu-open-dispatch");
+    if (menuDispatch) menuDispatch.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "dispatch"); });
+    const menuAudit = $("menu-open-audit");
+    if (menuAudit) menuAudit.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "audit"); });
+
+    const gatewayDialog = $("gateway-dialog");
+    const closeGatewayBtn = $("btn-close-gateway-dialog");
+    if (closeGatewayBtn && gatewayDialog) {
+      closeGatewayBtn.addEventListener("click", () => gatewayDialog.close());
+    }
+    if (gatewayDialog && !("closedBy" in HTMLDialogElement.prototype)) {
+      gatewayDialog.addEventListener("click", (event) => {
+        if (event.target !== gatewayDialog) return;
+        const rect = gatewayDialog.getBoundingClientRect();
+        const inside =
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width;
+        if (!inside) gatewayDialog.close();
+      });
+    }
 
     document.querySelectorAll("[data-studio-intent]").forEach((btn) => {
       btn.addEventListener("click", () => setStudioIntent(btn.dataset.studioIntent));
@@ -1346,18 +1392,12 @@
     }
     const closeInspectorBtn = $("btn-close-inspector");
     if (closeInspectorBtn) closeInspectorBtn.addEventListener("click", () => setInspectorOpen(false));
-    const backdrop = $("drawer-backdrop");
-    if (backdrop) backdrop.addEventListener("click", () => setInspectorOpen(false));
     const engineChip = $("engine-chip");
     if (engineChip) engineChip.addEventListener("click", () => setInspectorOpen(true, "dispatch"));
-    const railSettings = $("btn-rail-settings");
-    if (railSettings) {
-      railSettings.addEventListener("click", () => setInspectorOpen(true, "gateway"));
-    }
     const drawerGeekBtn = $("btn-drawer-geek-mode");
     if (drawerGeekBtn) {
       drawerGeekBtn.addEventListener("click", () => {
-        setInspectorOpen(false);
+        closeSettingsPopover();
         switchViewModeRemote("geek_tui");
       });
     }
@@ -1388,7 +1428,12 @@
     $("btn-mode-studio").addEventListener("click", () => switchViewModeRemote("studio"));
     $("btn-mode-geek").addEventListener("click", () => switchViewModeRemote("geek_tui"));
     const openTuiBtn = $("btn-open-tui");
-    if (openTuiBtn) openTuiBtn.addEventListener("click", runOpenNativeTui);
+    if (openTuiBtn) {
+      openTuiBtn.addEventListener("click", () => {
+        closeSettingsPopover();
+        runOpenNativeTui();
+      });
+    }
     $("btn-refresh-engine").addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1484,6 +1529,8 @@
         });
         $("gw-api-key").value = "";
         await refreshGatewayStatus();
+        const dlg = $("gateway-dialog");
+        if (dlg && dlg.open) dlg.close();
         showToast("已保存内存网关配置");
       } catch (err) {
         showToast(`网关配置失败: ${err.message}`, true);
@@ -1684,6 +1731,11 @@
 
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        const dlg = $("gateway-dialog");
+        const pop = $("settings-popover");
+        if ((dlg && dlg.open) || (pop && pop.matches(":popover-open"))) {
+          return;
+        }
         const drawer = $("right-drawer");
         if (drawer && !drawer.classList.contains("is-collapsed")) {
           e.preventDefault();
