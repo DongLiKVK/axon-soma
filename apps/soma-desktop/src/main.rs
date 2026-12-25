@@ -50,6 +50,8 @@ struct Cli {
     #[arg(long)]
     no_launch: bool,
     #[arg(long)]
+    auto_exit: bool,
+    #[arg(long)]
     check: bool,
 }
 
@@ -108,27 +110,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
 
-    if cli.no_launch {
+    if !cli.no_launch || cli.auto_exit {
+        wait_for_desktop_exit(&handle, Duration::from_millis(1200), Duration::from_secs(12)).await;
+    } else {
         let mut buf = String::new();
         let _ = std::io::stdin().read_line(&mut buf);
-    } else {
-        let stdin_enter = tokio::task::spawn_blocking(|| {
-            let mut buf = String::new();
-            std::io::stdin().read_line(&mut buf)
-        });
-        tokio::select! {
-            _ = handle.wait_for_all_windows_closed(Duration::from_millis(1200), Duration::from_secs(12)) => {}
-            res = stdin_enter => {
-                if !matches!(res, Ok(Ok(n)) if n > 0) {
-                    handle
-                        .wait_for_all_windows_closed(Duration::from_millis(1200), Duration::from_secs(12))
-                        .await;
-                }
-            }
-        }
     }
     handle.shutdown();
     Ok(())
+}
+
+/// Waits for either all desktop windows to close (or go stale) OR a non-empty stdin line.
+/// Uses a detached OS thread instead of `tokio::task::spawn_blocking` so Tokio runtime drop
+/// never hangs waiting on a blocked `stdin().read_line()` kernel call.
+async fn wait_for_desktop_exit(
+    handle: &soma_desktop::DesktopServerHandle,
+    grace_period: Duration,
+    stale_after: Duration,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        if matches!(std::io::stdin().read_line(&mut buf), Ok(n) if n > 0) {
+            let _ = tx.send(());
+        }
+    });
+    tokio::select! {
+        _ = handle.wait_for_all_windows_closed(grace_period, stale_after) => {}
+        Ok(()) = rx => {}
+    }
 }
 
 fn build_backend(cli: &Cli) -> Result<(DesktopBackend, u16), Box<dyn std::error::Error>> {
@@ -335,4 +345,57 @@ async fn http_call(
     let status = resp.status().as_u16();
     let bytes = resp.into_body().collect().await?.to_bytes();
     Ok((status, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_desktop_exit_does_not_block_runtime_drop() {
+        let started = std::time::Instant::now();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let tmp = std::env::temp_dir().join(format!("axon-soma-exit-test-{}", now_ms()));
+            let bridge = SessionBridge::open(BridgeConfig {
+                data_dir: tmp.clone(),
+                workspace_root: Some(tmp.clone()),
+                gateway: None,
+                engine: None,
+                budget_limits: BudgetLimits::default(),
+            })
+            .expect("open bridge")
+            .into_shared();
+            let handle = start_desktop_server(
+                DesktopBackend::Embedded(bridge),
+                Arc::new(DryRunTuiSpawner),
+                DesktopServerConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    engine_url: None,
+                    data_dir: tmp.clone(),
+                },
+            )
+            .await
+            .expect("start desktop server");
+            let addr = handle.addr();
+
+            let hb = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
+            let _ = http_call(addr, Method::POST, "/desktop/heartbeat", Some(hb)).await.unwrap();
+            let cl = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
+            let _ = http_call(addr, Method::POST, "/desktop/window-closed", Some(cl)).await.unwrap();
+
+            wait_for_desktop_exit(&handle, Duration::from_millis(120), Duration::from_secs(5)).await;
+            handle.shutdown();
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
+        drop(rt);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "runtime drop must not hang on blocked stdin thread"
+        );
+    }
 }
