@@ -1,0 +1,686 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axon_budget::{BudgetLedger, BudgetLimits};
+use axon_client_context::{ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore};
+use axon_gateway::{GatewayClient, GatewayConfig};
+use axon_memory::{
+    JsonlMemoryStore, MemoryEntry, MemoryProvenance, MemoryQuery, MemoryRecallHit, MemoryStore,
+};
+use axon_observability::{
+    JsonlTraceSink, RolloutAuditExport, TraceEventKind, TraceLevel, TraceSink,
+};
+use axon_ops_adapter::MockOpsProvider;
+use axon_protocol::{
+    AttributedFragment, ConfirmedWatermark, GatewayRequest, ProtocolVersion, SegmentKind,
+    TrustTier, UsageProvenance,
+};
+use axon_session::{RolloutEvent, SessionLedger};
+use parking_lot::RwLock;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::{
+    AttachClientRequest, AttachedClient, BridgeEvent, CreateSessionRequest, SessionDetail,
+    SessionSummary, SomaError, SubmitTurnRequest, TurnOutcome, ViewMode, WriteMemoryRequest,
+};
+
+const BROADCAST_CAPACITY: usize = 128;
+
+/// Configuration for opening a [`SessionBridge`].
+#[derive(Debug, Clone)]
+pub struct BridgeConfig {
+    pub data_dir: PathBuf,
+    pub gateway: Option<GatewayConfig>,
+    pub budget_limits: BudgetLimits,
+}
+
+#[derive(Debug)]
+struct ActiveSession {
+    ledger: SessionLedger,
+    trace: JsonlTraceSink,
+    budget: BudgetLedger,
+    view_mode: ViewMode,
+    attached_clients: BTreeMap<String, AttachedClient>,
+    last_plan_id: Option<Uuid>,
+}
+
+impl ActiveSession {
+    fn turn_count(&self) -> u64 {
+        self.ledger
+            .records()
+            .iter()
+            .filter(|rec| matches!(rec.event, RolloutEvent::TurnAppended { .. }))
+            .count() as u64
+    }
+
+    fn summary(&self) -> SessionSummary {
+        let snap = self.ledger.snapshot();
+        SessionSummary {
+            session_id: snap.session_id.clone(),
+            model_id: snap.model_id.clone(),
+            provider_id: snap.provider_id.clone(),
+            mode: snap.mode,
+            view_mode: self.view_mode,
+            last_seq: snap.last_seq,
+            turn_count: self.turn_count(),
+            confirmed_watermark: snap.confirmed_watermark.clone(),
+            attached_clients: self.attached_clients.values().cloned().collect(),
+        }
+    }
+
+    fn detail(&self) -> SessionDetail {
+        let real_billed_receipts = self.budget.real_billed().receipt_count;
+        let simulated_receipts = self
+            .budget
+            .bucket(UsageProvenance::SimulatedMockServer)
+            .receipt_count;
+        SessionDetail {
+            summary: self.summary(),
+            records: self.ledger.records().to_vec(),
+            real_billed_receipts,
+            simulated_receipts,
+        }
+    }
+
+    fn history_fragments(&self) -> Vec<AttributedFragment> {
+        let mut out = Vec::new();
+        for rec in self.ledger.records() {
+            if let RolloutEvent::TurnAppended { segments, .. } = &rec.event {
+                for seg in segments {
+                    out.push(AttributedFragment {
+                        id: seg.segment_id.clone(),
+                        kind: seg.kind,
+                        trust_tier: seg.trust_tier,
+                        source: format!("rollout:seq-{}", rec.seq),
+                        content: seg.content.clone(),
+                        token_estimate: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Shared local owner of session ledgers, memory, attachments, traces, and hot-handoff events.
+#[derive(Debug)]
+pub struct SessionBridge {
+    config: BridgeConfig,
+    sessions_dir: PathBuf,
+    traces_dir: PathBuf,
+    sessions: RwLock<BTreeMap<String, ActiveSession>>,
+    memory: RwLock<JsonlMemoryStore>,
+    attachments: FileAttachmentStore,
+    ops: MockOpsProvider,
+    orchestrator: ContextOrchestrator,
+    gateway: Option<GatewayClient>,
+    events: broadcast::Sender<BridgeEvent>,
+}
+
+impl SessionBridge {
+    /// Initializes persistent bridge directories and opens backing stores.
+    pub fn open(config: BridgeConfig) -> Result<Self, SomaError> {
+        let sessions_dir = config.data_dir.join("sessions");
+        let memory_dir = config.data_dir.join("memory");
+        let attachments_dir = config.data_dir.join("attachments");
+        let traces_dir = config.data_dir.join("traces");
+
+        for dir in [&sessions_dir, &memory_dir, &attachments_dir, &traces_dir] {
+            fs::create_dir_all(dir).map_err(|err| SomaError::Io(err.to_string()))?;
+        }
+
+        // Validate budget limits eagerly.
+        let _ = BudgetLedger::new(config.budget_limits.clone())
+            .map_err(|err| SomaError::Budget(err.to_string()))?;
+
+        let memory = JsonlMemoryStore::open_or_create(memory_dir.join("entries.jsonl"))?;
+        let attachments = FileAttachmentStore::open_or_create(&attachments_dir)
+            .map_err(|err| SomaError::Context(err.to_string()))?;
+        let gateway = match &config.gateway {
+            Some(gw_cfg) => Some(GatewayClient::new(gw_cfg.clone())?),
+            None => None,
+        };
+        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
+
+        Ok(Self {
+            config,
+            sessions_dir,
+            traces_dir,
+            sessions: RwLock::new(BTreeMap::new()),
+            memory: RwLock::new(memory),
+            attachments,
+            ops: MockOpsProvider::default(),
+            orchestrator: ContextOrchestrator::default(),
+            gateway,
+            events,
+        })
+    }
+
+    /// Subscribes to real-time [`BridgeEvent`] updates across all sessions.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
+        self.events.subscribe()
+    }
+
+    /// Returns the number of currently loaded sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.read().len()
+    }
+
+    /// Creates a new persisted session in [`axon_protocol::SessionMode::ColdStart`].
+    pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSummary, SomaError> {
+        validate_session_id(&req.session_id)?;
+        require_non_empty("model_id", &req.model_id)?;
+        require_non_empty("provider_id", &req.provider_id)?;
+
+        let session_path = self.session_path(&req.session_id);
+        let trace_path = self.trace_path(&req.session_id);
+        let mut sessions = self.sessions.write();
+        if sessions.contains_key(&req.session_id) || session_path.exists() {
+            return Err(SomaError::SessionAlreadyExists(req.session_id));
+        }
+
+        let ledger = SessionLedger::create_new(
+            &session_path,
+            &req.session_id,
+            ProtocolVersion::CURRENT,
+            &req.model_id,
+            &req.provider_id,
+            req.timestamp_ms,
+        )?;
+        let mut trace = JsonlTraceSink::create_new(&trace_path, &req.session_id)?;
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "model_id".to_string(),
+            serde_json::Value::String(req.model_id.clone()),
+        );
+        fields.insert(
+            "provider_id".to_string(),
+            serde_json::Value::String(req.provider_id.clone()),
+        );
+        trace.emit(
+            TraceLevel::Info,
+            req.timestamp_ms,
+            TraceEventKind::Custom {
+                name: "session.created".to_string(),
+                fields,
+            },
+        )?;
+        let budget = BudgetLedger::new(self.config.budget_limits.clone())
+            .map_err(|err| SomaError::Budget(err.to_string()))?;
+
+        let active = ActiveSession {
+            ledger,
+            trace,
+            budget,
+            view_mode: ViewMode::Studio,
+            attached_clients: BTreeMap::new(),
+            last_plan_id: None,
+        };
+        let summary = active.summary();
+        sessions.insert(req.session_id, active);
+        drop(sessions);
+
+        self.emit(BridgeEvent::SessionCreated {
+            summary: summary.clone(),
+        });
+        Ok(summary)
+    }
+
+    /// Lists both in-memory and disk-persisted sessions.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, SomaError> {
+        let mut map = BTreeMap::new();
+        {
+            let sessions = self.sessions.read();
+            for (id, active) in sessions.iter() {
+                map.insert(id.clone(), active.summary());
+            }
+        }
+
+        for entry in
+            fs::read_dir(&self.sessions_dir).map_err(|err| SomaError::Io(err.to_string()))?
+        {
+            let entry = entry.map_err(|err| SomaError::Io(err.to_string()))?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if map.contains_key(stem) {
+                continue;
+            }
+            let ledger = SessionLedger::open_replay(&path)?;
+            let snap = ledger.snapshot();
+            let turn_count = ledger
+                .records()
+                .iter()
+                .filter(|rec| matches!(rec.event, RolloutEvent::TurnAppended { .. }))
+                .count() as u64;
+            map.insert(
+                snap.session_id.clone(),
+                SessionSummary {
+                    session_id: snap.session_id.clone(),
+                    model_id: snap.model_id.clone(),
+                    provider_id: snap.provider_id.clone(),
+                    mode: snap.mode,
+                    view_mode: ViewMode::Studio,
+                    last_seq: snap.last_seq,
+                    turn_count,
+                    confirmed_watermark: snap.confirmed_watermark.clone(),
+                    attached_clients: Vec::new(),
+                },
+            );
+        }
+
+        Ok(map.into_values().collect())
+    }
+
+    /// Loads or replays a session from disk and returns its full detail snapshot.
+    pub fn resume_session(&self, session_id: &str) -> Result<SessionDetail, SomaError> {
+        validate_session_id(session_id)?;
+        let (detail, newly_resumed) = self.ensure_loaded(session_id)?;
+        if newly_resumed {
+            self.emit(BridgeEvent::SessionResumed {
+                summary: detail.summary.clone(),
+            });
+        }
+        Ok(detail)
+    }
+
+    /// Attaches a TUI or Desktop client surface to an active session for hot handoff.
+    pub fn attach_client(
+        &self,
+        session_id: &str,
+        req: AttachClientRequest,
+    ) -> Result<SessionDetail, SomaError> {
+        validate_session_id(session_id)?;
+        require_non_empty("client_id", &req.client_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+
+        let client = AttachedClient {
+            client_id: req.client_id,
+            surface: req.surface,
+            attached_at_ms: req.attached_at_ms,
+        };
+        let (detail, switched_mode) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active
+                .attached_clients
+                .insert(client.client_id.clone(), client.clone());
+            let switched = if req.switch_view_mode {
+                active.view_mode = req.surface;
+                Some(req.surface)
+            } else {
+                None
+            };
+            (active.detail(), switched)
+        };
+
+        self.emit(BridgeEvent::ClientAttached {
+            session_id: session_id.to_string(),
+            client,
+        });
+        if let Some(view_mode) = switched_mode {
+            self.emit(BridgeEvent::ViewModeSwitched {
+                session_id: session_id.to_string(),
+                view_mode,
+            });
+        }
+        Ok(detail)
+    }
+
+    /// Detaches a client surface from a session.
+    pub fn detach_client(
+        &self,
+        session_id: &str,
+        client_id: &str,
+    ) -> Result<SessionSummary, SomaError> {
+        validate_session_id(session_id)?;
+        let summary = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.attached_clients.remove(client_id);
+            active.summary()
+        };
+        self.emit(BridgeEvent::ClientDetached {
+            session_id: session_id.to_string(),
+            client_id: client_id.to_string(),
+        });
+        Ok(summary)
+    }
+
+    /// Switches the active [`ViewMode`] and broadcasts the change to all connected surfaces.
+    pub fn switch_view_mode(
+        &self,
+        session_id: &str,
+        mode: ViewMode,
+    ) -> Result<SessionSummary, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+
+        let summary = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.view_mode = mode;
+            active.summary()
+        };
+        self.emit(BridgeEvent::ViewModeSwitched {
+            session_id: session_id.to_string(),
+            view_mode: mode,
+        });
+        Ok(summary)
+    }
+
+    /// Runs L3 context assembly and optionally executes a live gateway call without holding locks across `.await`.
+    pub async fn submit_turn(
+        &self,
+        session_id: &str,
+        req: SubmitTurnRequest,
+    ) -> Result<TurnOutcome, SomaError> {
+        validate_session_id(session_id)?;
+        require_non_empty("content", &req.content)?;
+        if !req.dry_run && self.gateway.is_none() {
+            return Err(SomaError::InvalidRequest(
+                "gateway is not configured; pass dry_run=true for offline planning".to_string(),
+            ));
+        }
+
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let (turn_index, assembly, gw_req_model) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let snap = active.ledger.snapshot().clone();
+            let turn_index = active.turn_count() + 1;
+            let mut fragments = active.history_fragments();
+            fragments.push(AttributedFragment {
+                id: format!("user-t{turn_index}"),
+                kind: SegmentKind::UserMessage,
+                trust_tier: TrustTier::User,
+                source: "user".to_string(),
+                content: req.content.clone(),
+                token_estimate: None,
+            });
+            let assemble_req = ContextAssemblyRequest {
+                session_id: snap.session_id.clone(),
+                session_mode: snap.mode,
+                model_id: snap.model_id.clone(),
+                provider_id: snap.provider_id.clone(),
+                turn_index,
+                fragments,
+                attachments: Vec::new(),
+                requested_tool_names: req.requested_tool_names.clone(),
+                result_handles: Vec::new(),
+                memory_query: req.memory_query.clone(),
+                confirmed_watermark: snap.confirmed_watermark.clone(),
+                capabilities: None,
+                previous_plan_id: active.last_plan_id,
+            };
+            let memory_guard = self.memory.read();
+            let outcome = self
+                .orchestrator
+                .assemble(
+                    &assemble_req,
+                    &self.attachments,
+                    &self.ops,
+                    Some(&*memory_guard),
+                    Some(&active.budget),
+                )
+                .map_err(|err| SomaError::Context(err.to_string()))?;
+            drop(memory_guard);
+
+            let mut all_segments = outcome.plan.stable_prefix_segments.clone();
+            all_segments.extend(outcome.plan.dynamic_suffix_segments.clone());
+            active.ledger.append_event(
+                req.timestamp_ms,
+                RolloutEvent::TurnAppended {
+                    turn_index,
+                    segments: all_segments,
+                },
+            )?;
+            active.last_plan_id = Some(outcome.plan.plan_id);
+            (turn_index, outcome, snap.model_id)
+        };
+
+        self.emit(BridgeEvent::PromptPlanned {
+            session_id: session_id.to_string(),
+            turn_index,
+            plan_id: assembly.plan.plan_id,
+            prefix_sha256: assembly.plan.prefix_sha256.clone(),
+            prefix_bytes: assembly.plan.prefix_bytes,
+            compacted: assembly.compaction_report.folded_segment_count > 0,
+            folded_segments: assembly.compaction_report.folded_segment_count,
+        });
+
+        let compacted = assembly.compaction_report.folded_segment_count > 0;
+        if req.dry_run {
+            return Ok(TurnOutcome {
+                turn_index,
+                plan: assembly.plan,
+                output_text: None,
+                usage: None,
+                confirmed_watermark: None,
+                compacted,
+                recalled_memory_ids: assembly.recalled_memory_ids,
+            });
+        }
+
+        let gw_client = self
+            .gateway
+            .as_ref()
+            .ok_or_else(|| SomaError::InvalidRequest("gateway not configured".to_string()))?;
+        let gw_req = GatewayRequest {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: Uuid::new_v4(),
+            model: gw_req_model,
+            plan: assembly.plan.clone(),
+            stream: false,
+            max_output_tokens: None,
+            temperature: None,
+        };
+
+        let resp = match gw_client.send_request(&gw_req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.emit(BridgeEvent::TurnFailed {
+                    session_id: session_id.to_string(),
+                    turn_index,
+                    error: err.to_string(),
+                });
+                return Err(SomaError::Gateway(err));
+            }
+        };
+
+        let watermark = ConfirmedWatermark {
+            turn_index,
+            prefix_sha256: assembly.plan.prefix_sha256.clone(),
+            confirmed_segment_count: assembly.plan.stable_prefix_segments.len(),
+        };
+
+        {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active
+                .budget
+                .record_receipt(&resp.usage, None)
+                .map_err(|err| SomaError::Budget(err.to_string()))?;
+            active.trace.emit(
+                TraceLevel::Info,
+                req.timestamp_ms,
+                TraceEventKind::UsageObserved {
+                    provider_id: gw_client.config().provider_id.clone(),
+                    model_id: resp.model.clone(),
+                    request_id: resp.request_id,
+                    receipt: resp.usage.clone(),
+                },
+            )?;
+            active.ledger.append_event(
+                req.timestamp_ms,
+                RolloutEvent::UsageRecorded {
+                    turn_index,
+                    receipt: resp.usage.clone(),
+                },
+            )?;
+            active.ledger.append_event(
+                req.timestamp_ms,
+                RolloutEvent::WatermarkConfirmed {
+                    watermark: watermark.clone(),
+                },
+            )?;
+        }
+
+        self.emit(BridgeEvent::TurnCompleted {
+            session_id: session_id.to_string(),
+            turn_index,
+            output_text: resp.output_text.clone(),
+            usage: resp.usage.clone(),
+            confirmed_watermark: watermark.clone(),
+        });
+
+        Ok(TurnOutcome {
+            turn_index,
+            plan: assembly.plan,
+            output_text: Some(resp.output_text),
+            usage: Some(resp.usage),
+            confirmed_watermark: Some(watermark),
+            compacted,
+            recalled_memory_ids: assembly.recalled_memory_ids,
+        })
+    }
+
+    /// Writes a durable memory entry into the shared JSONL store.
+    pub fn write_memory(&self, req: WriteMemoryRequest) -> Result<MemoryEntry, SomaError> {
+        let provenance = MemoryProvenance {
+            source: req.source,
+            session_id: req.session_id,
+            recorded_at_ms: req.recorded_at_ms,
+            trust_tier: req.trust_tier,
+            verified: req.verified,
+            tags: req.tags,
+        };
+        let entry = MemoryEntry::new(req.entry_id, req.topic, req.scope, req.content, provenance)?;
+        self.memory
+            .write()
+            .write_entry(entry.clone(), req.recorded_at_ms)?;
+        Ok(entry)
+    }
+
+    /// Recalls matching memory entries strictly as `SegmentKind::MemoryRecall`.
+    pub fn recall_memory(&self, query: &MemoryQuery) -> Result<Vec<MemoryRecallHit>, SomaError> {
+        Ok(self.memory.read().recall(query)?)
+    }
+
+    /// Exports a deterministic rollout audit summary for a session.
+    pub fn export_audit(&self, session_id: &str) -> Result<RolloutAuditExport, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(active.trace.export_rollout_audit()?)
+    }
+
+    /// Convenience helper wrapping this bridge in an [`Arc`].
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    fn ensure_loaded(&self, session_id: &str) -> Result<(SessionDetail, bool), SomaError> {
+        {
+            let sessions = self.sessions.read();
+            if let Some(active) = sessions.get(session_id) {
+                return Ok((active.detail(), false));
+            }
+        }
+
+        let session_path = self.session_path(session_id);
+        if !session_path.exists() {
+            return Err(SomaError::SessionNotFound(session_id.to_string()));
+        }
+        let ledger = SessionLedger::open_replay(&session_path)?;
+        let trace_path = self.trace_path(session_id);
+        let trace = if trace_path.exists() {
+            JsonlTraceSink::open_replay(&trace_path)?
+        } else {
+            JsonlTraceSink::create_new(&trace_path, session_id)?
+        };
+        let mut budget = BudgetLedger::new(self.config.budget_limits.clone())
+            .map_err(|err| SomaError::Budget(err.to_string()))?;
+        for rec in ledger.records() {
+            if let RolloutEvent::UsageRecorded { receipt, .. } = &rec.event {
+                budget
+                    .record_receipt(receipt, None)
+                    .map_err(|err| SomaError::Budget(err.to_string()))?;
+            }
+        }
+
+        let mut sessions = self.sessions.write();
+        if let Some(existing) = sessions.get(session_id) {
+            return Ok((existing.detail(), false));
+        }
+        let active = ActiveSession {
+            ledger,
+            trace,
+            budget,
+            view_mode: ViewMode::Studio,
+            attached_clients: BTreeMap::new(),
+            last_plan_id: None,
+        };
+        let detail = active.detail();
+        sessions.insert(session_id.to_string(), active);
+        Ok((detail, true))
+    }
+
+    fn session_path(&self, session_id: &str) -> PathBuf {
+        self.sessions_dir.join(format!("{session_id}.jsonl"))
+    }
+
+    fn trace_path(&self, session_id: &str) -> PathBuf {
+        self.traces_dir.join(format!("{session_id}.jsonl"))
+    }
+
+    fn emit(&self, event: BridgeEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+/// Validates a session identifier against path traversal and empty values.
+pub fn validate_session_id(session_id: &str) -> Result<(), SomaError> {
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(SomaError::InvalidRequest(format!(
+            "invalid session_id '{session_id}': only ASCII alphanumeric, '-', and '_' are allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn require_non_empty(label: &str, value: &str) -> Result<(), SomaError> {
+    if value.trim().is_empty() {
+        return Err(SomaError::InvalidRequest(format!(
+            "{label} must not be empty"
+        )));
+    }
+    Ok(())
+}

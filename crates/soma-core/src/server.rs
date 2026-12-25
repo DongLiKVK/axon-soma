@@ -1,0 +1,295 @@
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axon_memory::MemoryQuery;
+use axon_protocol::PROTOCOL_VERSION;
+use http::header::CONTENT_TYPE;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::{
+    AttachClientRequest, CreateSessionRequest, SOMA_CORE_VERSION, SessionBridge, SomaError,
+    SubmitTurnRequest, SwitchViewModeRequest, WriteMemoryRequest,
+};
+
+/// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeServerConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+impl BridgeServerConfig {
+    /// Rejects any non-loopback bind host (`0.0.0.0`, external IPs, etc.).
+    pub fn validate_loopback(&self) -> Result<(), SomaError> {
+        let host = self.host.trim();
+        match host {
+            "127.0.0.1" | "::1" | "localhost" => Ok(()),
+            _ => Err(SomaError::NonLoopbackBindForbidden(host.to_string())),
+        }
+    }
+}
+
+/// Running handle to a loopback [`SessionBridge`] HTTP/1.1 + SSE server.
+#[derive(Debug)]
+pub struct BridgeServerHandle {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl BridgeServerHandle {
+    /// Returns the bound local socket address.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the `http://<addr>` base URL.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Immediately aborts the background server accept loop.
+    pub fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for BridgeServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Starts the loopback-only HTTP/1.1 + SSE server exposing `bridge`.
+pub async fn start_bridge_server(
+    bridge: Arc<SessionBridge>,
+    config: BridgeServerConfig,
+) -> Result<BridgeServerHandle, SomaError> {
+    config.validate_loopback()?;
+    let bind_host = if config.host.trim() == "localhost" {
+        "127.0.0.1"
+    } else {
+        config.host.trim()
+    };
+    let listener = TcpListener::bind((bind_host, config.port))
+        .await
+        .map_err(|err| SomaError::Io(err.to_string()))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|err| SomaError::Io(err.to_string()))?;
+
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let conn_bridge = Arc::clone(&bridge);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let req_bridge = Arc::clone(&conn_bridge);
+                    async move { Ok::<_, Infallible>(route_request(req_bridge, req).await) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    Ok(BridgeServerHandle { addr, task })
+}
+
+enum BridgeBody {
+    Single(Option<Bytes>),
+    Sse(mpsc::UnboundedReceiver<Bytes>),
+}
+
+impl Body for BridgeBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Single(slot) => Poll::Ready(slot.take().map(|bytes| Ok(Frame::data(bytes)))),
+            Self::Sse(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+fn spawn_sse_body(
+    session_id: String,
+    mut rx: broadcast::Receiver<crate::BridgeEvent>,
+) -> BridgeBody {
+    let (tx, mpsc_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if event.session_id() != session_id.as_str() {
+                        continue;
+                    }
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let frame = Bytes::from(format!("event: bridge\ndata: {json}\n\n"));
+                        if tx.send(frame).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    BridgeBody::Sse(mpsc_rx)
+}
+
+async fn route_request(bridge: Arc<SessionBridge>, req: Request<Incoming>) -> Response<BridgeBody> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    match (method, parts.as_slice()) {
+        (Method::GET, ["health"]) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "ok": true,
+                "name": "axon-soma",
+                "version": SOMA_CORE_VERSION,
+                "protocol_version": PROTOCOL_VERSION,
+                "license": "AGPL-3.0-only",
+                "active_sessions": bridge.active_session_count(),
+            }),
+        ),
+        (Method::GET, ["v1", "sessions"]) => match bridge.list_sessions() {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions"]) => match read_json::<CreateSessionRequest>(req).await {
+            Ok(body) => match bridge.create_session(body) {
+                Ok(summary) => json_response(StatusCode::CREATED, &summary),
+                Err(err) => error_response(err),
+            },
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "sessions", id]) => match bridge.resume_session(id) {
+            Ok(detail) => json_response(StatusCode::OK, &detail),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "attach"]) => {
+            let id = (*id).to_string();
+            match read_json::<AttachClientRequest>(req).await {
+                Ok(body) => match bridge.attach_client(&id, body) {
+                    Ok(detail) => json_response(StatusCode::OK, &detail),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "view-mode"]) => {
+            let id = (*id).to_string();
+            match read_json::<SwitchViewModeRequest>(req).await {
+                Ok(body) => match bridge.switch_view_mode(&id, body.view_mode) {
+                    Ok(summary) => json_response(StatusCode::OK, &summary),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "turns"]) => {
+            let id = (*id).to_string();
+            match read_json::<SubmitTurnRequest>(req).await {
+                Ok(body) => match bridge.submit_turn(&id, body).await {
+                    Ok(outcome) => json_response(StatusCode::OK, &outcome),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "events"]) => {
+            let rx = bridge.subscribe();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(spawn_sse_body((*id).to_string(), rx))
+                .expect("build SSE response")
+        }
+        (Method::GET, ["v1", "sessions", id, "audit"]) => match bridge.export_audit(id) {
+            Ok(audit) => json_response(StatusCode::OK, &audit),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "memory"]) => match read_json::<WriteMemoryRequest>(req).await {
+            Ok(body) => match bridge.write_memory(body) {
+                Ok(entry) => json_response(StatusCode::CREATED, &entry),
+                Err(err) => error_response(err),
+            },
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "memory", "recall"]) => match read_json::<MemoryQuery>(req).await {
+            Ok(body) => match bridge.recall_memory(&body) {
+                Ok(hits) => json_response(StatusCode::OK, &hits),
+                Err(err) => error_response(err),
+            },
+            Err(err) => error_response(err),
+        },
+        _ => error_response(SomaError::SessionNotFound(format!(
+            "route not found: {path}"
+        ))),
+    }
+}
+
+async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {
+    let bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| SomaError::InvalidRequest(format!("failed reading body: {err}")))?
+        .to_bytes();
+    serde_json::from_slice(&bytes)
+        .map_err(|err| SomaError::InvalidRequest(format!("invalid JSON body: {err}")))
+}
+
+fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<BridgeBody> {
+    let bytes = serde_json::to_vec(payload).expect("serialize JSON response");
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(BridgeBody::Single(Some(Bytes::from(bytes))))
+        .expect("build JSON response")
+}
+
+fn error_response(err: SomaError) -> Response<BridgeBody> {
+    let status = match &err {
+        SomaError::SessionNotFound(_) => StatusCode::NOT_FOUND,
+        SomaError::SessionAlreadyExists(_) => StatusCode::CONFLICT,
+        SomaError::NonLoopbackBindForbidden(_) => StatusCode::FORBIDDEN,
+        SomaError::InvalidRequest(_)
+        | SomaError::Protocol(_)
+        | SomaError::Memory(_)
+        | SomaError::Context(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_response(
+        status,
+        &serde_json::json!({
+            "ok": false,
+            "error": err.to_string(),
+        }),
+    )
+}
