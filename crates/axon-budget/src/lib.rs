@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use axon_protocol::{ProviderUsageReceipt, UsageProvenance};
+use axon_protocol::{
+    ContextWindowBudget, ContextWindowSemantics, PrefixCalibrationIdentity, PrefixUsageCalibration,
+    ProviderUsageReceipt, UsageProvenance,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -298,6 +301,229 @@ impl BudgetLedger {
         }
         *bucket = next;
         Ok(alerts)
+    }
+}
+
+/// Reason a cached prefix token calibration was invalidated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationInvalidationReason {
+    Compaction,
+    ToolsChanged,
+    ModelSwitched,
+    MediaChanged,
+    Manual,
+}
+
+/// Origin of a prompt token estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenEstimateSource {
+    CalibratedPrefixPlusSuffix,
+    HeuristicFallback,
+}
+
+/// Prompt token estimate split into a calibrated prefix and a heuristic suffix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibratedTokenEstimate {
+    pub total_tokens: u64,
+    pub prefix_tokens: u64,
+    pub suffix_tokens: u64,
+    pub source: TokenEstimateSource,
+}
+
+/// Preflight budget decision derived from a single [`CalibratedTokenEstimate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightBudgetDecision {
+    pub effective_window_tokens: u64,
+    pub estimated_tokens: u64,
+    pub exceeds_hard_cap: bool,
+    pub needs_compaction: bool,
+}
+
+/// Computes a prompt token estimate from an optional prefix calibration.
+///
+/// When the calibration matches `current_identity`, the calibrated prefix (settled
+/// input tokens plus headroom) is combined with `suffix_heuristic_tokens`. The
+/// calibrated total is never inflated with `full_heuristic_tokens.max(...)`.
+#[must_use]
+pub fn compute_calibrated_token_estimate(
+    calibration: Option<&PrefixUsageCalibration>,
+    current_identity: &PrefixCalibrationIdentity,
+    suffix_heuristic_tokens: u64,
+    full_heuristic_tokens: u64,
+) -> CalibratedTokenEstimate {
+    if let Some(cal) = calibration
+        && cal.matches(current_identity)
+    {
+        let prefix_tokens = cal.calibrated_prefix_tokens();
+        let total_tokens = prefix_tokens.saturating_add(suffix_heuristic_tokens);
+        return CalibratedTokenEstimate {
+            total_tokens,
+            prefix_tokens,
+            suffix_tokens: suffix_heuristic_tokens,
+            source: TokenEstimateSource::CalibratedPrefixPlusSuffix,
+        };
+    }
+    CalibratedTokenEstimate {
+        total_tokens: full_heuristic_tokens,
+        prefix_tokens: 0,
+        suffix_tokens: full_heuristic_tokens,
+        source: TokenEstimateSource::HeuristicFallback,
+    }
+}
+
+/// Tracks a single settled prefix calibration bound to a generation and identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrefixUsageCalibrator {
+    window: ContextWindowBudget,
+    active_calibration: Option<PrefixUsageCalibration>,
+    generation: u64,
+    last_invalidation: Option<CalibrationInvalidationReason>,
+}
+
+impl PrefixUsageCalibrator {
+    #[must_use]
+    pub fn new(window: ContextWindowBudget) -> Self {
+        Self {
+            window,
+            active_calibration: None,
+            generation: 0,
+            last_invalidation: None,
+        }
+    }
+
+    #[must_use]
+    pub fn window(&self) -> &ContextWindowBudget {
+        &self.window
+    }
+
+    pub fn window_mut(&mut self) -> &mut ContextWindowBudget {
+        &mut self.window
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn active_calibration(&self) -> Option<&PrefixUsageCalibration> {
+        self.active_calibration.as_ref()
+    }
+
+    #[must_use]
+    pub fn last_invalidation(&self) -> Option<CalibrationInvalidationReason> {
+        self.last_invalidation
+    }
+
+    pub fn set_user_context_window(&mut self, cap: Option<u64>) {
+        self.window.set_user_context_window(cap);
+    }
+
+    pub fn set_reported_context_window(&mut self, reported: Option<u64>) {
+        self.window.set_reported_context_window(reported);
+    }
+
+    pub fn set_window_semantics(&mut self, semantics: ContextWindowSemantics) {
+        self.window.semantics = semantics;
+    }
+
+    /// Records settled provider input usage for `identity` as the active calibration.
+    ///
+    /// Returns `false` without storing when the receipt is estimated/unavailable, when no
+    /// settled input token count can be derived, or when `identity.generation` is stale.
+    pub fn record_settled_input_usage(
+        &mut self,
+        identity: PrefixCalibrationIdentity,
+        receipt: &ProviderUsageReceipt,
+    ) -> bool {
+        if receipt.provenance == UsageProvenance::EstimatedUnavailable {
+            return false;
+        }
+        let settled = match receipt.total_input_tokens {
+            Some(total) => total,
+            None => {
+                let components = [
+                    receipt.cached_input_tokens,
+                    receipt.uncached_input_tokens,
+                    receipt.cache_creation_input_tokens,
+                ];
+                if components.iter().all(Option::is_none) {
+                    return false;
+                }
+                let mut sum = 0u64;
+                for component in components.into_iter().flatten() {
+                    let Some(next) = sum.checked_add(component) else {
+                        return false;
+                    };
+                    sum = next;
+                }
+                sum
+            }
+        };
+        if identity.generation != self.generation {
+            return false;
+        }
+        self.active_calibration = Some(PrefixUsageCalibration::new(identity, settled));
+        true
+    }
+
+    /// Immediately clears the active calibration and bumps the generation counter.
+    pub fn invalidate(&mut self, reason: CalibrationInvalidationReason) {
+        self.active_calibration = None;
+        self.generation = self.generation.saturating_add(1);
+        self.last_invalidation = Some(reason);
+    }
+
+    #[must_use]
+    pub fn compute_calibrated_token_estimate(
+        calibration: Option<&PrefixUsageCalibration>,
+        current_identity: &PrefixCalibrationIdentity,
+        suffix_heuristic_tokens: u64,
+        full_heuristic_tokens: u64,
+    ) -> CalibratedTokenEstimate {
+        compute_calibrated_token_estimate(
+            calibration,
+            current_identity,
+            suffix_heuristic_tokens,
+            full_heuristic_tokens,
+        )
+    }
+
+    #[must_use]
+    pub fn estimate_prompt_tokens(
+        &self,
+        current_identity: &PrefixCalibrationIdentity,
+        suffix_heuristic_tokens: u64,
+        full_heuristic_tokens: u64,
+    ) -> CalibratedTokenEstimate {
+        compute_calibrated_token_estimate(
+            self.active_calibration.as_ref(),
+            current_identity,
+            suffix_heuristic_tokens,
+            full_heuristic_tokens,
+        )
+    }
+
+    #[must_use]
+    pub fn evaluate_preflight(
+        &self,
+        estimate: &CalibratedTokenEstimate,
+        trigger_tokens: u64,
+        hard_cap_ratio_pct: u8,
+        shared_peer_tokens: u64,
+    ) -> PreflightBudgetDecision {
+        let effective_window_tokens = self.window.effective_budget_for_usage(shared_peer_tokens);
+        let hard_cap_tokens =
+            effective_window_tokens.saturating_mul(u64::from(hard_cap_ratio_pct.min(100))) / 100;
+        let estimated_tokens = estimate.total_tokens;
+        PreflightBudgetDecision {
+            effective_window_tokens,
+            estimated_tokens,
+            exceeds_hard_cap: estimated_tokens >= hard_cap_tokens,
+            needs_compaction: estimated_tokens > trigger_tokens,
+        }
     }
 }
 

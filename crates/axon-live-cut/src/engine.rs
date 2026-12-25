@@ -1,14 +1,17 @@
 use std::collections::HashSet;
 
+use crate::summarizer::{CancelSignal, check_cancel};
 use axon_cache::{
     CacheBreakpointPlan, CacheBreakpointPolicy, CacheError, PrefixStabilityDiff,
     canonicalize_segment, compute_prefix_fingerprint, diff_prefix_stability,
     plan_cache_breakpoints, verify_segment_integrity, verify_watermark_continuity,
 };
 use axon_protocol::{
-    CanonicalSegment, ConfirmedWatermark, PromptPlan, ProtocolError, ProviderCapabilities,
-    SegmentKind, SessionMode, ToolSchema, TrustTier,
+    AttachmentRef, CanonicalSegment, ConfirmedWatermark, ContextWindowBudget,
+    ContextWindowSemantics, DehydratedImageReceipt, PromptPlan, ProtocolError,
+    ProviderCapabilities, SegmentKind, SessionMode, ToolSchema, TrustTier,
 };
+use axon_session::CompactionTerminalStatus;
 use axon_session::{SessionError, SessionSnapshot, is_valid_sha256_hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +75,17 @@ const fn default_expected_remaining_steps() -> u64 {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LiveCutError {
+    #[error("compaction cancelled by user")]
+    CancelledByUser,
+    #[error("compaction timed out after {timeout_ms} ms")]
+    TimedOut { timeout_ms: u64 },
+    #[error("compaction already running: {0}")]
+    CompactionLocked(String),
+    #[error("compaction breaker open: {consecutive_failures}/{max_failures}")]
+    CircuitBreakerOpen {
+        consecutive_failures: u32,
+        max_failures: u32,
+    },
     #[error("invalid live-cut policy: {0}")]
     InvalidPolicy(&'static str),
     #[error(transparent)]
@@ -104,6 +118,12 @@ pub struct LiveCutPolicy {
     pub preserve_confirmed_prefix: bool,
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_context_window_tokens: Option<u64>,
+    #[serde(default)]
+    pub window_semantics: ContextWindowSemantics,
     #[serde(default = "default_mid_turn_trigger_tokens")]
     pub mid_turn_trigger_tokens: u64,
     #[serde(default = "default_stage_fold_notice_ratio_pct")]
@@ -132,6 +152,9 @@ impl Default for LiveCutPolicy {
             max_summary_bytes: DEFAULT_MAX_SUMMARY_BYTES,
             preserve_confirmed_prefix: true,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            reported_context_window_tokens: None,
+            user_context_window_tokens: None,
+            window_semantics: ContextWindowSemantics::Independent,
             mid_turn_trigger_tokens: DEFAULT_MID_TURN_TRIGGER_TOKENS,
             stage_fold_notice_ratio_pct: DEFAULT_STAGE_FOLD_NOTICE_RATIO_PCT,
             hard_cap_ratio_pct: DEFAULT_HARD_CAP_RATIO_PCT,
@@ -145,6 +168,23 @@ impl Default for LiveCutPolicy {
 }
 
 impl LiveCutPolicy {
+    pub fn context_window_budget(&self) -> ContextWindowBudget {
+        ContextWindowBudget {
+            reported_context_window_tokens: self.reported_context_window_tokens,
+            context_window_tokens: self.user_context_window_tokens,
+            default_context_window_tokens: self.context_window_tokens,
+            semantics: self.window_semantics,
+        }
+    }
+
+    pub fn effective_context_window_tokens(&self) -> u64 {
+        self.context_window_budget().effective_window_tokens()
+    }
+
+    pub fn set_user_context_window(&mut self, cap: Option<u64>) {
+        self.user_context_window_tokens = cap.filter(|&n| n > 0);
+    }
+
     pub fn validate(&self) -> Result<(), LiveCutError> {
         if self.trigger_total_tokens == 0 {
             return Err(LiveCutError::InvalidPolicy(
@@ -238,10 +278,16 @@ pub struct CompactionRequest {
     pub confirmed_watermark: Option<ConfirmedWatermark>,
     pub capabilities: Option<ProviderCapabilities>,
     pub previous_plan_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_tokens_override: Option<u64>,
+    #[serde(default)]
+    pub dehydrate_on_checkpoint: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionReport {
+    #[serde(default)]
+    pub dehydrated_image_count: usize,
     pub triggered: bool,
     pub segments_before: usize,
     pub segments_after: usize,
@@ -287,7 +333,74 @@ pub fn estimate_tokens(segments: &[CanonicalSegment], chars_per_token: u64) -> u
         .iter()
         .map(|seg| seg.content.chars().count() as u64)
         .sum();
-    total_chars.div_ceil(chars_per_token)
+    let images = segments
+        .iter()
+        .flat_map(|s| &s.attachments)
+        .map(estimate_image_attachment_tokens)
+        .sum::<u64>();
+    total_chars.div_ceil(chars_per_token).saturating_add(images)
+}
+
+pub fn estimate_image_attachment_tokens(att: &AttachmentRef) -> u64 {
+    if att.is_image() {
+        (att.byte_len / 750).clamp(1_000, 4_096)
+    } else {
+        0
+    }
+}
+
+pub fn dehydrate_historical_tool_images(
+    segments: &mut [CanonicalSegment],
+    preserve_recent_rounds: usize,
+    max_receipt_bytes: usize,
+) -> Vec<DehydratedImageReceipt> {
+    let units = build_atomic_units(segments);
+    let ceiling = units
+        .iter()
+        .rev()
+        .filter(|u| u.is_complete_tool_round)
+        .take(preserve_recent_rounds)
+        .map(|u| u.start)
+        .min()
+        .unwrap_or(segments.len());
+    let last_user = segments
+        .iter()
+        .rposition(|s| s.kind == SegmentKind::UserMessage);
+    let mut receipts = Vec::new();
+    for (idx, seg) in segments[..ceiling].iter_mut().enumerate() {
+        if Some(idx) == last_user || !seg.attachments.iter().any(AttachmentRef::is_image) {
+            continue;
+        }
+        seg.attachments.retain(|att| {
+            if !att.is_image() {
+                return true;
+            }
+            let mut text = format!(
+                "[dehydrated-image id={} media_type={} byte_len={} blob_sha256={} uri={}",
+                att.id, att.media_type, att.byte_len, att.sha256, att.uri
+            );
+            if let Some(label) = &att.label {
+                text.push_str(&format!(" label={label}"));
+            }
+            text.push(']');
+            let text = truncate_utf8_bytes(&text, max_receipt_bytes.max(128));
+            seg.content.push('\n');
+            seg.content.push_str(&text);
+            receipts.push(DehydratedImageReceipt {
+                segment_id: seg.segment_id.clone(),
+                attachment_id: att.id.clone(),
+                media_type: att.media_type.clone(),
+                byte_len: att.byte_len,
+                blob_sha256: att.sha256.clone(),
+                uri: att.uri.clone(),
+                label: att.label.clone(),
+                estimated_tokens_saved: estimate_image_attachment_tokens(att),
+            });
+            false
+        });
+        *seg = canonicalize_segment(seg);
+    }
+    receipts
 }
 
 pub fn evaluate_trigger(
@@ -323,9 +436,10 @@ pub fn compact_prompt(
         validate_watermark(wm, &canonical)?;
     }
 
-    let decision = evaluate_trigger(&canonical, policy)?;
-    let triggered = matches!(decision, CompactionTriggerDecision::Triggered { .. });
-    let estimated_tokens_before = estimate_tokens(&canonical, policy.chars_per_token_estimate);
+    let estimated_tokens_before = req
+        .calibrated_tokens_override
+        .unwrap_or_else(|| estimate_tokens(&canonical, policy.chars_per_token_estimate));
+    let triggered = estimated_tokens_before > policy.trigger_total_tokens;
     let protected_prefix_end = compute_protected_prefix_end(&canonical, req, policy);
     let tail_start = canonical
         .len()
@@ -350,7 +464,11 @@ pub fn compact_prompt(
             (canonical.clone(), None, 0, 0)
         };
 
-    let estimated_tokens_after = estimate_tokens(&output_segments, policy.chars_per_token_estimate);
+    let estimated_tokens_after = if folded_segment_count == 0 {
+        estimated_tokens_before
+    } else {
+        estimate_tokens(&output_segments, policy.chars_per_token_estimate)
+    };
     let estimated_saved_tokens = if folded_segment_count > 0 {
         estimated_tokens_before.saturating_sub(estimated_tokens_after)
     } else {
@@ -397,13 +515,81 @@ pub fn compact_prompt_with_shadow(
         validate_watermark(wm, &canonical)?;
     }
 
-    let estimated_tokens_before = estimate_tokens(&canonical, policy.chars_per_token_estimate);
+    let estimated_tokens_before = req
+        .calibrated_tokens_override
+        .unwrap_or_else(|| estimate_tokens(&canonical, policy.chars_per_token_estimate));
     let trigger_threshold = match phase {
         CutPhase::MidTurn => policy.mid_turn_trigger_tokens,
         CutPhase::TurnEnd => policy.trigger_total_tokens,
     };
     let triggered = estimated_tokens_before > trigger_threshold;
 
+    let mut canonical = canonical;
+    let receipts = if req.dehydrate_on_checkpoint || estimated_tokens_before >= trigger_threshold {
+        let floor = compute_protected_prefix_end(&canonical, req, policy);
+        dehydrate_historical_tool_images(
+            &mut canonical[floor..],
+            policy.preserve_recent_tool_rounds,
+            512,
+        )
+    } else {
+        Vec::new()
+    };
+    let image_savings = receipts
+        .iter()
+        .map(|r| r.estimated_tokens_saved)
+        .sum::<u64>();
+    let mut outcome = compact_shadow_canonical(
+        req,
+        policy,
+        breakpoint_policy,
+        phase,
+        step_index,
+        state,
+        vault,
+        now_ms,
+        canonical,
+        triggered,
+        estimated_tokens_before,
+    )?;
+    let report = &mut outcome.report;
+    report.dehydrated_image_count = receipts.len();
+    if req.calibrated_tokens_override.is_some() {
+        let mut after = estimated_tokens_before.saturating_sub(image_savings);
+        if report.folded_segment_count > 0 {
+            after = after.saturating_sub(report.estimated_saved_tokens);
+        }
+        report.estimated_tokens_after = after;
+    } else if !receipts.is_empty() && report.folded_segment_count == 0 {
+        let plan = &outcome.plan;
+        let segments = [
+            &plan.stable_prefix_segments[..],
+            &plan.dynamic_suffix_segments[..],
+        ]
+        .concat();
+        report.estimated_tokens_after = estimate_tokens(&segments, policy.chars_per_token_estimate);
+    }
+    if !receipts.is_empty() {
+        report.estimated_saved_tokens =
+            estimated_tokens_before.saturating_sub(report.estimated_tokens_after);
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_shadow_canonical(
+    req: &CompactionRequest,
+    policy: &LiveCutPolicy,
+    breakpoint_policy: &CacheBreakpointPolicy,
+    phase: CutPhase,
+    step_index: u64,
+    state: &mut CutRuntimeState,
+    vault: Option<&ShadowVault>,
+    now_ms: u64,
+    canonical: Vec<CanonicalSegment>,
+    triggered: bool,
+    estimated_tokens_before: u64,
+) -> Result<CompactionOutcome, LiveCutError> {
     let units = build_atomic_units(&canonical);
 
     // Rule 1: Left floor = max(leading System/Developer, confirmed watermark if enabled,
@@ -723,8 +909,177 @@ pub fn compact_from_snapshot(
         confirmed_watermark: snapshot.confirmed_watermark.clone(),
         capabilities,
         previous_plan_id,
+        calibrated_tokens_override: None,
+        dehydrate_on_checkpoint: false,
     };
     compact_prompt(&req, policy, breakpoint_policy)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionCircuitBreaker {
+    pub consecutive_failures: u32,
+    pub max_consecutive_failures: u32,
+    pub thrash_count: u32,
+    pub max_thrash_count: u32,
+    pub user_cancel_count: u64,
+}
+
+impl Default for CompactionCircuitBreaker {
+    fn default() -> Self {
+        Self::new(3, 3)
+    }
+}
+
+impl CompactionCircuitBreaker {
+    pub fn new(max_failures: u32, max_thrash: u32) -> Self {
+        Self {
+            consecutive_failures: 0,
+            max_consecutive_failures: max_failures.max(1),
+            thrash_count: 0,
+            max_thrash_count: max_thrash.max(1),
+            user_cancel_count: 0,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.consecutive_failures >= self.max_consecutive_failures
+            || self.thrash_count >= self.max_thrash_count
+    }
+
+    pub fn check_allowed(&self) -> Result<(), LiveCutError> {
+        if self.is_open() {
+            return Err(LiveCutError::CircuitBreakerOpen {
+                consecutive_failures: self.consecutive_failures,
+                max_failures: self.max_consecutive_failures,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn record_outcome(&mut self, status: CompactionTerminalStatus, was_thrash: bool) {
+        match status {
+            CompactionTerminalStatus::CancelledByUser => {
+                self.user_cancel_count = self.user_cancel_count.saturating_add(1);
+                return;
+            }
+            CompactionTerminalStatus::Succeeded => self.consecutive_failures = 0,
+            _ => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
+        }
+        self.thrash_count = if was_thrash {
+            self.thrash_count.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.max_consecutive_failures, self.max_thrash_count);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CompactionLock(std::sync::Mutex<Option<String>>);
+
+impl CompactionLock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn holder(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.holder().is_some()
+    }
+
+    pub fn try_acquire(
+        &self,
+        id: impl Into<String>,
+    ) -> Result<CompactionLockGuard<'_>, LiveCutError> {
+        let id = id.into();
+        let mut holder = self.holder();
+        if let Some(active) = holder.as_ref() {
+            return Err(LiveCutError::CompactionLocked(active.clone()));
+        }
+        *holder = Some(id.clone());
+        Ok(CompactionLockGuard { lock: self, id })
+    }
+}
+
+#[derive(Debug)]
+pub struct CompactionLockGuard<'a> {
+    lock: &'a CompactionLock,
+    id: String,
+}
+
+impl CompactionLockGuard<'_> {
+    pub fn compaction_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for CompactionLockGuard<'_> {
+    fn drop(&mut self) {
+        *self.lock.holder() = None;
+    }
+}
+
+#[derive(Debug)]
+pub struct CompactionClosureOutcome<T> {
+    pub status: CompactionTerminalStatus,
+    pub result: Result<T, LiveCutError>,
+    pub closure_error: Option<LiveCutError>,
+    pub lock_released: bool,
+}
+
+/// Admission errors precede the event lifecycle. Once admitted, even a panicking
+/// worker gets a terminal event before the panic resumes.
+pub fn run_compaction_with_guaranteed_closure<T, F, C>(
+    lock: &CompactionLock,
+    breaker: &mut CompactionCircuitBreaker,
+    compaction_id: impl Into<String>,
+    cancel: Option<&dyn CancelSignal>,
+    work: F,
+    close_event: C,
+) -> Result<CompactionClosureOutcome<T>, LiveCutError>
+where
+    F: FnOnce() -> Result<T, LiveCutError>,
+    C: FnOnce(CompactionTerminalStatus) -> Result<(), LiveCutError>,
+{
+    use CompactionTerminalStatus as Status;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    breaker.check_allowed()?;
+    let guard = lock.try_acquire(compaction_id)?;
+    let work_result = catch_unwind(AssertUnwindSafe(|| {
+        check_cancel(cancel)?;
+        let value = work()?;
+        check_cancel(cancel)?;
+        Ok(value)
+    }));
+    let status = match &work_result {
+        Ok(Ok(_)) => Status::Succeeded,
+        Ok(Err(LiveCutError::CancelledByUser)) => Status::CancelledByUser,
+        Ok(Err(LiveCutError::TimedOut { .. })) => Status::TimedOut,
+        _ => Status::PersistError,
+    };
+    let closed = catch_unwind(AssertUnwindSafe(|| close_event(status)));
+    let status = if status != Status::CancelledByUser && !matches!(closed, Ok(Ok(()))) {
+        Status::PersistError
+    } else {
+        status
+    };
+    breaker.record_outcome(status, false);
+    drop(guard);
+    Ok(CompactionClosureOutcome {
+        status,
+        result: work_result.unwrap_or_else(|err| resume_unwind(err)),
+        closure_error: closed.unwrap_or_else(|err| resume_unwind(err)).err(),
+        lock_released: true,
+    })
 }
 
 struct FinalizeParams {
@@ -791,6 +1146,7 @@ fn finalize_outcome(
     };
 
     let report = CompactionReport {
+        dehydrated_image_count: 0,
         triggered: params.triggered,
         segments_before: canonical.len(),
         segments_after: output_segments.len(),

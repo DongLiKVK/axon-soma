@@ -76,7 +76,10 @@ fn frame_digest(index: u32, frame: &[u8]) -> sha2::digest::Output<Sha256> {
 
 // Hash through the TOC offset and length fields of the footer.
 fn footer_digest(prefix: &[u8]) -> sha2::digest::Output<Sha256> {
-    Sha256::new().chain_update(FOOTER_DOMAIN).chain_update(prefix).finalize()
+    Sha256::new()
+        .chain_update(FOOTER_DOMAIN)
+        .chain_update(prefix)
+        .finalize()
 }
 
 fn io_error(err: io::Error) -> MemoryError {
@@ -136,8 +139,8 @@ pub fn export_entries_snapshot(
         if !ids.insert(&entry.entry_id) {
             return Err(MemoryError::DuplicateEntryId(entry.entry_id.clone()));
         }
-        let payload = serde_json::to_vec(entry)
-            .map_err(|err| MemoryError::Serialization(err.to_string()))?;
+        let payload =
+            serde_json::to_vec(entry).map_err(|err| MemoryError::Serialization(err.to_string()))?;
         let payload_len = encoded_len(payload.len())?;
         let start = bytes.len();
         bytes.push(FRAME_KIND_ENTRY);
@@ -188,7 +191,9 @@ fn corrupt(reason: impl ToString) -> MemoryError {
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], MemoryError> {
-    let (field, rest) = input.split_first_chunk::<N>().ok_or_else(|| corrupt("short field"))?;
+    let (field, rest) = input
+        .split_first_chunk::<N>()
+        .ok_or_else(|| corrupt("short field"))?;
     *input = rest;
     Ok(*field)
 }
@@ -215,7 +220,8 @@ pub fn verify_memory_snapshot(
     let toc_offset = usize::try_from(u64::from_be_bytes(take(&mut footer)?)).map_err(corrupt)?;
     let toc_len = u32::from_be_bytes(take(&mut footer)?) as usize;
     let stored_digest = take::<32>(&mut footer)?;
-    if footer != SNAPSHOT_FOOTER_MAGIC || toc_offset < HEADER_LEN
+    if footer != SNAPSHOT_FOOTER_MAGIC
+        || toc_offset < HEADER_LEN
         || toc_offset.checked_add(toc_len) != Some(toc_end)
     {
         return Err(corrupt("invalid footer magic or TOC bounds"));
@@ -225,8 +231,10 @@ pub fn verify_memory_snapshot(
         return Err(corrupt("footer digest mismatch"));
     }
     let toc: SnapshotToc = serde_json::from_slice(&bytes[toc_offset..toc_end]).map_err(corrupt)?;
-    if toc.format_version != SNAPSHOT_VERSION || toc.created_at_ms != created_at_ms
-        || toc.entry_count != frame_count || toc.entries.len() != frame_count as usize
+    if toc.format_version != SNAPSHOT_VERSION
+        || toc.created_at_ms != created_at_ms
+        || toc.entry_count != frame_count
+        || toc.entries.len() != frame_count as usize
     {
         return Err(corrupt("TOC does not match header"));
     }
@@ -236,7 +244,8 @@ pub fn verify_memory_snapshot(
     let mut ids = HashSet::new();
     for (index, item) in (0..frame_count).zip(&toc.entries) {
         let start = toc_offset - frames.len();
-        if item.frame_index != index || item.byte_offset != start as u64
+        if item.frame_index != index
+            || item.byte_offset != start as u64
             || take::<1>(&mut frames)? != [FRAME_KIND_ENTRY]
         {
             return Err(corrupt("invalid frame index, offset or kind"));
@@ -253,7 +262,8 @@ pub fn verify_memory_snapshot(
         }
         let entry: MemoryEntry = serde_json::from_slice(payload).map_err(corrupt)?;
         entry.verify_integrity().map_err(corrupt)?;
-        if item.entry_id != entry.entry_id || item.topic != entry.topic || item.scope != entry.scope {
+        if item.entry_id != entry.entry_id || item.topic != entry.topic || item.scope != entry.scope
+        {
             return Err(corrupt("entry does not match TOC"));
         }
         if !ids.insert(&item.entry_id) {

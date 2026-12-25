@@ -47,6 +47,156 @@ fn base_request(
             ..ProviderCapabilities::default()
         }),
         previous_plan_id: Some(Uuid::from_u128(42)),
+        calibrated_tokens_override: None,
+        dehydrate_on_checkpoint: false,
+    }
+}
+
+#[test]
+fn calibrated_usage_and_window_caps() {
+    let mut policy = LiveCutPolicy {
+        reported_context_window_tokens: Some(64_000),
+        preserve_recent_tail_segments: 0,
+        ..Default::default()
+    };
+    policy.set_user_context_window(Some(32_000));
+    assert_eq!(policy.effective_context_window_tokens(), 32_000);
+    policy.set_user_context_window(Some(96_000));
+    assert_eq!(policy.effective_context_window_tokens(), 64_000);
+    policy.set_user_context_window(None);
+    assert_eq!(policy.effective_context_window_tokens(), 64_000);
+    policy.reported_context_window_tokens = None;
+    assert_eq!(
+        policy.effective_context_window_tokens(),
+        policy.context_window_tokens
+    );
+    let mut req = base_request(vec![tool_round(1, 500_000, false).1], None);
+    req.calibrated_tokens_override = Some(12);
+    let bp = CacheBreakpointPolicy::default();
+    for out in [
+        compact_prompt(&req, &policy, &bp).unwrap(),
+        compact_prompt_with_shadow(
+            &req,
+            &policy,
+            &bp,
+            CutPhase::TurnEnd,
+            1,
+            &mut CutRuntimeState::default(),
+            None,
+            0,
+        )
+        .unwrap(),
+    ] {
+        assert!(!out.report.triggered);
+        assert_eq!(out.report.estimated_tokens_before, 12);
+        assert_eq!(out.report.estimated_tokens_after, 12);
+    }
+    assert!(needs_hard_cap_fallback(&req.segments, &policy));
+    assert!(!crate::needs_hard_cap_fallback_with_estimate(
+        &req.segments,
+        &policy,
+        Some(12)
+    ));
+    assert!(
+        crate::maybe_build_stage_fold_notice_with_estimate(&req.segments, &policy, Some(12))
+            .is_none()
+    );
+}
+
+#[test]
+fn historical_images_leave_recent_round_intact() {
+    let (a, mut old) = tool_round(1, 10, false);
+    let (b, mut recent) = tool_round(2, 10, false);
+    let image: axon_protocol::AttachmentRef = serde_json::from_value(json!({
+        "id": "img", "media_type": "image/png", "sha256": "a".repeat(64),
+        "uri": "blob:img", "byte_len": 1500000, "trust_tier": "tool", "label": "图".repeat(300)
+    }))
+    .unwrap();
+    old.attachments.push(image.clone());
+    recent.attachments.push(image);
+    let mut segments = vec![a, old, b, recent.clone()];
+    let mut req = base_request(segments.clone(), None);
+    req.dehydrate_on_checkpoint = true;
+    req.calibrated_tokens_override = Some(5000);
+    let policy = LiveCutPolicy {
+        preserve_recent_tool_rounds: 1,
+        ..Default::default()
+    };
+    let out = compact_prompt_with_shadow(
+        &req,
+        &policy,
+        &CacheBreakpointPolicy::default(),
+        CutPhase::TurnEnd,
+        0,
+        &mut CutRuntimeState::default(),
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(out.report.dehydrated_image_count, 1);
+    assert_eq!(out.report.estimated_tokens_after, 3000);
+    let before = crate::estimate_tokens(&segments, 4);
+    let receipts = crate::dehydrate_historical_tool_images(&mut segments, 1, 256);
+    assert_eq!(receipts.len(), 1);
+    assert!(segments[1].attachments.is_empty());
+    assert!(segments[1].content.contains("blob_sha256="));
+    axon_cache::verify_segment_integrity(&segments[1]).unwrap();
+    assert_eq!(segments[3], recent);
+    assert!(crate::estimate_tokens(&segments, 4) < before);
+}
+
+#[test]
+fn stop_closes_events_without_tripping_breaker() {
+    use crate::{
+        AtomicCancelSignal, CompactionCircuitBreaker, CompactionLock, FoldSummarizer,
+        FoldSummaryRequest, run_compaction_with_guaranteed_closure as run,
+    };
+    use axon_session::CompactionTerminalStatus as Status;
+    let lock = CompactionLock::new();
+    let mut breaker = CompactionCircuitBreaker::default();
+    let ok = run(&lock, &mut breaker, "ok", None, || Ok(42), |_| Ok(())).unwrap();
+    assert_eq!(ok.result, Ok(42));
+    assert!(ok.lock_released && !lock.is_locked());
+    let stop = AtomicCancelSignal::new();
+    stop.clone().cancel();
+    let request = FoldSummaryRequest {
+        session_id: "s".into(),
+        turn_index: 0,
+        title_hint: None,
+        segments: vec![tool_round(0, 10, false).1],
+        max_summary_bytes: 256,
+    };
+    assert_eq!(
+        DeterministicLocalSummarizer.summarize_fold_cancellable(&request, Some(&stop)),
+        Err(LiveCutError::CancelledByUser)
+    );
+    let mut closed = 0;
+    for _ in 0..10 {
+        let out = run(
+            &lock,
+            &mut breaker,
+            "stop",
+            Some(&stop),
+            || Ok(()),
+            |status| {
+                assert_eq!(status, Status::CancelledByUser);
+                closed += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(out.lock_released && !lock.is_locked());
+        assert_eq!(out.result, Err(LiveCutError::CancelledByUser));
+    }
+    assert_eq!(closed, 10);
+    assert_eq!(breaker.user_cancel_count, 10);
+    assert!(!breaker.is_open());
+    for status in [Status::TimedOut, Status::PersistError] {
+        breaker.reset();
+        for n in 1..=3 {
+            breaker.record_outcome(status, false);
+            assert_eq!(breaker.is_open(), n == 3);
+        }
     }
 }
 
@@ -361,6 +511,7 @@ fn compact_from_snapshot_uses_snapshot_fields_and_watermark() {
     )];
     let prefix_fp = compute_prefix_fingerprint(&prefix);
     let snapshot = SessionSnapshot {
+        active_compaction_id: None,
         session_id: "snap-sess-9".to_string(),
         protocol_version: ProtocolVersion::CURRENT,
         model_id: "gemini-2.5-pro".to_string(),

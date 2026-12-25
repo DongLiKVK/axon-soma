@@ -960,6 +960,8 @@ async fn cross_layer_security_legacy_rejection_and_no_memory_trust_promotion() {
                 confirmed_watermark: None,
                 capabilities: None,
                 previous_plan_id: None,
+                calibrated_tokens_override: None,
+                dehydrate_on_checkpoint: false,
             },
             &LiveCutPolicy::default(),
             &CacheBreakpointPolicy::default(),

@@ -13,6 +13,7 @@ use axon_protocol::{
     ExecDecision, ProtocolVersion, ToolAccessMode, ToolCallRequest, ToolSchema, sha256_hex,
 };
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::SomaError;
@@ -47,6 +48,71 @@ pub struct ToolExecutionOutput {
     pub unified_diff: Option<String>,
     pub error: Option<String>,
     pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitStatus {
+    pub workspace_root: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub clean: bool,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub diff_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyWorktreeRequest {
+    pub worktree_path: String,
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitRequest {
+    pub message: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDraftRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceActionResponse {
+    pub status: String,
+    pub confirmed: bool,
+    pub message: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDraftResponse {
+    pub title: String,
+    pub base_branch: String,
+    pub head_branch: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub diff_stat: String,
+    pub body_markdown: String,
+    pub push_executed: bool,
+    pub notice: String,
 }
 
 /// Sandboxed, policy-gated local workspace implementation of all 6 `axon-ops-adapter` traits.
@@ -241,6 +307,237 @@ impl LocalWorkspaceOps {
             unified_diff,
             error,
             duration_ms,
+        })
+    }
+}
+
+fn workspace_git(root: &Path, args: &[&str]) -> Result<String, SomaError> {
+    let output = Command::new("git")
+        .current_dir(root)
+        // Avoid index refresh writes on review and treat file arguments literally.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args)
+        .output()
+        .map_err(|err| SomaError::Io(format!("run git: {err}")))?;
+    if !output.status.success() {
+        return Err(SomaError::Io(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn current_branch(root: &Path) -> Result<String, SomaError> {
+    // An unborn branch has a symbolic HEAD but no commit to resolve.
+    workspace_git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .or_else(|_| workspace_git(root, &["symbolic-ref", "--short", "HEAD"]))
+        .map(|branch| branch.trim().to_owned())
+}
+
+fn changed_paths(root: &Path) -> Result<Vec<String>, SomaError> {
+    let status = workspace_git(root, &["status", "--porcelain", "-z", "-uall"])?;
+    let mut entries = status.split_terminator('\0');
+    let mut paths = Vec::new();
+    while let Some(entry) = entries.next() {
+        if let Some(path) = entry.get(3..) {
+            paths.push(path.to_owned());
+            // With -z the old rename/copy path follows the destination.
+            if entry[..2].contains(['R', 'C']) {
+                entries.next();
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn action_path(root: &Path, rel: &str) -> Result<PathBuf, SomaError> {
+    if rel.trim() != rel
+        || rel.starts_with('\\')
+        || rel.contains(['\0', ':'])
+        || rel
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.eq_ignore_ascii_case(".git"))
+        || Path::new(rel).file_name().is_none()
+    {
+        return Err(SomaError::InvalidRequest(format!(
+            "unsafe file path: {rel}"
+        )));
+    }
+    let resolved = resolve_safe_path(root, rel, true)?;
+    // Do not redirect an owned file to another file, even via a dangling link.
+    if root
+        .join(rel)
+        .ancestors()
+        .take_while(|p| *p != root)
+        .any(Path::is_symlink)
+    {
+        return Err(SomaError::InvalidRequest(format!(
+            "symlink in file path: {rel}"
+        )));
+    }
+    Ok(resolved)
+}
+
+impl LocalWorkspaceOps {
+    pub fn git_review_diff(&self) -> Result<WorkspaceGitStatus, SomaError> {
+        let root = self.workspace_root();
+        let changed_files = changed_paths(&root)?;
+        Ok(WorkspaceGitStatus {
+            workspace_root: root.display().to_string(),
+            branch: current_branch(&root)?,
+            head_sha: workspace_git(&root, &["rev-parse", "--short", "HEAD"])
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            clean: changed_files.is_empty(),
+            changed_files,
+            diff_text: workspace_git(&root, &["diff"])?,
+        })
+    }
+
+    pub fn apply_worktree_files(
+        &self,
+        req: &ApplyWorktreeRequest,
+    ) -> Result<WorkspaceActionResponse, SomaError> {
+        let root = self.workspace_root();
+        let source = Path::new(&req.worktree_path);
+        if !source.is_dir() || !(1..=32).contains(&req.owned_files.len()) {
+            return Err(SomaError::InvalidRequest(
+                "expected a worktree directory and 1..=32 owned files".into(),
+            ));
+        }
+        let source = source
+            .canonicalize()
+            .map_err(|e| SomaError::Io(e.to_string()))?;
+        let mut copies = Vec::new();
+        let mut diffs = Vec::new();
+        for rel in &req.owned_files {
+            let from = action_path(&source, rel)?;
+            let to = action_path(&root, rel)?;
+            if !from.is_file() {
+                continue;
+            }
+            let old = match fs::read(&to) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(SomaError::Io(e.to_string())),
+            };
+            let new = fs::read(&from).map_err(|e| SomaError::Io(e.to_string()))?;
+            diffs.push(build_unified_diff(
+                rel,
+                &String::from_utf8_lossy(&old),
+                &String::from_utf8_lossy(&new),
+            ));
+            copies.push((rel.clone(), to, new));
+        }
+        // Validate the entire batch before creating even the first directory.
+        let mut files = Vec::new();
+        for (rel, to, bytes) in copies {
+            if req.confirmed {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent).map_err(|e| SomaError::Io(e.to_string()))?;
+                }
+                fs::write(to, bytes).map_err(|e| SomaError::Io(e.to_string()))?;
+            }
+            files.push(rel);
+        }
+        let (status, message) = if req.confirmed {
+            ("applied", "Applied worktree files.")
+        } else {
+            ("preview", "Worktree preview; no files written.")
+        };
+        Ok(WorkspaceActionResponse {
+            status: status.into(),
+            confirmed: req.confirmed,
+            message: message.into(),
+            files,
+            diff_preview: Some(diffs.join("\n")),
+            commit_sha: None,
+        })
+    }
+
+    pub fn git_commit_confirmed(
+        &self,
+        req: &GitCommitRequest,
+    ) -> Result<WorkspaceActionResponse, SomaError> {
+        if req.message.trim().is_empty() || req.message.contains('\0') {
+            return Err(SomaError::InvalidRequest("invalid commit message".into()));
+        }
+        let root = self.workspace_root();
+        for file in &req.files {
+            action_path(&root, file)?;
+        }
+        let mut response = WorkspaceActionResponse {
+            status: "preview".into(),
+            confirmed: req.confirmed,
+            message: req.message.clone(),
+            files: req.files.clone(),
+            diff_preview: None,
+            commit_sha: None,
+        };
+        if !req.confirmed {
+            response.diff_preview = Some(workspace_git(&root, &["status", "--porcelain"])?);
+            return Ok(response);
+        }
+        if req.files.is_empty() {
+            workspace_git(&root, &["add", "-A"])?;
+        } else {
+            let mut args = vec!["add", "--"];
+            args.extend(req.files.iter().map(String::as_str));
+            workspace_git(&root, &args)?;
+        }
+        workspace_git(&root, &["commit", "-m", &req.message])?;
+        let sha = workspace_git(&root, &["rev-parse", "--short", "HEAD"])?;
+        response.status = "committed".into();
+        response.commit_sha = Some(sha.trim().to_owned());
+        Ok(response)
+    }
+
+    pub fn build_pr_draft(&self, req: &PrDraftRequest) -> Result<PrDraftResponse, SomaError> {
+        let root = self.workspace_root();
+        let head_branch = current_branch(&root)?;
+        let base_branch = req.base_branch.as_deref().unwrap_or("main").to_owned();
+        let mut changed_files = changed_paths(&root)?;
+        let mut diff_stat = workspace_git(&root, &["diff", "--stat"])?;
+        if changed_files.is_empty() {
+            let range = format!("{base_branch}..HEAD");
+            if let Ok(names) = workspace_git(
+                &root,
+                &[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--end-of-options",
+                    &range,
+                    "--",
+                ],
+            ) {
+                changed_files = names.split_terminator('\0').map(str::to_owned).collect();
+                diff_stat =
+                    workspace_git(&root, &["diff", "--stat", "--end-of-options", &range, "--"])?;
+            }
+        }
+        let title = req
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Merge {head_branch} into {base_branch}"));
+        let mut body_markdown = format!("## Summary\n\n{title}\n\n## Changes\n\n");
+        for path in &changed_files {
+            body_markdown.push_str(&format!("- `{path}`\n"));
+        }
+        body_markdown.push_str("\n## Verification\n\n- [ ] Run tests and review the diff.\n");
+        Ok(PrDraftResponse {
+            title,
+            base_branch,
+            head_branch,
+            changed_files,
+            diff_stat,
+            body_markdown,
+            push_executed: false,
+            notice: "Draft generated locally; no git push was executed.".into(),
         })
     }
 }
@@ -1335,4 +1632,98 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(name: &str) -> LocalWorkspaceOps {
+        let path = std::env::temp_dir().join(format!("soma-w2-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        LocalWorkspaceOps::new(path).unwrap()
+    }
+
+    #[test]
+    fn apply_only_confirmed_owned_files() {
+        let ops = workspace("apply");
+        let root = ops.workspace_root();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(source.join("src/new.rs"), "new").unwrap();
+        fs::write(source.join("other"), "ignored").unwrap();
+        fs::write(root.join("file"), "before").unwrap();
+        fs::write(source.join("file"), "after").unwrap();
+        let mut req = ApplyWorktreeRequest {
+            worktree_path: source.display().to_string(),
+            owned_files: vec!["file".into(), "src/new.rs".into()],
+            confirmed: false,
+        };
+        let preview = ops.apply_worktree_files(&req).unwrap();
+        assert_eq!(preview.status, "preview");
+        assert!(preview.diff_preview.unwrap().contains("after"));
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "before");
+        assert!(!root.join("src").exists());
+        req.confirmed = true;
+        req.owned_files.push("../evil.rs".into());
+        assert!(ops.apply_worktree_files(&req).is_err());
+        assert!(!root.join("src").exists());
+        req.owned_files.pop();
+        assert_eq!(ops.apply_worktree_files(&req).unwrap().status, "applied");
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "after");
+        assert_eq!(fs::read_to_string(root.join("src/new.rs")).unwrap(), "new");
+        assert!(!root.join("other").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn commit_requires_confirmation() {
+        let ops = workspace("commit");
+        let root = ops.workspace_root();
+        workspace_git(&root, &["init"]).unwrap();
+        workspace_git(&root, &["config", "user.name", "Test"]).unwrap();
+        workspace_git(&root, &["config", "user.email", "test@example.org"]).unwrap();
+        assert!(ops.git_review_diff().unwrap().clean);
+        workspace_git(&root, &["commit", "--allow-empty", "-m", "initial"]).unwrap();
+        let before = ops.git_review_diff().unwrap().head_sha;
+        fs::write(root.join("file"), "first").unwrap();
+        let mut req = GitCommitRequest {
+            message: "add file".into(),
+            files: vec!["file".into()],
+            confirmed: false,
+        };
+        assert_eq!(ops.git_commit_confirmed(&req).unwrap().status, "preview");
+        assert_eq!(ops.git_review_diff().unwrap().head_sha, before);
+        assert!(
+            workspace_git(&root, &["diff", "--cached"])
+                .unwrap()
+                .is_empty()
+        );
+        req.confirmed = true;
+        let result = ops.git_commit_confirmed(&req).unwrap();
+        let after = ops.git_review_diff().unwrap().head_sha;
+        assert_ne!(before, after);
+        assert_eq!(result.status, "committed");
+        assert_eq!(result.commit_sha, Some(after));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn draft_is_local_even_when_confirmed() {
+        let ops = workspace("draft");
+        let root = ops.workspace_root();
+        workspace_git(&root, &["init"]).unwrap();
+        fs::write(root.join("changed file.rs"), "change").unwrap();
+        let draft = ops
+            .build_pr_draft(&PrDraftRequest {
+                base_branch: None,
+                title: None,
+                confirmed: true,
+            })
+            .unwrap();
+        assert!(!draft.push_executed);
+        assert_eq!(draft.base_branch, "main");
+        assert!(draft.body_markdown.contains("changed file.rs"));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

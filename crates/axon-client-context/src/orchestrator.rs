@@ -83,6 +83,8 @@ impl ContextOrchestrator {
             confirmed_watermark: req.confirmed_watermark.clone(),
             capabilities: req.capabilities.clone(),
             previous_plan_id: req.previous_plan_id,
+            calibrated_tokens_override: None,
+            dehydrate_on_checkpoint: false,
         };
         let outcome = compact_prompt(
             &compaction_req,

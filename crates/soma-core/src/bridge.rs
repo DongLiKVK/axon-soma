@@ -1163,6 +1163,8 @@ impl SessionBridge {
                 confirmed_watermark: snap.confirmed_watermark.clone(),
                 capabilities: None,
                 previous_plan_id: active.last_plan_id,
+                calibrated_tokens_override: None,
+                dehydrate_on_checkpoint: false,
             };
             let cut_outcome = compact_prompt_with_shadow(
                 &cut_req,

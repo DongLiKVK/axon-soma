@@ -109,7 +109,10 @@ fn prefill_heartbeat_trace_roundtrip_and_rollout_audit() {
     assert_eq!(export.record_count, 1);
     assert!(export.latency_summaries.is_empty());
     assert!(export.capability_observations.is_empty());
-    assert_eq!(export.provenance_audit, crate::ProvenanceAuditSummary::default());
+    assert_eq!(
+        export.provenance_audit,
+        crate::ProvenanceAuditSummary::default()
+    );
 }
 
 #[test]

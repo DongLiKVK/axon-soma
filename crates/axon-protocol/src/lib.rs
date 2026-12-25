@@ -1483,12 +1483,7 @@ mod tests {
             label: Some("screenshot.png".to_string()),
         };
 
-        for image_type in [
-            "image/png",
-            "IMAGE/JPEG",
-            "  Image/WebP  ",
-            "image/svg+xml",
-        ] {
+        for image_type in ["image/png", "IMAGE/JPEG", "  Image/WebP  ", "image/svg+xml"] {
             assert!(
                 make_attachment(image_type).is_image(),
                 "expected '{image_type}' to be classified as image"

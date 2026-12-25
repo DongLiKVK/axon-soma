@@ -1,6 +1,9 @@
 use super::*;
 use UsageProvenance::{EstimatedUnavailable, RealProviderReceipt, SimulatedMockServer};
-use axon_protocol::{ProviderUsageReceipt, UsageProvenance};
+use axon_protocol::{
+    ContextWindowBudget, ContextWindowSemantics, PrefixCalibrationIdentity, ProviderUsageReceipt,
+    UsageProvenance,
+};
 
 fn receipt(provenance: UsageProvenance) -> ProviderUsageReceipt {
     ProviderUsageReceipt {
@@ -232,4 +235,301 @@ fn inconsistent_token_components_rejected() {
         Err(BudgetError::InconsistentReceiptTokens { .. })
     ));
     assert_eq!(snapshot(ledger.real_billed()), before);
+}
+
+fn calibration_identity(generation: u64) -> PrefixCalibrationIdentity {
+    PrefixCalibrationIdentity {
+        generation,
+        prefix_sha256: "prefix-a".to_string(),
+        prefix_segment_count: 3,
+        tools_sha256: "tools-a".to_string(),
+        media_sha256: "media-a".to_string(),
+        model_id: "gpt-5".to_string(),
+        provider_id: "openai".to_string(),
+    }
+}
+
+fn settled_receipt(input_tokens: Option<u64>, provenance: UsageProvenance) -> ProviderUsageReceipt {
+    ProviderUsageReceipt {
+        total_input_tokens: input_tokens,
+        cached_input_tokens: None,
+        uncached_input_tokens: None,
+        cache_creation_input_tokens: None,
+        output_tokens: Some(1),
+        provenance,
+        raw_source: None,
+    }
+}
+
+#[test]
+fn calibrated_estimate_uses_ceil_headroom_without_raw_max_inflation() {
+    let mut calibrator = PrefixUsageCalibrator::default();
+    let identity = calibration_identity(0);
+    assert!(calibrator.record_settled_input_usage(
+        identity.clone(),
+        &settled_receipt(Some(100), RealProviderReceipt)
+    ));
+    assert_eq!(
+        calibrator
+            .active_calibration()
+            .expect("calibration stored")
+            .calibrated_prefix_tokens(),
+        110
+    );
+    // Full heuristic (1_000) is much larger than the calibrated total (130) and must not inflate it.
+    let estimate = calibrator.estimate_prompt_tokens(&identity, 20, 1_000);
+    assert_eq!(estimate.prefix_tokens, 110);
+    assert_eq!(estimate.suffix_tokens, 20);
+    assert_eq!(estimate.total_tokens, 130);
+    assert_eq!(
+        estimate.source,
+        TokenEstimateSource::CalibratedPrefixPlusSuffix
+    );
+
+    // 10% of 101 is 10.1 -> ceil 11 headroom -> 112.
+    assert!(calibrator.record_settled_input_usage(
+        identity.clone(),
+        &settled_receipt(Some(101), RealProviderReceipt)
+    ));
+    assert_eq!(
+        calibrator
+            .active_calibration()
+            .expect("calibration stored")
+            .calibrated_prefix_tokens(),
+        112
+    );
+    assert_eq!(
+        PrefixUsageCalibrator::compute_calibrated_token_estimate(
+            calibrator.active_calibration(),
+            &identity,
+            8,
+            5_000
+        )
+        .total_tokens,
+        120
+    );
+}
+
+#[test]
+fn estimated_unavailable_and_empty_receipts_are_rejected() {
+    let mut calibrator = PrefixUsageCalibrator::default();
+    let identity = calibration_identity(0);
+    assert!(!calibrator.record_settled_input_usage(
+        identity.clone(),
+        &settled_receipt(Some(100), EstimatedUnavailable)
+    ));
+    assert_eq!(calibrator.active_calibration(), None);
+    assert_eq!(calibrator.generation(), 0);
+
+    // No settled input signal at all is rejected as well.
+    assert!(!calibrator.record_settled_input_usage(
+        identity.clone(),
+        &settled_receipt(None, RealProviderReceipt)
+    ));
+    assert_eq!(calibrator.active_calibration(), None);
+
+    // Components are summed when the total input token count is absent.
+    let mut components = settled_receipt(None, RealProviderReceipt);
+    components.cached_input_tokens = Some(40);
+    components.uncached_input_tokens = Some(50);
+    components.cache_creation_input_tokens = Some(10);
+    assert!(calibrator.record_settled_input_usage(identity, &components));
+    assert_eq!(
+        calibrator
+            .active_calibration()
+            .expect("calibration stored")
+            .settled_input_tokens,
+        100
+    );
+}
+
+#[test]
+fn stale_generation_receipts_are_rejected() {
+    let mut calibrator = PrefixUsageCalibrator::default();
+    let stale = calibration_identity(0);
+    calibrator.invalidate(CalibrationInvalidationReason::Compaction);
+    assert_eq!(calibrator.generation(), 1);
+    assert!(
+        !calibrator
+            .record_settled_input_usage(stale, &settled_receipt(Some(100), RealProviderReceipt))
+    );
+    assert_eq!(calibrator.active_calibration(), None);
+
+    let fresh = calibration_identity(1);
+    assert!(
+        calibrator
+            .record_settled_input_usage(fresh, &settled_receipt(Some(100), RealProviderReceipt))
+    );
+    let stored = calibrator.active_calibration().expect("calibration stored");
+    assert_eq!(stored.identity.generation, 1);
+    assert_eq!(stored.settled_input_tokens, 100);
+}
+
+#[test]
+fn invalidation_reasons_clear_calibration_and_bump_generation() {
+    for reason in [
+        CalibrationInvalidationReason::Compaction,
+        CalibrationInvalidationReason::ToolsChanged,
+        CalibrationInvalidationReason::ModelSwitched,
+        CalibrationInvalidationReason::MediaChanged,
+    ] {
+        let mut calibrator = PrefixUsageCalibrator::default();
+        let identity = calibration_identity(0);
+        assert!(calibrator.record_settled_input_usage(
+            identity.clone(),
+            &settled_receipt(Some(250), RealProviderReceipt)
+        ));
+        assert!(calibrator.active_calibration().is_some());
+
+        calibrator.invalidate(reason);
+        assert_eq!(calibrator.active_calibration(), None, "{reason:?}");
+        assert_eq!(calibrator.generation(), 1, "{reason:?}");
+        assert_eq!(calibrator.last_invalidation(), Some(reason), "{reason:?}");
+
+        let estimate = calibrator.estimate_prompt_tokens(&identity, 10, 400);
+        assert_eq!(
+            estimate.source,
+            TokenEstimateSource::HeuristicFallback,
+            "{reason:?}"
+        );
+        assert_eq!(estimate.total_tokens, 400, "{reason:?}");
+        assert_eq!(estimate.prefix_tokens, 0, "{reason:?}");
+        assert_eq!(estimate.suffix_tokens, 400, "{reason:?}");
+    }
+}
+
+#[test]
+fn identity_field_mismatches_fall_back_to_heuristic() {
+    let mut calibrator = PrefixUsageCalibrator::default();
+    let base = calibration_identity(0);
+    assert!(calibrator.record_settled_input_usage(
+        base.clone(),
+        &settled_receipt(Some(100), RealProviderReceipt)
+    ));
+    type IdentityMutator = fn(&mut PrefixCalibrationIdentity);
+    let mutations: [(&str, IdentityMutator); 4] = [
+        ("tools_sha256", |id| {
+            id.tools_sha256 = "tools-b".to_string();
+        }),
+        ("media_sha256", |id| {
+            id.media_sha256 = "media-b".to_string();
+        }),
+        ("model_id", |id| {
+            id.model_id = "gpt-5-mini".to_string();
+        }),
+        ("prefix_sha256", |id| {
+            id.prefix_sha256 = "prefix-b".to_string();
+        }),
+    ];
+    for (label, mutate) in mutations {
+        let mut other = base.clone();
+        mutate(&mut other);
+        let estimate = calibrator.estimate_prompt_tokens(&other, 25, 900);
+        assert_eq!(
+            estimate.source,
+            TokenEstimateSource::HeuristicFallback,
+            "{label} mismatch must fall back"
+        );
+        assert_eq!(estimate.total_tokens, 900, "{label}");
+        assert_eq!(estimate.prefix_tokens, 0, "{label}");
+        assert_eq!(estimate.suffix_tokens, 900, "{label}");
+    }
+
+    let matched = calibrator.estimate_prompt_tokens(&base, 25, 900);
+    assert_eq!(
+        matched.source,
+        TokenEstimateSource::CalibratedPrefixPlusSuffix
+    );
+    assert_eq!(matched.total_tokens, 135);
+}
+
+#[test]
+fn context_window_caps_and_semantics_drive_preflight_window() {
+    let mut calibrator = PrefixUsageCalibrator::new(ContextWindowBudget::new(90_000));
+    assert_eq!(calibrator.window().effective_window_tokens(), 90_000);
+
+    calibrator.set_reported_context_window(Some(200_000));
+    assert_eq!(calibrator.window().effective_window_tokens(), 200_000);
+
+    calibrator.set_user_context_window(Some(64_000));
+    assert_eq!(calibrator.window().effective_window_tokens(), 64_000);
+
+    calibrator.set_user_context_window(None);
+    assert_eq!(calibrator.window().effective_window_tokens(), 200_000);
+
+    calibrator.set_user_context_window(Some(0));
+    assert_eq!(calibrator.window().effective_window_tokens(), 200_000);
+
+    calibrator.set_user_context_window(Some(50_000));
+    calibrator.set_reported_context_window(None);
+    assert_eq!(calibrator.window().effective_window_tokens(), 50_000);
+
+    calibrator.set_user_context_window(None);
+    assert_eq!(calibrator.window().effective_window_tokens(), 90_000);
+
+    let estimate = CalibratedTokenEstimate {
+        total_tokens: 100,
+        prefix_tokens: 0,
+        suffix_tokens: 100,
+        source: TokenEstimateSource::HeuristicFallback,
+    };
+    let mut calibrator = PrefixUsageCalibrator::new(ContextWindowBudget::new(90_000));
+    let independent = calibrator.evaluate_preflight(&estimate, 80, 80, 50_000);
+    assert_eq!(independent.effective_window_tokens, 90_000);
+
+    calibrator.set_window_semantics(ContextWindowSemantics::Shared);
+    let shared = calibrator.evaluate_preflight(&estimate, 80, 80, 50_000);
+    assert_eq!(shared.effective_window_tokens, 40_000);
+
+    calibrator.set_window_semantics(ContextWindowSemantics::Independent);
+    calibrator.window_mut().reported_context_window_tokens = Some(120_000);
+    let overridden = calibrator.evaluate_preflight(&estimate, 80, 80, 50_000);
+    assert_eq!(overridden.effective_window_tokens, 120_000);
+}
+
+#[test]
+fn compaction_trigger_and_hard_cap_share_calibrated_total() {
+    let mut calibrator = PrefixUsageCalibrator::default();
+    calibrator.set_reported_context_window(Some(250));
+    let identity = calibration_identity(0);
+    assert!(calibrator.record_settled_input_usage(
+        identity.clone(),
+        &settled_receipt(Some(100), RealProviderReceipt)
+    ));
+
+    // Calibrated total is 110 + 20 = 130, far below the 1_000 token full heuristic.
+    let estimate = calibrator.estimate_prompt_tokens(&identity, 20, 1_000);
+    assert_eq!(estimate.total_tokens, 130);
+
+    // Hard cap at 80% of 250 is 200 tokens; both flags stay clear at 130 tokens.
+    let decision = calibrator.evaluate_preflight(&estimate, 500, 80, 0);
+    assert_eq!(decision.effective_window_tokens, 250);
+    assert_eq!(decision.estimated_tokens, 130);
+    assert!(!decision.needs_compaction);
+    assert!(!decision.exceeds_hard_cap);
+
+    // Trigger boundary is strict `>`, hard cap boundary is `>=`, both on estimate.total_tokens.
+    let at_trigger = calibrator.evaluate_preflight(&estimate, 130, 80, 0);
+    assert_eq!(at_trigger.estimated_tokens, 130);
+    assert!(!at_trigger.needs_compaction);
+    assert!(!at_trigger.exceeds_hard_cap);
+
+    let above_trigger = calibrator.evaluate_preflight(&estimate, 129, 80, 0);
+    assert_eq!(above_trigger.estimated_tokens, 130);
+    assert!(above_trigger.needs_compaction);
+    assert!(!above_trigger.exceeds_hard_cap);
+
+    // 52% of 250 is exactly 130 -> hard cap reached with the same total.
+    let hard = calibrator.evaluate_preflight(&estimate, 500, 52, 0);
+    assert_eq!(hard.estimated_tokens, 130);
+    assert!(hard.exceeds_hard_cap);
+    assert!(!hard.needs_compaction);
+
+    // Shared peer consumption shrinks the effective window without recomputing the estimate.
+    calibrator.set_window_semantics(ContextWindowSemantics::Shared);
+    let shared = calibrator.evaluate_preflight(&estimate, 100, 80, 100);
+    assert_eq!(shared.effective_window_tokens, 150);
+    assert_eq!(shared.estimated_tokens, 130);
+    assert!(shared.exceeds_hard_cap);
+    assert!(shared.needs_compaction);
 }

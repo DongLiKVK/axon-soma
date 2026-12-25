@@ -27,7 +27,50 @@ pub struct FoldSummaryResult {
     pub key_points: Vec<String>,
 }
 
+pub trait CancelSignal: fmt::Debug + Send + Sync {
+    fn is_cancelled(&self) -> bool;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AtomicCancelSignal(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AtomicCancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl CancelSignal for AtomicCancelSignal {
+    fn is_cancelled(&self) -> bool {
+        self.is_cancelled()
+    }
+}
+
+pub(crate) fn check_cancel(cancel: Option<&dyn CancelSignal>) -> Result<(), LiveCutError> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Err(LiveCutError::CancelledByUser);
+    }
+    Ok(())
+}
+
 pub trait FoldSummarizer: fmt::Debug + Send + Sync {
+    fn summarize_fold_cancellable(
+        &self,
+        req: &FoldSummaryRequest,
+        cancel: Option<&dyn CancelSignal>,
+    ) -> Result<FoldSummaryResult, LiveCutError> {
+        check_cancel(cancel)?;
+        self.summarize_fold(req)
+    }
+
     fn summarize_fold(&self, req: &FoldSummaryRequest) -> Result<FoldSummaryResult, LiveCutError>;
 }
 
@@ -36,6 +79,15 @@ pub struct DeterministicLocalSummarizer;
 
 impl FoldSummarizer for DeterministicLocalSummarizer {
     fn summarize_fold(&self, req: &FoldSummaryRequest) -> Result<FoldSummaryResult, LiveCutError> {
+        self.summarize_fold_cancellable(req, None)
+    }
+
+    fn summarize_fold_cancellable(
+        &self,
+        req: &FoldSummaryRequest,
+        cancel: Option<&dyn CancelSignal>,
+    ) -> Result<FoldSummaryResult, LiveCutError> {
+        check_cancel(cancel)?;
         let title = req
             .title_hint
             .as_deref()
@@ -48,15 +100,17 @@ impl FoldSummarizer for DeterministicLocalSummarizer {
             .iter()
             .take(MAX_KEY_POINTS)
             .map(|seg| {
+                check_cancel(cancel)?;
                 let excerpt = normalize_single_line(&seg.content);
                 let raw_point = if excerpt.is_empty() {
                     format!("[{:?}:{}]", seg.kind, seg.segment_id)
                 } else {
                     format!("[{:?}:{}] {excerpt}", seg.kind, seg.segment_id)
                 };
-                truncate_chars(&raw_point, MAX_KEY_POINT_CHARS)
+                Ok(truncate_chars(&raw_point, MAX_KEY_POINT_CHARS))
             })
-            .collect();
+            .collect::<Result<_, LiveCutError>>()?;
+        check_cancel(cancel)?;
 
         let max_bytes = req.max_summary_bytes.max(MIN_SUMMARY_BYTES);
         let mut raw_summary = format!(

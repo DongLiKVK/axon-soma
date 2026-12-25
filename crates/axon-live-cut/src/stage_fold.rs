@@ -23,6 +23,15 @@ pub fn maybe_build_stage_fold_notice(
     segments: &[CanonicalSegment],
     policy: &LiveCutPolicy,
 ) -> Option<String> {
+    maybe_build_stage_fold_notice_with_estimate(segments, policy, None)
+}
+
+#[must_use]
+pub fn maybe_build_stage_fold_notice_with_estimate(
+    segments: &[CanonicalSegment],
+    policy: &LiveCutPolicy,
+    estimated_tokens_override: Option<u64>,
+) -> Option<String> {
     if segments.is_empty() || policy.chars_per_token_estimate == 0 {
         return None;
     }
@@ -33,11 +42,11 @@ pub fn maybe_build_stage_fold_notice(
         return None;
     }
 
-    let estimated_tokens = estimate_tokens(segments, policy.chars_per_token_estimate);
-    let notice_threshold = policy
-        .context_window_tokens
-        .saturating_mul(u64::from(policy.stage_fold_notice_ratio_pct))
-        / 100;
+    let estimated_tokens = estimated_tokens_override
+        .unwrap_or_else(|| estimate_tokens(segments, policy.chars_per_token_estimate));
+    let window = policy.effective_context_window_tokens();
+    let notice_threshold =
+        window.saturating_mul(u64::from(policy.stage_fold_notice_ratio_pct)) / 100;
 
     let spine_checkpoint_count = segments
         .iter()
@@ -67,21 +76,29 @@ pub fn maybe_build_stage_fold_notice(
          Foldable segment range: {first_id}..={last_id} ({} segments: [{ids_csv}]).\n\
          You may consolidate completed work by calling compact_context(action=\"fold\", start_segment_id=\"{first_id}\", end_segment_id=\"{last_id}\", title=\"...\").\n\
          </live_compact_notice>",
-        policy.context_window_tokens,
+        window,
         foldable.len()
     ))
 }
 
 #[must_use]
 pub fn needs_hard_cap_fallback(segments: &[CanonicalSegment], policy: &LiveCutPolicy) -> bool {
-    if policy.chars_per_token_estimate == 0 || policy.context_window_tokens == 0 {
+    needs_hard_cap_fallback_with_estimate(segments, policy, None)
+}
+
+#[must_use]
+pub fn needs_hard_cap_fallback_with_estimate(
+    segments: &[CanonicalSegment],
+    policy: &LiveCutPolicy,
+    estimated_tokens_override: Option<u64>,
+) -> bool {
+    let window = policy.effective_context_window_tokens();
+    if policy.chars_per_token_estimate == 0 || window == 0 {
         return false;
     }
-    let estimated_tokens = estimate_tokens(segments, policy.chars_per_token_estimate);
-    let hard_cap_threshold = policy
-        .context_window_tokens
-        .saturating_mul(u64::from(policy.hard_cap_ratio_pct))
-        / 100;
+    let estimated_tokens = estimated_tokens_override
+        .unwrap_or_else(|| estimate_tokens(segments, policy.chars_per_token_estimate));
+    let hard_cap_threshold = window.saturating_mul(u64::from(policy.hard_cap_ratio_pct)) / 100;
     estimated_tokens >= hard_cap_threshold
 }
 
