@@ -101,6 +101,7 @@
     if (studioToast) {
       studioToast.textContent = msg;
       studioToast.classList.remove("is-hidden");
+      studioToast.classList.add("is-shown");
       studioToast.style.background = isError ? "var(--err)" : "var(--ink)";
       studioToast.style.color = isError ? "#ffffff" : "var(--bg-canvas)";
     }
@@ -108,19 +109,37 @@
     state.toastTimer = setTimeout(() => {
       if (bar && bar.textContent === msg) bar.textContent = "";
       if (studioToast && studioToast.textContent === msg) {
-        studioToast.classList.add("is-hidden");
+        studioToast.classList.remove("is-shown");
       }
-    }, 3600);
+    }, 3200);
   }
 
-  function syncWelcomeVisibility() {
-    document.documentElement.setAttribute("data-empty", String(!state.hasConversation));
+  function syncWelcomeVisibility(animate) {
     const hero = $("welcome-hero");
     const stream = $("event-stream");
-    if (!hero || !stream) return;
-    const showHero = state.viewMode === "studio" && !state.hasConversation;
-    hero.classList.toggle("is-hidden", !showHero);
-    stream.classList.toggle("is-hidden", showHero);
+    const prevEmpty = document.documentElement.getAttribute("data-empty");
+    const nextEmpty = String(!state.hasConversation);
+    const apply = () => {
+      document.documentElement.setAttribute("data-empty", nextEmpty);
+      if (!hero || !stream) return;
+      const showHero = state.viewMode === "studio" && !state.hasConversation;
+      hero.classList.toggle("is-hidden", !showHero);
+      stream.classList.toggle("is-hidden", showHero);
+    };
+    const prefersReduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (
+      animate &&
+      prevEmpty !== null &&
+      prevEmpty !== nextEmpty &&
+      state.viewMode === "studio" &&
+      document.startViewTransition &&
+      !prefersReduced
+    ) {
+      document.startViewTransition(apply);
+    } else {
+      apply();
+    }
   }
 
   function updateDomCap() {
@@ -256,8 +275,9 @@
       isTechLog: Boolean(isTechLog),
     };
     if (!item.isTechLog) {
+      const wasEmpty = !state.hasConversation;
       state.hasConversation = true;
-      syncWelcomeVisibility();
+      syncWelcomeVisibility(wasEmpty);
     }
     state.feedItems.push(item);
     const stream = $("event-stream");
@@ -311,14 +331,14 @@
     return null;
   }
 
-  function resetFeed(detail, page) {
+  function resetFeed(detail, page, animate) {
     state.feedItems = [];
     state.streamingCard = null;
     state.hasConversation = false;
     $("event-stream").replaceChildren();
     if (!detail) {
       updateDomCap();
-      syncWelcomeVisibility();
+      syncWelcomeVisibility(animate);
       return;
     }
     appendFeed(
@@ -340,7 +360,7 @@
         appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich, false);
       }
     }
-    syncWelcomeVisibility();
+    syncWelcomeVisibility(animate);
   }
 
   async function loadOlderRecords() {
@@ -446,6 +466,7 @@
     const toggle = $("btn-toggle-inspector");
     if (!drawer) return;
     drawer.classList.toggle("is-collapsed", !open);
+    drawer.inert = !open;
     if (toggle) toggle.setAttribute("aria-expanded", String(open));
     if (open && tabName) {
       const btn = document.querySelector(`[data-drawer-tab="${tabName}"]`);
@@ -459,6 +480,7 @@
     const expandBtn = $("btn-expand-sidebar");
     if (!rail) return;
     rail.classList.toggle("is-collapsed", collapsed);
+    rail.inert = collapsed;
     if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(!collapsed));
     if (expandBtn) {
       expandBtn.classList.toggle("is-hidden", !collapsed);
@@ -502,7 +524,7 @@
         provider_id: "axon-local",
         timestamp_ms: Date.now(),
       });
-      await selectSession(sid);
+      await selectSession(sid, true);
       const input = $("studio-input");
       if (input) input.focus();
     } catch (err) {
@@ -784,7 +806,7 @@
     }
   }
 
-  async function selectSession(sessionId) {
+  async function selectSession(sessionId, animate) {
     state.activeSessionId = sessionId;
     const detail = await API.attachClient(sessionId, {
       client_id: CLIENT_ID,
@@ -800,7 +822,7 @@
     } catch {
       page = { records: (detail.records || []).slice(-50), has_more: false, oldest_seq: null, total_records: (detail.records || []).length };
     }
-    resetFeed(detail, page);
+    resetFeed(detail, page, animate);
     state.pendingApprovals.clear();
     state.approvalCards.clear();
     updateApprovalsBadge();
@@ -1796,6 +1818,7 @@
     window.addEventListener("pagehide", notifyWindowClosed);
     window.addEventListener("beforeunload", notifyWindowClosed);
     setSidebarCollapsed(window.innerWidth < 900);
+    setInspectorOpen(false);
     if (window.matchMedia) {
       const mql = window.matchMedia("(prefers-color-scheme: dark)");
       mql.addEventListener("change", (e) => {
