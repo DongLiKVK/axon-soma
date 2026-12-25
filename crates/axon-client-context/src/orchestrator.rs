@@ -1,13 +1,16 @@
-use axon_budget::BudgetLedger;
-use axon_cache::{CacheBreakpointPolicy, canonicalize_segment};
-use axon_live_cut::{CompactionRequest, LiveCutPolicy, compact_prompt};
+use axon_budget::{BudgetLedger, TokenEstimateSource, compute_calibrated_token_estimate};
+use axon_cache::{CacheBreakpointPolicy, canonicalize_segment, compute_prefix_fingerprint};
+use axon_live_cut::{CompactionRequest, LiveCutPolicy, compact_prompt, estimate_tokens};
 use axon_memory::MemoryStore;
 use axon_ops_adapter::{LoadedToolSchema, OpsProvider};
-use axon_protocol::{AttachmentRef, AttributedFragment, CanonicalSegment, SegmentKind, TrustTier};
+use axon_protocol::{
+    AttachmentRef, AttributedFragment, CanonicalSegment, PrefixCalibrationIdentity, SegmentKind,
+    TrustTier, sha256_hex,
+};
 
 use crate::{
     AttachmentStore, ContextAssemblyOutcome, ContextAssemblyRequest, ContextError,
-    require_non_empty,
+    ImageDehydrationPolicy, dehydrate_segments_for_projection, require_non_empty,
 };
 
 const DEFAULT_RESULT_PREVIEW_MAX_BYTES: usize = 4096;
@@ -20,6 +23,7 @@ pub struct ContextOrchestrator {
     pub live_cut_policy: LiveCutPolicy,
     pub breakpoint_policy: CacheBreakpointPolicy,
     pub result_preview_max_bytes: usize,
+    pub dehydration_policy: ImageDehydrationPolicy,
 }
 
 impl Default for ContextOrchestrator {
@@ -28,6 +32,7 @@ impl Default for ContextOrchestrator {
             live_cut_policy: LiveCutPolicy::default(),
             breakpoint_policy: CacheBreakpointPolicy::default(),
             result_preview_max_bytes: DEFAULT_RESULT_PREVIEW_MAX_BYTES,
+            dehydration_policy: ImageDehydrationPolicy::default(),
         }
     }
 }
@@ -43,6 +48,7 @@ impl ContextOrchestrator {
             live_cut_policy,
             breakpoint_policy,
             result_preview_max_bytes,
+            dehydration_policy: ImageDehydrationPolicy::default(),
         }
     }
 
@@ -55,19 +61,87 @@ impl ContextOrchestrator {
         budget: Option<&BudgetLedger>,
     ) -> Result<ContextAssemblyOutcome, ContextError> {
         validate_request_metadata(req)?;
-        let budget_warnings = check_real_budget(budget)?;
-        let verified_attachments = verify_attachments(&req.attachments, attachments)?;
+        let mut budget_warnings = check_real_budget(budget)?;
+        validate_request_fragments(&req.fragments)?;
+        let mut all_attachment_refs = req.attachments.clone();
+        for fragment in &req.fragments {
+            for att in &fragment.attachments {
+                if !all_attachment_refs
+                    .iter()
+                    .any(|existing| existing.sha256 == att.sha256 && existing.id == att.id)
+                {
+                    all_attachment_refs.push(att.clone());
+                }
+            }
+        }
+        let verified_attachments = verify_attachments(&all_attachment_refs, attachments)?;
         let (loaded_tool_schemas, preview_fragments) =
             load_tools_and_previews(req, ops, self.result_preview_max_bytes)?;
 
-        validate_request_fragments(&req.fragments)?;
         let (recalled_memory_ids, recalled_fragments) = recall_memory(req, memory)?;
-        let segments = build_canonical_segments(
+        let mut segments = build_canonical_segments(
             req,
             &recalled_fragments,
             &preview_fragments,
-            &verified_attachments,
+            &req.attachments,
         );
+
+        let tools_sha256 = compute_tools_sha256(&loaded_tool_schemas);
+        let mut identity = build_prefix_identity(
+            req,
+            &segments,
+            &tools_sha256,
+            &compute_media_sha256(&segments),
+        );
+        let (mut full_heuristic, mut suffix_heuristic) = estimate_full_and_suffix(
+            &segments,
+            identity.prefix_segment_count,
+            &self.live_cut_policy,
+        );
+        let mut estimate = compute_calibrated_token_estimate(
+            req.prefix_calibration.as_ref(),
+            &identity,
+            suffix_heuristic,
+            full_heuristic,
+        );
+        let effective_window_tokens = req.window_budget.as_ref().map_or_else(
+            || self.live_cut_policy.effective_context_window_tokens(),
+            |wb| wb.effective_budget_for_usage(req.shared_peer_tokens),
+        );
+
+        let dehydrated_images = dehydrate_segments_for_projection(
+            &mut segments,
+            &self.dehydration_policy,
+            estimate.total_tokens,
+            effective_window_tokens,
+            req.checkpoint_dehydrate,
+        );
+        if !dehydrated_images.is_empty() {
+            identity = build_prefix_identity(
+                req,
+                &segments,
+                &tools_sha256,
+                &compute_media_sha256(&segments),
+            );
+            (full_heuristic, suffix_heuristic) = estimate_full_and_suffix(
+                &segments,
+                identity.prefix_segment_count,
+                &self.live_cut_policy,
+            );
+            estimate = compute_calibrated_token_estimate(
+                req.prefix_calibration.as_ref(),
+                &identity,
+                suffix_heuristic,
+                full_heuristic,
+            );
+        }
+
+        if req.window_budget.is_some() && estimate.total_tokens > effective_window_tokens {
+            budget_warnings.push(format!(
+                "calibrated input tokens ({}) exceed effective context window ({effective_window_tokens})",
+                estimate.total_tokens
+            ));
+        }
 
         let compaction_req = CompactionRequest {
             session_id: req.session_id.clone(),
@@ -83,14 +157,15 @@ impl ContextOrchestrator {
             confirmed_watermark: req.confirmed_watermark.clone(),
             capabilities: req.capabilities.clone(),
             previous_plan_id: req.previous_plan_id,
-            calibrated_tokens_override: None,
-            dehydrate_on_checkpoint: false,
+            calibrated_tokens_override: Some(estimate.total_tokens),
+            dehydrate_on_checkpoint: req.checkpoint_dehydrate,
         };
-        let outcome = compact_prompt(
+        let mut outcome = compact_prompt(
             &compaction_req,
             &self.live_cut_policy,
             &self.breakpoint_policy,
         )?;
+        outcome.report.dehydrated_image_count = dehydrated_images.len();
 
         Ok(ContextAssemblyOutcome {
             plan: outcome.plan,
@@ -100,6 +175,11 @@ impl ContextOrchestrator {
             loaded_tool_schemas,
             verified_attachments,
             budget_warnings,
+            effective_input_tokens: estimate.total_tokens,
+            used_prefix_calibration: estimate.source
+                == TokenEstimateSource::CalibratedPrefixPlusSuffix,
+            prefix_identity: identity,
+            dehydrated_images,
         })
     }
 }
@@ -268,7 +348,7 @@ fn build_canonical_segments(
             fragment.trust_tier,
             idx < cacheable_until,
             fragment.content.clone(),
-            Vec::new(),
+            fragment.attachments.clone(),
         );
         if !fragment.tool_calls.is_empty() {
             seg = seg.with_tool_calls(fragment.tool_calls.clone());
@@ -317,4 +397,52 @@ fn build_attachment_segment(
         attachments.to_vec(),
     );
     canonicalize_segment(&seg)
+}
+
+fn compute_tools_sha256(tools: &[LoadedToolSchema]) -> String {
+    let schemas: Vec<_> = tools.iter().map(|t| &t.schema).collect();
+    let bytes = serde_json::to_vec(&schemas).unwrap_or_default();
+    sha256_hex(&bytes)
+}
+
+fn compute_media_sha256(segments: &[CanonicalSegment]) -> String {
+    let mut parts = Vec::new();
+    for seg in segments {
+        for att in &seg.attachments {
+            parts.push(format!("{}:{}:{}", att.id, att.media_type, att.sha256));
+        }
+    }
+    sha256_hex(parts.join("\n").as_bytes())
+}
+
+fn build_prefix_identity(
+    req: &ContextAssemblyRequest,
+    segments: &[CanonicalSegment],
+    tools_sha256: &str,
+    media_sha256: &str,
+) -> PrefixCalibrationIdentity {
+    let prefix_segment_count = segments.iter().take_while(|seg| seg.cacheable).count();
+    let prefix_fp = compute_prefix_fingerprint(&segments[..prefix_segment_count]);
+    PrefixCalibrationIdentity {
+        generation: req.calibration_generation,
+        prefix_sha256: prefix_fp.prefix_sha256,
+        prefix_segment_count,
+        tools_sha256: tools_sha256.to_string(),
+        media_sha256: media_sha256.to_string(),
+        model_id: req.model_id.clone(),
+        provider_id: req.provider_id.clone(),
+    }
+}
+
+fn estimate_full_and_suffix(
+    segments: &[CanonicalSegment],
+    prefix_segment_count: usize,
+    policy: &LiveCutPolicy,
+) -> (u64, u64) {
+    let full = estimate_tokens(segments, policy.chars_per_token_estimate);
+    let suffix = estimate_tokens(
+        &segments[prefix_segment_count.min(segments.len())..],
+        policy.chars_per_token_estimate,
+    );
+    (full, suffix)
 }

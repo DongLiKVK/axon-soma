@@ -11,7 +11,8 @@ use axon_live_cut::{CompactionReport, LiveCutError};
 use axon_memory::{MemoryError, MemoryQuery};
 use axon_ops_adapter::{LoadedToolSchema, OpsError, ResultHandle};
 use axon_protocol::{
-    AttachmentRef, AttributedFragment, CanonicalSegment, ConfirmedWatermark, PromptPlan,
+    AttachmentRef, AttributedFragment, CanonicalSegment, ConfirmedWatermark, ContextWindowBudget,
+    DehydratedImageReceipt, PrefixCalibrationIdentity, PrefixUsageCalibration, PromptPlan,
     ProtocolError, ProviderCapabilities, SessionMode, TrustTier, sha256_hex,
 };
 use axon_session::SessionError;
@@ -19,10 +20,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod dehydrate;
 mod orchestrator;
 #[cfg(test)]
 mod tests;
 
+pub use dehydrate::*;
 pub use orchestrator::*;
 
 /// Errors produced during L3 context assembly, attachment verification, or budget enforcement.
@@ -209,6 +212,16 @@ pub struct ContextAssemblyRequest {
     pub confirmed_watermark: Option<ConfirmedWatermark>,
     pub capabilities: Option<ProviderCapabilities>,
     pub previous_plan_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_calibration: Option<PrefixUsageCalibration>,
+    #[serde(default)]
+    pub calibration_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_budget: Option<ContextWindowBudget>,
+    #[serde(default)]
+    pub shared_peer_tokens: u64,
+    #[serde(default)]
+    pub checkpoint_dehydrate: bool,
 }
 
 /// Output of a completed L3 context assembly pass.
@@ -221,6 +234,11 @@ pub struct ContextAssemblyOutcome {
     pub loaded_tool_schemas: Vec<LoadedToolSchema>,
     pub verified_attachments: Vec<AttachmentRef>,
     pub budget_warnings: Vec<String>,
+    pub effective_input_tokens: u64,
+    pub used_prefix_calibration: bool,
+    pub prefix_identity: PrefixCalibrationIdentity,
+    #[serde(default)]
+    pub dehydrated_images: Vec<DehydratedImageReceipt>,
 }
 
 pub(crate) fn validate_sha256_hex(sha256: &str) -> Result<(), ContextError> {

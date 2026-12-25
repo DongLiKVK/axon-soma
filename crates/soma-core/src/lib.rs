@@ -32,7 +32,7 @@ use axon_protocol::{
     ConfirmedWatermark, PromptPlan, ProtocolError, ProviderUsageReceipt, SessionMode,
     ToolAccessMode, ToolCallRequest, ToolCallResult, TrustTier, UsageProvenance,
 };
-use axon_session::{RolloutRecord, SessionError};
+use axon_session::{CompactionTerminalStatus, RolloutRecord, SessionError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -264,6 +264,36 @@ pub enum BridgeEvent {
         enabled: bool,
         status: String,
     },
+    PrefillHeartbeat {
+        session_id: String,
+        turn_index: u64,
+        elapsed_secs: u64,
+        estimated_context_tokens: u64,
+    },
+    CompactionStarted {
+        session_id: String,
+        compaction_id: String,
+        turn_index: u64,
+        trigger_reason: String,
+    },
+    CompactionFinished {
+        session_id: String,
+        compaction_id: String,
+        turn_index: u64,
+        status: CompactionTerminalStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fold_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    DiffAnnotationsUpdated {
+        session_id: String,
+        count: usize,
+    },
+    SwarmProjected {
+        session_id: String,
+        projection: SwarmProjection,
+    },
 }
 
 impl BridgeEvent {
@@ -292,7 +322,12 @@ impl BridgeEvent {
             | Self::ApprovalRequested { session_id, .. }
             | Self::ApprovalResolved { session_id, .. }
             | Self::ToolCallFinished { session_id, .. }
-            | Self::ExtensionStateChanged { session_id, .. } => session_id,
+            | Self::ExtensionStateChanged { session_id, .. }
+            | Self::PrefillHeartbeat { session_id, .. }
+            | Self::CompactionStarted { session_id, .. }
+            | Self::CompactionFinished { session_id, .. }
+            | Self::DiffAnnotationsUpdated { session_id, .. }
+            | Self::SwarmProjected { session_id, .. } => session_id,
         }
     }
 }
@@ -562,4 +597,89 @@ pub struct CompactSessionResponse {
     pub shadow_ref: Option<String>,
     pub replaced_count: usize,
     pub summary_preview: String,
+}
+
+/// Staged line-level review annotation bound to a diff file and line range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAnnotation {
+    pub id: String,
+    pub file_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/annotations`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddDiffAnnotationRequest {
+    pub file_path: String,
+    pub start_line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/annotations/feed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedAnnotationsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub clear_after_feed: bool,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Response payload for `POST /v1/sessions/{id}/annotations/feed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedAnnotationsResponse {
+    pub annotation_count: usize,
+    pub formatted_prompt: String,
+    pub cleared: bool,
+    pub turn_outcome: TurnOutcome,
+}
+
+/// Formats staged line-level diff annotations into a structured repair prompt for the Agent.
+#[must_use]
+pub fn format_annotations_for_agent(
+    annotations: &[DiffAnnotation],
+    instruction: Option<&str>,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("Please address the following staged line-level review annotations:".to_string());
+    for (idx, ann) in annotations.iter().enumerate() {
+        let range = if ann.start_line == ann.end_line {
+            format!("L{}", ann.start_line)
+        } else {
+            format!("L{}-L{}", ann.start_line, ann.end_line)
+        };
+        let side = ann
+            .side
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{}. `{}` ({range}{side}): {}",
+            idx + 1,
+            ann.file_path,
+            ann.comment.trim()
+        ));
+    }
+    if let Some(extra) = instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(String::new());
+        lines.push(format!("Additional instruction: {extra}"));
+    }
+    lines.join("\n")
 }

@@ -3,25 +3,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axon_budget::{BudgetLedger, BudgetLimits};
+use axon_budget::{
+    BudgetLedger, BudgetLimits, CalibrationInvalidationReason, PrefixUsageCalibrator,
+};
 use axon_cache::CacheBreakpointPolicy;
 use axon_client_context::{ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore};
 use axon_gateway::{
     CancelToken, GatewayClient, GatewayConfig, GatewayError, OpenAiStreamDelta, ProviderAuth,
 };
 use axon_live_cut::{
-    CompactionRequest, CutPhase, CutRuntimeState, DEFAULT_SHADOW_MAX_BYTES,
-    DeterministicLocalSummarizer, IngressPolicy, LiveCutPolicy, ShadowVault,
-    compact_prompt_with_shadow, estimate_tokens, execute_stage_fold, maybe_build_stage_fold_notice,
-    needs_hard_cap_fallback, offload_tool_output,
+    AtomicCancelSignal, CancelSignal, CompactionCircuitBreaker, CompactionLock, CompactionRequest,
+    CutPhase, CutRuntimeState, DEFAULT_SHADOW_MAX_BYTES, DeterministicLocalSummarizer,
+    IngressPolicy, LiveCutError, LiveCutPolicy, ShadowVault, compact_prompt_with_shadow,
+    estimate_tokens, execute_stage_fold, maybe_build_stage_fold_notice_with_estimate,
+    needs_hard_cap_fallback_with_estimate, offload_tool_output,
+    run_compaction_with_guaranteed_closure,
 };
 use axon_memory::{
     JsonlMemoryStore, MemoryEntry, MemoryProvenance, MemoryQuery, MemoryRecallHit, MemoryStore,
 };
 use axon_observability::{
-    CacheEconomicsSummary, CutUsageTracker, JsonlSpineDecisionsLog, JsonlTraceSink,
-    RolloutAuditExport, SpineDecisionKind, SpineDecisionRecord, TraceEventKind, TraceLevel,
-    TraceSink,
+    CacheEconomicsSummary, CutUsageTracker, DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS,
+    JsonlSpineDecisionsLog, JsonlTraceSink, RolloutAuditExport, SpineDecisionKind,
+    SpineDecisionRecord, TraceEventKind, TraceLevel, TraceSink,
 };
 use axon_ops_adapter::{
     CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, ResultHandle,
@@ -34,21 +38,26 @@ use axon_protocol::{
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::{
-    AttachClientRequest, AttachedClient, AxonDispatchParams, AxonEngineClient, AxonEngineConfig,
-    AxonEngineHealth, AxonEngineStatus, BridgeEvent, CompactSessionRequest, CompactSessionResponse,
-    ConfigureGatewayRequest, CreateSessionRequest, DEFAULT_MAX_AUTO_TOOL_ROUNDS,
-    ExtensionRecordView, ExtensionRegistry, ExtensionsOverview, GatewayApiFormat,
-    GatewayStatusView, HookBatchReport, HookDecision, HookEventV1, InstallExtensionRequest,
-    InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps, MAX_ALLOWED_AUTO_TOOL_ROUNDS,
-    McpCallError, McpRuntime, PendingToolApproval, PermissionMode, ResolveApprovalRequest,
-    RolloutPage, SessionDetail, SessionSummary, SomaError, SubmitTurnRequest,
-    ToggleExtensionRequest, ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview, TurnOutcome,
-    ViewMode, WorkspaceConfigView, WriteMemoryRequest, run_hooks,
+    AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AttachedClient,
+    AxonDispatchParams, AxonEngineClient, AxonEngineConfig, AxonEngineHealth, AxonEngineStatus,
+    BridgeEvent, CompactSessionRequest, CompactSessionResponse, ConfigureGatewayRequest,
+    CreateSessionRequest, DEFAULT_MAX_AUTO_TOOL_ROUNDS, DiffAnnotation, ExtensionRecordView,
+    ExtensionRegistry, ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse,
+    GatewayApiFormat, GatewayStatusView, GitCommitRequest, HookBatchReport, HookDecision,
+    HookEventV1, InstallExtensionRequest, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps,
+    MAX_ALLOWED_AUTO_TOOL_ROUNDS, McpCallError, McpRuntime, PendingToolApproval, PermissionMode,
+    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, RolloutPage, SessionDetail,
+    SessionSummary, SomaError, SubmitTurnRequest, SwarmProjection, ToggleExtensionRequest,
+    ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview, TurnOutcome, ViewMode,
+    WorkspaceActionResponse, WorkspaceConfigView, WorkspaceGitStatus, WriteMemoryRequest,
+    format_annotations_for_agent, run_hooks,
 };
 
 const BROADCAST_CAPACITY: usize = 128;
@@ -92,6 +101,11 @@ struct ActiveSession {
     attached_clients: BTreeMap<String, AttachedClient>,
     pending_approvals: BTreeMap<String, PendingToolApproval>,
     last_plan_id: Option<Uuid>,
+    calibrator: PrefixUsageCalibrator,
+    last_model_id: String,
+    compaction_lock: Arc<CompactionLock>,
+    compaction_breaker: CompactionCircuitBreaker,
+    staged_annotations: Vec<DiffAnnotation>,
 }
 
 impl ActiveSession {
@@ -242,6 +256,8 @@ pub struct SessionBridge {
     events: broadcast::Sender<BridgeEvent>,
     max_auto_tool_rounds: RwLock<usize>,
     active_cancels: RwLock<BTreeMap<String, CancelToken>>,
+    prefill_heartbeat_threshold_ms: RwLock<u64>,
+    prefill_heartbeat_interval_ms: RwLock<u64>,
 }
 
 impl Drop for SessionBridge {
@@ -313,9 +329,19 @@ impl SessionBridge {
             events,
             max_auto_tool_rounds: RwLock::new(DEFAULT_MAX_AUTO_TOOL_ROUNDS),
             active_cancels: RwLock::new(BTreeMap::new()),
+            prefill_heartbeat_threshold_ms: RwLock::new(
+                DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS * 1_000,
+            ),
+            prefill_heartbeat_interval_ms: RwLock::new(1_000),
         };
         bridge.reconcile_mcp_runtime();
         Ok(bridge)
+    }
+
+    /// Configures prefill silence heartbeat timing (used by tests and tuning).
+    pub fn set_prefill_heartbeat_timing(&self, threshold_ms: u64, interval_ms: u64) {
+        *self.prefill_heartbeat_threshold_ms.write() = threshold_ms.max(10);
+        *self.prefill_heartbeat_interval_ms.write() = interval_ms.max(10);
     }
 
     /// Sets the default maximum automatic tool rounds per turn (clamped to `1..=MAX_ALLOWED_AUTO_TOOL_ROUNDS`).
@@ -531,6 +557,11 @@ impl SessionBridge {
             attached_clients: BTreeMap::new(),
             pending_approvals: BTreeMap::new(),
             last_plan_id: None,
+            calibrator: PrefixUsageCalibrator::default(),
+            last_model_id: req.model_id.clone(),
+            compaction_lock: Arc::new(CompactionLock::default()),
+            compaction_breaker: CompactionCircuitBreaker::default(),
+            staged_annotations: Vec::new(),
         };
         let summary = active.summary();
         sessions.insert(req.session_id, active);
@@ -1110,6 +1141,12 @@ impl SessionBridge {
             } else {
                 requested_tool_names
             };
+            if active.last_model_id != model_for_gw {
+                active
+                    .calibrator
+                    .invalidate(CalibrationInvalidationReason::ModelSwitched);
+                active.last_model_id = model_for_gw.clone();
+            }
             let assemble_req = ContextAssemblyRequest {
                 session_id: snap.session_id.clone(),
                 session_mode: snap.mode,
@@ -1124,6 +1161,11 @@ impl SessionBridge {
                 confirmed_watermark: snap.confirmed_watermark.clone(),
                 capabilities: None,
                 previous_plan_id: active.last_plan_id,
+                prefix_calibration: active.calibrator.active_calibration().cloned(),
+                calibration_generation: active.calibrator.generation(),
+                window_budget: Some(active.calibrator.window().clone()),
+                shared_peer_tokens: 0,
+                checkpoint_dehydrate: false,
             };
             let ops_view = BridgeOpsView {
                 workspace: self.ops.as_ref(),
@@ -1152,6 +1194,7 @@ impl SessionBridge {
                 CutPhase::MidTurn
             };
             let step_index = active.ledger.records().len() as u64 + 1;
+            let effective_est = outcome.effective_input_tokens;
             let cut_req = CompactionRequest {
                 session_id: snap.session_id.clone(),
                 session_mode: snap.mode,
@@ -1163,7 +1206,7 @@ impl SessionBridge {
                 confirmed_watermark: snap.confirmed_watermark.clone(),
                 capabilities: None,
                 previous_plan_id: active.last_plan_id,
-                calibrated_tokens_override: None,
+                calibrated_tokens_override: Some(effective_est),
                 dehydrate_on_checkpoint: false,
             };
             let cut_outcome = compact_prompt_with_shadow(
@@ -1179,6 +1222,9 @@ impl SessionBridge {
             .map_err(|err| SomaError::Context(err.to_string()))?;
 
             if cut_outcome.report.folded_segment_count > 0 {
+                active
+                    .calibrator
+                    .invalidate(CalibrationInvalidationReason::Compaction);
                 let saved = cut_outcome
                     .report
                     .estimated_tokens_before
@@ -1233,8 +1279,11 @@ impl SessionBridge {
 
             let mut out_segs = outcome.plan.stable_prefix_segments.clone();
             out_segs.extend(outcome.plan.dynamic_suffix_segments.clone());
-            if needs_hard_cap_fallback(&out_segs, &live_cut_policy)
-                && let Some(ref vault) = active.shadow
+            if needs_hard_cap_fallback_with_estimate(
+                &out_segs,
+                &live_cut_policy,
+                Some(effective_est),
+            ) && let Some(ref vault) = active.shadow
             {
                 let foldable = select_foldable_segments(&out_segs);
                 if !foldable.is_empty() {
@@ -1301,6 +1350,9 @@ impl SessionBridge {
                                 fold.fold_id
                             ),
                         })?;
+                        active
+                            .calibrator
+                            .invalidate(CalibrationInvalidationReason::Compaction);
                         active.cut_usage.record_cut_event(
                             fold.fold_id,
                             turn_index,
@@ -1322,7 +1374,11 @@ impl SessionBridge {
                     },
                 )?;
             }
-            let stage_fold_notice = maybe_build_stage_fold_notice(&out_segs, &live_cut_policy);
+            let stage_fold_notice = maybe_build_stage_fold_notice_with_estimate(
+                &out_segs,
+                &live_cut_policy,
+                Some(effective_est),
+            );
             active.last_plan_id = Some(outcome.plan.plan_id);
             (turn_index, outcome, model_for_gw, stage_fold_notice)
         };
@@ -1384,43 +1440,56 @@ impl SessionBridge {
 
         let delta_tx = self.events.clone();
         let delta_session = session_id.to_string();
+        let first_token_seen = Arc::new(AtomicBool::new(false));
+        let hb_guard = self.spawn_prefill_heartbeat(
+            session_id.to_string(),
+            turn_index,
+            assembly.effective_input_tokens,
+            Arc::clone(&first_token_seen),
+        );
         let gw_res = match gw.api_format {
             GatewayApiFormat::OpenaiCompat => {
                 gw.client
-                    .send_openai_chat_stream_cancellable(&gw_req, cancel, |ev| match ev {
-                        OpenAiStreamDelta::Text(chunk) => {
-                            let _ = delta_tx.send(BridgeEvent::TurnDelta {
-                                session_id: delta_session.clone(),
-                                turn_index,
-                                delta: chunk.to_string(),
-                            });
-                        }
-                        OpenAiStreamDelta::Reasoning(chunk) => {
-                            let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
-                                session_id: delta_session.clone(),
-                                turn_index,
-                                delta: chunk.to_string(),
-                            });
+                    .send_openai_chat_stream_cancellable(&gw_req, cancel, |ev| {
+                        first_token_seen.store(true, Ordering::Release);
+                        match ev {
+                            OpenAiStreamDelta::Text(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                            OpenAiStreamDelta::Reasoning(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
                         }
                     })
                     .await
             }
             GatewayApiFormat::AnthropicMessages => {
                 gw.client
-                    .send_anthropic_messages_stream_cancellable(&gw_req, cancel, |ev| match ev {
-                        OpenAiStreamDelta::Text(chunk) => {
-                            let _ = delta_tx.send(BridgeEvent::TurnDelta {
-                                session_id: delta_session.clone(),
-                                turn_index,
-                                delta: chunk.to_string(),
-                            });
-                        }
-                        OpenAiStreamDelta::Reasoning(chunk) => {
-                            let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
-                                session_id: delta_session.clone(),
-                                turn_index,
-                                delta: chunk.to_string(),
-                            });
+                    .send_anthropic_messages_stream_cancellable(&gw_req, cancel, |ev| {
+                        first_token_seen.store(true, Ordering::Release);
+                        match ev {
+                            OpenAiStreamDelta::Text(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
+                            OpenAiStreamDelta::Reasoning(chunk) => {
+                                let _ = delta_tx.send(BridgeEvent::ReasoningDelta {
+                                    session_id: delta_session.clone(),
+                                    turn_index,
+                                    delta: chunk.to_string(),
+                                });
+                            }
                         }
                     })
                     .await
@@ -1429,6 +1498,7 @@ impl SessionBridge {
             GatewayApiFormat::AxonProtocol if stream => {
                 gw.client
                     .send_stream_with_callback(&gw_req, |chunk| {
+                        first_token_seen.store(true, Ordering::Release);
                         let _ = delta_tx.send(BridgeEvent::TurnDelta {
                             session_id: delta_session.clone(),
                             turn_index,
@@ -1440,6 +1510,7 @@ impl SessionBridge {
             #[allow(deprecated)]
             GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
         };
+        drop(hb_guard);
 
         let resp = match gw_res {
             Ok(resp) => resp,
@@ -1477,6 +1548,11 @@ impl SessionBridge {
                 .record_receipt(&resp.usage, None)
                 .map_err(|err| SomaError::Budget(err.to_string()))?;
             active.cut_usage.observe_receipt(&resp.usage);
+            if !compacted {
+                let _ = active
+                    .calibrator
+                    .record_settled_input_usage(assembly.prefix_identity.clone(), &resp.usage);
+            }
             active.trace.emit(
                 TraceLevel::Info,
                 timestamp_ms,
@@ -1586,132 +1662,528 @@ impl SessionBridge {
         session_id: &str,
         req: CompactSessionRequest,
     ) -> Result<CompactSessionResponse, SomaError> {
+        self.compact_session_cancellable(session_id, req, None)
+    }
+
+    /// Runs compaction with guaranteed `CompactionStarted`/`CompactionFinished` closure and lock release.
+    /// User Stop cancellations NEVER increment circuit-breaker failure or thrash counters.
+    pub fn compact_session_cancellable(
+        &self,
+        session_id: &str,
+        req: CompactSessionRequest,
+        cancel: Option<&dyn CancelSignal>,
+    ) -> Result<CompactSessionResponse, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
 
-        let mut sessions = self.sessions.write();
-        let active = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-        let history_segs: Vec<CanonicalSegment> = active
-            .history_fragments()
-            .into_iter()
-            .map(fragment_to_canonical_segment)
-            .collect();
-        let foldable = select_foldable_segments(&history_segs);
-        if foldable.is_empty() {
-            return Ok(CompactSessionResponse {
-                ok: true,
-                folded: false,
-                fold_id: None,
-                shadow_ref: None,
-                replaced_count: 0,
-                summary_preview: "no foldable segments available".to_string(),
-            });
-        }
+        let compaction_id = format!("cmp_{}", Uuid::new_v4().simple());
+        let (lock, mut breaker, turn_index, history_segs, shadow_vault) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let turn_index = active.turn_count();
+            let history_segs: Vec<CanonicalSegment> = active
+                .history_fragments()
+                .into_iter()
+                .map(fragment_to_canonical_segment)
+                .collect();
+            (
+                active.compaction_lock.clone(),
+                active.compaction_breaker.clone(),
+                turn_index,
+                history_segs,
+                active.shadow.clone(),
+            )
+        };
 
-        let Some(vault) = active.shadow.as_ref() else {
+        if let Err(err) = breaker.check_allowed() {
             return Ok(CompactSessionResponse {
                 ok: false,
                 folded: false,
                 fold_id: None,
                 shadow_ref: None,
                 replaced_count: 0,
-                summary_preview: "fail-closed: shadow vault unavailable".to_string(),
+                summary_preview: format!("circuit breaker open: {err}"),
             });
-        };
+        }
+
+        let trigger_reason = req
+            .title
+            .clone()
+            .unwrap_or_else(|| "manual_compact".to_string());
+        {
+            let mut sessions = self.sessions.write();
+            sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?
+                .ledger
+                .append_event(
+                    req.timestamp_ms,
+                    RolloutEvent::CompactionStarted {
+                        compaction_id: compaction_id.clone(),
+                        turn_index,
+                        trigger_reason: trigger_reason.clone(),
+                    },
+                )?;
+        }
+        self.emit(BridgeEvent::CompactionStarted {
+            session_id: session_id.to_string(),
+            compaction_id: compaction_id.clone(),
+            turn_index,
+            trigger_reason,
+        });
 
         let policy = LiveCutPolicy::default();
-        let turn_index = active.turn_count();
-        let tokens_before = estimate_tokens(&history_segs, policy.chars_per_token_estimate);
         let title = req
             .title
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("stage-fold");
+            .unwrap_or("stage-fold")
+            .to_string();
         let explicit_summary = req
             .summary
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let summarizer = DeterministicLocalSummarizer;
-        let fold = match execute_stage_fold(
-            vault,
-            session_id,
-            turn_index,
-            title,
-            foldable,
-            explicit_summary,
-            &summarizer,
-            policy.max_summary_bytes,
-            req.timestamp_ms,
-        ) {
-            Ok(outcome) => outcome,
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let session_id_owned = session_id.to_string();
+        let compaction_id_owned = compaction_id.clone();
+
+        let closure_outcome = run_compaction_with_guaranteed_closure(
+            &lock,
+            &mut breaker,
+            &compaction_id,
+            cancel,
+            || {
+                let foldable = select_foldable_segments(&history_segs);
+                if foldable.is_empty() {
+                    return Ok(None);
+                }
+                let vault = shadow_vault.as_ref().ok_or_else(|| {
+                    LiveCutError::ShadowWriteFailed("shadow vault unavailable".to_string())
+                })?;
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(LiveCutError::CancelledByUser);
+                }
+                let summarizer = DeterministicLocalSummarizer;
+                let fold_req = axon_live_cut::FoldSummaryRequest {
+                    session_id: session_id_owned.clone(),
+                    turn_index,
+                    title_hint: Some(title.clone()),
+                    segments: foldable.to_vec(),
+                    max_summary_bytes: policy.max_summary_bytes,
+                };
+                if explicit_summary.is_none() {
+                    let _ = axon_live_cut::FoldSummarizer::summarize_fold_cancellable(
+                        &summarizer,
+                        &fold_req,
+                        cancel,
+                    )?;
+                }
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(LiveCutError::CancelledByUser);
+                }
+                let fold = execute_stage_fold(
+                    vault,
+                    &session_id_owned,
+                    turn_index,
+                    &title,
+                    foldable,
+                    explicit_summary.as_deref(),
+                    &summarizer,
+                    policy.max_summary_bytes,
+                    req.timestamp_ms,
+                )?;
+                Ok(Some(fold))
+            },
+            |status| {
+                // Detached closure path: never gated on the cancelled token.
+                let detail = match status {
+                    axon_session::CompactionTerminalStatus::CancelledByUser => {
+                        Some("cancelled by user".to_string())
+                    }
+                    _ => None,
+                };
+                let append_res = {
+                    let mut sessions = self.sessions.write();
+                    sessions.get_mut(&session_id_owned).map(|active| {
+                        active.ledger.append_compaction_closure(
+                            req.timestamp_ms,
+                            compaction_id_owned.clone(),
+                            turn_index,
+                            status,
+                            None,
+                            detail.clone(),
+                        )
+                    })
+                };
+                self.emit(BridgeEvent::CompactionFinished {
+                    session_id: session_id_owned.clone(),
+                    compaction_id: compaction_id_owned.clone(),
+                    turn_index,
+                    status,
+                    fold_id: None,
+                    detail,
+                });
+                match append_res {
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(err)) => Err(LiveCutError::Session(err)),
+                    None => Err(LiveCutError::InvalidRequest(
+                        "session vanished during compaction closure".to_string(),
+                    )),
+                }
+            },
+        );
+
+        let work_res = match closure_outcome {
+            Ok(outcome) => outcome.result,
+            Err(err) => Err(err),
+        };
+        let response = match work_res {
+            Ok(Some(fold)) => {
+                let tokens_before = estimate_tokens(&history_segs, policy.chars_per_token_estimate);
+                let replaced: HashSet<&str> = fold
+                    .replaced_segment_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let mut after_segs: Vec<CanonicalSegment> = history_segs
+                    .iter()
+                    .filter(|seg| !replaced.contains(seg.segment_id.as_str()))
+                    .cloned()
+                    .collect();
+                after_segs.push(fold.summary_segment.clone());
+                let tokens_after = estimate_tokens(&after_segs, policy.chars_per_token_estimate);
+                let saved = tokens_before.saturating_sub(tokens_after);
+
+                let mut sessions = self.sessions.write();
+                let active = sessions
+                    .get_mut(session_id)
+                    .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+                active.compaction_breaker = breaker;
+                active
+                    .calibrator
+                    .invalidate(CalibrationInvalidationReason::Compaction);
+                active.ledger.append_event(
+                    req.timestamp_ms,
+                    RolloutEvent::ContextFolded {
+                        turn_index,
+                        fold_id: fold.fold_id.clone(),
+                        replaced_segment_ids: fold.replaced_segment_ids.clone(),
+                        summary_segment: fold.summary_segment.clone(),
+                    },
+                )?;
+                let seq = active.spine_log.records().len() as u64 + 1;
+                active.spine_log.append(SpineDecisionRecord {
+                    seq,
+                    session_id: session_id.to_string(),
+                    timestamp_ms: req.timestamp_ms,
+                    turn_index,
+                    kind: SpineDecisionKind::StageFold,
+                    estimated_tokens_before: tokens_before,
+                    estimated_tokens_after: tokens_after,
+                    estimated_saved_tokens: saved,
+                    estimated_rewrite_tokens: tokens_after,
+                    shadow_ref: Some(fold.shadow_ref.clone()),
+                    reason: format!(
+                        "stage fold '{title}' replaced {} segments (catalog={})",
+                        fold.replaced_segment_ids.len(),
+                        fold.catalog_count
+                    ),
+                })?;
+                active.cut_usage.record_cut_event(
+                    fold.fold_id.clone(),
+                    turn_index,
+                    saved,
+                    tokens_after,
+                );
+
+                CompactSessionResponse {
+                    ok: true,
+                    folded: true,
+                    fold_id: Some(fold.fold_id),
+                    shadow_ref: Some(fold.shadow_ref),
+                    replaced_count: fold.replaced_segment_ids.len(),
+                    summary_preview: fold.summary_segment.content,
+                }
+            }
+            Ok(None) => {
+                if let Some(active) = self.sessions.write().get_mut(session_id) {
+                    active.compaction_breaker = breaker;
+                }
+                CompactSessionResponse {
+                    ok: true,
+                    folded: false,
+                    fold_id: None,
+                    shadow_ref: None,
+                    replaced_count: 0,
+                    summary_preview: "no foldable segments available".to_string(),
+                }
+            }
+            Err(LiveCutError::CancelledByUser) => {
+                if let Some(active) = self.sessions.write().get_mut(session_id) {
+                    active.compaction_breaker = breaker;
+                }
+                CompactSessionResponse {
+                    ok: false,
+                    folded: false,
+                    fold_id: None,
+                    shadow_ref: None,
+                    replaced_count: 0,
+                    summary_preview:
+                        "compaction cancelled by user (lock released, breaker unchanged)"
+                            .to_string(),
+                }
+            }
             Err(err) => {
-                return Ok(CompactSessionResponse {
+                if let Some(active) = self.sessions.write().get_mut(session_id) {
+                    active.compaction_breaker = breaker;
+                }
+                CompactSessionResponse {
                     ok: false,
                     folded: false,
                     fold_id: None,
                     shadow_ref: None,
                     replaced_count: 0,
                     summary_preview: format!("fail-closed: stage fold failed: {err}"),
-                });
+                }
             }
         };
+        Ok(response)
+    }
 
-        let replaced: HashSet<&str> = fold
-            .replaced_segment_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let mut after_segs: Vec<CanonicalSegment> = history_segs
-            .into_iter()
-            .filter(|seg| !replaced.contains(seg.segment_id.as_str()))
-            .collect();
-        after_segs.push(fold.summary_segment.clone());
-        let tokens_after = estimate_tokens(&after_segs, policy.chars_per_token_estimate);
-        let saved = tokens_before.saturating_sub(tokens_after);
+    /// Returns compaction breaker telemetry and lock state for a session.
+    pub fn compaction_status(
+        &self,
+        session_id: &str,
+    ) -> Result<(bool, CompactionCircuitBreaker, bool), SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok((
+            active.compaction_lock.is_locked(),
+            active.compaction_breaker.clone(),
+            active.ledger.has_open_compaction(),
+        ))
+    }
 
-        active.ledger.append_event(
-            req.timestamp_ms,
-            RolloutEvent::ContextFolded {
-                turn_index,
-                fold_id: fold.fold_id.clone(),
-                replaced_segment_ids: fold.replaced_segment_ids.clone(),
-                summary_segment: fold.summary_segment.clone(),
-            },
-        )?;
-        let seq = active.spine_log.records().len() as u64 + 1;
-        active.spine_log.append(SpineDecisionRecord {
-            seq,
+    /// Triggers an async compact with optional cooperative cancellation token (detached closure).
+    pub async fn compact_session_async(
+        &self,
+        session_id: &str,
+        req: CompactSessionRequest,
+        cancel_signal: Option<AtomicCancelSignal>,
+    ) -> Result<CompactSessionResponse, SomaError> {
+        let cancel_ref = cancel_signal.as_ref().map(|s| s as &dyn CancelSignal);
+        self.compact_session_cancellable(session_id, req, cancel_ref)
+    }
+
+    /// Lists staged line-level diff annotations for a session.
+    pub fn list_annotations(&self, session_id: &str) -> Result<Vec<DiffAnnotation>, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(active.staged_annotations.clone())
+    }
+
+    /// Stages a new line-level diff annotation for review feedback.
+    pub fn add_annotation(
+        &self,
+        session_id: &str,
+        req: AddDiffAnnotationRequest,
+    ) -> Result<DiffAnnotation, SomaError> {
+        validate_session_id(session_id)?;
+        require_non_empty("file_path", &req.file_path)?;
+        require_non_empty("comment", &req.comment)?;
+        if req.start_line == 0 {
+            return Err(SomaError::InvalidRequest(
+                "start_line must be >= 1".to_string(),
+            ));
+        }
+        let end_line = req.end_line.unwrap_or(req.start_line).max(req.start_line);
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let ann = DiffAnnotation {
+            id: format!("ann_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            file_path: req.file_path.trim().to_string(),
+            start_line: req.start_line,
+            end_line,
+            comment: req.comment.trim().to_string(),
+            side: req.side,
+            created_at_ms: req.timestamp_ms,
+        };
+        let count = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.staged_annotations.push(ann.clone());
+            active.staged_annotations.len()
+        };
+        self.emit(BridgeEvent::DiffAnnotationsUpdated {
             session_id: session_id.to_string(),
-            timestamp_ms: req.timestamp_ms,
-            turn_index,
-            kind: SpineDecisionKind::StageFold,
-            estimated_tokens_before: tokens_before,
-            estimated_tokens_after: tokens_after,
-            estimated_saved_tokens: saved,
-            estimated_rewrite_tokens: tokens_after,
-            shadow_ref: Some(fold.shadow_ref.clone()),
-            reason: format!(
-                "stage fold '{title}' replaced {} segments (catalog={})",
-                fold.replaced_segment_ids.len(),
-                fold.catalog_count
-            ),
-        })?;
-        active
-            .cut_usage
-            .record_cut_event(fold.fold_id.clone(), turn_index, saved, tokens_after);
+            count,
+        });
+        Ok(ann)
+    }
 
-        Ok(CompactSessionResponse {
-            ok: true,
-            folded: true,
-            fold_id: Some(fold.fold_id),
-            shadow_ref: Some(fold.shadow_ref),
-            replaced_count: fold.replaced_segment_ids.len(),
-            summary_preview: fold.summary_segment.content,
+    /// Removes a single staged diff annotation by ID.
+    pub fn delete_annotation(&self, session_id: &str, ann_id: &str) -> Result<bool, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let (removed, count) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let before = active.staged_annotations.len();
+            active.staged_annotations.retain(|a| a.id != ann_id);
+            (
+                active.staged_annotations.len() < before,
+                active.staged_annotations.len(),
+            )
+        };
+        if removed {
+            self.emit(BridgeEvent::DiffAnnotationsUpdated {
+                session_id: session_id.to_string(),
+                count,
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Clears all staged diff annotations for a session.
+    pub fn clear_annotations(&self, session_id: &str) -> Result<usize, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let cleared = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let n = active.staged_annotations.len();
+            active.staged_annotations.clear();
+            n
+        };
+        self.emit(BridgeEvent::DiffAnnotationsUpdated {
+            session_id: session_id.to_string(),
+            count: 0,
+        });
+        Ok(cleared)
+    }
+
+    /// Formats staged line-level annotations and feeds them back into the session Agent turn.
+    pub async fn feed_annotations(
+        &self,
+        session_id: &str,
+        req: FeedAnnotationsRequest,
+    ) -> Result<FeedAnnotationsResponse, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let annotations = self.list_annotations(session_id)?;
+        if annotations.is_empty() {
+            return Err(SomaError::InvalidRequest(
+                "no staged diff annotations to feed back".to_string(),
+            ));
+        }
+        let formatted_prompt =
+            format_annotations_for_agent(&annotations, req.instruction.as_deref());
+        let turn_outcome = self
+            .submit_turn(
+                session_id,
+                SubmitTurnRequest {
+                    content: formatted_prompt.clone(),
+                    requested_tool_names: Vec::new(),
+                    memory_query: None,
+                    dry_run: req.dry_run,
+                    stream: req.stream,
+                    max_tool_rounds: None,
+                    timestamp_ms: req.timestamp_ms,
+                },
+            )
+            .await?;
+        let cleared = if req.clear_after_feed {
+            let _ = self.clear_annotations(session_id)?;
+            true
+        } else {
+            false
+        };
+        Ok(FeedAnnotationsResponse {
+            annotation_count: annotations.len(),
+            formatted_prompt,
+            cleared,
+            turn_outcome,
         })
+    }
+
+    /// Returns workspace git status and unified diff for review.
+    pub fn workspace_diff(&self) -> Result<WorkspaceGitStatus, SomaError> {
+        self.ops.git_review_diff()
+    }
+
+    /// Previews or applies explicit worktree files into the active workspace (requires `confirmed: true`).
+    pub fn workspace_apply(
+        &self,
+        req: &ApplyWorktreeRequest,
+    ) -> Result<WorkspaceActionResponse, SomaError> {
+        self.ops.apply_worktree_files(req)
+    }
+
+    /// Previews or creates a local git commit (requires `confirmed: true`; never pushes).
+    pub fn workspace_commit(
+        &self,
+        req: &GitCommitRequest,
+    ) -> Result<WorkspaceActionResponse, SomaError> {
+        self.ops.git_commit_confirmed(req)
+    }
+
+    /// Generates a local PR draft markdown summary without pushing.
+    pub fn workspace_pr_draft(&self, req: &PrDraftRequest) -> Result<PrDraftResponse, SomaError> {
+        self.ops.build_pr_draft(req)
+    }
+
+    /// Queries real-time Swarm projection from `127.0.0.1:4771` and broadcasts updates.
+    pub async fn swarm_projection(&self) -> Result<SwarmProjection, SomaError> {
+        let projection = self.require_engine()?.swarm_projection().await?;
+        self.emit(BridgeEvent::SwarmProjected {
+            session_id: "*".to_string(),
+            projection: projection.clone(),
+        });
+        Ok(projection)
+    }
+
+    fn spawn_prefill_heartbeat(
+        &self,
+        session_id: String,
+        turn_index: u64,
+        estimated_context_tokens: u64,
+        first_token_seen: Arc<AtomicBool>,
+    ) -> PrefillHeartbeatGuard {
+        let threshold_ms = *self.prefill_heartbeat_threshold_ms.read();
+        let interval_ms = *self.prefill_heartbeat_interval_ms.read();
+        let events = self.events.clone();
+        let started = Instant::now();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(threshold_ms)).await;
+            while !first_token_seen.load(Ordering::Acquire) {
+                let elapsed_secs = started.elapsed().as_secs().max(1);
+                let _ = events.send(BridgeEvent::PrefillHeartbeat {
+                    session_id: session_id.clone(),
+                    turn_index,
+                    elapsed_secs,
+                    estimated_context_tokens,
+                });
+                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            }
+        });
+        PrefillHeartbeatGuard(handle)
     }
 
     /// Returns live cache economics and compaction attribution metrics for a session.
@@ -3037,6 +3509,11 @@ impl SessionBridge {
             attached_clients: BTreeMap::new(),
             pending_approvals: BTreeMap::new(),
             last_plan_id: None,
+            calibrator: PrefixUsageCalibrator::default(),
+            last_model_id: String::new(),
+            compaction_lock: Arc::new(CompactionLock::default()),
+            compaction_breaker: CompactionCircuitBreaker::default(),
+            staged_annotations: Vec::new(),
         };
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);
@@ -3361,7 +3838,7 @@ fn fragment_to_canonical_segment(frag: AttributedFragment) -> CanonicalSegment {
         frag.trust_tier,
         matches!(frag.kind, SegmentKind::System | SegmentKind::Developer),
         frag.content,
-        Vec::new(),
+        frag.attachments,
     );
     if !frag.tool_calls.is_empty() {
         seg = seg.with_tool_calls(frag.tool_calls);
@@ -3409,4 +3886,12 @@ fn load_workspace_agents_md(root: &Path) -> Option<String> {
         end -= 1;
     }
     Some(raw[..end].to_string())
+}
+
+struct PrefillHeartbeatGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for PrefillHeartbeatGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

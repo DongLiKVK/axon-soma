@@ -20,10 +20,12 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::{
-    AttachClientRequest, AxonDispatchParams, CompactSessionRequest, ConfigureGatewayRequest,
-    CreateSessionRequest, InstallExtensionRequest, InvokeToolRequest, ResolveApprovalRequest,
-    SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest, SwitchPermissionModeRequest,
-    SwitchViewModeRequest, ToggleExtensionRequest, WorkspaceConfigRequest, WriteMemoryRequest,
+    AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AxonDispatchParams,
+    CompactSessionRequest, ConfigureGatewayRequest, CreateSessionRequest, FeedAnnotationsRequest,
+    GitCommitRequest, InstallExtensionRequest, InvokeToolRequest, PrDraftRequest,
+    ResolveApprovalRequest, SOMA_CORE_VERSION, SessionBridge, SomaError, SubmitTurnRequest,
+    SwitchPermissionModeRequest, SwitchViewModeRequest, ToggleExtensionRequest,
+    WorkspaceConfigRequest, WriteMemoryRequest,
 };
 
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
@@ -444,6 +446,83 @@ pub async fn route_bridge_request(
         (Method::GET, ["v1", "engine", "jobs", job_id]) => {
             match bridge.engine_job_status(job_id).await {
                 Ok(status) => json_response(StatusCode::OK, &status),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "engine", "swarm"]) => match bridge.swarm_projection().await {
+            Ok(projection) => json_response(StatusCode::OK, &projection),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "workspace", "diff"]) => match bridge.workspace_diff() {
+            Ok(diff) => json_response(StatusCode::OK, &diff),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "workspace", "apply"]) => {
+            match read_json::<ApplyWorktreeRequest>(req).await {
+                Ok(body) => match bridge.workspace_apply(&body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "workspace", "commit"]) => {
+            match read_json::<GitCommitRequest>(req).await {
+                Ok(body) => match bridge.workspace_commit(&body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "workspace", "pr-draft"]) => {
+            match read_json::<PrDraftRequest>(req).await {
+                Ok(body) => match bridge.workspace_pr_draft(&body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "annotations"]) => match bridge.list_annotations(id) {
+            Ok(list) => json_response(StatusCode::OK, &list),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "annotations"]) => {
+            let id = (*id).to_string();
+            match read_json::<AddDiffAnnotationRequest>(req).await {
+                Ok(body) => match bridge.add_annotation(&id, body) {
+                    Ok(ann) => json_response(StatusCode::CREATED, &ann),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::DELETE, ["v1", "sessions", id, "annotations"]) => {
+            match bridge.clear_annotations(id) {
+                Ok(cleared) => json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "ok": true, "cleared": cleared }),
+                ),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::DELETE, ["v1", "sessions", id, "annotations", ann_id]) => {
+            match bridge.delete_annotation(id, ann_id) {
+                Ok(removed) => json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "ok": true, "removed": removed }),
+                ),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "annotations", "feed"]) => {
+            let id = (*id).to_string();
+            match read_json::<FeedAnnotationsRequest>(req).await {
+                Ok(body) => match bridge.feed_annotations(&id, body).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
                 Err(err) => error_response(err),
             }
         }

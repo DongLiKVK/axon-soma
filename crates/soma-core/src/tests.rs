@@ -5026,3 +5026,362 @@ async fn anthropic_messages_gateway_turn_streams_deltas_tools_and_cache_receipts
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn prefill_heartbeat_fires_when_silent_and_stops_on_first_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = tx.send(Bytes::from(
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    ));
+                    let _ = tx.send(Bytes::from(
+                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":2}}\n\n",
+                    ));
+                    let _ = tx.send(Bytes::from("data: [DONE]\n\n"));
+                });
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(crate::BridgeBody::sse_body(rx))
+                        .unwrap(),
+                )
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge.set_prefill_heartbeat_timing(25, 25);
+    bridge
+        .configure_gateway(crate::ConfigureGatewayRequest {
+            provider_id: Some("mock".to_string()),
+            endpoint_url: Some(format!("http://{addr}")),
+            default_model: Some("m".to_string()),
+            api_format: crate::GatewayApiFormat::OpenaiCompat,
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            ..Default::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "hb-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "mock".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    let mut rx = bridge.subscribe();
+    let out = bridge
+        .submit_turn(
+            "hb-s",
+            SubmitTurnRequest {
+                content: "slow prefill".to_string(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: None,
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.output_text.as_deref(), Some("hi"));
+
+    let mut saw_hb = false;
+    let mut saw_delta = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            BridgeEvent::PrefillHeartbeat {
+                session_id,
+                estimated_context_tokens,
+                ..
+            } if session_id == "hb-s" => {
+                assert!(estimated_context_tokens > 0);
+                saw_hb = true;
+            }
+            BridgeEvent::TurnDelta {
+                session_id, delta, ..
+            } if session_id == "hb-s" && delta == "hi" => {
+                saw_delta = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_hb, "expected PrefillHeartbeat before first token");
+    assert!(saw_delta, "expected streaming TurnDelta after prefill");
+    server.abort();
+}
+
+#[tokio::test]
+async fn compaction_stop_closes_ledger_releases_lock_and_never_trips_breaker() {
+    use axon_live_cut::AtomicCancelSignal;
+    use axon_session::CompactionTerminalStatus;
+
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "cmp-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    for i in 0..8u64 {
+        bridge
+            .submit_turn(
+                "cmp-s",
+                SubmitTurnRequest {
+                    content: format!("turn message #{i} {}", "detail ".repeat(40)),
+                    requested_tool_names: Vec::new(),
+                    memory_query: None,
+                    dry_run: true,
+                    stream: false,
+                    max_tool_rounds: None,
+                    timestamp_ms: 10 + i,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut rx = bridge.subscribe();
+    let cancel_start = std::time::Instant::now();
+    for i in 0..5u64 {
+        let cancel = AtomicCancelSignal::new();
+        cancel.cancel();
+        let res = bridge
+            .compact_session_async(
+                "cmp-s",
+                crate::CompactSessionRequest {
+                    title: Some(format!("stop-{i}")),
+                    summary: None,
+                    timestamp_ms: 100 + i,
+                },
+                Some(cancel),
+            )
+            .await
+            .unwrap();
+        assert!(!res.ok);
+        let (locked, breaker, has_open) = bridge.compaction_status("cmp-s").unwrap();
+        assert!(!locked, "compaction lock must be released after Stop");
+        assert!(!has_open, "ledger must have closed CompactionFinished");
+        assert!(!breaker.is_open(), "user Stop must never trip breaker");
+        assert_eq!(breaker.consecutive_failures, 0);
+        assert_eq!(breaker.user_cancel_count, i + 1);
+    }
+    assert!(cancel_start.elapsed() < Duration::from_secs(2));
+
+    let mut cancel_finished = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if let BridgeEvent::CompactionFinished { status, .. } = ev
+            && status == CompactionTerminalStatus::CancelledByUser
+        {
+            cancel_finished += 1;
+        }
+    }
+    assert_eq!(cancel_finished, 5);
+
+    // Subsequent normal compaction succeeds unimpeded.
+    let ok_res = bridge
+        .compact_session(
+            "cmp-s",
+            crate::CompactSessionRequest {
+                title: Some("normal-after-stops".to_string()),
+                summary: None,
+                timestamp_ms: 200,
+            },
+        )
+        .unwrap();
+    assert!(ok_res.ok);
+    let (locked, breaker, has_open) = bridge.compaction_status("cmp-s").unwrap();
+    assert!(!locked);
+    assert!(!has_open);
+    assert!(!breaker.is_open());
+}
+
+#[tokio::test]
+async fn diff_annotations_feed_delivery_and_swarm_routes_work() {
+    let engine_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine_addr = engine_listener.local_addr().unwrap();
+    let engine_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = engine_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = match req.uri().path() {
+                        "/api/status" => serde_json::json!({
+                            "ok": true,
+                            "mode": "rust_daemon",
+                            "port": 4771,
+                            "pid": 9001,
+                            "writerEnabled": true,
+                            "pool": {
+                                "summary": {
+                                    "effectiveWriterConcurrency": 18,
+                                    "effectiveGlobalConcurrency": 36,
+                                    "runningJobs": 1,
+                                    "queuedJobs": 0,
+                                    "freeWriterIdle": 17,
+                                    "freeReadonlyIdle": 35
+                                },
+                                "readySlots": { "writer": ["w1"], "readonly": ["r1"], "paid": [] },
+                                "activeJobs": [{ "jobId": "job-h1", "slotId": "w1", "role": "writer", "status": "blocked", "blockReason": "approval required" }],
+                                "degradedSlots": []
+                            }
+                        }),
+                        "/api/jobs" => serde_json::json!({
+                            "active": [
+                                { "jobId": "job-h1", "role": "writer", "slotId": "w1", "status": "blocked", "blockReason": "approval required", "worktree": { "worktreePath": "C:/wt/h1", "diffBrief": { "totalAdded": 10, "totalRemoved": 2, "files": [{"path": "a.rs"}] } }, "ownedFiles": ["a.rs"] },
+                                { "jobId": "job-s1", "role": "writer", "status": "cancelled", "blockReason": "user stopped" }
+                            ]
+                        }),
+                        _ => serde_json::json!({ "ok": true }),
+                    };
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(crate::BridgeBody::single_body(Bytes::from(
+                                serde_json::to_vec(&body).unwrap(),
+                            )))
+                            .unwrap(),
+                    )
+                });
+                let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let _ = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(tmp.path())
+        .status();
+    std::fs::write(tmp.path().join("demo.rs"), "fn main() {}\n").unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: Some(AxonEngineConfig {
+            base_url: format!("http://{engine_addr}"),
+            mcp_token: None,
+            timeout_ms: 5_000,
+        }),
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let server = start_bridge_server(
+        Arc::clone(&bridge),
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.addr();
+
+    let (st, _) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions",
+        Some(serde_json::json!({
+            "session_id": "rev-s",
+            "model_id": "m",
+            "provider_id": "p",
+            "timestamp_ms": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, ann_bytes) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions/rev-s/annotations",
+        Some(serde_json::json!({
+            "file_path": "demo.rs",
+            "start_line": 1,
+            "end_line": 1,
+            "comment": "Return Result instead of panicking",
+            "side": "new",
+            "timestamp_ms": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ann_body: serde_json::Value = serde_json::from_slice(&ann_bytes).unwrap();
+    assert!(ann_body["id"].as_str().unwrap().starts_with("ann_"));
+
+    let (st, feed_bytes) = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions/rev-s/annotations/feed",
+        Some(serde_json::json!({
+            "instruction": "Keep diff minimal",
+            "dry_run": true,
+            "clear_after_feed": true,
+            "timestamp_ms": 3
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let feed_body: serde_json::Value = serde_json::from_slice(&feed_bytes).unwrap();
+    assert_eq!(feed_body["annotation_count"], 1);
+    assert_eq!(feed_body["cleared"], true);
+    assert!(
+        feed_body["formatted_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("demo.rs")
+    );
+
+    let (st, swarm_bytes) = http_call(addr, Method::GET, "/v1/engine/swarm", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let swarm_body: serde_json::Value = serde_json::from_slice(&swarm_bytes).unwrap();
+    assert_eq!(swarm_body["needs_human_count"], 1);
+    assert_eq!(swarm_body["stopped_count"], 1);
+
+    let (st, pr_bytes) = http_call(
+        addr,
+        Method::POST,
+        "/v1/workspace/pr-draft",
+        Some(serde_json::json!({ "title": "Review v2", "confirmed": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pr_body: serde_json::Value = serde_json::from_slice(&pr_bytes).unwrap();
+    assert_eq!(pr_body["push_executed"], false);
+
+    server.shutdown();
+    engine_task.abort();
+}

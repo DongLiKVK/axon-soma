@@ -49,6 +49,11 @@ fn base_request(fragments: Vec<AttributedFragment>) -> ContextAssemblyRequest {
         confirmed_watermark: None,
         capabilities: None,
         previous_plan_id: None,
+        prefix_calibration: None,
+        calibration_generation: 0,
+        window_budget: None,
+        shared_peer_tokens: 0,
+        checkpoint_dehydrate: false,
     }
 }
 
@@ -543,4 +548,149 @@ fn deterministic_prompt_plan_fingerprint_across_identical_assemblies() {
     assert_eq!(first.plan.plan_id, second.plan.plan_id);
     assert_eq!(first.plan.plan_fingerprint, second.plan.plan_fingerprint);
     assert_eq!(first.plan.prefix_sha256, second.plan.prefix_sha256);
+}
+
+#[test]
+fn prefix_calibration_replaces_heuristic_and_invalidates_on_identity_change() {
+    use axon_protocol::PrefixUsageCalibration;
+
+    let orch = ContextOrchestrator::default();
+    let store = InMemoryAttachmentStore::new();
+    let ops = MockOpsProvider::default();
+
+    let big_system = "System rules ".repeat(400);
+    let mut req = base_request(vec![
+        frag("sys-1", SegmentKind::System, TrustTier::User, &big_system),
+        frag("u-1", SegmentKind::UserMessage, TrustTier::User, "Hello"),
+    ]);
+
+    let first = orch
+        .assemble(&req, &store, &ops, None, None)
+        .expect("first assemble");
+    assert!(!first.used_prefix_calibration);
+    assert!(first.effective_input_tokens > 1000);
+
+    // Settled usage smaller than heuristic + 10% headroom must NOT be inflated by raw.max().
+    req.prefix_calibration = Some(PrefixUsageCalibration::new(
+        first.prefix_identity.clone(),
+        101,
+    ));
+    let second = orch
+        .assemble(&req, &store, &ops, None, None)
+        .expect("second calibrated assemble");
+    assert!(second.used_prefix_calibration);
+    assert!(second.effective_input_tokens < first.effective_input_tokens);
+    assert_eq!(
+        second.compaction_report.estimated_tokens_before,
+        second.effective_input_tokens
+    );
+
+    // Changing model id invalidates the calibration immediately.
+    req.model_id = "other-model".to_string();
+    let switched = orch
+        .assemble(&req, &store, &ops, None, None)
+        .expect("model switched assemble");
+    assert!(!switched.used_prefix_calibration);
+}
+
+#[test]
+fn checkpoint_dehydrates_historical_tool_images_and_rehydrates_blob() {
+    use crate::rehydrate_image_blob;
+    use axon_protocol::ToolCallMeta;
+
+    let orch = ContextOrchestrator {
+        dehydration_policy: crate::ImageDehydrationPolicy {
+            preserve_recent_tool_rounds: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut store = InMemoryAttachmentStore::new();
+    let ops = MockOpsProvider::default();
+    let img_bytes = vec![0x89u8; 900_000];
+    let img_ref = store
+        .put(
+            "shot-1",
+            "image/png",
+            "blob://shot-1",
+            TrustTier::Tool,
+            Some("Old screenshot".to_string()),
+            &img_bytes,
+        )
+        .expect("put image");
+    let recent_ref = store
+        .put(
+            "shot-2",
+            "image/png",
+            "blob://shot-2",
+            TrustTier::Tool,
+            Some("Active screenshot".to_string()),
+            &vec![0x42u8; 900_000],
+        )
+        .expect("put recent image");
+
+    let mut call_1 = frag(
+        "a-1",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        "calling old",
+    );
+    call_1.tool_calls = vec![ToolCallMeta {
+        call_id: "c1".to_string(),
+        tool_name: "capture".to_string(),
+        arguments_json: "{}".to_string(),
+    }];
+    let mut out_1 = frag(
+        "t-1",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        "old image output",
+    );
+    out_1.tool_call_id = Some("c1".to_string());
+    out_1.tool_name = Some("capture".to_string());
+    out_1.attachments = vec![img_ref.clone()];
+
+    let mut call_2 = frag(
+        "a-2",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        "calling recent",
+    );
+    call_2.tool_calls = vec![ToolCallMeta {
+        call_id: "c2".to_string(),
+        tool_name: "capture".to_string(),
+        arguments_json: "{}".to_string(),
+    }];
+    let mut out_2 = frag(
+        "t-2",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        "recent image output",
+    );
+    out_2.tool_call_id = Some("c2".to_string());
+    out_2.tool_name = Some("capture".to_string());
+    out_2.attachments = vec![recent_ref.clone()];
+
+    let mut req = base_request(vec![
+        frag("sys", SegmentKind::System, TrustTier::User, "sys"),
+        call_1,
+        out_1,
+        call_2,
+        out_2,
+    ]);
+    let raw = orch
+        .assemble(&req, &store, &ops, None, None)
+        .expect("raw assemble");
+    assert!(raw.dehydrated_images.is_empty());
+
+    req.checkpoint_dehydrate = true;
+    let dehydrated = orch
+        .assemble(&req, &store, &ops, None, None)
+        .expect("dehydrated assemble");
+    assert_eq!(dehydrated.dehydrated_images.len(), 1);
+    assert_eq!(dehydrated.dehydrated_images[0].blob_sha256, img_ref.sha256);
+    assert!(dehydrated.effective_input_tokens < raw.effective_input_tokens);
+
+    let rehydrated = rehydrate_image_blob(&store, &img_ref.sha256).expect("rehydrate");
+    assert_eq!(rehydrated, img_bytes);
 }
