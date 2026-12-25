@@ -12,6 +12,7 @@
     activeSessionId: null,
     activeDetail: null,
     viewMode: "studio",
+    studioIntent: "chat",
     composerTab: "turn",
     sse: null,
     lastAuditJson: "",
@@ -388,6 +389,7 @@
       btn.classList.toggle("is-active", btn.dataset.themeChoice === active);
     });
     const dark = active === "dark" || (active === "system" && osDark);
+    document.documentElement.setAttribute("data-effective-theme", dark ? "dark" : "light");
     const glyph = $("theme-glyph");
     if (glyph) glyph.textContent = dark ? "☾" : "☀";
     const label = $("theme-label");
@@ -408,12 +410,61 @@
     }
   }
 
+  function setSidebarCollapsed(collapsed) {
+    const rail = $("left-rail");
+    const toggleBtn = $("btn-toggle-sidebar");
+    const expandBtn = $("btn-expand-sidebar");
+    if (!rail) return;
+    rail.classList.toggle("is-collapsed", collapsed);
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    if (expandBtn) {
+      expandBtn.classList.toggle("is-hidden", !collapsed);
+      expandBtn.setAttribute("aria-expanded", String(!collapsed));
+    }
+  }
+
   function toggleSidebar() {
     const rail = $("left-rail");
-    const toggle = $("btn-toggle-sidebar");
     if (!rail) return;
-    const collapsed = rail.classList.toggle("is-collapsed");
-    if (toggle) toggle.setAttribute("aria-expanded", String(!collapsed));
+    setSidebarCollapsed(!rail.classList.contains("is-collapsed"));
+  }
+
+  function workspaceBasename(fullPath) {
+    if (!fullPath) return "工作区";
+    const parts = String(fullPath).replace(/[\\/]+$/, "").split(/[\\/]/);
+    const last = parts[parts.length - 1];
+    return last || "工作区";
+  }
+
+  function setStudioIntent(intent) {
+    state.studioIntent = intent === "task" ? "task" : "chat";
+    document.querySelectorAll("[data-studio-intent]").forEach((b) => {
+      b.classList.toggle("is-active", b.dataset.studioIntent === state.studioIntent);
+    });
+    const input = $("studio-input");
+    if (input) {
+      input.placeholder =
+        state.studioIntent === "task"
+          ? "描述要交给本地算力池处理的任务…"
+          : "问问 Axon Soma";
+    }
+  }
+
+  async function createQuickSession() {
+    const sid = `chat-${String(Date.now()).slice(-6)}`;
+    try {
+      await API.createSession({
+        session_id: sid,
+        model_id: "axon-default",
+        provider_id: "axon-local",
+        timestamp_ms: Date.now(),
+      });
+      await selectSession(sid);
+      const input = $("studio-input");
+      if (input) input.focus();
+    } catch (err) {
+      showToast(`新建对话失败: ${err.message}`, true);
+    }
   }
 
   function applyViewMode(mode, silent) {
@@ -892,6 +943,8 @@
       const ov = await API.getTools();
       const input = $("ws-root-input");
       if (input && ov.workspace_root) input.value = ov.workspace_root;
+      const wsLabel = $("composer-workspace-label");
+      if (wsLabel) wsLabel.textContent = workspaceBasename(ov.workspace_root);
     } catch {
       // ignore
     }
@@ -914,6 +967,7 @@
       const gw = await API.getGateway();
       state.gateway = gw;
       const badge = $("gw-status-badge");
+      const modelLabel = $("composer-model-label");
       if (gw.configured) {
         badge.textContent = `已连接 · ${gw.provider_id}`;
         badge.className = "badge badge-emerald";
@@ -921,9 +975,11 @@
         $("gw-provider-id").value = gw.provider_id || "";
         $("gw-endpoint-url").value = gw.endpoint_url || "";
         $("gw-model").value = gw.default_model || "";
+        if (modelLabel) modelLabel.textContent = gw.default_model || gw.provider_id || "已连接";
       } else {
         badge.textContent = "未配置";
         badge.className = "badge badge-subtle";
+        if (modelLabel) modelLabel.textContent = "连接模型";
       }
     } catch {
       // ignore transient error
@@ -1252,27 +1308,34 @@
     });
 
     const sidebarBtn = $("btn-toggle-sidebar");
-    if (sidebarBtn) sidebarBtn.addEventListener("click", toggleSidebar);
+    if (sidebarBtn) sidebarBtn.addEventListener("click", () => setSidebarCollapsed(true));
+    const expandSidebarBtn = $("btn-expand-sidebar");
+    if (expandSidebarBtn) expandSidebarBtn.addEventListener("click", () => setSidebarCollapsed(false));
 
     const quickNewBtn = $("btn-quick-new-chat");
-    if (quickNewBtn) {
-      quickNewBtn.addEventListener("click", async () => {
-        const sid = `chat-${String(Date.now()).slice(-6)}`;
-        try {
-          await API.createSession({
-            session_id: sid,
-            model_id: "axon-default",
-            provider_id: "axon-local",
-            timestamp_ms: Date.now(),
-          });
-          await selectSession(sid);
-          const input = $("studio-input");
-          if (input) input.focus();
-        } catch (err) {
-          showToast(`新建对话失败: ${err.message}`, true);
-        }
-      });
-    }
+    if (quickNewBtn) quickNewBtn.addEventListener("click", createQuickSession);
+    const stageNewBtn = $("btn-stage-new-chat");
+    if (stageNewBtn) stageNewBtn.addEventListener("click", createQuickSession);
+
+    const navMemory = $("nav-memory");
+    if (navMemory) navMemory.addEventListener("click", () => setInspectorOpen(true, "memory"));
+    const navTools = $("nav-tools");
+    if (navTools) navTools.addEventListener("click", () => setInspectorOpen(true, "tools"));
+    const navDispatch = $("nav-dispatch");
+    if (navDispatch) navDispatch.addEventListener("click", () => setInspectorOpen(true, "dispatch"));
+    const navGeek = $("nav-geek");
+    if (navGeek) navGeek.addEventListener("click", () => switchViewModeRemote("geek_tui"));
+
+    const composerAdd = $("btn-composer-add");
+    if (composerAdd) composerAdd.addEventListener("click", () => setInspectorOpen(true, "tools"));
+    const composerWs = $("btn-composer-workspace");
+    if (composerWs) composerWs.addEventListener("click", () => setInspectorOpen(true, "tools"));
+    const composerModel = $("btn-composer-model");
+    if (composerModel) composerModel.addEventListener("click", () => setInspectorOpen(true, "gateway"));
+
+    document.querySelectorAll("[data-studio-intent]").forEach((btn) => {
+      btn.addEventListener("click", () => setStudioIntent(btn.dataset.studioIntent));
+    });
 
     const inspectorBtn = $("btn-toggle-inspector");
     if (inspectorBtn) {
@@ -1340,6 +1403,8 @@
       try {
         const res = await API.setWorkspace($("ws-root-input").value.trim());
         $("ws-root-input").value = res.workspace_root;
+        const wsLabel = $("composer-workspace-label");
+        if (wsLabel) wsLabel.textContent = workspaceBasename(res.workspace_root);
         showToast("已切换工作区沙箱");
       } catch (err) {
         showToast(`切换工作区失败: ${err.message}`, true);
@@ -1491,6 +1556,8 @@
       try {
         if (text.trim().startsWith("/")) {
           await executeSlashCommand(text);
+        } else if (state.studioIntent === "task") {
+          await runDispatch(text, "readonly", null);
         } else if (state.gateway && state.gateway.configured) {
           await runLiveTurn(text);
         } else {
@@ -1642,6 +1709,13 @@
 
   async function bootstrap() {
     bindEvents();
+    setSidebarCollapsed(window.innerWidth < 900);
+    if (window.matchMedia) {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      mql.addEventListener("change", (e) => {
+        syncThemeControls(currentThemeChoice(), e.matches);
+      });
+    }
     try {
       const meta = await API.getMeta();
       state.meta = meta;

@@ -156,7 +156,7 @@ html[data-mode="studio"] .feed-card.is-tech-log { display: none; }
 /* App Shell */
 .shell {
   display: grid;
-  grid-template-rows: 52px 1fr;
+  grid-template-rows: 1fr;
   height: 100dvh;
   width: 100vw;
   overflow: hidden;
@@ -304,16 +304,17 @@ html[data-mode="geek_tui"] .mode-btn.is-active {
   width: 100%;
 }
 
-/* Soft Gemini Left Sidebar */
+/* Gemini-Style Full-Height Left Sidebar */
 .left-rail {
-  width: 256px;
+  width: 260px;
   flex-shrink: 0;
-  background: var(--bg-rail);
+  background: light-dark(#f0f4f9, #1b1c1d);
+  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: 0 10px 10px;
   container-type: inline-size;
 }
 
@@ -328,25 +329,35 @@ html[data-mode="geek_tui"] .left-rail {
   padding: 8px;
 }
 
+.rail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 52px;
+  padding: 0 4px 0 8px;
+  flex-shrink: 0;
+}
+
 .rail-top {
-  padding: 2px 2px 10px;
+  padding: 4px 2px 8px;
 }
 
 .btn-new-chat {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 10px;
   width: 100%;
-  padding: 10px 14px;
+  padding: 9px 12px;
   border-radius: 999px;
   border: 0;
-  background: var(--accent-soft);
-  color: light-dark(#041e49, #d2e3fc);
+  background: light-dark(rgba(31, 31, 31, 0.06), rgba(255, 255, 255, 0.08));
+  color: var(--ink);
   font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: filter 0.14s ease, background 0.14s ease;
+  transition: background 0.14s ease;
 }
 
 html[data-mode="geek_tui"] .btn-new-chat {
@@ -357,7 +368,46 @@ html[data-mode="geek_tui"] .btn-new-chat {
 }
 
 .btn-new-chat:hover {
-  filter: brightness(0.96);
+  background: light-dark(rgba(31, 31, 31, 0.1), rgba(255, 255, 255, 0.12));
+}
+
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 2px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.rail-nav-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rail-nav-item:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.rail-nav-item svg {
+  flex-shrink: 0;
+  color: var(--ink-dim);
+}
+
+.rail-nav-item:hover svg {
+  color: var(--ink-muted);
 }
 
 .rail-section {
@@ -450,6 +500,20 @@ html[data-mode="geek_tui"] .session-item-meta {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex-shrink: 0;
+}
+
+.rail-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 2px 0;
+}
+
+.rail-footer-bar .rail-mini-btn {
+  flex: 0 0 auto;
+  padding: 6px 10px;
 }
 
 .rail-action {
@@ -534,6 +598,65 @@ html[data-mode="geek_tui"] .session-item-meta {
   background: var(--bg-canvas);
 }
 
+html[data-mode="studio"] .center-stage {
+  background-color: light-dark(#ffffff, #101113);
+}
+
+html[data-mode="studio"] .center-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 68% 58% at 50% 48%,
+    rgba(30, 52, 110, 0.30) 0%,
+    rgba(16, 22, 42, 0.14) 48%,
+    transparent 78%
+  );
+  opacity: 0;
+  z-index: 0;
+  transition: opacity 0.2s ease;
+}
+
+html[data-mode="studio"][data-effective-theme="dark"] .center-stage::before {
+  opacity: 1;
+}
+
+html[data-mode="studio"] .center-stage > * {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-mode="studio"][data-empty="true"] .center-stage > .stage-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
+}
+
+html[data-mode="studio"] .center-stage > .studio-toast {
+  position: absolute;
+  z-index: 25;
+}
+
+.stage-topbar {
+  height: 52px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.stage-topbar-left,
+.stage-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .stream-paging {
   display: flex;
   align-items: center;
@@ -548,7 +671,7 @@ html[data-mode="geek_tui"] .session-item-meta {
   color: var(--ink-dim);
 }
 
-/* Google-Style Centered Empty State (Studio Mode) */
+/* Gemini-Style Centered Empty State (Studio Mode) */
 html[data-mode="studio"][data-empty="true"] .chat-only {
   display: none !important;
 }
@@ -556,7 +679,7 @@ html[data-mode="studio"][data-empty="true"] .chat-only {
 html[data-mode="studio"][data-empty="true"] .center-stage {
   justify-content: center;
   align-items: center;
-  padding-bottom: 10vh;
+  padding-bottom: 6vh;
 }
 
 .welcome-hero {
@@ -565,7 +688,7 @@ html[data-mode="studio"][data-empty="true"] .center-stage {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 24px 22px;
+  padding: 0 24px 28px;
 }
 
 html[data-mode="studio"][data-empty="false"] .welcome-hero {
@@ -574,25 +697,20 @@ html[data-mode="studio"][data-empty="false"] .welcome-hero {
 
 .hero-inner {
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
   width: auto;
-}
-
-.hero-logo {
-  display: block;
-  border-radius: 9px;
 }
 
 .hero-title {
   margin: 0;
-  font-size: 28px;
-  font-weight: 600;
-  letter-spacing: -0.025em;
-  line-height: 1.2;
+  font-size: clamp(26px, 2.8vw, 32px);
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
   color: var(--ink);
+  text-align: center;
 }
 
 /* Conversation Stream */
@@ -915,34 +1033,30 @@ html[data-mode="studio"][data-empty="true"] .studio-toast {
   bottom: 28px;
 }
 
-/* Single Clean Input Capsule (Studio Mode) */
+/* Gemini-Style 2-Row Input Capsule + Intent Switch (Studio Mode) */
 .composer-wrap {
   position: relative;
   z-index: 2;
-  background: var(--bg-canvas);
+  background: transparent;
   width: 100%;
-  padding: 8px 28px 18px;
+  padding: 8px 28px 16px;
   flex-shrink: 0;
 }
 
 html[data-mode="studio"][data-empty="true"] .composer-wrap {
-  max-width: 680px;
+  max-width: 720px;
   padding: 0 24px;
 }
 
 .composer-dock {
-  max-width: 720px;
+  max-width: 680px;
   margin: 0 auto;
-  background: var(--bg-elevated);
+  background: light-dark(#f4f6f9, #1e2022);
   border: 1px solid var(--border);
-  border-radius: var(--radius-pill);
-  padding: 10px 10px 10px 20px;
+  border-radius: 24px;
+  padding: 14px 14px 10px 18px;
   box-shadow: var(--shadow-soft);
   transition: box-shadow 0.16s ease, border-color 0.16s ease;
-}
-
-html[data-mode="studio"][data-empty="true"] .composer-dock {
-  max-width: 680px;
 }
 
 .composer-dock:focus-within {
@@ -952,7 +1066,7 @@ html[data-mode="studio"][data-empty="true"] .composer-dock {
 
 .composer-form {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 10px;
 }
 
@@ -966,7 +1080,7 @@ html[data-mode="studio"][data-empty="true"] .composer-dock {
   overflow-y: auto;
   resize: none;
   border: 0;
-  padding: 5px 0;
+  padding: 2px 0;
   background: transparent;
   color: var(--ink);
   font-family: var(--font-sans);
@@ -977,10 +1091,102 @@ html[data-mode="studio"][data-empty="true"] .composer-dock {
 .composer-form textarea:focus { outline: none; }
 .composer-form textarea::placeholder { color: var(--ink-dim); }
 
+.composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-bar-left,
+.composer-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.composer-icon-btn {
+  appearance: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.composer-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.composer-pill-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 0;
+  background: light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.07));
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 180px;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.composer-pill-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-pill-btn:hover {
+  background: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.12));
+  color: var(--ink);
+}
+
+.composer-model-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 170px;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.composer-model-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-model-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
 .send-btn {
   appearance: none;
-  width: 36px;
-  height: 36px;
+  width: 32px;
+  height: 32px;
   border-radius: 999px;
   border: 0;
   background: var(--accent);
@@ -996,6 +1202,42 @@ html[data-mode="studio"][data-empty="true"] .composer-dock {
 .send-btn:hover {
   filter: brightness(1.06);
   transform: scale(1.04);
+}
+
+/* Centered 2-Pill Intent Switcher */
+.intent-switch {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+html[data-mode="studio"][data-empty="false"] .intent-switch {
+  margin-top: 8px;
+}
+
+.intent-pill {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.intent-pill:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+
+.intent-pill.is-active {
+  background: light-dark(#e8f0fe, #282a2e);
+  color: light-dark(#0b57d0, #f1f3f4);
 }
 
 /* Geek TUI Prompt */
