@@ -189,6 +189,8 @@
         <!-- Floating Studio Toast -->
         <div class="studio-toast is-hidden studio-only" id="studio-toast" role="status"></div>
 
+        <div class="prefill-heartbeat-bar is-hidden" id="prefill-heartbeat-bar" role="status" aria-live="polite"></div>
+
         <!-- Gemini-Style 2-Row Input Capsule + Intent Switch (Studio Mode) -->
         <div class="composer-wrap studio-only" id="composer-wrap">
           <div class="composer-dock">
@@ -396,6 +398,49 @@
             <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
             <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
           </form>
+
+          <div class="inspector-card" id="diff-review-card">
+            <h3>行级 Diff 审阅与交付</h3>
+            <form class="dialog-form" id="diff-annotation-form">
+              <input type="text" id="ann-file-path" placeholder="相对文件路径（如：src/lib.rs）" required>
+              <div class="form-row-2">
+                <input type="number" id="ann-start-line" min="1" placeholder="起始行" required>
+                <input type="number" id="ann-end-line" min="1" placeholder="结束行（可选）">
+              </div>
+              <textarea id="ann-comment" rows="2" placeholder="输入行级审阅意见…" required></textarea>
+              <button type="submit" class="btn btn-secondary btn-xs full-width">暂存批注</button>
+            </form>
+            <div class="annotations-list" id="annotations-list">
+              <div class="empty-hint">暂无暂存批注。</div>
+            </div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary btn-xs" id="btn-feed-annotations">一键回喂 Agent 修复</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-annotations">清空批注</button>
+            </div>
+            <div class="form-actions">
+              <button type="button" class="btn btn-secondary btn-xs full-width" id="btn-load-diff">查看工作区 Diff</button>
+            </div>
+            <pre class="code-box is-hidden" id="workspace-diff-box"></pre>
+            <form class="dialog-form" id="apply-worktree-form">
+              <input type="text" id="apply-wt-path" placeholder="Worktree 路径" required>
+              <input type="text" id="apply-wt-files" placeholder="文件列表（逗号分隔）">
+              <label class="checkbox-row">
+                <input type="checkbox" id="apply-wt-confirm">
+                <span>确认写入工作区</span>
+              </label>
+              <button type="submit" class="btn btn-secondary btn-xs full-width">预览/应用 Worktree</button>
+            </form>
+            <form class="dialog-form" id="git-commit-form">
+              <input type="text" id="commit-message" placeholder="提交说明（不会静默 push）" required>
+              <label class="checkbox-row">
+                <input type="checkbox" id="commit-confirm">
+                <span>确认提交（不 push）</span>
+              </label>
+              <button type="submit" class="btn btn-secondary btn-xs full-width">预览/提交</button>
+            </form>
+            <button type="button" class="btn btn-ghost btn-xs full-width" id="btn-pr-draft">生成 PR 草稿</button>
+            <pre class="code-box is-hidden" id="delivery-result-box"></pre>
+          </div>
         </div>
 
         <!-- Extensions Tab (Anti-Breakage Contract v1) -->
@@ -481,6 +526,19 @@
           <div class="inspector-card">
             <h3>最近派发结果</h3>
             <pre class="code-box" id="dispatch-result-box">尚未派发任务。</pre>
+          </div>
+
+          <div class="inspector-card" id="swarm-projection-card">
+            <div class="card-head-inline">
+              <h3>并发 Swarm 投影</h3>
+              <div class="ext-badges">
+                <span class="badge badge-amber" id="swarm-needs-human-count">needs_human: 0</span>
+                <span class="badge badge-subtle" id="swarm-stopped-count">stopped: 0</span>
+              </div>
+            </div>
+            <div class="swarm-workers-list" id="swarm-workers-list">
+              <div class="empty-hint">暂无 Swarm Worker 投影。</div>
+            </div>
           </div>
         </div>
 

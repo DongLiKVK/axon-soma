@@ -88,15 +88,88 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
 /// Renders a unified diff as side-by-side columns when wide (`>= 100` cols) or unified otherwise.
 #[must_use]
 pub fn render_diff_lines(raw: &str, terminal_width: u16, pane_width: u16) -> Vec<Line<'static>> {
+    render_diff_lines_with_annotations(raw, terminal_width, pane_width, &[])
+}
+
+/// Renders a unified diff with staged line-level review annotations inline beneath matching rows.
+#[must_use]
+pub fn render_diff_lines_with_annotations(
+    raw: &str,
+    terminal_width: u16,
+    pane_width: u16,
+    annotations: &[soma_core::DiffAnnotation],
+) -> Vec<Line<'static>> {
     if terminal_width >= SIDE_BY_SIDE_MIN_WIDTH && pane_width >= MIN_PANE_WIDTH_FOR_SPLIT {
-        render_side_by_side(raw, pane_width)
+        render_side_by_side(raw, pane_width, annotations)
     } else {
-        render_unified(raw)
+        render_unified(raw, annotations)
     }
 }
 
-fn render_side_by_side(raw: &str, pane_width: u16) -> Vec<Line<'static>> {
+fn extract_diff_file_path(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            let cleaned = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+            if !cleaned.is_empty() && cleaned != "/dev/null" {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn matching_annotations<'a>(
+    annotations: &'a [soma_core::DiffAnnotation],
+    file_path: Option<&str>,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+) -> Vec<&'a soma_core::DiffAnnotation> {
+    if annotations.is_empty() {
+        return Vec::new();
+    }
+    annotations
+        .iter()
+        .filter(|ann| {
+            let file_ok = match file_path {
+                Some(fp) => {
+                    fp == ann.file_path
+                        || fp.ends_with(&ann.file_path)
+                        || ann.file_path.ends_with(fp)
+                }
+                None => true,
+            };
+            if !file_ok {
+                return false;
+            }
+            let new_hit = new_line.is_some_and(|n| (ann.start_line..=ann.end_line).contains(&n));
+            let old_hit = old_line.is_some_and(|o| (ann.start_line..=ann.end_line).contains(&o));
+            new_hit || old_hit
+        })
+        .collect()
+}
+
+fn format_annotation_line(ann: &soma_core::DiffAnnotation) -> Line<'static> {
+    let range = if ann.start_line == ann.end_line {
+        format!("L{}", ann.start_line)
+    } else {
+        format!("L{}-L{}", ann.start_line, ann.end_line)
+    };
+    Line::styled(
+        format!("    [NOTE {range}: {}]", ann.comment),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn render_side_by_side(
+    raw: &str,
+    pane_width: u16,
+    annotations: &[soma_core::DiffAnnotation],
+) -> Vec<Line<'static>> {
     let parsed = parse_unified_diff(raw);
+    let diff_file = extract_diff_file_path(raw);
     let col_w = ((pane_width.saturating_sub(6) as usize).saturating_sub(3) / 2).max(12);
     let mut lines = Vec::new();
 
@@ -179,27 +252,71 @@ fn render_side_by_side(raw: &str, pane_width: u16) -> Vec<Line<'static>> {
                 ]));
             }
         }
+        if row.kind != DiffRowKind::HunkHeader {
+            for ann in matching_annotations(
+                annotations,
+                diff_file.as_deref(),
+                row.old_line,
+                row.new_line,
+            ) {
+                lines.push(format_annotation_line(ann));
+            }
+        }
     }
     lines
 }
 
-fn render_unified(raw: &str) -> Vec<Line<'static>> {
-    raw.lines()
-        .map(|line| {
-            let style = if line.starts_with("+++ ") || line.starts_with("--- ") {
-                Style::default().fg(Color::Cyan)
-            } else if line.starts_with("@@") {
-                Style::default().fg(Color::Magenta)
-            } else if line.starts_with('+') {
-                Style::default().fg(Color::Green)
-            } else if line.starts_with('-') {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            Line::styled(format!("  {line}"), style)
-        })
-        .collect()
+fn render_unified(raw: &str, annotations: &[soma_core::DiffAnnotation]) -> Vec<Line<'static>> {
+    let parsed = parse_unified_diff(raw);
+    let diff_file = extract_diff_file_path(raw);
+    let mut lines = Vec::new();
+    for h in &parsed.header_lines {
+        lines.push(Line::styled(
+            format!("  {h}"),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    for row in &parsed.rows {
+        match row.kind {
+            DiffRowKind::HunkHeader => lines.push(Line::styled(
+                format!("  {}", row.old_text),
+                Style::default().fg(Color::Magenta),
+            )),
+            DiffRowKind::Removed => lines.push(Line::styled(
+                format!("  -{}", row.old_text),
+                Style::default().fg(Color::Red),
+            )),
+            DiffRowKind::Added => lines.push(Line::styled(
+                format!("  +{}", row.new_text),
+                Style::default().fg(Color::Green),
+            )),
+            DiffRowKind::Modified => {
+                lines.push(Line::styled(
+                    format!("  -{}", row.old_text),
+                    Style::default().fg(Color::Red),
+                ));
+                lines.push(Line::styled(
+                    format!("  +{}", row.new_text),
+                    Style::default().fg(Color::Green),
+                ));
+            }
+            DiffRowKind::Context => lines.push(Line::styled(
+                format!("   {}", row.new_text),
+                Style::default().fg(Color::White),
+            )),
+        }
+        if row.kind != DiffRowKind::HunkHeader {
+            for ann in matching_annotations(
+                annotations,
+                diff_file.as_deref(),
+                row.old_line,
+                row.new_line,
+            ) {
+                lines.push(format_annotation_line(ann));
+            }
+        }
+    }
+    lines
 }
 
 fn flush_pending(

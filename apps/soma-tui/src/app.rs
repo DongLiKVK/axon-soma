@@ -1,9 +1,11 @@
 use std::time::Instant;
 
+use axon_observability::PrefillHeartbeat;
 use axon_protocol::UsageProvenance;
 use soma_core::{
-    AxonEngineStatus, BridgeEvent, ExtensionRecordView, ExtensionsOverview, GatewayStatusView,
-    PendingToolApproval, SessionDetail, SessionSummary, ViewMode,
+    AxonEngineStatus, BridgeEvent, DiffAnnotation, ExtensionRecordView, ExtensionsOverview,
+    GatewayStatusView, PendingToolApproval, SessionDetail, SessionSummary, SwarmProjection,
+    ViewMode,
 };
 
 use crate::{extract_trailing_at_fragment, filter_workspace_completions};
@@ -49,7 +51,7 @@ impl SidebarPanel {
         match raw.trim().to_ascii_lowercase().as_str() {
             "sessions" | "session" | "sess" | "1" => Some(Self::Sessions),
             "approvals" | "approval" | "appr" | "2" => Some(Self::Approvals),
-            "jobs" | "engine" | "4771" | "3" => Some(Self::Jobs),
+            "jobs" | "engine" | "swarm" | "4771" | "3" => Some(Self::Jobs),
             "ext" | "extensions" | "extension" | "4" => Some(Self::Extensions),
             _ => None,
         }
@@ -72,6 +74,7 @@ pub struct TelemetryState {
     pub last_cached_input_tokens: Option<u64>,
     pub last_output_tokens: Option<u64>,
     pub last_provenance: Option<UsageProvenance>,
+    pub prefill_heartbeat: Option<PrefillHeartbeat>,
 }
 
 impl TelemetryState {
@@ -123,9 +126,12 @@ impl TelemetryState {
         }
     }
 
-    /// Streaming speed label (`Live: X ch/s`, `Last: X ch/s`, or `Idle`).
+    /// Streaming speed label (`Thinking... Xs · ~Y tokens`, `Live: X ch/s`, `Last: X ch/s`, or `Idle`).
     #[must_use]
     pub fn speed_label(&self) -> String {
+        if let Some(hb) = &self.prefill_heartbeat {
+            return hb.status_label();
+        }
         if self.is_streaming {
             let elapsed = self
                 .streaming_started_at
@@ -209,14 +215,41 @@ pub enum SlashCommand {
     Approve(Option<String>),
     Reject(Option<String>),
     ExtensionsList,
-    ExtensionToggle { id: String, enabled: bool },
+    ExtensionToggle {
+        id: String,
+        enabled: bool,
+    },
     ExtensionRestart(String),
-    WriteMemory { topic: String, content: String },
+    WriteMemory {
+        topic: String,
+        content: String,
+    },
     RecallMemory(String),
     Audit,
     Compact(Option<String>),
     CacheEconomics,
     Cancel,
+    AddNote {
+        file_path: String,
+        start_line: usize,
+        end_line: usize,
+        comment: String,
+    },
+    ListNotes,
+    ClearNotes,
+    FeedNotes(Option<String>),
+    WorkspaceDiff,
+    ApplyWorktree {
+        worktree_path: String,
+        owned_files: Vec<String>,
+        confirmed: bool,
+    },
+    Commit {
+        message: String,
+        confirmed: bool,
+    },
+    PrDraft(Option<String>),
+    SwarmRefresh,
     Help,
     Quit,
     SendTurn(String),
@@ -324,6 +357,23 @@ impl SlashCommand {
             })),
             "/cache" | "/economics" => Some(Self::CacheEconomics),
             "/cancel" | "/stop" => Some(Self::Cancel),
+            "/note" => parse_note_slash(rest).or(Some(Self::Help)),
+            "/notes" => Some(Self::ListNotes),
+            "/notes-clear" => Some(Self::ClearNotes),
+            "/feed-notes" => Some(Self::FeedNotes(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/diff" => Some(Self::WorkspaceDiff),
+            "/apply" => parse_apply_slash(rest).or(Some(Self::Help)),
+            "/commit" => parse_commit_slash(rest).or(Some(Self::Help)),
+            "/pr-draft" => Some(Self::PrDraft(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/swarm" => Some(Self::SwarmRefresh),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),
         }
@@ -339,6 +389,8 @@ pub struct AppState {
     pub sessions: Vec<SessionSummary>,
     pub engine_status: Option<AxonEngineStatus>,
     pub engine_jobs: Vec<EngineJobSummary>,
+    pub swarm_projection: Option<SwarmProjection>,
+    pub staged_annotations: Vec<DiffAnnotation>,
     pub gateway_status: Option<GatewayStatusView>,
     pub pending_approvals: Vec<PendingToolApproval>,
     pub extensions: Vec<ExtensionRecordView>,
@@ -373,6 +425,8 @@ impl AppState {
             sessions: Vec::new(),
             engine_status: None,
             engine_jobs: Vec::new(),
+            swarm_projection: None,
+            staged_annotations: Vec::new(),
             gateway_status: None,
             pending_approvals: Vec::new(),
             extensions: Vec::new(),
@@ -579,6 +633,7 @@ impl AppState {
                 turn_index, delta, ..
             } => {
                 self.is_turn_running = true;
+                self.telemetry.prefill_heartbeat = None;
                 if !self.telemetry.is_streaming || self.streaming_turn_index != Some(turn_index) {
                     self.telemetry.is_streaming = true;
                     self.telemetry.streaming_started_at = Some(Instant::now());
@@ -609,6 +664,7 @@ impl AppState {
                 ..
             } => {
                 self.is_turn_running = false;
+                self.telemetry.prefill_heartbeat = None;
                 if self.telemetry.is_streaming {
                     let elapsed = self
                         .telemetry
@@ -655,6 +711,7 @@ impl AppState {
                 turn_index, error, ..
             } => {
                 self.is_turn_running = false;
+                self.telemetry.prefill_heartbeat = None;
                 self.telemetry.is_streaming = false;
                 self.telemetry.streaming_started_at = None;
                 self.telemetry.streaming_bytes = 0;
@@ -670,6 +727,7 @@ impl AppState {
                 turn_index, reason, ..
             } => {
                 self.is_turn_running = false;
+                self.telemetry.prefill_heartbeat = None;
                 self.telemetry.is_streaming = false;
                 self.telemetry.streaming_started_at = None;
                 self.telemetry.streaming_bytes = 0;
@@ -815,6 +873,53 @@ impl AppState {
                     body,
                 );
             }
+            BridgeEvent::PrefillHeartbeat {
+                turn_index,
+                elapsed_secs,
+                estimated_context_tokens,
+                ..
+            } => {
+                self.is_turn_running = true;
+                let hb = PrefillHeartbeat {
+                    turn_index,
+                    elapsed_secs,
+                    estimated_context_tokens,
+                };
+                self.status_line = hb.status_label();
+                self.telemetry.prefill_heartbeat = Some(hb);
+            }
+            BridgeEvent::CompactionStarted {
+                compaction_id,
+                turn_index,
+                trigger_reason,
+                ..
+            } => {
+                self.push_feed(
+                    FeedKind::System,
+                    "COMPACTION STARTED",
+                    format!("id={compaction_id} turn={turn_index} reason={trigger_reason}"),
+                );
+            }
+            BridgeEvent::CompactionFinished {
+                compaction_id,
+                turn_index,
+                status,
+                detail,
+                ..
+            } => {
+                let extra = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+                self.push_feed(
+                    FeedKind::System,
+                    "COMPACTION FINISHED",
+                    format!("id={compaction_id} turn={turn_index} status={status:?}{extra}"),
+                );
+            }
+            BridgeEvent::DiffAnnotationsUpdated { count, .. } => {
+                self.status_line = format!("Annotations: {count}");
+            }
+            BridgeEvent::SwarmProjected { projection, .. } => {
+                self.swarm_projection = Some(projection);
+            }
         }
     }
 
@@ -930,4 +1035,65 @@ pub fn view_mode_label(mode: ViewMode) -> &'static str {
         ViewMode::GeekTui => "GEEK-TUI",
         ViewMode::NativeTui => "NATIVE-TUI",
     }
+}
+
+fn parse_note_slash(rest: &str) -> Option<SlashCommand> {
+    let (target, comment) = rest.split_once(char::is_whitespace)?;
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return None;
+    }
+    let (file_path, range) = target.rsplit_once(':')?;
+    if file_path.trim().is_empty() {
+        return None;
+    }
+    let (start_line, end_line) = if let Some((s, e)) = range.split_once('-') {
+        let s = s.parse::<usize>().ok()?;
+        let e = e.parse::<usize>().ok()?;
+        (s.max(1), e.max(s.max(1)))
+    } else {
+        let s = range.parse::<usize>().ok()?;
+        (s.max(1), s.max(1))
+    };
+    Some(SlashCommand::AddNote {
+        file_path: file_path.trim().to_string(),
+        start_line,
+        end_line,
+        comment: comment.to_string(),
+    })
+}
+
+fn parse_apply_slash(rest: &str) -> Option<SlashCommand> {
+    let mut parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut confirmed = false;
+    parts.retain(|p| {
+        if *p == "--confirm" {
+            confirmed = true;
+            false
+        } else {
+            true
+        }
+    });
+    if parts.len() < 2 {
+        return None;
+    }
+    let worktree_path = parts[0].to_string();
+    let owned_files = parts[1..].iter().map(|s| (*s).to_string()).collect();
+    Some(SlashCommand::ApplyWorktree {
+        worktree_path,
+        owned_files,
+        confirmed,
+    })
+}
+
+fn parse_commit_slash(rest: &str) -> Option<SlashCommand> {
+    let confirmed = rest.split_whitespace().any(|t| t == "--confirm");
+    let message = rest.replace("--confirm", "").trim().to_string();
+    if message.is_empty() {
+        return None;
+    }
+    Some(SlashCommand::Commit { message, confirmed })
 }

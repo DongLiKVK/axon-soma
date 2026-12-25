@@ -956,3 +956,154 @@ fn slash_commands_parse_compact_and_cache_economics() {
         Some(SlashCommand::CacheEconomics)
     );
 }
+
+#[test]
+fn prefill_heartbeat_switches_to_streaming_and_renders_status() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-hb");
+    state.apply_bridge_event(BridgeEvent::PrefillHeartbeat {
+        session_id: "s1".to_string(),
+        turn_index: 2,
+        elapsed_secs: 12,
+        estimated_context_tokens: 4500,
+    });
+    assert_eq!(
+        state.telemetry.speed_label(),
+        "Thinking... 12s · ~4500 tokens"
+    );
+    let hb_frame = sample_buffer_text(120, 36, &state);
+    assert!(hb_frame.contains("Thinking... 12s"));
+    assert!(hb_frame.contains("4500 tokens"));
+
+    state.apply_bridge_event(BridgeEvent::TurnDelta {
+        session_id: "s1".to_string(),
+        turn_index: 2,
+        delta: "hello".to_string(),
+    });
+    assert!(state.telemetry.prefill_heartbeat.is_none());
+    assert!(state.telemetry.speed_label().starts_with("Live:"));
+}
+
+#[test]
+fn diff_annotations_and_swarm_panel_distinguish_needs_human_vs_stopped() {
+    let raw =
+        "--- a/demo.rs\n+++ b/demo.rs\n@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;\n let b = 3;\n";
+    let ann = soma_core::DiffAnnotation {
+        id: "ann_1".to_string(),
+        file_path: "demo.rs".to_string(),
+        start_line: 1,
+        end_line: 1,
+        comment: "Handle overflow".to_string(),
+        side: Some("new".to_string()),
+        created_at_ms: 1,
+    };
+    let rendered =
+        crate::render_diff_lines_with_annotations(raw, 120, 80, std::slice::from_ref(&ann));
+    let joined: String = rendered
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("[NOTE L1: Handle overflow]"));
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-sw");
+    state.staged_annotations.push(ann);
+    state.set_panel(crate::SidebarPanel::Jobs);
+    state.apply_bridge_event(BridgeEvent::SwarmProjected {
+        session_id: "*".to_string(),
+        projection: soma_core::SwarmProjection {
+            online: true,
+            captured_at_ms: 100,
+            effective_writer_concurrency: 18,
+            effective_global_concurrency: 36,
+            running_jobs: 1,
+            queued_jobs: 0,
+            free_writer_idle: 17,
+            free_readonly_idle: 35,
+            needs_human_count: 1,
+            stopped_count: 1,
+            slots: Vec::new(),
+            workers: vec![
+                soma_core::SwarmWorkerProjection {
+                    job_id: "job_human_1".to_string(),
+                    role: "writer".to_string(),
+                    slot_id: Some("w1".to_string()),
+                    state: soma_core::SwarmWorkerState::NeedsHuman,
+                    block_reason: Some("approval needed".to_string()),
+                    worktree_path: Some("C:/wt/human1".to_string()),
+                    owned_files: vec!["demo.rs".to_string()],
+                    diff_summary: Some("+10 -2 (1 files)".to_string()),
+                    elapsed_ms: Some(1200),
+                },
+                soma_core::SwarmWorkerProjection {
+                    job_id: "job_stop_1".to_string(),
+                    role: "writer".to_string(),
+                    slot_id: Some("w2".to_string()),
+                    state: soma_core::SwarmWorkerState::Stopped,
+                    block_reason: Some("user stopped".to_string()),
+                    worktree_path: None,
+                    owned_files: Vec::new(),
+                    diff_summary: None,
+                    elapsed_ms: None,
+                },
+            ],
+        },
+    });
+    let frame = sample_buffer_text(120, 36, &state);
+    assert!(frame.contains("NEEDS_HUMAN"));
+    assert!(frame.contains("STOPPED"));
+    assert!(frame.contains("C:/wt/human1"));
+    assert!(frame.contains("+10 -2"));
+}
+
+#[test]
+fn v2_review_and_delivery_slash_commands_parse() {
+    assert_eq!(
+        SlashCommand::parse("/note src/lib.rs:10-14 fix error handling"),
+        Some(SlashCommand::AddNote {
+            file_path: "src/lib.rs".to_string(),
+            start_line: 10,
+            end_line: 14,
+            comment: "fix error handling".to_string(),
+        })
+    );
+    assert_eq!(SlashCommand::parse("/notes"), Some(SlashCommand::ListNotes));
+    assert_eq!(
+        SlashCommand::parse("/notes-clear"),
+        Some(SlashCommand::ClearNotes)
+    );
+    assert_eq!(
+        SlashCommand::parse("/feed-notes keep minimal"),
+        Some(SlashCommand::FeedNotes(Some("keep minimal".to_string())))
+    );
+    assert_eq!(
+        SlashCommand::parse("/diff"),
+        Some(SlashCommand::WorkspaceDiff)
+    );
+    assert_eq!(
+        SlashCommand::parse("/apply C:/wt/a src/a.rs --confirm"),
+        Some(SlashCommand::ApplyWorktree {
+            worktree_path: "C:/wt/a".to_string(),
+            owned_files: vec!["src/a.rs".to_string()],
+            confirmed: true,
+        })
+    );
+    assert_eq!(
+        SlashCommand::parse("/commit feat: demo --confirm"),
+        Some(SlashCommand::Commit {
+            message: "feat: demo".to_string(),
+            confirmed: true,
+        })
+    );
+    assert_eq!(
+        SlashCommand::parse("/pr-draft My PR"),
+        Some(SlashCommand::PrDraft(Some("My PR".to_string())))
+    );
+    assert_eq!(
+        SlashCommand::parse("/swarm"),
+        Some(SlashCommand::SwarmRefresh)
+    );
+    assert_eq!(
+        crate::SidebarPanel::parse("swarm"),
+        Some(crate::SidebarPanel::Jobs)
+    );
+}

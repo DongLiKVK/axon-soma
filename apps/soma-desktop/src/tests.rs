@@ -724,3 +724,108 @@ async fn extensions_endpoints_and_ui_markers_are_wired() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn v2_review_heartbeat_and_swarm_endpoints_and_ui_markers() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+
+    let (st, _, html) = send_http(addr, Method::GET, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let html_str = String::from_utf8_lossy(&html);
+    assert!(html_str.contains("prefill-heartbeat-bar"));
+    assert!(html_str.contains("diff-annotation-form"));
+    assert!(html_str.contains("btn-feed-annotations"));
+    assert!(html_str.contains("btn-pr-draft"));
+    assert!(html_str.contains("swarm-workers-list"));
+
+    let (st, _, api_js) = send_http(addr, Method::GET, "/api.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let api_js_str = String::from_utf8_lossy(&api_js);
+    assert!(api_js_str.contains("feedAnnotations"));
+    assert!(api_js_str.contains("getSwarmProjection"));
+    assert!(api_js_str.contains("createPrDraft"));
+    assert!(api_js_str.contains("applyWorktree"));
+    assert!(api_js_str.contains("commitWorkspace"));
+
+    let (st, _, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let app_js_str = String::from_utf8_lossy(&app_js);
+    assert!(app_js_str.contains("prefill_heartbeat"));
+    assert!(app_js_str.contains("needs_human"));
+    assert!(app_js_str.contains("stopped"));
+    assert!(app_js_str.contains("Thinking..."));
+
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "review-1".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 100,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let add_req = serde_json::json!({
+        "file_path": "src/lib.rs",
+        "start_line": 10,
+        "end_line": 12,
+        "comment": "avoid unwrap here",
+        "timestamp_ms": 101
+    });
+    let (st, _, add_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/review-1/annotations",
+        Some(add_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let add_json: serde_json::Value = serde_json::from_slice(&add_bytes).expect("parse add ann");
+    assert_eq!(add_json["file_path"], "src/lib.rs");
+
+    let (st, _, list_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/review-1/annotations", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&list_bytes).contains("avoid unwrap here"));
+
+    let feed_req = serde_json::json!({
+        "dry_run": true,
+        "stream": false,
+        "clear_after_feed": false,
+        "timestamp_ms": 102
+    });
+    let (st, _, feed_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/review-1/annotations/feed",
+        Some(feed_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&feed_bytes).contains("prefix_sha256"));
+
+    let (st, _, _) = send_http(
+        addr,
+        Method::DELETE,
+        "/v1/sessions/review-1/annotations",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    handle.shutdown();
+}

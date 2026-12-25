@@ -737,6 +737,20 @@
     if (sendBtn) sendBtn.classList.toggle("is-hidden", state.turnRunning);
   }
 
+  function hidePrefillHeartbeat() {
+    const bar = $("prefill-heartbeat-bar");
+    if (!bar) return;
+    bar.textContent = "";
+    bar.classList.add("is-hidden");
+  }
+
+  function showPrefillHeartbeat(elapsedSecs, estimatedTokens) {
+    const bar = $("prefill-heartbeat-bar");
+    if (!bar) return;
+    bar.textContent = `Thinking... ${elapsedSecs ?? 0}s · ~${estimatedTokens ?? 0} tokens`;
+    bar.classList.remove("is-hidden");
+  }
+
   function handleBridgeEvent(ev) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
@@ -777,7 +791,11 @@
           $("ribbon-live-cut").textContent = `Compacted (${ev.folded_segments})`;
         }
         break;
+      case "prefill_heartbeat":
+        showPrefillHeartbeat(ev.elapsed_secs, ev.estimated_context_tokens);
+        break;
       case "turn_delta": {
+        hidePrefillHeartbeat();
         if (!state.streamingCard || state.streamingCard.turnIndex !== ev.turn_index) {
           const card = appendFeed("turn", `STREAMING · TURN #${ev.turn_index}`, ev.delta || "", ["streaming=true"], false);
           card.classList.add("is-streaming");
@@ -791,6 +809,7 @@
         break;
       }
       case "turn_completed":
+        hidePrefillHeartbeat();
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           const card = state.streamingCard.card;
           card.classList.remove("is-streaming");
@@ -813,6 +832,7 @@
         refreshActiveDetail();
         break;
       case "turn_failed":
+        hidePrefillHeartbeat();
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           state.streamingCard.card.classList.remove("is-streaming");
           state.streamingCard = null;
@@ -823,6 +843,7 @@
         appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
         break;
       case "turn_cancelled":
+        hidePrefillHeartbeat();
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           state.streamingCard.card.classList.remove("is-streaming");
           const titleNode = state.streamingCard.card.querySelector(".feed-title");
@@ -971,6 +992,32 @@
         );
         break;
       }
+      case "compaction_started":
+        appendFeed(
+          "system",
+          "COMPACTION STARTED",
+          `status=${ev.status || "running"}`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
+      case "compaction_finished":
+        appendFeed(
+          "system",
+          "COMPACTION FINISHED",
+          `status=${ev.status || "completed"}`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
+      case "diff_annotations_updated":
+        refreshAnnotations();
+        break;
+      case "swarm_projected":
+        renderSwarmProjection(ev.projection);
+        break;
       default:
         break;
     }
@@ -1022,6 +1069,7 @@
       applyViewMode(detail.summary.view_mode, true);
     }
     await refreshSessions();
+    await refreshAnnotations();
     connectSse(sessionId);
   }
 
@@ -1081,6 +1129,131 @@
     } catch {
       $("engine-jobs-list").replaceChildren(
         el("div", { className: "empty-hint", text: "无法读取任务列表" })
+      );
+    }
+
+    await refreshSwarmProjection();
+  }
+
+  async function refreshAnnotations() {
+    if (!state.activeSessionId) return;
+    try {
+      const list = await API.listAnnotations(state.activeSessionId);
+      renderAnnotations(Array.isArray(list) ? list : []);
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function renderAnnotations(items) {
+    const box = $("annotations-list");
+    if (!box) return;
+    box.replaceChildren();
+    if (!items.length) {
+      box.appendChild(el("div", { className: "empty-hint", text: "暂无暂存批注。" }));
+      return;
+    }
+    for (const ann of items) {
+      const range =
+        ann.end_line && ann.end_line !== ann.start_line
+          ? `${ann.start_line}-${ann.end_line}`
+          : String(ann.start_line);
+      const delBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "删除",
+      });
+      delBtn.addEventListener("click", async () => {
+        try {
+          await API.deleteAnnotation(state.activeSessionId, ann.annotation_id);
+          await refreshAnnotations();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      box.appendChild(
+        el("div", { className: "annotation-item" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono", text: `${ann.file_path}:${range}` }),
+            delBtn,
+          ]),
+          el("div", { text: ann.comment }),
+        ])
+      );
+    }
+  }
+
+  async function refreshSwarmProjection() {
+    try {
+      const proj = await API.getSwarmProjection();
+      renderSwarmProjection(proj);
+    } catch {
+      // ignore offline engine errors
+    }
+  }
+
+  function renderSwarmProjection(projection) {
+    const list = $("swarm-workers-list");
+    if (!list) return;
+    const workers =
+      projection && Array.isArray(projection.workers) ? projection.workers : [];
+    const needsHumanCount =
+      projection && typeof projection.needs_human_count === "number"
+        ? projection.needs_human_count
+        : workers.filter((w) => w.state === "needs_human").length;
+    const stoppedCount =
+      projection && typeof projection.stopped_count === "number"
+        ? projection.stopped_count
+        : workers.filter((w) => w.state === "stopped").length;
+
+    const nhEl = $("swarm-needs-human-count");
+    if (nhEl) nhEl.textContent = `needs_human: ${needsHumanCount}`;
+    const stEl = $("swarm-stopped-count");
+    if (stEl) stEl.textContent = `stopped: ${stoppedCount}`;
+
+    list.replaceChildren();
+    if (!workers.length) {
+      list.appendChild(el("div", { className: "empty-hint", text: "暂无 Swarm Worker 投影。" }));
+      return;
+    }
+    for (const w of workers) {
+      const isNeedsHuman = w.state === "needs_human";
+      const isStopped = w.state === "stopped";
+      const stateCls = isNeedsHuman
+        ? "swarm-state-needs-human"
+        : isStopped
+          ? "swarm-state-stopped"
+          : "";
+      const badgeCls = isNeedsHuman
+        ? "badge-amber"
+        : isStopped
+          ? "badge-subtle"
+          : w.state === "running"
+            ? "badge-cyan"
+            : w.state === "completed"
+              ? "badge-emerald"
+              : "badge-rose";
+      const badgeLabel = isNeedsHuman ? "needs_human" : isStopped ? "stopped" : String(w.state || "unknown");
+      const children = [
+        el("div", { className: "card-head-inline" }, [
+          el("span", { className: "mono", text: `${w.job_id || "job"} · ${w.role || "worker"}` }),
+          el("span", { className: `badge ${badgeCls}`, text: badgeLabel }),
+        ]),
+      ];
+      if (w.slot_id) {
+        children.push(el("div", { className: "mono", text: `slot: ${w.slot_id}` }));
+      }
+      if (w.worktree_path) {
+        children.push(el("div", { className: "mono", text: `worktree: ${w.worktree_path}` }));
+      }
+      if (w.diff_summary) {
+        children.push(el("div", { text: `diff: ${w.diff_summary}` }));
+      }
+      if (w.block_reason) {
+        children.push(el("div", { className: "ext-diag", text: `reason: ${w.block_reason}` }));
+      }
+      list.appendChild(
+        el("article", { className: `swarm-worker-card${stateCls ? ` ${stateCls}` : ""}` }, children)
       );
     }
   }
@@ -2346,6 +2519,145 @@
         showToast(err.message, true);
       }
     });
+
+    const annForm = $("diff-annotation-form");
+    if (annForm) {
+      annForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!state.activeSessionId) return;
+        const startLine = Number($("ann-start-line").value);
+        const endLineRaw = $("ann-end-line").value.trim();
+        const endLine = endLineRaw ? Number(endLineRaw) : null;
+        try {
+          await API.addAnnotation(state.activeSessionId, {
+            file_path: $("ann-file-path").value.trim(),
+            start_line: startLine,
+            end_line: endLine,
+            comment: $("ann-comment").value.trim(),
+            timestamp_ms: Date.now(),
+          });
+          $("ann-comment").value = "";
+          await refreshAnnotations();
+          showToast("已暂存行级批注");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const feedAnnBtn = $("btn-feed-annotations");
+    if (feedAnnBtn) {
+      feedAnnBtn.addEventListener("click", async () => {
+        if (!state.activeSessionId) return;
+        try {
+          const dryRun = !(state.gateway && state.gateway.configured);
+          await API.feedAnnotations(state.activeSessionId, {
+            dry_run: dryRun,
+            stream: !dryRun,
+            clear_after_feed: true,
+            timestamp_ms: Date.now(),
+          });
+          await refreshAnnotations();
+          showToast("已将批注回喂 Agent");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const clearAnnBtn = $("btn-clear-annotations");
+    if (clearAnnBtn) {
+      clearAnnBtn.addEventListener("click", async () => {
+        if (!state.activeSessionId) return;
+        try {
+          await API.clearAnnotations(state.activeSessionId);
+          await refreshAnnotations();
+          showToast("已清空暂存批注");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const loadDiffBtn = $("btn-load-diff");
+    if (loadDiffBtn) {
+      loadDiffBtn.addEventListener("click", async () => {
+        const box = $("workspace-diff-box");
+        try {
+          const res = await API.getWorkspaceDiff();
+          if (box) {
+            box.textContent = res.unified_diff || res.diff || JSON.stringify(res, null, 2);
+            box.classList.remove("is-hidden");
+          }
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const applyWtForm = $("apply-worktree-form");
+    if (applyWtForm) {
+      applyWtForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const box = $("delivery-result-box");
+        const files = $("apply-wt-files")
+          .value.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        try {
+          const res = await API.applyWorktree({
+            worktree_path: $("apply-wt-path").value.trim(),
+            files,
+            confirm: Boolean($("apply-wt-confirm").checked),
+          });
+          if (box) {
+            box.textContent = JSON.stringify(res, null, 2);
+            box.classList.remove("is-hidden");
+          }
+          showToast($("apply-wt-confirm").checked ? "已应用 Worktree 改动" : "已生成 Worktree 预览");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const commitForm = $("git-commit-form");
+    if (commitForm) {
+      commitForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const box = $("delivery-result-box");
+        try {
+          const res = await API.commitWorkspace({
+            message: $("commit-message").value.trim(),
+            confirm: Boolean($("commit-confirm").checked),
+          });
+          if (box) {
+            box.textContent = JSON.stringify(res, null, 2);
+            box.classList.remove("is-hidden");
+          }
+          showToast($("commit-confirm").checked ? "已提交到本地仓库（未 push）" : "已生成提交预览");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
+
+    const prDraftBtn = $("btn-pr-draft");
+    if (prDraftBtn) {
+      prDraftBtn.addEventListener("click", async () => {
+        const box = $("delivery-result-box");
+        try {
+          const res = await API.createPrDraft({});
+          if (box) {
+            box.textContent = JSON.stringify(res, null, 2);
+            box.classList.remove("is-hidden");
+          }
+          showToast("已生成 PR 草稿");
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+    }
 
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {

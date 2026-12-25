@@ -309,6 +309,7 @@ pub fn project_swarm_state(
     let metric = |key: &str, fallback| {
         pool["summary"][key]
             .as_u64()
+            .or_else(|| pool[key].as_u64())
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(fallback)
     };
@@ -321,6 +322,7 @@ pub fn project_swarm_state(
         .collect();
     let ready = &pool["readySlots"];
     let mut slots = Vec::new();
+    let mut seen_slots = std::collections::HashSet::new();
     for (tier, list) in [
         ("free_writer", &ready["writer"]),
         ("free_readonly", &ready["readonly"]),
@@ -333,12 +335,58 @@ pub fn project_swarm_state(
                 .or_else(|| swarm_text(slot, &["slotId", "slot_id", "id"]));
             let Some(id) = id else { continue };
             let active_job_id = occupied.get(id).copied().map(str::to_owned);
+            seen_slots.insert(id.to_owned());
             slots.push(SwarmSlotProjection {
                 slot_id: id.to_owned(),
                 tier: tier.to_owned(),
                 busy: active_job_id.is_some(),
                 active_job_id,
             });
+        }
+    }
+    if slots.is_empty() {
+        for acct in pool["cliAccounts"].as_array().into_iter().flatten() {
+            let Some(account) = acct["account"].as_str() else {
+                continue;
+            };
+            let id = format!("cli:{account}");
+            if seen_slots.insert(id.clone()) {
+                let in_flight = acct["inFlight"].as_u64().unwrap_or(0);
+                let tier = if acct["writerCapable"].as_bool() == Some(true) {
+                    "free_writer"
+                } else {
+                    "free_readonly"
+                };
+                slots.push(SwarmSlotProjection {
+                    slot_id: id,
+                    tier: tier.to_owned(),
+                    busy: in_flight > 0,
+                    active_job_id: None,
+                });
+            }
+        }
+        for ranked in pool["onlineRouting"]["ranked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = ranked["slotId"].as_str() else {
+                continue;
+            };
+            if seen_slots.insert(id.to_owned()) {
+                let tier = if ranked["action"].as_str() == Some("demoted") {
+                    "degraded"
+                } else {
+                    ranked["costTier"].as_str().unwrap_or("free_pool")
+                };
+                let active_job_id = occupied.get(id).copied().map(str::to_owned);
+                slots.push(SwarmSlotProjection {
+                    slot_id: id.to_owned(),
+                    tier: tier.to_owned(),
+                    busy: active_job_id.is_some(),
+                    active_job_id,
+                });
+            }
         }
     }
 
@@ -369,8 +417,21 @@ pub fn project_swarm_state(
     SwarmProjection {
         online: status.ok,
         captured_at_ms,
-        effective_writer_concurrency: metric("effectiveWriterConcurrency", 0),
-        effective_global_concurrency: metric("effectiveGlobalConcurrency", 0),
+        effective_writer_concurrency: metric(
+            "effectiveWriterConcurrency",
+            pool["maxWriterConcurrency"]
+                .as_u64()
+                .or_else(|| pool["maxGlobalConcurrency"].as_u64().map(|g| g / 2))
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(status.free_writer_idle),
+        ),
+        effective_global_concurrency: metric(
+            "effectiveGlobalConcurrency",
+            pool["maxGlobalConcurrency"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0),
+        ),
         running_jobs: metric("runningJobs", status.running_jobs),
         queued_jobs: metric("queuedJobs", status.queued_jobs),
         free_writer_idle: metric("freeWriterIdle", status.free_writer_idle),

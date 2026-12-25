@@ -35,6 +35,7 @@
     getHealth: () => requestJson("GET", "/health"),
     getEngineStatus: () => requestJson("GET", "/v1/engine/status"),
     getEngineJobs: () => requestJson("GET", "/v1/engine/jobs"),
+    getSwarmProjection: () => requestJson("GET", "/v1/engine/swarm"),
 
     getGateway: () => requestJson("GET", "/v1/gateway"),
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
@@ -42,6 +43,10 @@
     getTools: () => requestJson("GET", "/v1/tools"),
     setWorkspace: (workspaceRoot) =>
       requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
+    getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/diff"),
+    applyWorktree: (payload) => requestJson("POST", "/v1/workspace/apply", payload),
+    commitWorkspace: (payload) => requestJson("POST", "/v1/workspace/commit", payload),
+    createPrDraft: (payload) => requestJson("POST", "/v1/workspace/pr-draft", payload),
     listExtensions: () => requestJson("GET", "/v1/extensions"),
     installExtension: (payload) =>
       requestJson("POST", "/v1/extensions/install", payload),
@@ -100,6 +105,20 @@
     recallMemory: (payload) => requestJson("POST", "/v1/memory/recall", payload),
     exportAudit: (sessionId) =>
       requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/audit`),
+
+    listAnnotations: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/annotations`),
+    addAnnotation: (sessionId, payload) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/annotations`, payload),
+    deleteAnnotation: (sessionId, annId) =>
+      requestJson(
+        "DELETE",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/annotations/${encodeURIComponent(annId)}`
+      ),
+    clearAnnotations: (sessionId) =>
+      requestJson("DELETE", `/v1/sessions/${encodeURIComponent(sessionId)}/annotations`),
+    feedAnnotations: (sessionId, payload) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/annotations/feed`, payload),
 
     connectSessionEvents: (sessionId, handlers) => {
       const url = `/v1/sessions/${encodeURIComponent(sessionId)}/events`;

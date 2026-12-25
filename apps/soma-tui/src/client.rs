@@ -11,12 +11,14 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
-    AttachClientRequest, AxonDispatchParams, AxonEngineStatus, BridgeEvent, CreateSessionRequest,
-    ExtensionRecordView, ExtensionsOverview, GatewayStatusView, InvokeToolRequest,
-    InvokeToolResponse, PendingToolApproval, PermissionMode, ResolveApprovalRequest, RolloutPage,
-    SessionDetail, SessionSummary, SubmitTurnRequest, SwitchPermissionModeRequest,
+    AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AxonDispatchParams,
+    AxonEngineStatus, BridgeEvent, CreateSessionRequest, DiffAnnotation, ExtensionRecordView,
+    ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse, GatewayStatusView,
+    GitCommitRequest, InvokeToolRequest, InvokeToolResponse, PendingToolApproval, PermissionMode,
+    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, RolloutPage, SessionDetail,
+    SessionSummary, SubmitTurnRequest, SwarmProjection, SwitchPermissionModeRequest,
     SwitchViewModeRequest, ToggleExtensionRequest, ToolsOverview, TurnOutcome, ViewMode,
-    WriteMemoryRequest,
+    WorkspaceActionResponse, WorkspaceGitStatus, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -252,6 +254,66 @@ impl BridgeHttpClient {
             .await
     }
 
+    pub async fn list_annotations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<DiffAnnotation>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/annotations"))
+            .await
+    }
+
+    pub async fn add_annotation(
+        &self,
+        session_id: &str,
+        req: &AddDiffAnnotationRequest,
+    ) -> Result<DiffAnnotation, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/annotations"), req)
+            .await
+    }
+
+    pub async fn clear_annotations(&self, session_id: &str) -> Result<serde_json::Value, TuiError> {
+        self.delete_json(&format!("/v1/sessions/{session_id}/annotations"))
+            .await
+    }
+
+    pub async fn feed_annotations(
+        &self,
+        session_id: &str,
+        req: &FeedAnnotationsRequest,
+    ) -> Result<FeedAnnotationsResponse, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/annotations/feed"), req)
+            .await
+    }
+
+    pub async fn workspace_diff(&self) -> Result<WorkspaceGitStatus, TuiError> {
+        self.get_json("/v1/workspace/diff").await
+    }
+
+    pub async fn workspace_apply(
+        &self,
+        req: &ApplyWorktreeRequest,
+    ) -> Result<WorkspaceActionResponse, TuiError> {
+        self.post_json("/v1/workspace/apply", req).await
+    }
+
+    pub async fn workspace_commit(
+        &self,
+        req: &GitCommitRequest,
+    ) -> Result<WorkspaceActionResponse, TuiError> {
+        self.post_json("/v1/workspace/commit", req).await
+    }
+
+    pub async fn workspace_pr_draft(
+        &self,
+        req: &PrDraftRequest,
+    ) -> Result<PrDraftResponse, TuiError> {
+        self.post_json("/v1/workspace/pr-draft", req).await
+    }
+
+    pub async fn swarm_projection(&self) -> Result<SwarmProjection, TuiError> {
+        self.get_json("/v1/engine/swarm").await
+    }
+
     /// Subscribes to `GET /v1/sessions/{id}/events` and forwards decoded [`BridgeEvent`] records.
     pub fn spawn_sse_listener(
         &self,
@@ -315,6 +377,11 @@ impl BridgeHttpClient {
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, TuiError> {
         let (status, bytes) = self.raw_request(Method::GET, path, None).await?;
+        decode_json(status, &bytes, path)
+    }
+
+    async fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, TuiError> {
+        let (status, bytes) = self.raw_request(Method::DELETE, path, None).await?;
         decode_json(status, &bytes, path)
     }
 

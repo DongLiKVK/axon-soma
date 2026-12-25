@@ -1203,3 +1203,370 @@ async fn cross_layer_security_legacy_rejection_and_no_memory_trust_promotion() {
         }
     ));
 }
+
+#[test]
+fn e2e_prefix_calibration_and_tool_image_dehydration_roundtrip() {
+    use axon_budget::PrefixUsageCalibrator;
+    use axon_client_context::{ImageDehydrationPolicy, rehydrate_image_blob};
+    use axon_protocol::{ProviderUsageReceipt, ToolCallMeta};
+
+    let orchestrator = ContextOrchestrator {
+        dehydration_policy: ImageDehydrationPolicy {
+            preserve_recent_tool_rounds: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut store = InMemoryAttachmentStore::new();
+    let ops = MockOpsProvider::default();
+
+    let old_img = vec![0x89u8; 900_000];
+    let old_ref = store
+        .put(
+            "img-old",
+            "image/png",
+            "blob://old",
+            TrustTier::Tool,
+            Some("Old capture".to_string()),
+            &old_img,
+        )
+        .expect("store old image");
+    let recent_ref = store
+        .put(
+            "img-new",
+            "image/png",
+            "blob://new",
+            TrustTier::Tool,
+            Some("Active capture".to_string()),
+            &vec![0x42u8; 900_000],
+        )
+        .expect("store recent image");
+
+    let mut a1 = make_fragment(
+        "a1",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        "call old",
+    );
+    a1.tool_calls = vec![ToolCallMeta {
+        call_id: "c1".to_string(),
+        tool_name: "capture".to_string(),
+        arguments_json: "{}".to_string(),
+    }];
+    let mut t1 = make_fragment(
+        "t1",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        "old screenshot",
+    );
+    t1.tool_call_id = Some("c1".to_string());
+    t1.tool_name = Some("capture".to_string());
+    t1.attachments = vec![old_ref.clone()];
+
+    let mut a2 = make_fragment(
+        "a2",
+        SegmentKind::AssistantMessage,
+        TrustTier::Agent,
+        "call new",
+    );
+    a2.tool_calls = vec![ToolCallMeta {
+        call_id: "c2".to_string(),
+        tool_name: "capture".to_string(),
+        arguments_json: "{}".to_string(),
+    }];
+    let mut t2 = make_fragment(
+        "t2",
+        SegmentKind::ToolOutput,
+        TrustTier::Tool,
+        "active screenshot",
+    );
+    t2.tool_call_id = Some("c2".to_string());
+    t2.tool_name = Some("capture".to_string());
+    t2.attachments = vec![recent_ref.clone()];
+
+    let mut req = ContextAssemblyRequest {
+        session_id: "sess-v2-cal".to_string(),
+        session_mode: SessionMode::WarmSession,
+        model_id: "axon-test-model".to_string(),
+        provider_id: "openai".to_string(),
+        turn_index: 1,
+        fragments: vec![
+            make_fragment(
+                "sys-big",
+                SegmentKind::System,
+                TrustTier::User,
+                "System rules ".repeat(400),
+            ),
+            a1,
+            t1,
+            a2,
+            t2,
+        ],
+        attachments: Vec::new(),
+        requested_tool_names: Vec::new(),
+        result_handles: Vec::new(),
+        memory_query: None,
+        confirmed_watermark: None,
+        capabilities: None,
+        previous_plan_id: None,
+        prefix_calibration: None,
+        calibration_generation: 0,
+        window_budget: None,
+        shared_peer_tokens: 0,
+        checkpoint_dehydrate: false,
+    };
+
+    let raw = orchestrator
+        .assemble(&req, &store, &ops, None, None)
+        .expect("raw assemble");
+    assert!(!raw.used_prefix_calibration);
+    assert!(raw.dehydrated_images.is_empty());
+
+    let mut calibrator = PrefixUsageCalibrator::default();
+    let receipt = ProviderUsageReceipt {
+        total_input_tokens: Some(101),
+        cached_input_tokens: Some(60),
+        uncached_input_tokens: Some(41),
+        cache_creation_input_tokens: Some(0),
+        output_tokens: Some(10),
+        provenance: UsageProvenance::RealProviderReceipt,
+        raw_source: Some("openai".to_string()),
+    };
+    assert!(calibrator.record_settled_input_usage(raw.prefix_identity.clone(), &receipt));
+
+    req.prefix_calibration = calibrator.active_calibration().cloned();
+    let calibrated = orchestrator
+        .assemble(&req, &store, &ops, None, None)
+        .expect("calibrated assemble");
+    assert!(calibrated.used_prefix_calibration);
+    assert!(calibrated.effective_input_tokens < raw.effective_input_tokens);
+    assert_eq!(
+        calibrated.compaction_report.estimated_tokens_before,
+        calibrated.effective_input_tokens
+    );
+
+    req.model_id = "switched-model".to_string();
+    let invalidated = orchestrator
+        .assemble(&req, &store, &ops, None, None)
+        .expect("invalidated assemble");
+    assert!(!invalidated.used_prefix_calibration);
+
+    req.checkpoint_dehydrate = true;
+    let dehydrated = orchestrator
+        .assemble(&req, &store, &ops, None, None)
+        .expect("dehydrated assemble");
+    assert_eq!(dehydrated.dehydrated_images.len(), 1);
+    assert_eq!(dehydrated.dehydrated_images[0].blob_sha256, old_ref.sha256);
+    assert!(dehydrated.effective_input_tokens < raw.effective_input_tokens);
+    let restored = rehydrate_image_blob(&store, &old_ref.sha256).expect("rehydrate blob");
+    assert_eq!(restored, old_img);
+}
+
+#[test]
+fn e2e_compaction_stop_closes_events_releases_lock_and_avoids_breaker_trip() {
+    use axon_live_cut::{
+        AtomicCancelSignal, CompactionCircuitBreaker, CompactionLock,
+        run_compaction_with_guaranteed_closure,
+    };
+    use axon_session::{CompactionTerminalStatus, RolloutEvent, SessionLedger};
+
+    let tmp = tempdir().expect("tempdir");
+    let mut ledger = SessionLedger::create_new(
+        tmp.path().join("session.jsonl"),
+        "sess-stop",
+        ProtocolVersion::CURRENT,
+        "m",
+        "p",
+        1,
+    )
+    .expect("create ledger");
+    let lock = CompactionLock::new();
+    let mut breaker = CompactionCircuitBreaker::default();
+
+    for i in 0..6u64 {
+        let cmp_id = format!("cmp-stop-{i}");
+        ledger
+            .append_event(
+                10 + i,
+                RolloutEvent::CompactionStarted {
+                    compaction_id: cmp_id.clone(),
+                    turn_index: i + 1,
+                    trigger_reason: "auto".to_string(),
+                },
+            )
+            .expect("append started");
+        assert!(ledger.has_open_compaction());
+
+        let cancel = AtomicCancelSignal::new();
+        cancel.cancel();
+        let outcome = run_compaction_with_guaranteed_closure(
+            &lock,
+            &mut breaker,
+            &cmp_id,
+            Some(&cancel),
+            || Ok(()),
+            |status| {
+                ledger
+                    .append_compaction_closure(
+                        20 + i,
+                        cmp_id.clone(),
+                        i + 1,
+                        status,
+                        None,
+                        Some("stop".to_string()),
+                    )
+                    .map(|_| ())
+                    .map_err(axon_live_cut::LiveCutError::Session)
+            },
+        )
+        .expect("closure outcome");
+        assert_eq!(outcome.status, CompactionTerminalStatus::CancelledByUser);
+        assert!(outcome.lock_released);
+        assert!(!ledger.has_open_compaction());
+        assert!(!breaker.is_open());
+        assert_eq!(breaker.consecutive_failures, 0);
+        assert_eq!(breaker.user_cancel_count, i + 1);
+    }
+
+    let ok_id = "cmp-ok";
+    ledger
+        .append_event(
+            100,
+            RolloutEvent::CompactionStarted {
+                compaction_id: ok_id.to_string(),
+                turn_index: 7,
+                trigger_reason: "auto".to_string(),
+            },
+        )
+        .expect("append ok started");
+    let ok_outcome = run_compaction_with_guaranteed_closure(
+        &lock,
+        &mut breaker,
+        ok_id,
+        None,
+        || Ok("folded"),
+        |status| {
+            ledger
+                .append_compaction_closure(101, ok_id, 7, status, Some("fold-1".to_string()), None)
+                .map(|_| ())
+                .map_err(axon_live_cut::LiveCutError::Session)
+        },
+    )
+    .expect("normal compaction succeeds");
+    assert_eq!(ok_outcome.status, CompactionTerminalStatus::Succeeded);
+    assert!(ok_outcome.lock_released);
+    assert!(!ledger.has_open_compaction());
+}
+
+#[test]
+fn e2e_memory_snapshot_export_verify_tamper_and_import() {
+    use axon_memory::{MemoryError, import_memory_snapshot, verify_memory_snapshot};
+
+    let tmp = tempdir().expect("tempdir");
+    let mut src = JsonlMemoryStore::open_or_create(tmp.path().join("src.jsonl")).expect("src");
+    let e1 = MemoryEntry::new(
+        "m1",
+        "budget",
+        MemoryScope::Project,
+        "Calibrate prefix with 10% headroom",
+        MemoryProvenance {
+            source: "v2".to_string(),
+            session_id: None,
+            recorded_at_ms: 1,
+            trust_tier: TrustTier::User,
+            verified: true,
+            tags: vec!["budget".to_string()],
+        },
+    )
+    .unwrap();
+    let e2 = MemoryEntry::new(
+        "m2",
+        "old-note",
+        MemoryScope::Project,
+        "Legacy heuristic only",
+        MemoryProvenance {
+            source: "v1".to_string(),
+            session_id: None,
+            recorded_at_ms: 2,
+            trust_tier: TrustTier::Agent,
+            verified: false,
+            tags: vec![],
+        },
+    )
+    .unwrap();
+    let e3 = MemoryEntry::new(
+        "m3",
+        "new-note",
+        MemoryScope::Project,
+        "Unified calibration replaces raw.max",
+        MemoryProvenance {
+            source: "v2".to_string(),
+            session_id: None,
+            recorded_at_ms: 3,
+            trust_tier: TrustTier::User,
+            verified: true,
+            tags: vec![],
+        },
+    )
+    .unwrap();
+    src.write_entry(e1, 1).unwrap();
+    src.write_entry(e2, 2).unwrap();
+    src.supersede_entry("m2", e3, 3).unwrap();
+
+    let snap_path = tmp.path().join("memory.axsnap");
+    let manifest = src.export_snapshot(&snap_path, true, 1000).expect("export");
+    assert_eq!(manifest.entry_count, 3);
+    let (_verified, entries) = verify_memory_snapshot(&snap_path).expect("verify");
+    assert_eq!(entries.len(), 3);
+
+    let mut dst = JsonlMemoryStore::open_or_create(tmp.path().join("dst.jsonl")).expect("dst");
+    let first_imp = import_memory_snapshot(&snap_path, &mut dst, 2000).expect("import 1");
+    assert_eq!(first_imp.imported_count, 3);
+    assert_eq!(first_imp.skipped_duplicate_count, 0);
+    let second_imp = import_memory_snapshot(&snap_path, &mut dst, 2001).expect("import 2");
+    assert_eq!(second_imp.imported_count, 0);
+    assert_eq!(second_imp.skipped_duplicate_count, 3);
+
+    // 1-byte tamper in header, frame, and footer must fail closed without mutating target store.
+    let original = std::fs::read(&snap_path).unwrap();
+    for pos in [0usize, 30usize, original.len() - 8] {
+        let mut tampered = original.clone();
+        tampered[pos] ^= 0xFF;
+        let bad_path = tmp.path().join(format!("bad-{pos}.axsnap"));
+        std::fs::write(&bad_path, &tampered).unwrap();
+        let err = verify_memory_snapshot(&bad_path).expect_err("tamper must fail");
+        assert!(matches!(err, MemoryError::SnapshotCorrupted(_)));
+        let mut clean_dst =
+            JsonlMemoryStore::open_or_create(tmp.path().join(format!("clean-{pos}.jsonl")))
+                .unwrap();
+        assert!(import_memory_snapshot(&bad_path, &mut clean_dst, 3000).is_err());
+        assert_eq!(clean_dst.record_count(), 0);
+    }
+}
+
+#[test]
+fn e2e_window_budget_semantics_and_prefill_heartbeat_label() {
+    use axon_observability::{DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS, PrefillHeartbeat};
+    use axon_protocol::{ContextWindowBudget, ContextWindowSemantics};
+
+    let mut budget = ContextWindowBudget::new(128_000);
+    budget.set_reported_context_window(Some(200_000));
+    assert_eq!(budget.effective_window_tokens(), 200_000);
+    budget.set_user_context_window(Some(64_000));
+    assert_eq!(budget.effective_window_tokens(), 64_000);
+    budget.set_user_context_window(None);
+    assert_eq!(budget.effective_window_tokens(), 200_000);
+
+    budget.semantics = ContextWindowSemantics::Independent;
+    assert_eq!(budget.effective_budget_for_usage(50_000), 200_000);
+    budget.semantics = ContextWindowSemantics::Shared;
+    assert_eq!(budget.effective_budget_for_usage(50_000), 150_000);
+
+    assert_eq!(DEFAULT_PREFILL_HEARTBEAT_THRESHOLD_SECS, 10);
+    let hb = PrefillHeartbeat {
+        turn_index: 3,
+        elapsed_secs: 11,
+        estimated_context_tokens: 8200,
+    };
+    assert_eq!(hb.status_label(), "Thinking... 11s · ~8200 tokens");
+}

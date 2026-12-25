@@ -6,8 +6,8 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wr
 use soma_core::{ExtensionHealth, McpRuntimeStatus};
 
 use crate::{
-    AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel, render_diff_lines,
-    view_mode_label,
+    AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel,
+    render_diff_lines_with_annotations, view_mode_label,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -307,29 +307,119 @@ fn render_jobs_panel(frame: &mut Frame, area: Rect, state: &AppState) {
         .constraints([Constraint::Length(5), Constraint::Min(4)])
         .split(area);
 
-    let eng_lines = match &state.engine_status {
-        Some(st) => vec![
-            Line::from(format!("pid: {}  port: {}", st.pid, st.port)),
+    let eng_lines = match &state.swarm_projection {
+        Some(sw) => vec![
             Line::from(format!(
-                "run: {}  queued: {}",
-                st.running_jobs, st.queued_jobs
+                "slots wr/ro: {}/{}  run: {}",
+                sw.free_writer_idle, sw.free_readonly_idle, sw.running_jobs
             )),
             Line::from(format!(
-                "free wr/ro: {}/{}",
-                st.free_writer_idle, st.free_readonly_idle
+                "conc wr/glb: {}/{}",
+                sw.effective_writer_concurrency, sw.effective_global_concurrency
             )),
+            Line::from(vec![
+                Span::styled(
+                    format!("NH:{} ", sw.needs_human_count),
+                    Style::default().fg(if sw.needs_human_count > 0 {
+                        WARN
+                    } else {
+                        MUTED
+                    }),
+                ),
+                Span::styled(
+                    format!("STOP:{}", sw.stopped_count),
+                    Style::default().fg(MUTED),
+                ),
+            ]),
         ],
-        None => vec![Line::styled("disconnected", Style::default().fg(MUTED))],
+        None => match &state.engine_status {
+            Some(st) => vec![
+                Line::from(format!("pid: {}  port: {}", st.pid, st.port)),
+                Line::from(format!(
+                    "run: {}  queued: {}",
+                    st.running_jobs, st.queued_jobs
+                )),
+                Line::from(format!(
+                    "free wr/ro: {}/{}",
+                    st.free_writer_idle, st.free_readonly_idle
+                )),
+            ],
+            None => vec![Line::styled("disconnected", Style::default().fg(MUTED))],
+        },
     };
     let eng_box = Paragraph::new(eng_lines).block(
         Block::default()
-            .title(" Engine 4771 ")
+            .title(" Swarm / Engine 4771 ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(MUTED)),
     );
     frame.render_widget(eng_box, chunks[0]);
-    render_jobs_list_box(frame, chunks[1], state, 6);
+    if let Some(sw) = &state.swarm_projection {
+        render_swarm_workers_box(frame, chunks[1], sw, 8);
+    } else {
+        render_jobs_list_box(frame, chunks[1], state, 6);
+    }
+}
+
+fn render_swarm_workers_box(
+    frame: &mut Frame,
+    area: Rect,
+    sw: &soma_core::SwarmProjection,
+    limit: usize,
+) {
+    let items: Vec<ListItem> = if sw.workers.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no swarm workers)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        let mut rows = Vec::new();
+        for w in sw.workers.iter().take(limit) {
+            let short_id = w.job_id.get(..12).unwrap_or(&w.job_id);
+            let (tag, color) = match w.state {
+                soma_core::SwarmWorkerState::NeedsHuman => ("NEEDS_HUMAN", WARN),
+                soma_core::SwarmWorkerState::Stopped => ("STOPPED", MUTED),
+                soma_core::SwarmWorkerState::Running => ("RUNNING", ACCENT),
+                soma_core::SwarmWorkerState::Queued => ("QUEUED", FG),
+                soma_core::SwarmWorkerState::Completed => ("DONE", OK),
+                soma_core::SwarmWorkerState::Failed => ("FAILED", ERR),
+            };
+            rows.push(ListItem::new(Line::from(vec![
+                Span::raw(format!("{short_id} ")),
+                Span::styled(tag, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            ])));
+            if let Some(wt) = &w.worktree_path {
+                let short_wt: String = wt.chars().take(28).collect();
+                rows.push(ListItem::new(Line::styled(
+                    format!("  wt:{short_wt}"),
+                    Style::default().fg(MUTED),
+                )));
+            }
+            if let Some(diff) = &w.diff_summary {
+                rows.push(ListItem::new(Line::styled(
+                    format!("  diff:{diff}"),
+                    Style::default().fg(ACCENT),
+                )));
+            }
+            if let Some(reason) = &w.block_reason {
+                let short_r: String = reason.chars().take(28).collect();
+                rows.push(ListItem::new(Line::styled(
+                    format!("  !{short_r}"),
+                    Style::default().fg(color),
+                )));
+            }
+        }
+        rows
+    };
+    let box_widget = List::new(items).block(
+        Block::default()
+            .title(" Swarm Workers ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    frame.render_widget(box_widget, area);
 }
 
 fn render_jobs_list_box(frame: &mut Frame, area: Rect, state: &AppState, limit: usize) {
@@ -442,7 +532,12 @@ fn render_feed(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppSt
             lines.push(Line::raw(format!("  {body_line}")));
         }
         if let Some(diff) = &entry.diff {
-            lines.extend(render_diff_lines(diff, terminal_width, area.width));
+            lines.extend(render_diff_lines_with_annotations(
+                diff,
+                terminal_width,
+                area.width,
+                &state.staged_annotations,
+            ));
         }
         lines.push(Line::raw(""));
     }
@@ -469,7 +564,13 @@ fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         String::new()
     };
-    let speed_color = if t.is_streaming { ACCENT } else { MUTED };
+    let speed_color = if t.prefill_heartbeat.is_some() {
+        WARN
+    } else if t.is_streaming {
+        ACCENT
+    } else {
+        MUTED
+    };
     let cache_color = if t.cache_hit_rate_pct().is_some() {
         OK
     } else {
