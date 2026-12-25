@@ -3,12 +3,20 @@
 //! Loopback-only local session bridge daemon and hot-handoff runtime for **Axon Soma**.
 
 mod bridge;
+pub mod config;
 mod engine;
 mod extensions;
+pub mod headless;
 mod hooks_runtime;
+pub mod mcp_http;
 mod mcp_runtime;
+pub mod process_manager;
+pub mod sandbox;
 mod server;
+pub mod skills_discovery;
+pub mod summarizer;
 mod text_match;
+pub mod web_fetch;
 mod workspace_ops;
 
 #[cfg(test)]

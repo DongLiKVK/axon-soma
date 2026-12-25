@@ -11,6 +11,8 @@ mod transport;
 mod tests;
 
 pub use openai::OpenAiStreamDelta;
+pub use rustls;
+pub use tokio_rustls;
 pub use transport::*;
 
 use std::fmt;
