@@ -16,7 +16,9 @@ use soma_core::{
     SessionBridge, ViewMode, start_bridge_server,
 };
 use soma_tui::{
-    AppState, BridgeHttpClient, FeedKind, format_setup_guide, parse_engine_jobs, render,
+    AppState, BridgeHttpClient, FeedKind, SessionPickerEntry, SessionPickerState,
+    StartupSessionMode, format_setup_guide, parse_engine_jobs, render, resolve_startup_mode,
+    select_most_recent_session, sort_sessions_most_recent, summarize_rollout_records_json,
 };
 
 #[derive(Debug, Parser)]
@@ -32,6 +34,12 @@ struct Cli {
     workspace: Option<PathBuf>,
     #[arg(long, default_value = "default")]
     session: String,
+    /// Automatically attach to the most recently active persisted session.
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    continue_last: bool,
+    /// Resume a specific session ID, or open the interactive session picker when omitted.
+    #[arg(short = 'r', long = "resume", num_args = 0..=1, default_missing_value = "")]
+    resume: Option<String>,
     #[arg(long)]
     embedded: bool,
     #[arg(long)]
@@ -49,11 +57,80 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let (client, _embedded_guard) = init_bridge(&cli).await?;
     let mut state = AppState::new(client.base_url(), "soma-tui-local");
+    if !cli.check {
+        state.init_history(&cli.data_dir);
+    }
 
-    bootstrap_session(&client, &mut state, &cli.session).await?;
+    let startup_mode = resolve_startup_mode(&cli.session, cli.continue_last, cli.resume.as_deref());
+    let resolved_session = match startup_mode {
+        StartupSessionMode::Named(id) => {
+            bootstrap_session(&client, &mut state, &id).await?;
+            id
+        }
+        StartupSessionMode::ContinueMostRecent => {
+            let entries = load_session_picker_entries(&client).await;
+            if let Some(best) = select_most_recent_session(&entries) {
+                let id = best.session_id.clone();
+                attach_existing_session(&client, &mut state, &id, true).await?;
+                state.push_feed(
+                    FeedKind::System,
+                    "CONTINUED SESSION",
+                    format!("Attached to most recent session: {id}"),
+                );
+                id
+            } else {
+                bootstrap_session(&client, &mut state, &cli.session).await?;
+                state.push_feed(
+                    FeedKind::System,
+                    "CONTINUE FALLBACK",
+                    format!("No persisted sessions found; started '{}'.", cli.session),
+                );
+                cli.session.clone()
+            }
+        }
+        StartupSessionMode::ResumeExact(id) => {
+            let sessions = client.list_sessions().await.unwrap_or_default();
+            if !sessions.iter().any(|s| s.session_id == id) {
+                let available = if sessions.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    sessions
+                        .iter()
+                        .map(|s| s.session_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(
+                    format!("session '{id}' not found. Available sessions: {available}").into(),
+                );
+            }
+            attach_existing_session(&client, &mut state, &id, true).await?;
+            state.push_feed(
+                FeedKind::System,
+                "RESUMED SESSION",
+                format!("Attached to session: {id}"),
+            );
+            id
+        }
+        StartupSessionMode::InteractivePicker => {
+            let entries = load_session_picker_entries(&client).await;
+            if cli.check || entries.is_empty() {
+                let fallback = select_most_recent_session(&entries)
+                    .map(|e| e.session_id.clone())
+                    .unwrap_or_else(|| cli.session.clone());
+                bootstrap_session(&client, &mut state, &fallback).await?;
+                fallback
+            } else {
+                hydrate_shared_state(&client, &mut state, None).await;
+                state.session_picker = Some(SessionPickerState::new(entries));
+                state.status_line = "Select a session to resume".to_string();
+                cli.session.clone()
+            }
+        }
+    };
 
     if cli.check {
-        let report = run_headless_check(&client, &mut state, &cli.session).await?;
+        let report = run_headless_check(&client, &mut state, &resolved_session).await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
@@ -114,6 +191,15 @@ async fn bootstrap_session(
             })
             .await?;
     }
+    attach_existing_session(client, state, session_id, false).await
+}
+
+pub(crate) async fn attach_existing_session(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: &str,
+    replay_history: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let detail = client
         .attach_client(
             session_id,
@@ -125,7 +211,19 @@ async fn bootstrap_session(
             },
         )
         .await?;
+    if replay_history {
+        state.replay_session_records(&detail);
+    }
     state.apply_session_detail(detail);
+    hydrate_shared_state(client, state, Some(session_id)).await;
+    Ok(())
+}
+
+async fn hydrate_shared_state(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    session_id: Option<&str>,
+) {
     state.sessions = client.list_sessions().await.unwrap_or_default();
     state.engine_status = client.engine_status().await.ok();
     state.engine_jobs = client
@@ -135,7 +233,13 @@ async fn bootstrap_session(
         .map(|v| parse_engine_jobs(&v))
         .unwrap_or_default();
     state.gateway_status = client.gateway_status().await.ok();
-    state.pending_approvals = client.list_approvals(session_id).await.unwrap_or_default();
+    if let Some(id) = session_id {
+        state.pending_approvals = client.list_approvals(id).await.unwrap_or_default();
+        state.clamp_approval_focus();
+        if let Ok(usage) = client.usage_calls(id).await {
+            state.apply_usage_calls(usage);
+        }
+    }
     if let Ok(ov) = client.list_extensions().await {
         state.apply_extensions_overview(ov);
     }
@@ -143,9 +247,6 @@ async fn bootstrap_session(
         state.apply_config_view(&cfg);
     }
     state.custom_commands = client.list_commands().await.unwrap_or_default();
-    if let Ok(usage) = client.usage_calls(session_id).await {
-        state.apply_usage_calls(usage);
-    }
     if state.gateway_status.as_ref().is_none_or(|g| !g.configured) {
         let guide = format_setup_guide(state.gateway_status.as_ref(), state.engine_status.as_ref());
         state.push_feed(
@@ -154,7 +255,43 @@ async fn bootstrap_session(
             guide,
         );
     }
-    Ok(())
+}
+
+pub(crate) async fn load_session_picker_entries(
+    client: &BridgeHttpClient,
+) -> Vec<SessionPickerEntry> {
+    let sessions = client.list_sessions().await.unwrap_or_default();
+    let mut entries = Vec::with_capacity(sessions.len());
+    for sum in sessions {
+        let (last_activity_ms, last_activity_summary) =
+            match client.list_records_page(&sum.session_id, 6).await {
+                Ok(page) => {
+                    let pairs: Vec<(u64, serde_json::Value)> = page
+                        .records
+                        .iter()
+                        .filter_map(|rec| {
+                            serde_json::to_value(&rec.event)
+                                .ok()
+                                .map(|val| (rec.timestamp_ms, val))
+                        })
+                        .collect();
+                    summarize_rollout_records_json(&pairs)
+                }
+                Err(_) => (0, "idle".to_string()),
+            };
+        entries.push(SessionPickerEntry {
+            session_id: sum.session_id,
+            turn_count: sum.turn_count,
+            model_id: sum.model_id,
+            provider_id: sum.provider_id,
+            permission_mode: sum.permission_mode,
+            last_seq: sum.last_seq,
+            last_activity_ms,
+            last_activity_summary,
+        });
+    }
+    sort_sessions_most_recent(&mut entries);
+    entries
 }
 
 async fn run_headless_check(
@@ -206,4 +343,55 @@ async fn run_headless_check(
         "sandbox_backend": sandbox_backend,
         "sandbox_degraded": sandbox_degraded,
     }))
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_continue_and_resume_flags() {
+        let def = Cli::try_parse_from(["soma-tui"]).expect("default");
+        assert!(!def.continue_last);
+        assert_eq!(def.resume, None);
+        assert_eq!(
+            resolve_startup_mode(&def.session, def.continue_last, def.resume.as_deref()),
+            StartupSessionMode::Named("default".to_string())
+        );
+
+        let cont = Cli::try_parse_from(["soma-tui", "--continue"]).expect("continue");
+        assert!(cont.continue_last);
+        assert_eq!(
+            resolve_startup_mode(&cont.session, cont.continue_last, cont.resume.as_deref()),
+            StartupSessionMode::ContinueMostRecent
+        );
+
+        let cont_short = Cli::try_parse_from(["soma-tui", "-c"]).expect("short continue");
+        assert!(cont_short.continue_last);
+
+        let pick = Cli::try_parse_from(["soma-tui", "--resume"]).expect("resume picker");
+        assert_eq!(pick.resume.as_deref(), Some(""));
+        assert_eq!(
+            resolve_startup_mode(&pick.session, pick.continue_last, pick.resume.as_deref()),
+            StartupSessionMode::InteractivePicker
+        );
+
+        let pick_short = Cli::try_parse_from(["soma-tui", "-r", "--embedded"]).expect("-r flag");
+        assert_eq!(pick_short.resume.as_deref(), Some(""));
+        assert!(pick_short.embedded);
+
+        let exact = Cli::try_parse_from(["soma-tui", "--resume", "sess-42"]).expect("resume id");
+        assert_eq!(
+            resolve_startup_mode(&exact.session, exact.continue_last, exact.resume.as_deref()),
+            StartupSessionMode::ResumeExact("sess-42".to_string())
+        );
+
+        let exact_eq = Cli::try_parse_from(["soma-tui", "--resume=sess-99"]).expect("resume=id");
+        assert_eq!(exact_eq.resume.as_deref(), Some("sess-99"));
+
+        let exact_short = Cli::try_parse_from(["soma-tui", "-r", "sess-7"]).expect("-r id");
+        assert_eq!(exact_short.resume.as_deref(), Some("sess-7"));
+
+        assert!(Cli::try_parse_from(["soma-tui", "-c", "-r"]).is_err());
+    }
 }

@@ -4,18 +4,24 @@
 
 mod app;
 mod client;
+mod composer;
 mod diff;
+mod palette;
 mod refs;
 mod ui;
+mod ux;
 
 #[cfg(test)]
 mod tests;
 
 pub use app::*;
 pub use client::*;
+pub use composer::*;
 pub use diff::*;
+pub use palette::*;
 pub use refs::*;
 pub use ui::*;
+pub use ux::*;
 
 use thiserror::Error;
 

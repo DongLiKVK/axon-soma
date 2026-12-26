@@ -1,14 +1,15 @@
 use axon_protocol::UsageProvenance;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use soma_core::{ExtensionHealth, McpRuntimeStatus};
 
 use crate::{
-    AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel,
-    render_diff_lines_with_annotations, usage_provenance_badge, view_mode_label,
+    AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaletteMode, SidebarPanel,
+    TOOL_COLLAPSED_TAIL_LINES, ToolCardMeta, ToolCardStatus, render_diff_lines_with_annotations,
+    usage_provenance_badge, view_mode_label,
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -20,20 +21,52 @@ const FG: Color = Color::White;
 
 /// Renders the complete **Axon Soma** terminal UI into `frame`.
 pub fn render(frame: &mut Frame, state: &AppState) {
+    let show_approval_bar = !state.pending_approvals.is_empty()
+        && state.session_picker.is_none()
+        && state.rewind_picker.is_none()
+        && !state.approval_focus.diff_modal_open;
+    let approval_h = if show_approval_bar { 3 } else { 0 };
+    let input_visible_lines = state.composer.line_count().clamp(1, 6) as u16;
+    let input_box_h = input_visible_lines + 2;
+    let footer_h = approval_h + input_box_h + 1;
+
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Min(5),
             Constraint::Length(1),
-            Constraint::Length(4),
+            Constraint::Length(footer_h),
         ])
         .split(frame.area());
 
     render_header(frame, outer[0], state);
     render_body(frame, outer[1], frame.area().width, state);
     render_telemetry_bar(frame, outer[2], state);
-    render_footer(frame, outer[3], state);
+    render_footer(
+        frame,
+        outer[3],
+        state,
+        show_approval_bar,
+        input_visible_lines,
+    );
+
+    if state.palette.is_some()
+        && state.session_picker.is_none()
+        && state.rewind_picker.is_none()
+        && !state.approval_focus.diff_modal_open
+    {
+        render_palette_overlay(frame, outer[3], state);
+    }
+    if state.approval_focus.diff_modal_open {
+        render_approval_diff_modal(frame, frame.area(), state);
+    }
+    if state.rewind_picker.is_some() {
+        render_rewind_picker_modal(frame, frame.area(), state);
+    }
+    if state.session_picker.is_some() {
+        render_session_picker_modal(frame, frame.area(), state);
+    }
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -715,21 +748,25 @@ fn render_usage_panel(frame: &mut Frame, area: Rect, state: &AppState) {
 fn render_feed(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppState) {
     let mut lines = Vec::new();
     for entry in &state.feed {
-        let color = match entry.kind {
-            FeedKind::User => ACCENT,
-            FeedKind::Assistant => OK,
-            FeedKind::System => MUTED,
-            FeedKind::Plan => Color::Magenta,
-            FeedKind::Engine => WARN,
-            FeedKind::Memory => Color::Blue,
-            FeedKind::Error => ERR,
-        };
-        lines.push(Line::styled(
-            format!("▸ {}", entry.title),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-        for body_line in entry.body.lines() {
-            lines.push(Line::raw(format!("  {body_line}")));
+        if let Some(card) = &entry.tool_card {
+            lines.extend(render_tool_card_lines(card));
+        } else {
+            let color = match entry.kind {
+                FeedKind::User => ACCENT,
+                FeedKind::Assistant => OK,
+                FeedKind::System => MUTED,
+                FeedKind::Plan => Color::Magenta,
+                FeedKind::Engine => WARN,
+                FeedKind::Memory => Color::Blue,
+                FeedKind::Error => ERR,
+            };
+            lines.push(Line::styled(
+                format!("▸ {}", entry.title),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            for body_line in entry.body.lines() {
+                lines.push(Line::raw(format!("  {body_line}")));
+            }
         }
         if let Some(diff) = &entry.diff {
             lines.extend(render_diff_lines_with_annotations(
@@ -753,6 +790,76 @@ fn render_feed(frame: &mut Frame, area: Rect, terminal_width: u16, state: &AppSt
                 .border_style(Style::default().fg(MUTED)),
         );
     frame.render_widget(feed, area);
+}
+
+fn render_tool_card_lines(card: &ToolCardMeta) -> Vec<Line<'static>> {
+    let (status_badge, status_color) = match card.status {
+        ToolCardStatus::Running => ("⟳ RUN", WARN),
+        ToolCardStatus::Success => ("✓ OK", OK),
+        ToolCardStatus::Failed => ("✗ ERR", ERR),
+    };
+    let mut header = vec![
+        Span::styled(
+            format!("╭─ {status_badge} "),
+            Style::default()
+                .fg(status_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            card.tool_name.clone(),
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(mode) = &card.access_mode {
+        header.push(Span::styled(
+            format!(" ({mode})"),
+            Style::default().fg(MUTED),
+        ));
+    }
+    if let Some(ms) = card.elapsed_ms {
+        header.push(Span::styled(
+            format!(" · {ms}ms"),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    if let Some(sbox) = &card.sandbox_badge {
+        header.push(Span::styled(
+            format!(" [{sbox}]"),
+            Style::default().fg(if sbox.contains("DEGRADED") {
+                WARN
+            } else {
+                MUTED
+            }),
+        ));
+    }
+
+    let mut lines = vec![Line::from(header)];
+    if !card.arguments_preview.is_empty() {
+        let arg_first = card.arguments_preview.lines().next().unwrap_or("");
+        lines.push(Line::styled(
+            format!("│ args: {arg_first}"),
+            Style::default().fg(MUTED),
+        ));
+    }
+
+    let (hidden, visible) = card.visible_output_lines();
+    let total_lines = hidden + visible.len();
+    if hidden > 0 {
+        lines.push(Line::styled(
+            format!("│ … ({hidden} earlier lines hidden · Ctrl+O to expand)"),
+            Style::default().fg(WARN),
+        ));
+    } else if !card.collapsed && total_lines > TOOL_COLLAPSED_TAIL_LINES {
+        lines.push(Line::styled(
+            format!("│ ▼ ({total_lines} lines expanded · Ctrl+O to collapse)"),
+            Style::default().fg(ACCENT),
+        ));
+    }
+    for out_line in visible {
+        lines.push(Line::raw(format!("│ {out_line}")));
+    }
+    lines.push(Line::styled("╰─", Style::default().fg(MUTED)));
+    lines
 }
 
 fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -835,25 +942,396 @@ fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Length(1)])
-        .split(area);
+fn render_footer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    show_approval_bar: bool,
+    input_visible_lines: u16,
+) {
+    let input_box_h = input_visible_lines + 2;
+    let (approval_area, input_area, hints_area) = if show_approval_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(input_box_h),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        (Some(chunks[0]), chunks[1], chunks[2])
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(input_box_h), Constraint::Length(1)])
+            .split(area);
+        (None, chunks[0], chunks[1])
+    };
 
-    let input = Paragraph::new(format!("> {}", state.input))
+    if let Some(bar_area) = approval_area {
+        render_inline_approval_bar(frame, bar_area, state);
+    }
+
+    let is_reject_mode = state.approval_focus.reject_reason_for.is_some();
+    let (border_color, title) = if is_reject_mode {
+        (
+            ERR,
+            " Reject Feedback (Enter sends to model · Esc cancels) ",
+        )
+    } else if state.is_turn_running {
+        (WARN, " Running · Esc to cancel ")
+    } else {
+        (ACCENT, "")
+    };
+
+    let (cursor_row, cursor_col) = state.composer.cursor_row_col();
+    let scroll_y = cursor_row.saturating_sub(input_visible_lines.saturating_sub(1) as usize) as u16;
+    let inner_w = input_area.width.saturating_sub(4).max(1) as usize;
+    let scroll_x = cursor_col.saturating_sub(inner_w.saturating_sub(1)) as u16;
+
+    let display_lines: Vec<Line<'static>> = if state.composer.is_empty() {
+        vec![Line::raw("> ")]
+    } else {
+        state
+            .composer
+            .text()
+            .split('\n')
+            .enumerate()
+            .map(|(i, l)| {
+                let prefix = if i == 0 { "> " } else { "· " };
+                Line::raw(format!("{prefix}{l}"))
+            })
+            .collect()
+    };
+
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+    if !title.is_empty() {
+        block = block.title(title);
+    }
+    let input = Paragraph::new(display_lines)
         .style(Style::default().fg(FG))
+        .scroll((scroll_y, scroll_x))
+        .block(block);
+    frame.render_widget(input, input_area);
+
+    // Position terminal cursor inside the composer when no blocking modal owns focus.
+    if state.session_picker.is_none()
+        && state.rewind_picker.is_none()
+        && !state.approval_focus.diff_modal_open
+    {
+        let cur_y = input_area
+            .y
+            .saturating_add(1)
+            .saturating_add((cursor_row as u16).saturating_sub(scroll_y))
+            .min(input_area.bottom().saturating_sub(2));
+        let cur_x = input_area
+            .x
+            .saturating_add(3)
+            .saturating_add((cursor_col as u16).saturating_sub(scroll_x))
+            .min(input_area.right().saturating_sub(2));
+        frame.set_cursor_position(Position::new(cur_x, cur_y));
+    }
+
+    let hint_text = if is_reject_mode {
+        " Enter:Send rejection reason to model | Esc:Cancel feedback"
+    } else if !state.pending_approvals.is_empty() && state.composer.is_empty() {
+        " y:Approve | n:Reject | e:Reason | v:Diff | Tab:Next | /:Cmd | @file | Ctrl+O:Tools | Esc:Cancel | Ctrl+D:Quit"
+    } else {
+        " Enter:Send | Shift+Enter:Newline | /:Cmd | @file | Ctrl+O:Tools | Esc:Cancel/Clear | 2xEsc:Rewind | Ctrl+D:Quit"
+    };
+    let hints = Paragraph::new(Line::styled(hint_text, Style::default().fg(MUTED)));
+    frame.render_widget(hints, hints_area);
+}
+
+fn render_inline_approval_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let total = state.pending_approvals.len();
+    let idx = state
+        .approval_focus
+        .selected_idx
+        .min(total.saturating_sub(1));
+    let Some(appr) = state.pending_approvals.get(idx) else {
+        return;
+    };
+    let short_id = appr.approval_id.get(..12).unwrap_or(&appr.approval_id);
+    let summary_first = appr.summary.lines().next().unwrap_or("");
+    let action_hint = if state.composer.is_empty() {
+        "[y] Approve  [n] Reject  [e] Reject+Reason  [v] Diff  [Tab] Next"
+    } else {
+        "(clear input to use single-key y/n/e/v)"
+    };
+    let bar = Paragraph::new(vec![Line::from(vec![
+        Span::styled(
+            format!(" {summary_first} "),
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("· {action_hint}"), Style::default().fg(WARN)),
+    ])])
+    .block(
+        Block::default()
+            .title(format!(
+                " APPROVAL [{}/{total}] · {} · {short_id} ",
+                idx + 1,
+                appr.call.tool_name
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(WARN)),
+    );
+    frame.render_widget(bar, area);
+}
+
+fn render_palette_overlay(frame: &mut Frame, footer_area: Rect, state: &AppState) {
+    let Some(palette) = &state.palette else {
+        return;
+    };
+    if palette.items.is_empty() {
+        return;
+    }
+    let max_rows = 8usize.min(palette.items.len());
+    let height = (max_rows as u16) + 2;
+    let y = footer_area.y.saturating_sub(height);
+    let width = footer_area.width.clamp(20, 96);
+    let overlay_area = Rect::new(footer_area.x, y, width, height.min(footer_area.y));
+    if overlay_area.height < 3 {
+        return;
+    }
+
+    let scroll_start = if palette.selected >= max_rows {
+        palette.selected + 1 - max_rows
+    } else {
+        0
+    };
+    let mut rows = Vec::with_capacity(max_rows);
+    for (offset, cand) in palette
+        .items
+        .iter()
+        .skip(scroll_start)
+        .take(max_rows)
+        .enumerate()
+    {
+        let abs_idx = scroll_start + offset;
+        let is_selected = abs_idx == palette.selected;
+        let base_fg = if is_selected { Color::Black } else { FG };
+        let base_bg = if is_selected { ACCENT } else { Color::Reset };
+        let hi_fg = if is_selected { Color::Black } else { WARN };
+        let mut spans = vec![Span::styled(
+            if is_selected { "▸ " } else { "  " },
+            Style::default().fg(base_fg).bg(base_bg),
+        )];
+        for (ci, ch) in cand.label.chars().enumerate() {
+            let is_match = cand.match_indices.contains(&ci);
+            let style = if is_match {
+                Style::default()
+                    .fg(hi_fg)
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(base_fg).bg(base_bg)
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        spans.push(Span::styled(
+            format!("  [{}] ", cand.badge),
+            Style::default()
+                .fg(if is_selected { Color::Black } else { ACCENT })
+                .bg(base_bg),
+        ));
+        let desc_short: String = cand.description.chars().take(42).collect();
+        spans.push(Span::styled(
+            desc_short,
+            Style::default()
+                .fg(if is_selected { Color::Black } else { MUTED })
+                .bg(base_bg),
+        ));
+        rows.push(ListItem::new(Line::from(spans)));
+    }
+
+    let title = match palette.mode {
+        PaletteMode::SlashCommand => {
+            format!(" Commands (/{}) · Tab/Enter · Esc ", palette.query)
+        }
+        PaletteMode::AtFile => {
+            format!(" Workspace Files (@{}) · Tab/Enter · Esc ", palette.query)
+        }
+    };
+    frame.render_widget(Clear, overlay_area);
+    let list = List::new(rows).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(list, overlay_area);
+}
+
+fn render_approval_diff_modal(frame: &mut Frame, root: Rect, state: &AppState) {
+    let Some(appr) = state.focused_approval() else {
+        return;
+    };
+    let modal = centered_rect(90, 80, root);
+    let mut lines = vec![
+        Line::styled(
+            format!("Tool: {} | Reason: {}", appr.call.tool_name, appr.reason),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ),
+        Line::raw(format!("Summary: {}", appr.summary)),
+        Line::raw(""),
+    ];
+    if let Some(diff) = &appr.unified_diff {
+        lines.extend(render_diff_lines_with_annotations(
+            diff,
+            modal.width,
+            modal.width.saturating_sub(2),
+            &state.staged_annotations,
+        ));
+    } else {
+        let pretty = serde_json::to_string_pretty(&appr.call.arguments).unwrap_or_default();
+        for l in pretty.lines() {
+            lines.push(Line::raw(format!("  {l}")));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "[y] Approve  [n] Reject  [e] Reject+Reason  [v/Esc] Close  [↑/↓/PgUp/PgDn] Scroll",
+        Style::default().fg(ACCENT),
+    ));
+
+    frame.render_widget(Clear, modal);
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((state.approval_focus.diff_scroll, 0))
         .block(
             Block::default()
+                .title(format!(" Approval Diff · {} ", appr.approval_id))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(ACCENT)),
+                .border_style(Style::default().fg(WARN)),
         );
-    frame.render_widget(input, chunks[0]);
+    frame.render_widget(widget, modal);
+}
 
-    let hints = Paragraph::new(Line::styled(
-        " Enter:Send | Tab:@file | !cmd | /setup | /doctor | ?:Keys | Ctrl+B:Panel | Alt+1-5 | Alt+[/] | Ctrl+T:Mode | Esc:Quit",
-        Style::default().fg(MUTED),
-    ));
-    frame.render_widget(hints, chunks[1]);
+fn render_rewind_picker_modal(frame: &mut Frame, root: Rect, state: &AppState) {
+    let Some(picker) = &state.rewind_picker else {
+        return;
+    };
+    let modal = centered_rect(76, 55, root);
+    let items: Vec<ListItem> = if picker.checkpoints.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no checkpoints available)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        picker
+            .checkpoints
+            .iter()
+            .enumerate()
+            .map(|(i, cp)| {
+                let is_sel = i == picker.selected;
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG)
+                };
+                let marker = if is_sel { "▸ " } else { "  " };
+                ListItem::new(Line::styled(
+                    format!(
+                        "{marker}{} | turn #{} | {} | files={}",
+                        cp.checkpoint_id,
+                        cp.turn_index,
+                        cp.label,
+                        cp.files.len()
+                    ),
+                    style,
+                ))
+            })
+            .collect()
+    };
+
+    frame.render_widget(Clear, modal);
+    let list = List::new(items).block(
+        Block::default()
+            .title(" Quick Rewind (Enter:Restore · p:Preview · ↑/↓:Select · Esc:Close) ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(list, modal);
+}
+
+fn render_session_picker_modal(frame: &mut Frame, root: Rect, state: &AppState) {
+    let Some(picker) = &state.session_picker else {
+        return;
+    };
+    let modal = centered_rect(86, 65, root);
+    let items: Vec<ListItem> = if picker.entries.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "(no persisted sessions found)",
+            Style::default().fg(MUTED),
+        ))]
+    } else {
+        picker
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let is_sel = i == picker.selected;
+                let style = if is_sel {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(FG)
+                };
+                let marker = if is_sel { "▸ " } else { "  " };
+                ListItem::new(Line::styled(
+                    format!(
+                        "{marker}{} | {} turns | {} | {} | {}",
+                        entry.session_id,
+                        entry.turn_count,
+                        entry.model_id,
+                        entry.permission_mode.as_str(),
+                        entry.last_activity_summary
+                    ),
+                    style,
+                ))
+            })
+            .collect()
+    };
+
+    frame.render_widget(Clear, modal);
+    let list = List::new(items).block(
+        Block::default()
+            .title(" Resume Session (Enter:Resume · ↑/↓:Select · Esc:Cancel) ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    frame.render_widget(list, modal);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
 }

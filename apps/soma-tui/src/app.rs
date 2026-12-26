@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axon_observability::PrefillHeartbeat;
 use axon_protocol::{UsageProvenance, base64_encode};
@@ -12,7 +12,12 @@ use soma_core::{
     UsageBreakdown, UsageCallsResponse, ViewMode,
 };
 
-use crate::{extract_trailing_at_fragment, filter_workspace_completions, format_doctor_report};
+use crate::{
+    ApprovalFocusState, CtrlCAction, DOUBLE_CTRL_C_WINDOW_MS, DOUBLE_ESC_WINDOW_MS, EscAction,
+    HISTORY_FILENAME, InputComposer, PaletteState, RewindPickerState, SessionPickerState,
+    TOOL_COLLAPSED_TAIL_LINES, ToolCardMeta, ToolCardStatus, compute_palette,
+    extract_trailing_at_fragment, filter_workspace_completions, format_doctor_report,
+};
 
 /// Maximum image attachment size accepted by `/attach` (8 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -31,16 +36,24 @@ pub const DEFAULT_SIDEBAR_WIDTH: u16 = 32;
 
 /// Concise keyboard shortcuts quick-reference shown via `?:Keys` or `/keys`.
 pub const KEYBOARD_SHORTCUTS_CHEATSHEET: &str = "\
-Enter        Send message or slash command (Esc quits)
-Tab          Complete trailing @file path from workspace
+Enter        Send message or slash command
+Shift/Alt+↵  Insert newline (bracketed paste folds large blocks)
+Ctrl+A/E     Move cursor to start / end of current line
+Ctrl+W/U/K   Delete prev word / clear to start / clear to end
+Up / Down    Move across lines or browse input history
+Tab / / / @  Floating slash command & @file fuzzy palette
+Esc          Close overlay / cancel turn / clear input (2x Esc: Rewind)
+Ctrl+C       Cancel turn / clear input (2x Ctrl+C: Quit when idle)
+Ctrl+D       Quit when input is empty (otherwise Delete char)
+y/n/e/v/Tab  Inline approval bar (approve/reject/reason/diff/cycle)
+Ctrl+O       Expand / collapse latest streaming tool output card
 Ctrl+B       Toggle right workspace panel
 Alt+1..5     Switch panel (1:Sess 2:Appr 3:Jobs 4:Ext 5:Usage)
 Alt+[ / ]    Narrow / widen right panel (or [ / ] when input empty)
 Ctrl+T       Cycle ViewMode (native_tui <-> studio)
 PgUp / PgDn  Scroll conversation feed
 ?            Show this keyboard shortcuts cheatsheet (when input empty)
-Ctrl+C       Cancel active turn (or quit when idle)
-Commands     /doctor | /usage | /perm <mode> | !cmd | @file#L1-20 | /keys";
+Commands     /doctor | /usage | /perm <mode> | /rewind | !cmd | @file#L1-20 | /keys";
 
 const CONTEXT_GAUGE_TARGET_BYTES: u64 = 64 * 1024;
 
@@ -215,6 +228,7 @@ pub struct FeedEntry {
     pub title: String,
     pub body: String,
     pub diff: Option<String>,
+    pub tool_card: Option<ToolCardMeta>,
 }
 
 /// Parsed command entered in the TUI prompt bar.
@@ -451,7 +465,14 @@ pub struct AppState {
     pub telemetry: TelemetryState,
     pub workspace_files_cache: Option<Vec<String>>,
     pub feed: Vec<FeedEntry>,
-    pub input: String,
+    pub composer: InputComposer,
+    pub palette: Option<PaletteState>,
+    palette_dismissed_token: Option<String>,
+    pub approval_focus: ApprovalFocusState,
+    pub rewind_picker: Option<RewindPickerState>,
+    pub session_picker: Option<SessionPickerState>,
+    last_esc_at: Option<Instant>,
+    last_ctrl_c_at: Option<Instant>,
     pub scroll: u16,
     pub show_sidebar: bool,
     pub sidebar_width: u16,
@@ -498,8 +519,16 @@ impl AppState {
                 body: "Connected to local soma-core bridge. Type a message, @file#L1-20, !cmd, or /help."
                     .to_string(),
                 diff: None,
+                tool_card: None,
             }],
-            input: String::new(),
+            composer: InputComposer::new(),
+            palette: None,
+            palette_dismissed_token: None,
+            approval_focus: ApprovalFocusState::default(),
+            rewind_picker: None,
+            session_picker: None,
+            last_esc_at: None,
+            last_ctrl_c_at: None,
             scroll: 0,
             show_sidebar: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -588,6 +617,257 @@ impl AppState {
         self.status_line = format!("Panel: {}", panel.label());
     }
 
+    /// Returns the raw visible text currently in the prompt composer.
+    #[must_use]
+    pub fn input_text(&self) -> &str {
+        self.composer.text()
+    }
+
+    /// Binds composer input history persistence to `<data_dir>/tui_history.jsonl`.
+    pub fn init_history(&mut self, data_dir: &Path) {
+        self.composer = InputComposer::with_history_path(data_dir.join(HISTORY_FILENAME));
+    }
+
+    /// Returns `true` when any modal or floating completion overlay is currently open.
+    #[must_use]
+    pub fn has_blocking_overlay(&self) -> bool {
+        self.session_picker.is_some()
+            || self.rewind_picker.is_some()
+            || self.approval_focus.diff_modal_open
+            || self.palette.is_some()
+    }
+
+    /// Recomputes the floating `/` command palette or `@file` fuzzy selector from the composer.
+    pub fn refresh_palette(&mut self) {
+        let next = compute_palette(
+            self.composer.text(),
+            self.composer.cursor(),
+            &self.custom_commands,
+            self.workspace_files_cache.as_deref(),
+        );
+        let Some(mut next_pal) = next else {
+            self.palette = None;
+            self.palette_dismissed_token = None;
+            return;
+        };
+        let key = next_pal.trigger_key();
+        if self.palette_dismissed_token.as_deref() == Some(key.as_str()) {
+            self.palette = None;
+            return;
+        }
+        self.palette_dismissed_token = None;
+        if let Some(prev) = &self.palette
+            && prev.mode == next_pal.mode
+            && prev.replace_start == next_pal.replace_start
+            && prev.selected < next_pal.items.len()
+        {
+            next_pal.selected = prev.selected;
+        }
+        self.palette = Some(next_pal);
+    }
+
+    /// Closes the floating palette and remembers the dismissed trigger until the token changes.
+    pub fn dismiss_palette(&mut self) {
+        if let Some(pal) = self.palette.take() {
+            self.palette_dismissed_token = Some(pal.trigger_key());
+        }
+    }
+
+    /// Applies the prioritized `Esc` state machine without exiting the program.
+    pub fn handle_esc(&mut self, now: Instant) -> EscAction {
+        if self.session_picker.is_some() {
+            self.session_picker = None;
+            self.last_esc_at = None;
+            return EscAction::ClosedOverlay;
+        }
+        if self.rewind_picker.is_some() {
+            self.rewind_picker = None;
+            self.last_esc_at = None;
+            return EscAction::ClosedOverlay;
+        }
+        if self.approval_focus.diff_modal_open {
+            self.approval_focus.diff_modal_open = false;
+            self.last_esc_at = None;
+            return EscAction::ClosedOverlay;
+        }
+        if self.approval_focus.reject_reason_for.is_some() {
+            self.approval_focus.reject_reason_for = None;
+            self.composer.clear();
+            self.refresh_palette();
+            self.status_line = "Cancelled rejection feedback".to_string();
+            self.last_esc_at = None;
+            return EscAction::ClosedOverlay;
+        }
+        if self.palette.is_some() {
+            self.dismiss_palette();
+            self.last_esc_at = None;
+            return EscAction::ClosedOverlay;
+        }
+        if self.is_turn_running {
+            self.last_esc_at = None;
+            self.status_line = "Cancelling active turn...".to_string();
+            return EscAction::CancelTurn;
+        }
+        if !self.composer.is_empty() {
+            self.composer.clear();
+            self.reset_at_completion();
+            self.refresh_palette();
+            self.status_line = "Input cleared".to_string();
+            self.last_esc_at = None;
+            return EscAction::ClearedInput;
+        }
+        if let Some(prev) = self.last_esc_at
+            && now.saturating_duration_since(prev) <= Duration::from_millis(DOUBLE_ESC_WINDOW_MS)
+        {
+            self.last_esc_at = None;
+            self.status_line = "Loading checkpoints for rewind...".to_string();
+            return EscAction::OpenRewindPicker;
+        }
+        self.last_esc_at = Some(now);
+        self.status_line = "Press Esc again within 500ms to rewind".to_string();
+        EscAction::ArmedDoubleEsc
+    }
+
+    /// Applies the safe `Ctrl+C` state machine (cancel turn -> clear input -> double-press quit).
+    pub fn handle_ctrl_c(&mut self, now: Instant) -> CtrlCAction {
+        if self.is_turn_running {
+            self.last_ctrl_c_at = None;
+            self.status_line = "Cancelling active turn...".to_string();
+            return CtrlCAction::CancelTurn;
+        }
+        if !self.composer.is_empty() {
+            self.composer.clear();
+            self.reset_at_completion();
+            self.refresh_palette();
+            self.last_ctrl_c_at = None;
+            self.status_line = "Input cleared (Ctrl+C twice to quit)".to_string();
+            return CtrlCAction::ClearedInput;
+        }
+        if let Some(prev) = self.last_ctrl_c_at
+            && now.saturating_duration_since(prev) <= Duration::from_millis(DOUBLE_CTRL_C_WINDOW_MS)
+        {
+            self.last_ctrl_c_at = None;
+            self.should_quit = true;
+            return CtrlCAction::Quit;
+        }
+        self.last_ctrl_c_at = Some(now);
+        self.status_line = "Press Ctrl+C again (or Ctrl+D) to quit".to_string();
+        CtrlCAction::ArmedQuit
+    }
+
+    /// Keeps inline approval focus valid after approval list mutations.
+    pub fn clamp_approval_focus(&mut self) {
+        if self.pending_approvals.is_empty() {
+            self.approval_focus = ApprovalFocusState::default();
+            return;
+        }
+        if self.approval_focus.selected_idx >= self.pending_approvals.len() {
+            self.approval_focus.selected_idx = self.pending_approvals.len() - 1;
+        }
+        if let Some(id) = self.approval_focus.reject_reason_for.as_deref()
+            && !self.pending_approvals.iter().any(|a| a.approval_id == id)
+        {
+            self.approval_focus.reject_reason_for = None;
+        }
+    }
+
+    /// Returns the currently focused pending approval item, if any.
+    #[must_use]
+    pub fn focused_approval(&self) -> Option<&PendingToolApproval> {
+        if self.pending_approvals.is_empty() {
+            return None;
+        }
+        let idx = self
+            .approval_focus
+            .selected_idx
+            .min(self.pending_approvals.len() - 1);
+        self.pending_approvals.get(idx)
+    }
+
+    /// Toggles collapsed/expanded state on the most recent tool output card.
+    ///
+    /// Prefers the latest card with more than `TOOL_COLLAPSED_TAIL_LINES` lines.
+    pub fn toggle_latest_tool_card_fold(&mut self) -> bool {
+        let target_idx = self
+            .feed
+            .iter()
+            .rposition(|e| {
+                e.tool_card
+                    .as_ref()
+                    .is_some_and(|c| c.stream_output.lines().count() > TOOL_COLLAPSED_TAIL_LINES)
+            })
+            .or_else(|| self.feed.iter().rposition(|e| e.tool_card.is_some()));
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        if let Some(card) = self.feed[idx].tool_card.as_mut() {
+            card.collapsed = !card.collapsed;
+            self.status_line = if card.collapsed {
+                format!("Collapsed {} output", card.tool_name)
+            } else {
+                format!("Expanded {} output", card.tool_name)
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replays recent user/assistant messages from a resumed [`SessionDetail`] into the feed.
+    pub fn replay_session_records(&mut self, detail: &SessionDetail) {
+        let mut replayed = Vec::new();
+        for rec in &detail.records {
+            let Ok(ev) = serde_json::to_value(&rec.event) else {
+                continue;
+            };
+            if ev.get("type").and_then(serde_json::Value::as_str) != Some("turn_appended") {
+                continue;
+            }
+            let turn_idx = ev
+                .get("turn_index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if let Some(segs) = ev.get("segments").and_then(serde_json::Value::as_array) {
+                for seg in segs {
+                    let kind = seg
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let Some(content) = seg.get("content").and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if content.trim().is_empty() {
+                        continue;
+                    }
+                    match kind {
+                        "user_message" => replayed.push((
+                            FeedKind::User,
+                            format!("YOU · TURN {turn_idx}"),
+                            content.to_string(),
+                        )),
+                        "assistant_message" => replayed.push((
+                            FeedKind::Assistant,
+                            format!("ASSISTANT · TURN {turn_idx}"),
+                            content.to_string(),
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let start = replayed.len().saturating_sub(16);
+        for (kind, title, body) in replayed.into_iter().skip(start) {
+            self.push_feed(kind, title, body);
+        }
+    }
+
+    fn current_sandbox_badge(&self) -> Option<String> {
+        self.sandbox_probe
+            .as_ref()
+            .map(|sp| soma_core::sandbox::sandbox_badge_label(sp.active, sp, true).to_string())
+    }
+
     /// Adds or replaces a pending approval without duplicating entries.
     pub fn upsert_pending_approval(&mut self, approval: PendingToolApproval) {
         if let Some(existing) = self
@@ -599,16 +879,21 @@ impl AppState {
         } else {
             self.pending_approvals.push(approval);
         }
+        self.clamp_approval_focus();
     }
 
     /// Cycles Tab completion for a trailing `@<fragment>` token using cached workspace files.
     pub fn complete_at_file(&mut self) -> bool {
-        let Some((at_idx, fragment)) = extract_trailing_at_fragment(&self.input) else {
+        let Some((at_idx, fragment)) = extract_trailing_at_fragment(self.composer.text()) else {
             self.reset_at_completion();
             return false;
         };
         let Some(files) = self.workspace_files_cache.as_deref() else {
             return false;
+        };
+        let (path_frag, suffix) = match fragment.split_once('#') {
+            Some((p, rest)) => (p, format!("#{rest}")),
+            None => (fragment, String::new()),
         };
 
         let same_cycle =
@@ -616,7 +901,7 @@ impl AppState {
         if same_cycle {
             self.at_complete_idx = (self.at_complete_idx + 1) % self.at_complete_matches.len();
         } else {
-            let matches = filter_workspace_completions(files, fragment);
+            let matches = filter_workspace_completions(files, path_frag);
             if matches.is_empty() {
                 self.reset_at_completion();
                 return false;
@@ -627,9 +912,9 @@ impl AppState {
         }
 
         let chosen = self.at_complete_matches[self.at_complete_idx].clone();
-        self.input.truncate(at_idx);
-        self.input.push('@');
-        self.input.push_str(&chosen);
+        let replacement = format!("@{chosen}{suffix}");
+        let end = self.composer.text().len();
+        self.composer.replace_range(at_idx, end, &replacement);
         self.status_line = format!(
             "Complete {}/{}: {chosen}",
             self.at_complete_idx + 1,
@@ -842,8 +1127,46 @@ impl AppState {
                     format!("turn #{turn_index}: {reason}"),
                 );
             }
-            BridgeEvent::ToolOutputDelta { tool_name, .. } => {
-                self.status_line = format!("Running {tool_name}...");
+            BridgeEvent::ToolOutputDelta {
+                call_id,
+                tool_name,
+                stream,
+                chunk,
+                ..
+            } => {
+                self.status_line = format!("Running {tool_name} ({stream})...");
+                if let Some(entry) = self
+                    .feed
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.tool_card.as_ref().is_some_and(|c| c.call_id == call_id))
+                    && let Some(card) = entry.tool_card.as_mut()
+                {
+                    card.append_chunk(&chunk);
+                    entry.body = card.stream_output.clone();
+                } else {
+                    let mut card = ToolCardMeta {
+                        call_id,
+                        tool_name: tool_name.clone(),
+                        access_mode: None,
+                        arguments_preview: String::new(),
+                        status: ToolCardStatus::Running,
+                        started_at: Some(Instant::now()),
+                        elapsed_ms: None,
+                        sandbox_badge: self.current_sandbox_badge(),
+                        stream_output: String::new(),
+                        collapsed: true,
+                    };
+                    card.append_chunk(&chunk);
+                    let body = card.stream_output.clone();
+                    self.push_tool_card(
+                        FeedKind::Plan,
+                        format!("TOOL · {tool_name}"),
+                        body,
+                        None,
+                        card,
+                    );
+                }
             }
             BridgeEvent::EngineDispatched {
                 job_id,
@@ -858,15 +1181,30 @@ impl AppState {
                 );
             }
             BridgeEvent::ToolCallProposed {
+                call_id,
                 tool_name,
                 access_mode,
                 arguments_preview,
                 ..
             } => {
-                self.push_feed(
+                let card = ToolCardMeta {
+                    call_id,
+                    tool_name: tool_name.clone(),
+                    access_mode: Some(format!("{access_mode:?}")),
+                    arguments_preview: arguments_preview.clone(),
+                    status: ToolCardStatus::Running,
+                    started_at: Some(Instant::now()),
+                    elapsed_ms: None,
+                    sandbox_badge: self.current_sandbox_badge(),
+                    stream_output: String::new(),
+                    collapsed: true,
+                };
+                self.push_tool_card(
                     FeedKind::Plan,
                     format!("TOOL · {tool_name} ({access_mode:?})"),
                     arguments_preview,
+                    None,
+                    card,
                 );
             }
             BridgeEvent::ApprovalRequested { approval, .. } => {
@@ -886,6 +1224,7 @@ impl AppState {
             } => {
                 self.pending_approvals
                     .retain(|a| a.approval_id != approval_id);
+                self.clamp_approval_focus();
                 let label = if approved { "APPROVED" } else { "REJECTED" };
                 self.push_feed(
                     FeedKind::System,
@@ -894,22 +1233,82 @@ impl AppState {
                 );
             }
             BridgeEvent::ToolCallFinished {
+                call_id,
                 tool_name,
                 ok,
                 output_preview,
                 unified_diff,
+                sandbox_probe,
                 ..
             } => {
-                self.push_feed_with_diff(
-                    if ok {
-                        FeedKind::Assistant
+                let badge = sandbox_probe
+                    .as_ref()
+                    .or(self.sandbox_probe.as_ref())
+                    .map(|sp| {
+                        soma_core::sandbox::sandbox_badge_label(sp.active, sp, true).to_string()
+                    });
+                let feed_kind = if ok {
+                    FeedKind::Assistant
+                } else {
+                    FeedKind::Error
+                };
+                if let Some(entry) = self
+                    .feed
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.tool_card.as_ref().is_some_and(|c| c.call_id == call_id))
+                    && let Some(card) = entry.tool_card.as_mut()
+                {
+                    card.status = if ok {
+                        ToolCardStatus::Success
                     } else {
-                        FeedKind::Error
-                    },
-                    format!("TOOL RESULT · {tool_name}"),
-                    output_preview,
-                    unified_diff,
-                );
+                        ToolCardStatus::Failed
+                    };
+                    card.elapsed_ms = card.started_at.map(|t| t.elapsed().as_millis() as u64);
+                    if badge.is_some() {
+                        card.sandbox_badge = badge;
+                    }
+                    if card.stream_output.is_empty() && !output_preview.is_empty() {
+                        card.append_chunk(&output_preview);
+                    }
+                    entry.kind = feed_kind;
+                    entry.title = format!("TOOL RESULT · {tool_name}");
+                    entry.body = if card.stream_output.is_empty() {
+                        output_preview
+                    } else {
+                        card.stream_output.clone()
+                    };
+                    if unified_diff.is_some() {
+                        entry.diff = unified_diff;
+                    }
+                } else {
+                    let mut card = ToolCardMeta {
+                        call_id,
+                        tool_name: tool_name.clone(),
+                        access_mode: None,
+                        arguments_preview: String::new(),
+                        status: if ok {
+                            ToolCardStatus::Success
+                        } else {
+                            ToolCardStatus::Failed
+                        },
+                        started_at: None,
+                        elapsed_ms: None,
+                        sandbox_badge: badge,
+                        stream_output: String::new(),
+                        collapsed: true,
+                    };
+                    if !output_preview.is_empty() {
+                        card.append_chunk(&output_preview);
+                    }
+                    self.push_tool_card(
+                        feed_kind,
+                        format!("TOOL RESULT · {tool_name}"),
+                        output_preview,
+                        unified_diff,
+                        card,
+                    );
+                }
             }
             BridgeEvent::ExtensionStateChanged {
                 extension_id,
@@ -1092,6 +1491,28 @@ impl AppState {
             title: title.into(),
             body: body.into(),
             diff,
+            tool_card: None,
+        });
+        if self.feed.len() > MAX_FEED_ENTRIES {
+            let drain = self.feed.len() - MAX_FEED_ENTRIES;
+            self.feed.drain(0..drain);
+        }
+    }
+
+    pub fn push_tool_card(
+        &mut self,
+        kind: FeedKind,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        diff: Option<String>,
+        tool_card: ToolCardMeta,
+    ) {
+        self.feed.push(FeedEntry {
+            kind,
+            title: title.into(),
+            body: body.into(),
+            diff,
+            tool_card: Some(tool_card),
         });
         if self.feed.len() > MAX_FEED_ENTRIES {
             let drain = self.feed.len() - MAX_FEED_ENTRIES;
@@ -1109,17 +1530,22 @@ impl AppState {
 
     pub fn handle_input_char(&mut self, ch: char) {
         self.reset_at_completion();
-        self.input.push(ch);
+        self.composer.insert_char(ch);
+        self.refresh_palette();
     }
 
     pub fn handle_backspace(&mut self) {
         self.reset_at_completion();
-        self.input.pop();
+        self.composer.backspace();
+        self.refresh_palette();
     }
 
     pub fn take_input(&mut self) -> String {
         self.reset_at_completion();
-        std::mem::take(&mut self.input)
+        let expanded = self.composer.take_submission();
+        self.palette = None;
+        self.palette_dismissed_token = None;
+        expanded
     }
 
     fn reset_at_completion(&mut self) {
@@ -1379,7 +1805,7 @@ pub fn format_doctor_report_v3(
     }
 
     lines.push(
-        "Keys:     Enter Send | Tab @file | Ctrl+B Panel | Alt+1-5 Tabs | Alt+[/] Width | Ctrl+T Mode | ?:Keys | PgUp/Dn Scroll | Ctrl+C Cancel/Quit | Esc Quit"
+        "Keys:     Enter Send | Shift/Alt+Enter Newline | / & @ Palette | Ctrl+O Tools | y/n/e/v Approval | Esc Cancel/Clear (2x Rewind) | Ctrl+D Quit"
             .to_string(),
     );
 

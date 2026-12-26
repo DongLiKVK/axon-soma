@@ -652,16 +652,16 @@ fn at_file_ref_parsing_truncation_and_tab_completion() {
         "src/assets.rs".to_string(),
         "README.md".to_string(),
     ]);
-    state.input = "check @src/a".to_string();
+    state.composer.set_text("check @src/a");
     assert!(state.complete_at_file());
-    assert_eq!(state.input, "check @src/app.rs");
+    assert_eq!(state.input_text(), "check @src/app.rs");
     assert!(state.complete_at_file());
-    assert_eq!(state.input, "check @src/assets.rs");
+    assert_eq!(state.input_text(), "check @src/assets.rs");
     assert!(state.complete_at_file());
-    assert_eq!(state.input, "check @src/app.rs");
+    assert_eq!(state.input_text(), "check @src/app.rs");
 
     state.handle_input_char(' ');
-    assert!(crate::extract_trailing_at_fragment(&state.input).is_none());
+    assert!(crate::extract_trailing_at_fragment(state.input_text()).is_none());
     assert!(!state.complete_at_file());
 }
 
@@ -1294,4 +1294,724 @@ fn keys_slash_command_parses_and_cheatsheet_lists_core_shortcuts() {
     for needle in ["Ctrl+B", "Alt+1..5", "Ctrl+T", "PgUp", "/doctor", "Esc"] {
         assert!(sheet.contains(needle), "cheatsheet missing {needle}");
     }
+}
+
+// ============================================================================
+// W1-A Daily-Driver UX Leap Unit Tests (25+ tests)
+// ============================================================================
+
+#[test]
+fn composer_utf8_cursor_movement_and_display_width() {
+    let mut c = crate::InputComposer::new();
+    c.insert_str("你好a🚀b");
+    assert_eq!(c.cursor(), "你好a🚀b".len());
+    assert_eq!(c.cursor_row_col(), (0, 2 + 2 + 1 + 2 + 1));
+
+    c.move_left();
+    assert_eq!(c.cursor(), "你好a🚀".len());
+    c.move_left();
+    assert_eq!(c.cursor(), "你好a".len());
+    c.move_home();
+    assert_eq!(c.cursor(), 0);
+    assert_eq!(c.cursor_row_col(), (0, 0));
+    c.move_right();
+    assert_eq!(c.cursor(), "你".len());
+    assert_eq!(c.cursor_row_col(), (0, 2));
+    c.insert_char('!');
+    assert_eq!(c.text(), "你!好a🚀b");
+    c.move_end();
+    assert_eq!(c.cursor(), c.text().len());
+}
+
+#[test]
+fn composer_backspace_and_delete_forward_utf8_safe() {
+    let mut c = crate::InputComposer::new();
+    c.insert_str("αβγ");
+    c.move_left();
+    c.backspace();
+    assert_eq!(c.text(), "αγ");
+    c.delete_forward();
+    assert_eq!(c.text(), "α");
+    c.delete_forward();
+    assert_eq!(c.text(), "α");
+}
+
+#[test]
+fn composer_delete_prev_word_ctrl_w() {
+    let mut c = crate::InputComposer::new();
+    c.insert_str("hello  world   ");
+    c.delete_prev_word();
+    assert_eq!(c.text(), "hello  ");
+    c.delete_prev_word();
+    assert_eq!(c.text(), "");
+
+    c.insert_str("line1\nline2");
+    c.move_home();
+    c.delete_prev_word();
+    assert_eq!(c.text(), "line1line2");
+}
+
+#[test]
+fn composer_delete_to_line_start_and_end() {
+    let mut c = crate::InputComposer::new();
+    c.insert_str("alpha beta\ngamma delta");
+    c.move_home();
+    for _ in 0..6 {
+        c.move_right();
+    }
+    c.delete_to_line_start();
+    assert_eq!(c.text(), "alpha beta\ndelta");
+    c.move_home();
+    c.delete_to_line_end();
+    assert_eq!(c.text(), "alpha beta\n");
+    c.move_left();
+    c.delete_to_line_end();
+    assert_eq!(c.text(), "alpha beta");
+}
+
+#[test]
+fn composer_multiline_insert_and_vertical_cursor_navigation() {
+    let mut c = crate::InputComposer::new();
+    c.insert_str("first line");
+    c.insert_newline();
+    c.insert_str("hi");
+    c.insert_newline();
+    c.insert_str("third line");
+    assert_eq!(c.line_count(), 3);
+    assert_eq!(c.cursor_row_col(), (2, 10));
+
+    assert!(c.move_up());
+    assert_eq!(c.cursor_row_col(), (1, 2)); // clamped to "hi" length
+    assert!(c.move_up());
+    assert_eq!(c.cursor_row_col(), (0, 2));
+    assert!(c.move_down());
+    assert_eq!(c.cursor_row_col(), (1, 2));
+    assert!(c.move_down());
+    assert_eq!(c.cursor_row_col(), (2, 2));
+}
+
+#[test]
+fn composer_paste_short_inline_does_not_submit_or_fold() {
+    let mut c = crate::InputComposer::new();
+    c.handle_paste("line1\r\nline2\rline3");
+    assert_eq!(c.text(), "line1\nline2\nline3");
+    assert!(c.pasted_blocks().is_empty());
+    assert_eq!(c.line_count(), 3);
+}
+
+#[test]
+fn composer_paste_long_folds_and_expands_on_submit() {
+    let mut c = crate::InputComposer::new();
+    let payload = (1..=12)
+        .map(|i| format!("row {i}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    c.insert_str("review: ");
+    c.handle_paste(&payload);
+    assert_eq!(c.pasted_blocks().len(), 1);
+    assert!(c.text().contains("[Pasted 12 lines]"));
+    let expected = (1..=12)
+        .map(|i| format!("row {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(c.expanded_text(), format!("review: {expected}"));
+    let submitted = c.take_submission();
+    assert_eq!(submitted, format!("review: {expected}"));
+    assert!(c.is_empty());
+    assert!(c.pasted_blocks().is_empty());
+}
+
+#[test]
+fn composer_paste_duplicate_line_count_uses_unique_placeholder() {
+    let mut c = crate::InputComposer::new();
+    let p1 = "a\nb\nc\nd\ne";
+    let p2 = "1\n2\n3\n4\n5";
+    c.handle_paste(p1);
+    c.insert_char(' ');
+    c.handle_paste(p2);
+    assert_eq!(c.pasted_blocks().len(), 2);
+    let expanded = c.expanded_text();
+    assert!(expanded.contains("a\nb\nc\nd\ne"));
+    assert!(expanded.contains("1\n2\n3\n4\n5"));
+}
+
+#[test]
+fn composer_history_navigation_preserves_draft_and_handles_multiline() {
+    let mut c = crate::InputComposer::new();
+    c.record_history("first cmd");
+    c.record_history("second cmd");
+    c.record_history("second cmd"); // dedup consecutive
+    assert_eq!(c.history().len(), 2);
+
+    c.insert_str("my draft");
+    assert!(c.move_up());
+    assert_eq!(c.text(), "second cmd");
+    assert!(c.move_up());
+    assert_eq!(c.text(), "first cmd");
+    assert!(!c.move_up());
+    assert!(c.move_down());
+    assert_eq!(c.text(), "second cmd");
+    assert!(c.move_down());
+    assert_eq!(c.text(), "my draft");
+    assert!(!c.move_down());
+}
+
+#[test]
+fn composer_history_persists_cap_200_and_skips_secrets() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("tui_history.jsonl");
+    let mut c = crate::InputComposer::with_history_path(path.clone());
+
+    c.record_history("export DEEPSEEK_API_KEY=abc123");
+    c.record_history("use sk-1234567890abcdef");
+    c.record_history("Authorization: Bearer eyJ...");
+    c.record_history("password=hunter2");
+    assert!(c.history().is_empty());
+
+    for i in 0..215 {
+        c.record_history(&format!("prompt number {i}"));
+    }
+    assert_eq!(c.history().len(), crate::MAX_HISTORY_ENTRIES);
+    assert_eq!(
+        c.history().first().map(String::as_str),
+        Some("prompt number 15")
+    );
+    assert_eq!(
+        c.history().last().map(String::as_str),
+        Some("prompt number 214")
+    );
+
+    let reloaded = crate::InputComposer::with_history_path(path);
+    assert_eq!(reloaded.history().len(), crate::MAX_HISTORY_ENTRIES);
+    assert_eq!(
+        reloaded.history().first().map(String::as_str),
+        Some("prompt number 15")
+    );
+    assert_eq!(
+        reloaded.history().last().map(String::as_str),
+        Some("prompt number 214")
+    );
+}
+
+#[test]
+fn secret_pattern_detector_catches_common_credentials() {
+    assert!(crate::contains_secret_pattern("sk-proj-abc"));
+    assert!(crate::contains_secret_pattern("OPENAI_API_KEY=foo"));
+    assert!(crate::contains_secret_pattern("ghp_123456"));
+    assert!(crate::contains_secret_pattern("mdcg1.secret"));
+    assert!(crate::contains_secret_pattern("tk_live_xyz"));
+    let pem_header = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    assert!(crate::contains_secret_pattern(&pem_header));
+    assert!(!crate::contains_secret_pattern(
+        "refactor apps/soma-tui/src/ui.rs"
+    ));
+}
+
+#[test]
+fn esc_state_machine_prioritizes_overlay_cancel_clear_and_double_esc_rewind() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-esc");
+    let t0 = std::time::Instant::now();
+
+    // 1. Closes floating palette first.
+    state.handle_input_char('/');
+    assert!(state.palette.is_some());
+    assert_eq!(state.handle_esc(t0), crate::EscAction::ClosedOverlay);
+    assert!(state.palette.is_none());
+    assert!(!state.should_quit);
+
+    // 2. Cancels running turn without quitting.
+    state.is_turn_running = true;
+    assert_eq!(state.handle_esc(t0), crate::EscAction::CancelTurn);
+    assert!(!state.should_quit);
+    state.is_turn_running = false;
+
+    // 3. Clears non-empty input.
+    assert!(!state.composer.is_empty());
+    assert_eq!(state.handle_esc(t0), crate::EscAction::ClearedInput);
+    assert!(state.composer.is_empty());
+    assert!(!state.should_quit);
+
+    // 4. First empty Esc arms double-Esc, second within 500ms opens rewind picker.
+    assert_eq!(state.handle_esc(t0), crate::EscAction::ArmedDoubleEsc);
+    assert_eq!(
+        state.handle_esc(t0 + Duration::from_millis(300)),
+        crate::EscAction::OpenRewindPicker
+    );
+    assert!(!state.should_quit);
+
+    // 5. Beyond 500ms window resets and re-arms instead of opening rewind.
+    assert_eq!(state.handle_esc(t0), crate::EscAction::ArmedDoubleEsc);
+    assert_eq!(
+        state.handle_esc(t0 + Duration::from_millis(650)),
+        crate::EscAction::ArmedDoubleEsc
+    );
+}
+
+#[test]
+fn esc_closes_rewind_picker_diff_modal_and_reject_reason_before_cancel() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-esc2");
+    let now = std::time::Instant::now();
+
+    state.rewind_picker = Some(crate::RewindPickerState::new(Vec::new()));
+    assert_eq!(state.handle_esc(now), crate::EscAction::ClosedOverlay);
+    assert!(state.rewind_picker.is_none());
+
+    state.approval_focus.diff_modal_open = true;
+    assert_eq!(state.handle_esc(now), crate::EscAction::ClosedOverlay);
+    assert!(!state.approval_focus.diff_modal_open);
+
+    state.approval_focus.reject_reason_for = Some("appr-1".to_string());
+    state.composer.set_text("bad change");
+    assert_eq!(state.handle_esc(now), crate::EscAction::ClosedOverlay);
+    assert!(state.approval_focus.reject_reason_for.is_none());
+    assert!(state.composer.is_empty());
+}
+
+#[test]
+fn ctrl_c_state_machine_cancels_clears_and_double_press_quits() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-c");
+    let t0 = std::time::Instant::now();
+
+    state.is_turn_running = true;
+    assert_eq!(state.handle_ctrl_c(t0), crate::CtrlCAction::CancelTurn);
+    assert!(!state.should_quit);
+    state.is_turn_running = false;
+
+    state.composer.set_text("draft");
+    assert_eq!(state.handle_ctrl_c(t0), crate::CtrlCAction::ClearedInput);
+    assert!(state.composer.is_empty());
+    assert!(!state.should_quit);
+
+    assert_eq!(state.handle_ctrl_c(t0), crate::CtrlCAction::ArmedQuit);
+    assert!(!state.should_quit);
+    assert_eq!(
+        state.handle_ctrl_c(t0 + Duration::from_millis(500)),
+        crate::CtrlCAction::Quit
+    );
+    assert!(state.should_quit);
+}
+
+#[test]
+fn fuzzy_score_ranks_prefix_and_boundary_matches_and_tracks_indices() {
+    assert!(crate::fuzzy_score("xyz", "src/app.rs").is_none());
+    let (empty_score, empty_idx) = crate::fuzzy_score("", "doctor").expect("empty matches");
+    assert_eq!(empty_score, 0);
+    assert!(empty_idx.is_empty());
+
+    let (prefix_score, prefix_idx) = crate::fuzzy_score("doc", "doctor").expect("prefix match");
+    let (sub_score, sub_idx) = crate::fuzzy_score("doc", "read_ok_cmd").expect("sub match");
+    assert!(prefix_score > sub_score);
+    assert_eq!(prefix_idx, vec![0, 1, 2]);
+    assert_eq!(sub_idx.len(), 3);
+
+    let (file_score, _) = crate::fuzzy_score("ui", "apps/soma-tui/src/ui.rs").expect("file");
+    let (dir_score, _) = crate::fuzzy_score("ui", "u_internal/alpha/beta.rs").expect("dir");
+    assert!(file_score > dir_score);
+}
+
+#[test]
+fn palette_matches_builtin_and_custom_slash_commands() {
+    let custom = vec![soma_core::CustomCommandEntry {
+        name: "ship".to_string(),
+        description: "Run release checklist".to_string(),
+        scope: "workspace".to_string(),
+        template: "Check release notes for $ARGUMENTS".to_string(),
+        source_path: std::path::PathBuf::from(".soma/commands/ship.md"),
+    }];
+    let pal = crate::compute_palette("/sh", 3, &custom, None).expect("slash palette");
+    assert_eq!(pal.mode, crate::PaletteMode::SlashCommand);
+    let ship = pal
+        .items
+        .iter()
+        .find(|i| i.label == "/ship")
+        .expect("custom command included");
+    assert!(ship.needs_arg);
+    assert_eq!(ship.badge, "custom·workspace");
+    assert_eq!(pal.accept_text(true), Some(("/ship ".to_string(), false)));
+
+    let doc = crate::compute_palette("/doc", 4, &custom, None).expect("doctor palette");
+    assert_eq!(doc.items[0].label, "/doctor");
+    assert_eq!(doc.accept_text(true), Some(("/doctor".to_string(), true)));
+    assert_eq!(doc.accept_text(false), Some(("/doctor".to_string(), false)));
+}
+
+#[test]
+fn palette_at_file_preserves_line_range_suffix() {
+    let files = vec![
+        "apps/soma-tui/src/app.rs".to_string(),
+        "apps/soma-tui/src/ui.rs".to_string(),
+        "README.md".to_string(),
+    ];
+    let text = "inspect @tui/ui#L10-L30";
+    let pal = crate::compute_palette(text, text.len(), &[], Some(&files)).expect("@file palette");
+    assert_eq!(pal.mode, crate::PaletteMode::AtFile);
+    assert_eq!(pal.preserved_suffix, "#L10-L30");
+    assert_eq!(pal.items[0].label, "apps/soma-tui/src/ui.rs");
+    assert_eq!(
+        pal.accept_text(true),
+        Some(("@apps/soma-tui/src/ui.rs#L10-L30".to_string(), false))
+    );
+}
+
+#[test]
+fn palette_dismissal_sticks_until_query_changes() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-pal");
+    state.handle_input_char('/');
+    assert!(state.palette.is_some());
+    state.dismiss_palette();
+    assert!(state.palette.is_none());
+    state.refresh_palette();
+    assert!(state.palette.is_none());
+    state.handle_input_char('d');
+    assert!(state.palette.is_some());
+}
+
+fn make_pending_approval(
+    id: &str,
+    tool: &str,
+    diff: Option<&str>,
+) -> soma_core::PendingToolApproval {
+    soma_core::PendingToolApproval {
+        approval_id: id.to_string(),
+        session_id: "s1".to_string(),
+        call: axon_protocol::ToolCallRequest {
+            call_id: format!("call_{id}"),
+            tool_name: tool.to_string(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            access_mode: axon_protocol::ToolAccessMode::Mutating,
+            timeout_ms: Some(30_000),
+        },
+        reason: "mutation requires confirmation".to_string(),
+        summary: format!("edit via {tool}"),
+        unified_diff: diff.map(ToString::to_string),
+        created_at_ms: 1000,
+        origin_from_llm: true,
+    }
+}
+
+#[test]
+fn route_approval_key_handles_single_keys_and_respects_guards() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let pending = vec![
+        make_pending_approval("appr_1", "write_file", None),
+        make_pending_approval("appr_2", "run_command", None),
+    ];
+    let mut focus = crate::ApprovalFocusState::default();
+
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::Approve("appr_1".to_string()))
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('n'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::Reject("appr_1".to_string()))
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('e'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::EnterRejectReason(
+            "appr_1".to_string()
+        ))
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::ToggleDiffView)
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Tab,
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::CycleNext)
+    );
+
+    focus.selected_idx = 1;
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::Approve("appr_2".to_string()))
+    );
+
+    // Blocked when input non-empty, overlay open, or reject-reason mode active.
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            false,
+            false,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        ),
+        None
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            true,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        ),
+        None
+    );
+    focus.reject_reason_for = Some("appr_2".to_string());
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE
+        ),
+        None
+    );
+}
+
+#[test]
+fn inline_approval_bar_and_diff_modal_render_at_wide_and_narrow() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-appr-ui");
+    state.pending_approvals = vec![make_pending_approval(
+        "appr_ui_1",
+        "write_file",
+        Some("--- a/demo.rs\n+++ b/demo.rs\n@@ -1,2 +1,2 @@\n-old();\n+new();\n"),
+    )];
+
+    let wide = sample_buffer_text(120, 36, &state);
+    assert!(wide.contains("APPROVAL [1/1]"));
+    assert!(wide.contains("[y] Approve"));
+    assert!(wide.contains("[e] Reject+Reason"));
+
+    let narrow = sample_buffer_text(80, 24, &state);
+    assert!(narrow.contains("APPROVAL [1/1]"));
+
+    state.approval_focus.diff_modal_open = true;
+    let modal_wide = sample_buffer_text(120, 36, &state);
+    assert!(modal_wide.contains("Approval Diff"));
+    assert!(modal_wide.contains("appr_ui_1"));
+}
+
+#[test]
+fn tool_output_card_streams_folds_last_8_lines_and_toggles_with_ctrl_o() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-tool");
+    state.apply_bridge_event(BridgeEvent::ToolCallProposed {
+        session_id: "s1".to_string(),
+        call_id: "c1".to_string(),
+        tool_name: "run_command".to_string(),
+        access_mode: axon_protocol::ToolAccessMode::Mutating,
+        arguments_preview: "cargo test".to_string(),
+    });
+    for i in 1..=14 {
+        state.apply_bridge_event(BridgeEvent::ToolOutputDelta {
+            session_id: "s1".to_string(),
+            call_id: "c1".to_string(),
+            tool_name: "run_command".to_string(),
+            stream: "stdout".to_string(),
+            chunk: format!("out-line-{i}\n"),
+        });
+    }
+    state.apply_bridge_event(BridgeEvent::ToolCallFinished {
+        session_id: "s1".to_string(),
+        call_id: "c1".to_string(),
+        tool_name: "run_command".to_string(),
+        ok: true,
+        output_preview: "done".to_string(),
+        offloaded_handle: None,
+        unified_diff: None,
+        sandbox_probe: Some(soma_core::SandboxProbeReport {
+            requested: soma_core::SandboxProfile::WorkspaceStrict,
+            active: soma_core::SandboxProfile::WorkspaceStrict,
+            backend: "appcontainer".to_string(),
+            degraded_reason: None,
+        }),
+    });
+
+    let card = state
+        .feed
+        .iter()
+        .find_map(|e| e.tool_card.as_ref())
+        .expect("tool card exists");
+    assert_eq!(card.status, crate::ToolCardStatus::Success);
+    assert!(card.collapsed);
+    assert!(card.elapsed_ms.is_some());
+    let (hidden, visible) = card.visible_output_lines();
+    assert_eq!(hidden, 6);
+    assert_eq!(visible.len(), 8);
+    assert_eq!(visible.first().copied(), Some("out-line-7"));
+    assert_eq!(visible.last().copied(), Some("out-line-14"));
+
+    let collapsed_ui = sample_buffer_text(120, 36, &state);
+    assert!(collapsed_ui.contains("✓ OK"));
+    assert!(collapsed_ui.contains("6 earlier lines hidden"));
+    assert!(collapsed_ui.contains("Ctrl+O"));
+
+    assert!(state.toggle_latest_tool_card_fold());
+    let card_expanded = state
+        .feed
+        .iter()
+        .find_map(|e| e.tool_card.as_ref())
+        .expect("tool card exists");
+    assert!(!card_expanded.collapsed);
+    assert_eq!(card_expanded.visible_output_lines().0, 0);
+}
+
+#[test]
+fn tool_output_card_truncates_stream_buffer_on_utf8_boundary() {
+    let mut card = crate::ToolCardMeta {
+        call_id: "c-utf8".to_string(),
+        tool_name: "run_command".to_string(),
+        access_mode: None,
+        arguments_preview: String::new(),
+        status: crate::ToolCardStatus::Running,
+        started_at: None,
+        elapsed_ms: None,
+        sandbox_badge: None,
+        stream_output: String::new(),
+        collapsed: true,
+    };
+    let chunk = "中".repeat(25_000); // 75_000 bytes > 64 KiB cap
+    card.append_chunk(&chunk);
+    assert!(card.stream_output.len() <= crate::MAX_TOOL_STREAM_BYTES);
+    assert!(std::str::from_utf8(card.stream_output.as_bytes()).is_ok());
+}
+
+#[test]
+fn startup_session_mode_and_most_recent_selection() {
+    assert_eq!(
+        crate::resolve_startup_mode("main", false, None),
+        crate::StartupSessionMode::Named("main".to_string())
+    );
+    assert_eq!(
+        crate::resolve_startup_mode("main", true, None),
+        crate::StartupSessionMode::ContinueMostRecent
+    );
+    assert_eq!(
+        crate::resolve_startup_mode("main", false, Some("")),
+        crate::StartupSessionMode::InteractivePicker
+    );
+    assert_eq!(
+        crate::resolve_startup_mode("main", false, Some("  s-42  ")),
+        crate::StartupSessionMode::ResumeExact("s-42".to_string())
+    );
+
+    let entries = vec![
+        crate::SessionPickerEntry {
+            session_id: "old".to_string(),
+            turn_count: 2,
+            model_id: "m1".to_string(),
+            provider_id: "p".to_string(),
+            permission_mode: soma_core::PermissionMode::SafeAuto,
+            last_seq: 4,
+            last_activity_ms: 1000,
+            last_activity_summary: "hello".to_string(),
+        },
+        crate::SessionPickerEntry {
+            session_id: "newest".to_string(),
+            turn_count: 5,
+            model_id: "deepseek-chat".to_string(),
+            provider_id: "deepseek".to_string(),
+            permission_mode: soma_core::PermissionMode::AutoEdit,
+            last_seq: 12,
+            last_activity_ms: 9000,
+            last_activity_summary: "fix tests".to_string(),
+        },
+    ];
+    let best = crate::select_most_recent_session(&entries).expect("best session");
+    assert_eq!(best.session_id, "newest");
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-picker");
+    state.session_picker = Some(crate::SessionPickerState::new(entries));
+    let rendered = sample_buffer_text(120, 36, &state);
+    assert!(rendered.contains("Resume Session"));
+    assert!(rendered.contains("newest"));
+    assert!(rendered.contains("deepseek-chat"));
+    assert!(rendered.contains("auto_edit"));
+    assert!(rendered.contains("fix tests"));
+}
+
+#[test]
+fn summarize_rollout_records_json_extracts_latest_message_and_ts() {
+    let records = vec![
+        (
+            1000,
+            serde_json::json!({
+                "type": "session_started",
+                "model_id": "deepseek-chat"
+            }),
+        ),
+        (
+            2500,
+            serde_json::json!({
+                "type": "turn_appended",
+                "turn_index": 1,
+                "segments": [
+                    { "kind": "user_message", "content": "Refactor   the\ncomposer module" },
+                    { "kind": "assistant_message", "content": "Done! All unit tests pass." }
+                ]
+            }),
+        ),
+    ];
+    let (ts, summary) = crate::summarize_rollout_records_json(&records);
+    assert_eq!(ts, 2500);
+    assert_eq!(summary, "Done! All unit tests pass.");
+
+    let tool_only = vec![(
+        3000,
+        serde_json::json!({
+            "type": "tool_call_recorded",
+            "request": { "tool_name": "read_file" }
+        }),
+    )];
+    let (t2, s2) = crate::summarize_rollout_records_json(&tool_only);
+    assert_eq!(t2, 3000);
+    assert_eq!(s2, "tool: read_file");
+}
+
+#[test]
+fn palette_overlay_renders_cleanly_above_composer() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-pal-ui");
+    state.handle_input_char('/');
+    state.handle_input_char('d');
+    let rendered = sample_buffer_text(120, 36, &state);
+    assert!(rendered.contains("Commands (/d)"));
+    assert!(rendered.contains("/doctor"));
+    assert!(rendered.contains("/diff"));
 }
