@@ -121,7 +121,6 @@
     "crates/soma-core/src/bridge/memory_evolve.rs": 491,
     "crates/soma-core/src/bridge/mod.rs": 1384,
     "crates/soma-core/src/bridge/session_ops.rs": 1455,
-    "crates/soma-core/src/bridge/swarm_engine.rs": 1634,
     "crates/soma-core/src/bridge/tools.rs": 1929,
     "crates/soma-core/src/bridge/turn.rs": 1795,
     "crates/soma-core/src/config.rs": 1464,
@@ -148,8 +147,7 @@
     "crates/soma-core/src/skills_discovery.rs": 1649,
     "crates/soma-core/src/summarizer.rs": 833,
     "crates/soma-core/src/text_match.rs": 3818,
-    "crates/soma-core/src/web_fetch.rs": 702,
-    "crates/soma-core/src/workspace_ops.rs": 3844
+    "crates/soma-core/src/web_fetch.rs": 702
   },
   "forbidden_filenames": [
     "utils.rs",
