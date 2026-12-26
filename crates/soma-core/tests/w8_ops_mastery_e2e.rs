@@ -1736,9 +1736,9 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
     );
     plan_srv.abort();
 
-    // Case C: Large workspace (26 files) under Auto -> SlimProgressive (6 tools),
-    // load_tools discovers/activates `search_text`, and invoke_tool executes it
-    // while top-level `tools[]` stays strictly immutable (len == 6).
+    // Case C: Large workspace (26 files) WITHOUT MCP under Auto -> Minimal (4 tools,
+    // immutable across rounds). Explicit SlimProgressive keeps 4+2 dynamic discovery
+    // (`load_tools` + `invoke_tool(search_text)`) with strictly immutable `tools[]` (len == 6).
     let big_ws = tempdir().expect("big ws");
     for i in 0..26 {
         let body = if i == 17 {
@@ -1748,6 +1748,63 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
         };
         std::fs::write(big_ws.path().join(format!("mod_{i:02}.js")), body).expect("mod");
     }
+    let big_auto_data = tempdir().expect("big auto data");
+    let (big_auto_url, big_auto_cap, big_auto_srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("call_read_big", "read_file", json!({ "path": "mod_17.js" }))]),
+        stop_sse("big auto done"),
+    ])
+    .await;
+    let big_auto_bridge = open_bridge(big_auto_data.path(), big_ws.path(), &big_auto_url);
+    big_auto_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&big_auto_bridge, "auto-big-minimal");
+    let auto_out = big_auto_bridge
+        .submit_turn(
+            "auto-big-minimal",
+            SubmitTurnRequest {
+                content: "inspect mod_17".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 1_500,
+            },
+        )
+        .await
+        .expect("big auto turn");
+    assert_eq!(auto_out.output_text.as_deref(), Some("big auto done"));
+    assert_eq!(
+        big_auto_bridge
+            .effective_tool_loading_mode_for_session("auto-big-minimal")
+            .expect("big auto mode"),
+        ToolLoadingMode::Minimal
+    );
+    assert_eq!(
+        big_auto_bridge
+            .effective_tool_names_for_session("auto-big-minimal")
+            .expect("big auto tools"),
+        vec!["read_file", "edit_file", "write_file", "run_command"]
+    );
+    {
+        let reqs = big_auto_cap.lock();
+        assert_eq!(reqs.len(), 2);
+        for (idx, req) in reqs.iter().enumerate() {
+            let names: Vec<&str> = req.1["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["read_file", "edit_file", "write_file", "run_command"],
+                "req {idx} must stay frozen on Minimal 4 tools when no MCP is active"
+            );
+        }
+    }
+    big_auto_srv.abort();
+
     let big_data = tempdir().expect("big data");
     let (big_url, big_cap, big_srv) = spawn_mock_openai(vec![
         multi_tool_call_sse(&[(
@@ -1767,7 +1824,7 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
     ])
     .await;
     let big_bridge = open_bridge(big_data.path(), big_ws.path(), &big_url);
-    big_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    big_bridge.set_tool_loading_mode(ToolLoadingMode::SlimProgressive);
     create_sess(&big_bridge, "auto-big");
     let out = big_bridge
         .submit_turn(
@@ -1893,4 +1950,192 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
         anth_bytes <= 1_900,
         "SlimProgressive Anthropic tools schema exceeded 1,900 B: {anth_bytes} B"
     );
+}
+
+#[tokio::test]
+async fn w8_13_auto_router_freezes_slim_progressive_when_mcp_active() {
+    let ws = tempdir().expect("mcp ws");
+    for i in 0..26 {
+        fs::write(ws.path().join(format!("mod_{i:02}.js")), "const x = 1;\n").expect("mod");
+    }
+    let data = tempdir().expect("mcp data");
+    let ext_dir = data.path().join("extensions/echo-mcp-ext");
+    fs::create_dir_all(&ext_dir).expect("mkdir ext");
+    let py_script = ext_dir.join("echo_mcp.py");
+    fs::write(
+        &py_script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}) + "\n")
+    elif m == "tools/list":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}],"nextCursor":None}}) + "\n")
+    elif m == "tools/call":
+        args = req.get("params", {}).get("arguments", {})
+        val = args.get("text", "")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":f"echo-mcp-ok:{val}"}]}}) + "\n")
+    elif "id" in req:
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{}}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .expect("write py");
+
+    let py_bin = if cfg!(windows) { "python" } else { "python3" };
+    let manifest = json!({
+        "manifest_version": 1,
+        "id": "echo-mcp-ext",
+        "name": "Echo MCP",
+        "version": "1.0.0",
+        "required_capabilities": ["mcp.stdio.v1"],
+        "mcp_servers": [{
+            "name": "echo_srv",
+            "command": py_bin,
+            "args": ["-u", py_script.display().to_string()],
+            "read_only_hint": true
+        }]
+    });
+
+    let bridge = open_bridge(data.path(), ws.path(), "http://127.0.0.1:1/v1");
+    bridge
+        .install_extension(soma_core::InstallExtensionRequest {
+            manifest,
+            enable: true,
+            timestamp_ms: 1_000,
+        })
+        .expect("install echo mcp extension");
+
+    let mcp_tool = bridge
+        .tools_overview()
+        .expect("overview")
+        .tools
+        .into_iter()
+        .map(|t| t.name)
+        .find(|n| n.ends_with("echo"))
+        .expect("mcp echo tool registered");
+
+    let (url, cap, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "call_load_mcp",
+            "load_tools",
+            json!({ "names": [&mcp_tool] }),
+        )]),
+        multi_tool_call_sse(&[(
+            "call_inv_mcp",
+            "invoke_tool",
+            json!({
+                "name": &mcp_tool,
+                "arguments": { "text": "hello-w9b" }
+            }),
+        )]),
+        stop_sse("mcp echo done"),
+    ])
+    .await;
+    bridge
+        .configure_gateway(ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("mock".to_string()),
+            endpoint_url: Some(url),
+            default_model: Some("mock-model".to_string()),
+            api_format: GatewayApiFormat::OpenaiCompat,
+            api_key: None,
+            api_key_env: None,
+            timeout_ms: Some(5_000),
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        })
+        .expect("cfg openai");
+    bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge, "auto-mcp");
+
+    let expected_names = vec![
+        "read_file",
+        "edit_file",
+        "write_file",
+        "run_command",
+        "invoke_tool",
+        "load_tools",
+    ];
+    assert_eq!(
+        bridge
+            .effective_tool_loading_mode_for_session("auto-mcp")
+            .expect("mode"),
+        ToolLoadingMode::SlimProgressive
+    );
+    assert_eq!(
+        bridge
+            .effective_tool_names_for_session("auto-mcp")
+            .expect("names"),
+        expected_names
+    );
+
+    let out = bridge
+        .submit_turn(
+            "auto-mcp",
+            SubmitTurnRequest {
+                content: "call echo mcp".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(5),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect("mcp turn");
+    assert_eq!(out.output_text.as_deref(), Some("mcp echo done"));
+    assert_eq!(
+        bridge
+            .effective_tool_loading_mode_for_session("auto-mcp")
+            .expect("frozen mode"),
+        ToolLoadingMode::SlimProgressive
+    );
+    assert!(
+        bridge
+            .session_activated_tools("auto-mcp")
+            .expect("activated")
+            .contains(&mcp_tool),
+        "MCP tool must be dynamically activated via load_tools"
+    );
+    {
+        let reqs = cap.lock();
+        assert_eq!(reqs.len(), 3);
+        for (idx, req) in reqs.iter().enumerate() {
+            let names: Vec<&str> = req.1["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(
+                names, expected_names,
+                "req {idx} must stay strictly on 6 core tools across rounds"
+            );
+        }
+        let r2_tool = reqs[1].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            r2_tool.contains("\"newly_activated\"") && r2_tool.contains(&mcp_tool),
+            "load_tools must return newly_activated schema for MCP tool: {r2_tool}"
+        );
+        let r3_tool = reqs[2].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            r3_tool.contains("echo-mcp-ok:hello-w9b"),
+            "invoke_tool must execute MCP tool and return echo output: {r3_tool}"
+        );
+    }
+    srv.abort();
 }

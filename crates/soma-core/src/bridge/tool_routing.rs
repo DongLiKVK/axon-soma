@@ -227,14 +227,11 @@ impl SessionBridge {
         if let Some(frozen) = active.resolved_tool_loading_mode {
             return frozen;
         }
-        let ws_snapshot = active
+        let _ = active
             .initial_workspace_files_snapshot
             .get_or_insert_with(|| scan_small_workspace_snapshot(ws_root));
         let has_mcp = !self.mcp.all_schemas().is_empty();
-        let resolved = if ws_snapshot.is_some()
-            && !has_mcp
-            && active.permission_mode != PermissionMode::PlanOnly
-        {
+        let resolved = if !has_mcp && active.permission_mode != PermissionMode::PlanOnly {
             ToolLoadingMode::Minimal
         } else {
             ToolLoadingMode::SlimProgressive
