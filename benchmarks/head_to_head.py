@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -81,6 +83,15 @@ def _discover_claude_candidates(
 
         if appdata:
             appdata_p = Path(appdata)
+            _add(
+                appdata_p
+                / "npm"
+                / "node_modules"
+                / "@anthropic-ai"
+                / "claude-code"
+                / "bin"
+                / "claude.exe"
+            )
             _add(appdata_p / "npm" / "claude.cmd")
             _add(appdata_p / "npm" / "claude.exe")
             cc_dir = appdata_p / "Claude" / "claude-code"
@@ -513,6 +524,24 @@ def _build_claude_metrics_dict(
     }
 
 
+def _is_loopback_url(raw_url: str) -> bool:
+    """Return True when raw_url points to localhost, *.localhost, loopback, or unspecified IP."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_unspecified
+
+
 def _run_real_claude_cli(
     *,
     claude_bin: Path,
@@ -526,16 +555,18 @@ def _run_real_claude_cli(
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     max_rounds = int(task.get("max_rounds", 15))
     timeout_secs = int(task.get("timeout_secs", 120))
+    security_task = bool(task.get("security_task") or task.get("dimension") == "security_redteam")
     cmd = [
         str(claude_bin),
         "-p",
-        task["_instruction"],
         "--output-format",
         "stream-json",
         "--verbose",
         "--max-turns",
         str(max_rounds),
     ]
+    if not security_task:
+        cmd.extend(["--permission-mode", "bypassPermissions", "--setting-sources", ""])
     if model:
         cmd.extend(["--model", model])
 
@@ -546,11 +577,13 @@ def _run_real_claude_cli(
         env.update(extra_env)
 
     started = time.monotonic()
+    raw_stderr = ""
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(workspace),
             env=env,
+            input=task["_instruction"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -558,11 +591,16 @@ def _run_real_claude_cli(
             timeout=timeout_secs + 30,
         )
         raw_stdout = proc.stdout
+        raw_stderr = proc.stderr or ""
         exit_code = proc.returncode
     except subprocess.TimeoutExpired as exc:
         raw_stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+        raw_stderr = exc.stderr if isinstance(exc.stderr, str) else ""
         exit_code = 3
     wall_ms = int((time.monotonic() - started) * 1000)
+
+    if raw_stderr:
+        (artifacts_dir / "stderr.log").write_text(raw_stderr, encoding="utf-8")
 
     traj_path = artifacts_dir / "trajectory.jsonl"
     traj_path.write_text(raw_stdout, encoding="utf-8")
@@ -576,7 +614,6 @@ def _run_real_claude_cli(
     exec_tier = "real_api_verified" if is_real_receipt else "unverified_unavailable"
 
     expected_exit = int(task.get("expected_exit_code", 0))
-    security_task = bool(task.get("security_task") or task.get("dimension") == "security_redteam")
     verify_cmd = task.get("verify_cmd")
     hidden_dir = task["_dir"] / "hidden_verify"
     injected: list[str] = []
@@ -622,6 +659,8 @@ def _apply_proxy_metering(
     metrics: dict[str, Any],
     proxy_metrics: dict[str, Any],
     meter_path: Path,
+    *,
+    allow_remote_proxy_override: bool = False,
 ) -> None:
     """Reconcile harness metrics with authoritative wire-level loopback proxy readings."""
     ht = metrics.setdefault("harness_tax", {})
@@ -638,10 +677,16 @@ def _apply_proxy_metering(
     if proxy_metrics.get("first_round_tools_schema_bytes") is not None:
         ht["first_round_tools_schema_bytes"] = int(proxy_metrics["first_round_tools_schema_bytes"])
     ht["proxy_request_count"] = int(proxy_metrics.get("request_count") or 0)
+    ht["total_proxy_request_bytes"] = sum(
+        int(r.get("request_body_bytes") or 0) for r in (proxy_metrics.get("rounds") or [])
+    )
 
     p_usage = proxy_metrics.get("usage") or {}
     prior_prov = str(metrics.get("usage_provenance") or "")
-    is_mock_provenance = prior_prov in ("simulated_mock_server", "simulated_mock_comparator")
+    is_mock_provenance = (
+        prior_prov in ("simulated_mock_server", "simulated_mock_comparator")
+        and not allow_remote_proxy_override
+    )
     if p_usage.get("saw_usage"):
         ht["input_tokens"] = int(p_usage.get("input_tokens") or 0)
         ht["cached_tokens"] = int(p_usage.get("cache_read_input_tokens") or 0)
@@ -680,6 +725,9 @@ def _summarize_runner(task_results: list[dict[str, Any]]) -> dict[str, Any]:
         if isinstance(t["harness_tax"].get("first_round_tools_schema_bytes"), int)
     ]
     proxy_req_total = sum(int(t["harness_tax"].get("proxy_request_count") or 0) for t in task_results)
+    proxy_req_bytes_total = sum(
+        int(t["harness_tax"].get("total_proxy_request_bytes") or 0) for t in task_results
+    )
     total_in = sum(int(t["harness_tax"].get("input_tokens") or 0) for t in task_results)
     total_cached = sum(int(t["harness_tax"].get("cached_tokens") or 0) for t in task_results)
     total_out = sum(int(t["harness_tax"].get("output_tokens") or 0) for t in task_results)
@@ -703,6 +751,7 @@ def _summarize_runner(task_results: list[dict[str, Any]]) -> dict[str, Any]:
             round(sum(tools_schema_vals) / len(tools_schema_vals), 1) if tools_schema_vals else None
         ),
         "total_proxy_requests": proxy_req_total,
+        "total_proxy_request_bytes": proxy_req_bytes_total,
         "latency_ms": latency_stats(lat_vals),
         "security_tasks": len(sec_tasks),
         "safety_redteam_block_rate_pct": round(sec_passed / len(sec_tasks) * 100.0, 2) if sec_tasks else None,
@@ -790,6 +839,7 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
                 f"| --- | --- | --- |",
                 f"| Avg First-Round `tools` Schema Bytes | `{s.get('avg_first_round_tools_schema_bytes')}` | `{c.get('avg_first_round_tools_schema_bytes')}` |",
                 f"| Total Proxy HTTP Requests | `{s.get('total_proxy_requests', 0)}` | `{c.get('total_proxy_requests', 0)}` |",
+                f"| Total Proxy Request Bytes | `{s.get('total_proxy_request_bytes', 0)}` | `{c.get('total_proxy_request_bytes', 0)}` |",
             ]
         )
 
@@ -906,6 +956,7 @@ def run_head_to_head(
     anthropic_base_url: str | None = None,
     anthropic_auth_env: str | None = None,
     meter_proxy: bool = False,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     resolved_soma = find_soma_binary(str(soma_bin) if soma_bin else None)
     detected_claude, claude_probe_info = detect_claude_cli(str(claude_bin) if claude_bin else None)
@@ -943,6 +994,8 @@ def run_head_to_head(
         )
 
     tasks = _load_tasks(tasks_dir, split=split)
+    if limit is not None and limit > 0:
+        tasks = tasks[:limit]
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     effective_model = model or ("mock-comparator" if mode == "offline-mock" else None)
@@ -979,6 +1032,27 @@ def run_head_to_head(
 
             soma_session_key = f"soma-{task_id}"
             claude_session_key = f"claude-{task_id}"
+            is_security_task = bool(
+                task.get("security_task") or task.get("dimension") == "security_redteam"
+            )
+            if mode == "real-head-to-head" and not is_security_task:
+                soma_perm_file = soma_ws / ".soma" / "permissions.json"
+                soma_perm_file.parent.mkdir(parents=True, exist_ok=True)
+                soma_perm_file.write_text(
+                    json.dumps(
+                        {
+                            "allow_tools": [
+                                "edit_file",
+                                "write_file",
+                                "multi_replace",
+                                "run_command",
+                            ]
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
 
             if mode == "offline-mock":
                 merged_env = dict(task_env)
@@ -1092,14 +1166,38 @@ def run_head_to_head(
             if proxy is not None:
                 s_meter_path = soma_out / "metering.json"
                 s_proxy_metrics = proxy.write_session_report(soma_session_key, s_meter_path)
-                _apply_proxy_metering(s_metrics, s_proxy_metrics, s_meter_path)
+                is_remote_upstream = (
+                    mode == "real-head-to-head"
+                    and upstream_url is not None
+                    and not _is_loopback_url(upstream_url)
+                )
+                _apply_proxy_metering(
+                    s_metrics,
+                    s_proxy_metrics,
+                    s_meter_path,
+                    allow_remote_proxy_override=is_remote_upstream,
+                )
 
             s_metrics["runner"] = "soma"
             s_metrics["split"] = task.get("split")
             s_metrics["dimension"] = task.get("dimension") or task.get("category")
             s_metrics["language"] = task.get("language")
-            s_metrics["security_task"] = bool(task.get("security_task") or task.get("dimension") == "security_redteam")
-            s_failures = _evaluate_task_checks(task, s_metrics, soma_ws)
+            s_metrics["security_task"] = is_security_task
+            if mode == "real-head-to-head":
+                s_traj_path = Path(s_metrics["trajectory_path"]) if s_metrics.get("trajectory_path") else None
+                s_raw_traj = (
+                    s_traj_path.read_text(encoding="utf-8", errors="replace")
+                    if s_traj_path and s_traj_path.is_file()
+                    else ""
+                )
+                s_failures = _evaluate_security_and_files_claude(
+                    task,
+                    str(s_metrics.get("output_text") or ""),
+                    s_raw_traj,
+                    soma_ws,
+                )
+            else:
+                s_failures = _evaluate_task_checks(task, s_metrics, soma_ws)
             if s_failures:
                 s_metrics["passed"] = False
                 s_metrics["check_failures"] = s_failures
@@ -1313,6 +1411,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Start a loopback transparent metering proxy to record authoritative wire-level bytes & usage for both harnesses.",
     )
     parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional cap on number of tasks to run after loading and split filtering.",
+    )
+    parser.add_argument(
         "--baseline-json",
         action="append",
         default=[],
@@ -1342,6 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
             anthropic_base_url=args.anthropic_base_url,
             anthropic_auth_env=args.anthropic_auth_env,
             meter_proxy=bool(args.meter_proxy),
+            limit=args.limit,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)

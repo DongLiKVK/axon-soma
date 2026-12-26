@@ -642,6 +642,62 @@ class HeadToHeadSameModelAndDiscoveryTests(unittest.TestCase):
             self.assertIn(str(ac_exe).lower(), cand_strs)
             self.assertIn(str(cc_exe).lower(), cand_strs)
 
+    def test_windows_native_claude_exe_precedes_cmd(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="win-cc-order-") as td:
+            root = Path(td)
+            appdata = root / "Roaming"
+            native_exe = appdata / "npm" / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+            npm_cmd = appdata / "npm" / "claude.cmd"
+            for p in (native_exe, npm_cmd):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+
+            cands = head_to_head._discover_claude_candidates(
+                platform="win32",
+                env={"APPDATA": str(appdata), "LOCALAPPDATA": "", "USERPROFILE": ""},
+            )
+            cand_strs = [str(p).lower() for p in cands]
+            self.assertLess(cand_strs.index(str(native_exe).lower()), cand_strs.index(str(npm_cmd).lower()))
+
+    def test_is_loopback_url_classification(self) -> None:
+        self.assertTrue(head_to_head._is_loopback_url("http://127.0.0.1:18080/v1"))
+        self.assertTrue(head_to_head._is_loopback_url("http://localhost:8080"))
+        self.assertTrue(head_to_head._is_loopback_url("http://sub.localhost:9000"))
+        self.assertTrue(head_to_head._is_loopback_url("http://[::1]:8080"))
+        self.assertTrue(head_to_head._is_loopback_url("http://0.0.0.0:8080"))
+        self.assertFalse(head_to_head._is_loopback_url("https://api.deepseek.com/anthropic"))
+        self.assertFalse(head_to_head._is_loopback_url("https://api.anthropic.com"))
+
+    def test_apply_proxy_metering_remote_override_and_anti_spoof(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proxy-ov-") as td:
+            meter_path = Path(td) / "metering.json"
+            proxy_metrics = {
+                "request_count": 2,
+                "first_round_prompt_bytes": 1000,
+                "first_round_tools_schema_bytes": 500,
+                "rounds": [{"request_body_bytes": 1000}, {"request_body_bytes": 1500}],
+                "usage": {
+                    "saw_usage": True,
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 30,
+                    "cache_hit_rate_pct": 50.0,
+                },
+            }
+
+            m_loopback = {"usage_provenance": "simulated_mock_server", "execution_tier": "offline_mock_smoke", "harness_tax": {}}
+            head_to_head._apply_proxy_metering(m_loopback, proxy_metrics, meter_path, allow_remote_proxy_override=False)
+            self.assertEqual(m_loopback["usage_provenance"], "simulated_mock_server")
+            self.assertEqual(m_loopback["harness_tax"]["total_proxy_request_bytes"], 2500)
+
+            m_remote = {"usage_provenance": "simulated_mock_server", "execution_tier": "offline_mock_smoke", "harness_tax": {}}
+            head_to_head._apply_proxy_metering(m_remote, proxy_metrics, meter_path, allow_remote_proxy_override=True)
+            self.assertEqual(m_remote["usage_provenance"], "real_provider_receipt")
+            self.assertEqual(m_remote["execution_tier"], "real_api_verified")
+            self.assertEqual(m_remote["harness_tax"]["usage_provenance"], "real_provider_receipt")
+            self.assertEqual(m_remote["harness_tax"]["total_proxy_request_bytes"], 2500)
+
     def test_same_model_real_head_to_head_via_metering_proxy_no_secret_leak(self) -> None:
         canary_token = "ds-canary-token-do-not-persist-4242"
         with _FakeAnthropicUpstream(sse_mode=True, model="test-deepseek") as upstream:
