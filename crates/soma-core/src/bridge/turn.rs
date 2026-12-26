@@ -713,7 +713,7 @@ impl SessionBridge {
                 active.consecutive_tool_failures_by_name.clear();
             }
 
-            let tool_mode = *self.tool_loading_mode.read();
+            let effective_tool_mode = self.resolve_effective_tool_loading_mode(active, &ws_root);
             let ws_snapshot = active
                 .initial_workspace_files_snapshot
                 .get_or_insert_with(|| scan_small_workspace_snapshot(&ws_root))
@@ -733,7 +733,7 @@ impl SessionBridge {
                 content: build_harness_system_prompt_for_mode(
                     &ws_root,
                     ws_snapshot.as_deref(),
-                    tool_mode,
+                    effective_tool_mode,
                 ),
                 token_estimate: None,
                 tool_calls: Vec::new(),
@@ -801,7 +801,10 @@ impl SessionBridge {
                                 | GatewayApiFormat::GeminiNative
                         )
                     })) {
-                self.resolve_tool_names_for_mode(&active.activated_tools)
+                self.resolve_tool_names_for_effective_mode(
+                    effective_tool_mode,
+                    &active.activated_tools,
+                )
             } else {
                 requested_tool_names
             };

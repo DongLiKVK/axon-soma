@@ -66,6 +66,17 @@ pub(crate) fn score_tool_directory_entry(entry: &ToolDirectoryEntry, tokens: &[S
 /// ultra-low-overhead coding loops and A/B benchmarking against minimal harnesses.
 pub const MINIMAL_CORE_TOOLS: &[&str] = &["read_file", "edit_file", "write_file", "run_command"];
 
+/// Slim 4+2 progressive tool surface: the 4 minimal editing/shell tools plus `invoke_tool`
+/// and `load_tools` so extended/MCP tools remain dynamically discoverable with minimal Round 1 cost.
+pub const SLIM_PROGRESSIVE_CORE_TOOLS: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "invoke_tool",
+    "load_tools",
+];
+
 /// Core built-in tools plus `invoke_tool` and `load_tools` kept immutable on Round 1 under
 /// progressive tool loading to preserve provider KV cache prefix bytes.
 pub const PROGRESSIVE_CORE_TOOLS: &[&str] = &[

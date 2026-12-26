@@ -216,16 +216,24 @@ pub enum ToolLoadingMode {
     Full,
     /// Load only the 4 minimal tools (`read_file`, `edit_file`, `write_file`, `run_command`).
     Minimal,
+    /// Load the 4 minimal tools plus `invoke_tool` and `load_tools` (4+2 dynamic discovery).
+    SlimProgressive,
+    /// Session-frozen deterministic router: `Minimal` for small self-contained workspaces without
+    /// MCP or `PlanOnly`, otherwise `SlimProgressive`.
+    Auto,
 }
 
 impl ToolLoadingMode {
-    /// Parses a tool loading mode name (`"progressive"`, `"full"`, or `"minimal"`/`"minimal4"`).
+    /// Parses a tool loading mode name (`"progressive"`, `"full"`, `"minimal"`/`"minimal4"`,
+    /// `"slim"`/`"slim_progressive"`/`"minimal6"`, or `"auto"`).
     #[must_use]
     pub fn parse_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "progressive" => Some(Self::Progressive),
             "full" => Some(Self::Full),
             "minimal" | "minimal4" => Some(Self::Minimal),
+            "slim" | "slim_progressive" | "minimal6" => Some(Self::SlimProgressive),
+            "auto" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -237,6 +245,8 @@ impl ToolLoadingMode {
             Self::Progressive => "progressive",
             Self::Full => "full",
             Self::Minimal => "minimal",
+            Self::SlimProgressive => "slim_progressive",
+            Self::Auto => "auto",
         }
     }
 }
@@ -900,7 +910,7 @@ where
     if let Some(raw_tool_mode) = lookup_non_empty(env_lookup, "SOMA_TOOL_LOADING_MODE") {
         let mode = ToolLoadingMode::parse_str(&raw_tool_mode).ok_or_else(|| {
             SomaError::InvalidRequest(format!(
-                "invalid SOMA_TOOL_LOADING_MODE '{raw_tool_mode}': expected one of progressive, full, minimal"
+                "invalid SOMA_TOOL_LOADING_MODE '{raw_tool_mode}': expected one of progressive, full, minimal, slim_progressive, auto"
             ))
         })?;
         config.tool_loading_mode = mode;

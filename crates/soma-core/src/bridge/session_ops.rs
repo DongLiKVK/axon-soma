@@ -618,6 +618,7 @@ impl SessionBridge {
             last_race_report: None,
             consecutive_tool_failures_by_name: BTreeMap::new(),
             initial_workspace_files_snapshot: None,
+            resolved_tool_loading_mode: None,
         };
         let summary = active.summary();
         self.sessions.write().insert(req.new_session_id, active);
@@ -1427,6 +1428,7 @@ fn build_active_session(
         last_race_report: None,
         consecutive_tool_failures_by_name: BTreeMap::new(),
         initial_workspace_files_snapshot: None,
+        resolved_tool_loading_mode: None,
     }
 }
 

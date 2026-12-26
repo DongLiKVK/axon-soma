@@ -784,6 +784,9 @@ impl SessionBridge {
             }
         }
 
+        let effective_mode = self.effective_tool_loading_mode_for_session(session_id)?;
+        let core_tools = SessionBridge::core_tools_for_effective_mode(effective_mode);
+
         let mut newly_activated = Vec::new();
         let mut already_active = Vec::new();
         let mut unknown_names = Vec::new();
@@ -792,7 +795,7 @@ impl SessionBridge {
         for name in candidates {
             match ops_view.load_schemas(std::slice::from_ref(&name)) {
                 Ok(mut loaded) => {
-                    if crate::PROGRESSIVE_CORE_TOOLS.contains(&name.as_str()) {
+                    if core_tools.is_some_and(|list| list.contains(&name.as_str())) {
                         already_active.push(name);
                     } else {
                         if let Some(item) = loaded.pop() {
@@ -836,7 +839,7 @@ impl SessionBridge {
                 .list_directory()
                 .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
             all.into_iter()
-                .filter(|entry| !crate::PROGRESSIVE_CORE_TOOLS.contains(&entry.name.as_str()))
+                .filter(|entry| !core_tools.is_some_and(|list| list.contains(&entry.name.as_str())))
                 .filter(|entry| {
                     fallback_catalog || !active_extended_tools.iter().any(|a| a == &entry.name)
                 })

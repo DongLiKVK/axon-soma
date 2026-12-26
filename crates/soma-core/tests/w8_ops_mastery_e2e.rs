@@ -1607,3 +1607,290 @@ async fn w8_11_minimal_4_tool_mode_schema_and_prompt() {
         "Minimal4 Anthropic tools schema exceeded 1,800 B: {anth_bytes} B"
     );
 }
+
+// ============================================================================
+// 12. ToolLoadingMode::Auto session-frozen router & 4+2 SlimProgressive mode
+// ============================================================================
+
+#[tokio::test]
+async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
+    assert_eq!(
+        ToolLoadingMode::parse_str("auto"),
+        Some(ToolLoadingMode::Auto)
+    );
+    assert_eq!(ToolLoadingMode::Auto.as_str(), "auto");
+    for alias in ["slim", "slim_progressive", "minimal6"] {
+        assert_eq!(
+            ToolLoadingMode::parse_str(alias),
+            Some(ToolLoadingMode::SlimProgressive),
+            "alias {alias}"
+        );
+    }
+    assert_eq!(
+        ToolLoadingMode::SlimProgressive.as_str(),
+        "slim_progressive"
+    );
+
+    // Case A: Small workspace (2 files) under Auto -> Minimal (4 tools) and stays frozen
+    // even after Round 1 creates 26 new files on disk.
+    let small_ws = tempdir().expect("small ws");
+    std::fs::write(small_ws.path().join("a.py"), "a = 1\n").expect("a");
+    std::fs::write(small_ws.path().join("b.py"), "b = 2\n").expect("b");
+    let small_data = tempdir().expect("small data");
+    let (small_url, small_cap, small_srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "call_expand",
+            "write_file",
+            json!({ "path": "extra.txt", "content": "x\n" }),
+        )]),
+        stop_sse("round 2 done"),
+    ])
+    .await;
+    let small_bridge = open_bridge(small_data.path(), small_ws.path(), &small_url);
+    small_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&small_bridge, "auto-small");
+    small_bridge
+        .set_permission_mode("auto-small", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let _ = small_bridge
+        .submit_turn(
+            "auto-small",
+            SubmitTurnRequest {
+                content: "expand".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("turn 1");
+    assert_eq!(
+        small_bridge
+            .effective_tool_loading_mode_for_session("auto-small")
+            .expect("mode"),
+        ToolLoadingMode::Minimal
+    );
+    // Simulate workspace growing beyond 25 files before Turn 2.
+    for i in 0..26 {
+        std::fs::write(small_ws.path().join(format!("f_{i:02}.txt")), "x\n").expect("grow");
+    }
+    assert_eq!(
+        small_bridge
+            .effective_tool_loading_mode_for_session("auto-small")
+            .expect("frozen mode"),
+        ToolLoadingMode::Minimal
+    );
+    {
+        let reqs = small_cap.lock();
+        assert_eq!(reqs.len(), 2);
+        for (idx, req) in reqs.iter().enumerate() {
+            let names: Vec<&str> = req.1["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec!["read_file", "edit_file", "write_file", "run_command"],
+                "req {idx} must stay frozen on Minimal 4 tools"
+            );
+        }
+    }
+    small_srv.abort();
+
+    // Case B: Small workspace under Auto + PlanOnly -> SlimProgressive (6 tools).
+    let plan_data = tempdir().expect("plan data");
+    let plan_ws = tempdir().expect("plan ws");
+    std::fs::write(plan_ws.path().join("a.py"), "a = 1\n").expect("a");
+    std::fs::write(plan_ws.path().join("b.py"), "b = 2\n").expect("b");
+    let (plan_url, _plan_cap, plan_srv) = spawn_mock_openai(vec![stop_sse("planned")]).await;
+    let plan_bridge = open_bridge(plan_data.path(), plan_ws.path(), &plan_url);
+    plan_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&plan_bridge, "auto-plan");
+    plan_bridge
+        .set_permission_mode("auto-plan", PermissionMode::PlanOnly)
+        .expect("plan_only");
+    assert_eq!(
+        plan_bridge
+            .effective_tool_loading_mode_for_session("auto-plan")
+            .expect("plan mode"),
+        ToolLoadingMode::SlimProgressive
+    );
+    assert_eq!(
+        plan_bridge
+            .effective_tool_names_for_session("auto-plan")
+            .expect("plan tools"),
+        vec![
+            "read_file",
+            "edit_file",
+            "write_file",
+            "run_command",
+            "invoke_tool",
+            "load_tools",
+        ]
+    );
+    plan_srv.abort();
+
+    // Case C: Large workspace (26 files) under Auto -> SlimProgressive (6 tools),
+    // load_tools discovers/activates `search_text`, and invoke_tool executes it
+    // while top-level `tools[]` stays strictly immutable (len == 6).
+    let big_ws = tempdir().expect("big ws");
+    for i in 0..26 {
+        let body = if i == 17 {
+            "const MARKER = 'SLIM_NEEDLE_OK';\n"
+        } else {
+            "const x = 1;\n"
+        };
+        std::fs::write(big_ws.path().join(format!("mod_{i:02}.js")), body).expect("mod");
+    }
+    let big_data = tempdir().expect("big data");
+    let (big_url, big_cap, big_srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "call_load",
+            "load_tools",
+            json!({ "names": ["search_text"] }),
+        )]),
+        multi_tool_call_sse(&[(
+            "call_inv",
+            "invoke_tool",
+            json!({
+                "name": "search_text",
+                "arguments": { "query": "SLIM_NEEDLE_OK" }
+            }),
+        )]),
+        stop_sse("found needle"),
+    ])
+    .await;
+    let big_bridge = open_bridge(big_data.path(), big_ws.path(), &big_url);
+    big_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&big_bridge, "auto-big");
+    let out = big_bridge
+        .submit_turn(
+            "auto-big",
+            SubmitTurnRequest {
+                content: "find needle".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(5),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect("big turn");
+    assert_eq!(out.output_text.as_deref(), Some("found needle"));
+    assert_eq!(
+        big_bridge
+            .effective_tool_loading_mode_for_session("auto-big")
+            .expect("big mode"),
+        ToolLoadingMode::SlimProgressive
+    );
+    assert!(
+        big_bridge
+            .session_activated_tools("auto-big")
+            .expect("activated")
+            .contains(&"search_text".to_string()),
+        "search_text must be dynamically activated under SlimProgressive"
+    );
+    {
+        let reqs = big_cap.lock();
+        assert_eq!(reqs.len(), 3);
+        let expected_names = vec![
+            "read_file",
+            "edit_file",
+            "write_file",
+            "run_command",
+            "invoke_tool",
+            "load_tools",
+        ];
+        for (idx, req) in reqs.iter().enumerate() {
+            let names: Vec<&str> = req.1["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(names, expected_names, "req {idx} must stay on 6 core tools");
+        }
+        let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys.contains("load_tools") && sys.contains("invoke_tool"));
+        let r2_tool = reqs[1].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            r2_tool.contains("\"newly_activated\"") && r2_tool.contains("search_text"),
+            "load_tools must return newly_activated schema for search_text: {r2_tool}"
+        );
+        assert!(
+            !r2_tool.contains("\"already_active\": [\n    \"search_text\"")
+                && !r2_tool.contains("\"already_active\":[\"search_text\"]"),
+            "search_text must NOT be masked as already_active: {r2_tool}"
+        );
+        let r3_tool = reqs[2].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            r3_tool.contains("SLIM_NEEDLE_OK") && r3_tool.contains("mod_17.js"),
+            "invoke_tool(search_text) must return hit: {r3_tool}"
+        );
+    }
+    big_srv.abort();
+
+    // Case D: Anthropic wire byte proof for SlimProgressive (<= 1,900 B).
+    let (anth_url, anth_cap, anth_srv) = spawn_mock_anthropic("ok").await;
+    big_bridge
+        .configure_gateway(ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("mock".to_string()),
+            endpoint_url: Some(anth_url),
+            default_model: Some("mock-model".to_string()),
+            api_format: GatewayApiFormat::AnthropicMessages,
+            api_key: None,
+            api_key_env: None,
+            timeout_ms: Some(5_000),
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        })
+        .expect("cfg anth");
+    create_sess(&big_bridge, "auto-big-anth");
+    let _ = big_bridge
+        .submit_turn(
+            "auto-big-anth",
+            SubmitTurnRequest {
+                content: "hi".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(1),
+                timestamp_ms: 3_000,
+            },
+        )
+        .await
+        .expect("anth turn");
+    let anth_bytes = {
+        let reqs = anth_cap.lock();
+        let tools = reqs[0].1["tools"].as_array().expect("anth tools");
+        assert_eq!(tools.len(), 6);
+        serde_json::to_vec(&reqs[0].1["tools"]).expect("ser").len()
+    };
+    anth_srv.abort();
+    eprintln!("W8.9 SlimProgressive 4+2 proof: anthropic_tools={anth_bytes} B");
+    assert!(
+        anth_bytes <= 1_900,
+        "SlimProgressive Anthropic tools schema exceeded 1,900 B: {anth_bytes} B"
+    );
+}
