@@ -1031,6 +1031,14 @@ async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
         }),
     );
     assert!(niu_prompt.contains("bash (niubash on Windows)"));
+    assert!(niu_prompt.contains("Inspect minimally"));
+    assert!(niu_prompt.contains("Verify proportionally"));
+    assert!(niu_prompt.contains("paths[]"));
+    assert!(
+        niu_prompt.len() <= 1_400,
+        "system prompt bloated: {} B",
+        niu_prompt.len()
+    );
 
     let bash_prompt = build_harness_system_prompt_for_shell(
         ws.path(),
