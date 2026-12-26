@@ -933,6 +933,47 @@ class IsolateEnvToolchainTests(unittest.TestCase):
             self.assertEqual(built_explicit.get("HOME"), str(iso_cfg))
             self.assertNotIn("DEEPSEEK_API_KEY", built_explicit)
 
+            # On Windows, isolated env disables host rustc wrappers by default when unset,
+            # while respecting explicit SCCACHE_DIR and extra_env overrides.
+            with (
+                mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.dict(os.environ, fake_environ, clear=True),
+            ):
+                built_nt = harbor_soma_adapter._build_env(
+                    extra_env=None,
+                    isolate_env=True,
+                    isolated_config_dir=iso_cfg,
+                )
+            self.assertEqual(built_nt.get("RUSTC_WRAPPER"), "")
+            self.assertEqual(built_nt.get("CARGO_BUILD_RUSTC_WRAPPER"), "")
+
+            with (
+                mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.dict(os.environ, fake_environ, clear=True),
+            ):
+                built_nt_override = harbor_soma_adapter._build_env(
+                    extra_env={"RUSTC_WRAPPER": "sccache"},
+                    isolate_env=True,
+                    isolated_config_dir=iso_cfg,
+                )
+            self.assertEqual(built_nt_override.get("RUSTC_WRAPPER"), "sccache")
+            self.assertEqual(built_nt_override.get("CARGO_BUILD_RUSTC_WRAPPER"), "")
+
+            sccache_environ = dict(fake_environ)
+            sccache_environ["SCCACHE_DIR"] = str(root / "sccache_cache")
+            with (
+                mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.dict(os.environ, sccache_environ, clear=True),
+            ):
+                built_nt_sccache = harbor_soma_adapter._build_env(
+                    extra_env=None,
+                    isolate_env=True,
+                    isolated_config_dir=iso_cfg,
+                )
+            self.assertEqual(built_nt_sccache.get("SCCACHE_DIR"), str(root / "sccache_cache"))
+            self.assertNotIn("RUSTC_WRAPPER", built_nt_sccache)
+            self.assertNotIn("CARGO_BUILD_RUSTC_WRAPPER", built_nt_sccache)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,6 +210,12 @@ def _build_env(
                     candidate = home_path / subdir
                     if candidate.is_dir():
                         env[env_name] = str(candidate)
+        if os.name == "nt" and not any(
+            k.upper() in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "SCCACHE_DIR")
+            for k in os.environ
+        ):
+            env["RUSTC_WRAPPER"] = ""
+            env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
         if isolated_config_dir is not None:
             env["APPDATA"] = str(isolated_config_dir)
             env["USERPROFILE"] = str(isolated_config_dir)

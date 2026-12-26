@@ -101,6 +101,9 @@ const STRICT_ALLOWLIST_KEYS: &[&str] = &[
     "NO_COLOR",
     "RUSTUP_HOME",
     "CARGO_HOME",
+    "SCCACHE_DIR",
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
     "GOPATH",
     "GOROOT",
     "MSYS_NO_PATHCONV",
@@ -134,6 +137,9 @@ const STRICT_ALLOWLIST_KEYS: &[&str] = &[
     "SHELL",
     "RUSTUP_HOME",
     "CARGO_HOME",
+    "SCCACHE_DIR",
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
     "GOPATH",
     "GOROOT",
     "MSYS_NO_PATHCONV",
@@ -200,65 +206,25 @@ where
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    let mut out = BTreeMap::new();
-    let mut orig_userprofile: Option<String> = None;
-    let mut orig_home: Option<String> = None;
-    for (raw_k, raw_v) in source {
-        let key = raw_k.as_ref();
-        if key.is_empty() || key.contains('=') || key.contains('\0') {
-            continue;
-        }
-        let val = raw_v.as_ref();
-        if !val.trim().is_empty() {
-            if key.eq_ignore_ascii_case("USERPROFILE") {
-                orig_userprofile = Some(val.to_string());
-            } else if key.eq_ignore_ascii_case("HOME") {
-                orig_home = Some(val.to_string());
-            }
-        }
-        if is_sensitive_env_key(key) {
-            continue;
-        }
-        if profile != SandboxProfile::Off && !is_allowlisted_env_key(key, profile) {
-            continue;
-        }
-        out.insert(key.to_string(), val.to_string());
-    }
-
-    let host_home = if cfg!(windows) {
-        orig_userprofile.or(orig_home)
-    } else {
-        orig_home.or(orig_userprofile)
-    };
-    if let Some(home_path) = host_home {
-        for (env_name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
-            let already_set = out
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case(env_name) && !v.trim().is_empty());
-            if !already_set {
-                let candidate = Path::new(&home_path).join(subdir);
-                if candidate.is_dir() {
-                    out.insert(
-                        env_name.to_string(),
-                        candidate.to_string_lossy().into_owned(),
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    if matches!(
+    collect_sanitized_env_os(
+        source
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k.as_ref()), OsString::from(v.as_ref()))),
         profile,
-        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
-    ) && let Some(ws) = workspace_root
-    {
-        out.insert("HOME".to_string(), ws.to_string_lossy().into_owned());
-    }
-    #[cfg(windows)]
-    let _ = workspace_root;
+        workspace_root,
+    )
+    .into_iter()
+    .map(|(k, v)| {
+        (
+            k.to_string_lossy().into_owned(),
+            v.to_string_lossy().into_owned(),
+        )
+    })
+    .collect()
+}
 
-    out
+fn is_non_blank_os(val: &OsStr) -> bool {
+    val.to_str().is_none_or(|s| !s.trim().is_empty())
 }
 
 /// Filters an iterator of `OsStr` environment pairs according to `profile`.
@@ -283,7 +249,7 @@ where
             continue;
         }
         let v_os = raw_v.as_ref();
-        if !v_os.is_empty() {
+        if is_non_blank_os(v_os) {
             if key.eq_ignore_ascii_case("USERPROFILE") {
                 orig_userprofile = Some(v_os.to_os_string());
             } else if key.eq_ignore_ascii_case("HOME") {
@@ -306,15 +272,33 @@ where
     };
     if let Some(home_path) = host_home {
         for (env_name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
-            let already_set = out
-                .iter()
-                .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case(env_name) && !v.is_empty());
+            let already_set = out.iter().any(|(k, v)| {
+                k.to_string_lossy().eq_ignore_ascii_case(env_name) && is_non_blank_os(v)
+            });
             if !already_set {
                 let candidate = Path::new(&home_path).join(subdir);
                 if candidate.is_dir() {
                     out.insert(OsString::from(env_name), candidate.into_os_string());
                 }
             }
+        }
+    }
+
+    // Prevent host `~/.cargo/config.toml` sccache wrappers from panicking when
+    // `LOCALAPPDATA`/`APPDATA` are stripped by the sandbox allowlist on Windows.
+    if cfg!(windows) && profile != SandboxProfile::Off {
+        let has_cargo_home = out.iter().any(|(k, v)| {
+            k.to_string_lossy().eq_ignore_ascii_case("CARGO_HOME") && is_non_blank_os(v)
+        });
+        let has_wrapper_or_cache = out.keys().any(|k| {
+            let name = k.to_string_lossy();
+            name.eq_ignore_ascii_case("RUSTC_WRAPPER")
+                || name.eq_ignore_ascii_case("CARGO_BUILD_RUSTC_WRAPPER")
+                || name.eq_ignore_ascii_case("SCCACHE_DIR")
+        });
+        if has_cargo_home && !has_wrapper_or_cache {
+            out.insert(OsString::from("RUSTC_WRAPPER"), OsString::new());
+            out.insert(OsString::from("CARGO_BUILD_RUSTC_WRAPPER"), OsString::new());
         }
     }
 

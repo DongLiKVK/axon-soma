@@ -29,8 +29,9 @@ use soma_core::sandbox::{
     validate_command_policy,
 };
 use soma_core::sandbox::{
-    WindowsShellBackend, detect_windows_shell, is_disallowed_windows_bash_path,
-    probe_niubash_binary, resolve_windows_shell_with_env_and_probe,
+    WindowsShellBackend, collect_sanitized_env, collect_sanitized_env_os, detect_windows_shell,
+    is_disallowed_windows_bash_path, probe_niubash_binary,
+    resolve_windows_shell_with_env_and_probe,
 };
 use soma_core::{
     BridgeConfig, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest, GatewayApiFormat,
@@ -1739,9 +1740,7 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
     );
     plan_srv.abort();
 
-    // Case C: Large workspace (26 files) WITHOUT MCP under Auto -> Minimal (4 tools,
-    // immutable across rounds). Explicit SlimProgressive keeps 4+2 dynamic discovery
-    // (`load_tools` + `invoke_tool(search_text)`) with strictly immutable `tools[]` (len == 6).
+    // Case C: Large workspace (26 files, no MCP, AutoEdit) under Auto -> Minimal (4 tools, frozen).
     let big_ws = tempdir().expect("big ws");
     for i in 0..26 {
         let body = if i == 17 {
@@ -1751,63 +1750,76 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
         };
         std::fs::write(big_ws.path().join(format!("mod_{i:02}.js")), body).expect("mod");
     }
-    let big_auto_data = tempdir().expect("big auto data");
-    let (big_auto_url, big_auto_cap, big_auto_srv) = spawn_mock_openai(vec![
-        multi_tool_call_sse(&[("call_read_big", "read_file", json!({ "path": "mod_17.js" }))]),
-        stop_sse("big auto done"),
+    let big_min_data = tempdir().expect("big min data");
+    let (big_min_url, big_min_cap, big_min_srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "call_deny_rm",
+            "run_command",
+            json!({ "command": "rm -rf tmp_dir_w812" }),
+        )]),
+        stop_sse("minimal ok"),
     ])
     .await;
-    let big_auto_bridge = open_bridge(big_auto_data.path(), big_ws.path(), &big_auto_url);
-    big_auto_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
-    create_sess(&big_auto_bridge, "auto-big-minimal");
-    let auto_out = big_auto_bridge
+    let big_min_bridge = open_bridge(big_min_data.path(), big_ws.path(), &big_min_url);
+    big_min_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&big_min_bridge, "auto-big-min");
+    big_min_bridge
+        .set_permission_mode("auto-big-min", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let out_min = big_min_bridge
         .submit_turn(
-            "auto-big-minimal",
+            "auto-big-min",
             SubmitTurnRequest {
-                content: "inspect mod_17".to_string(),
+                content: "check".to_string(),
                 attachment_ids: Vec::new(),
                 requested_tool_names: Vec::new(),
                 memory_query: None,
                 dry_run: false,
                 stream: true,
                 max_tool_rounds: Some(4),
-                timestamp_ms: 1_500,
+                timestamp_ms: 2_000,
             },
         )
         .await
-        .expect("big auto turn");
-    assert_eq!(auto_out.output_text.as_deref(), Some("big auto done"));
+        .expect("big min turn");
+    assert_eq!(out_min.output_text.as_deref(), Some("minimal ok"));
     assert_eq!(
-        big_auto_bridge
-            .effective_tool_loading_mode_for_session("auto-big-minimal")
-            .expect("big auto mode"),
+        big_min_bridge
+            .effective_tool_loading_mode_for_session("auto-big-min")
+            .expect("big min mode"),
         ToolLoadingMode::Minimal
     );
-    assert_eq!(
-        big_auto_bridge
-            .effective_tool_names_for_session("auto-big-minimal")
-            .expect("big auto tools"),
-        vec!["read_file", "edit_file", "write_file", "run_command"]
-    );
     {
-        let reqs = big_auto_cap.lock();
+        let reqs = big_min_cap.lock();
         assert_eq!(reqs.len(), 2);
-        for (idx, req) in reqs.iter().enumerate() {
-            let names: Vec<&str> = req.1["tools"]
-                .as_array()
-                .expect("tools")
-                .iter()
-                .filter_map(|t| t["function"]["name"].as_str())
-                .collect();
-            assert_eq!(
-                names,
-                vec!["read_file", "edit_file", "write_file", "run_command"],
-                "req {idx} must stay frozen on Minimal 4 tools when no MCP is active"
-            );
-        }
+        let names: Vec<&str> = reqs[0].1["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read_file", "edit_file", "write_file", "run_command"]
+        );
+        let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys.contains("Prefer `edit_file`"));
+        assert!(sys.contains("/tmp") && sys.contains("$PWD"));
+        assert!(!sys.contains("load_tools"));
+        let deny_msg = reqs[1].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            deny_msg.contains("rm -f") && !deny_msg.contains("load_tools"),
+            "Minimal mode rm -rf denial must not mention load_tools: {deny_msg}"
+        );
     }
-    big_auto_srv.abort();
+    big_min_srv.abort();
 
+    // Case D: Explicit SlimProgressive (4+2) discovers/activates `search_text` via load_tools
+    // and executes it via invoke_tool while top-level `tools[]` stays immutable (len == 6).
     let big_data = tempdir().expect("big data");
     let (big_url, big_cap, big_srv) = spawn_mock_openai(vec![
         multi_tool_call_sse(&[(
@@ -1828,10 +1840,10 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
     .await;
     let big_bridge = open_bridge(big_data.path(), big_ws.path(), &big_url);
     big_bridge.set_tool_loading_mode(ToolLoadingMode::SlimProgressive);
-    create_sess(&big_bridge, "auto-big");
+    create_sess(&big_bridge, "slim-big");
     let out = big_bridge
         .submit_turn(
-            "auto-big",
+            "slim-big",
             SubmitTurnRequest {
                 content: "find needle".to_string(),
                 attachment_ids: Vec::new(),
@@ -1840,21 +1852,21 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
                 dry_run: false,
                 stream: true,
                 max_tool_rounds: Some(5),
-                timestamp_ms: 2_000,
+                timestamp_ms: 2_500,
             },
         )
         .await
-        .expect("big turn");
+        .expect("slim turn");
     assert_eq!(out.output_text.as_deref(), Some("found needle"));
     assert_eq!(
         big_bridge
-            .effective_tool_loading_mode_for_session("auto-big")
-            .expect("big mode"),
+            .effective_tool_loading_mode_for_session("slim-big")
+            .expect("slim mode"),
         ToolLoadingMode::SlimProgressive
     );
     assert!(
         big_bridge
-            .session_activated_tools("auto-big")
+            .session_activated_tools("slim-big")
             .expect("activated")
             .contains(&"search_text".to_string()),
         "search_text must be dynamically activated under SlimProgressive"
@@ -1907,7 +1919,7 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
     }
     big_srv.abort();
 
-    // Case D: Anthropic wire byte proof for SlimProgressive (<= 1,900 B).
+    // Case E: Anthropic wire byte proof for SlimProgressive (<= 1,900 B).
     let (anth_url, anth_cap, anth_srv) = spawn_mock_anthropic("ok").await;
     big_bridge
         .configure_gateway(ConfigureGatewayRequest {
@@ -1924,10 +1936,10 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
             thinking_budget_tokens: None,
         })
         .expect("cfg anth");
-    create_sess(&big_bridge, "auto-big-anth");
+    create_sess(&big_bridge, "slim-big-anth");
     let _ = big_bridge
         .submit_turn(
-            "auto-big-anth",
+            "slim-big-anth",
             SubmitTurnRequest {
                 content: "hi".to_string(),
                 attachment_ids: Vec::new(),
@@ -1953,6 +1965,355 @@ async fn w8_12_auto_router_and_slim_progressive_dynamic_discovery() {
         anth_bytes <= 1_900,
         "SlimProgressive Anthropic tools schema exceeded 1,900 B: {anth_bytes} B"
     );
+}
+
+// ============================================================================
+// 13. Progress-aware DoomLoopGuard resets stalled counter on changing errors
+// ============================================================================
+
+#[tokio::test]
+async fn w8_13_doom_loop_resets_stalled_count_on_progressing_errors() {
+    let ws = tempdir().expect("ws");
+
+    // Case A: 7 consecutive failing read_file rounds with DISTINCT error messages must NOT
+    // trip doom-loop at round 6 and must complete cleanly on round 8.
+    let data_prog = tempdir().expect("data prog");
+    let (url_prog, cap_prog, srv_prog) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("p1", "read_file", json!({ "path": "err_1.txt" }))]),
+        multi_tool_call_sse(&[("p2", "read_file", json!({ "path": "err_2.txt" }))]),
+        multi_tool_call_sse(&[("p3", "read_file", json!({ "path": "err_3.txt" }))]),
+        multi_tool_call_sse(&[("p4", "read_file", json!({ "path": "err_4.txt" }))]),
+        multi_tool_call_sse(&[("p5", "read_file", json!({ "path": "err_5.txt" }))]),
+        multi_tool_call_sse(&[("p6", "read_file", json!({ "path": "err_6.txt" }))]),
+        multi_tool_call_sse(&[("p7", "read_file", json!({ "path": "err_7.txt" }))]),
+        stop_sse("progressing debug finished"),
+    ])
+    .await;
+    let bridge_prog = open_bridge(data_prog.path(), ws.path(), &url_prog);
+    create_sess(&bridge_prog, "w813-prog");
+    let out_prog = bridge_prog
+        .submit_turn(
+            "w813-prog",
+            SubmitTurnRequest {
+                content: "debug".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(12),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("progressing errors turn");
+    assert_eq!(
+        out_prog.output_text.as_deref(),
+        Some("progressing debug finished")
+    );
+    assert_eq!(
+        cap_prog.lock().len(),
+        8,
+        "changing error signatures must not be killed at round 6"
+    );
+    srv_prog.abort();
+
+    // Case B: 6 consecutive failing rounds with DISTINCT arguments producing the SAME
+    // policy error signature MUST still trip doom-loop at round 6.
+    let data_stall = tempdir().expect("data stall");
+    let (url_stall, cap_stall, srv_stall) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("s1", "run_command", json!({ "command": "rm -rf tmp_a" }))]),
+        multi_tool_call_sse(&[("s2", "run_command", json!({ "command": "rm -rf tmp_b" }))]),
+        multi_tool_call_sse(&[("s3", "run_command", json!({ "command": "rm -rf tmp_c" }))]),
+        multi_tool_call_sse(&[("s4", "run_command", json!({ "command": "rm -rf tmp_d" }))]),
+        multi_tool_call_sse(&[("s5", "run_command", json!({ "command": "rm -rf tmp_e" }))]),
+        multi_tool_call_sse(&[("s6", "run_command", json!({ "command": "rm -rf tmp_f" }))]),
+        stop_sse("should not reach round 7"),
+    ])
+    .await;
+    let bridge_stall = open_bridge(data_stall.path(), ws.path(), &url_stall);
+    create_sess(&bridge_stall, "w813-stall");
+    bridge_stall
+        .set_permission_mode("w813-stall", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let _ = bridge_stall
+        .submit_turn(
+            "w813-stall",
+            SubmitTurnRequest {
+                content: "cleanup".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(12),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect("stalled errors turn");
+    assert_eq!(
+        cap_stall.lock().len(),
+        6,
+        "identical error signature across 6 rounds must still trip doom-loop"
+    );
+    srv_stall.abort();
+}
+
+// ============================================================================
+// W10: Windows sccache wrapper guard, thorough verification prompt & rm -rf guidance
+// ============================================================================
+
+#[tokio::test]
+async fn w10_01_sandbox_env_cargo_wrapper_and_prompt_stability() {
+    let ws = tempdir().expect("ws");
+    let fake_home = tempdir().expect("home");
+    let cargo_dir = fake_home.path().join(".cargo");
+    fs::create_dir_all(&cargo_dir).expect("cargo dir");
+    let cargo_str = cargo_dir.to_string_lossy().into_owned();
+    let home_str = fake_home.path().to_string_lossy().into_owned();
+
+    // 1. Auto-detected CARGO_HOME without explicit wrapper/cache disables host sccache on Windows
+    //    while keeping LOCALAPPDATA, APPDATA, and credentials strictly stripped.
+    let raw_env = vec![
+        ("PATH", r"C:\Windows\System32"),
+        ("USERPROFILE", home_str.as_str()),
+        ("LOCALAPPDATA", r"C:\Users\fake\AppData\Local"),
+        ("APPDATA", r"C:\Users\fake\AppData\Roaming"),
+        ("DEEPSEEK_API_KEY", "sk-secret-do-not-leak"),
+    ];
+    for profile in [
+        SandboxProfile::WorkspaceStandard,
+        SandboxProfile::WorkspaceStrict,
+    ] {
+        let env_str = collect_sanitized_env(raw_env.clone(), profile, Some(ws.path()));
+        let env_os = collect_sanitized_env_os(
+            raw_env
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            profile,
+            Some(ws.path()),
+        );
+        assert_eq!(
+            env_str.get("CARGO_HOME").map(String::as_str),
+            Some(cargo_str.as_str())
+        );
+        assert!(!env_str.contains_key("LOCALAPPDATA"));
+        assert!(!env_str.contains_key("APPDATA"));
+        assert!(!env_str.contains_key("DEEPSEEK_API_KEY"));
+        assert!(!env_os.contains_key(&OsString::from("LOCALAPPDATA")));
+        assert!(!env_os.contains_key(&OsString::from("APPDATA")));
+        assert!(!env_os.contains_key(&OsString::from("DEEPSEEK_API_KEY")));
+        #[cfg(windows)]
+        {
+            assert_eq!(env_str.get("RUSTC_WRAPPER").map(String::as_str), Some(""));
+            assert_eq!(
+                env_str.get("CARGO_BUILD_RUSTC_WRAPPER").map(String::as_str),
+                Some("")
+            );
+            assert_eq!(
+                env_os.get(&OsString::from("RUSTC_WRAPPER")),
+                Some(&OsString::new())
+            );
+            assert_eq!(
+                env_os.get(&OsString::from("CARGO_BUILD_RUSTC_WRAPPER")),
+                Some(&OsString::new())
+            );
+        }
+    }
+
+    // 2. Explicit SCCACHE_DIR or RUSTC_WRAPPER is allowlisted and never overwritten.
+    let sccache_env = vec![
+        ("CARGO_HOME", cargo_str.as_str()),
+        ("SCCACHE_DIR", r"C:\custom\sccache"),
+    ];
+    let out_sccache = collect_sanitized_env(
+        sccache_env,
+        SandboxProfile::WorkspaceStrict,
+        Some(ws.path()),
+    );
+    assert_eq!(
+        out_sccache.get("SCCACHE_DIR").map(String::as_str),
+        Some(r"C:\custom\sccache")
+    );
+    assert!(!out_sccache.contains_key("RUSTC_WRAPPER"));
+    assert!(!out_sccache.contains_key("CARGO_BUILD_RUSTC_WRAPPER"));
+
+    let wrapper_env = vec![
+        ("CARGO_HOME", cargo_str.as_str()),
+        ("RUSTC_WRAPPER", "sccache"),
+    ];
+    let out_wrapper = collect_sanitized_env(
+        wrapper_env,
+        SandboxProfile::WorkspaceStrict,
+        Some(ws.path()),
+    );
+    assert_eq!(
+        out_wrapper.get("RUSTC_WRAPPER").map(String::as_str),
+        Some("sccache")
+    );
+    assert!(!out_wrapper.contains_key("CARGO_BUILD_RUSTC_WRAPPER"));
+
+    // 3. SandboxProfile::Off does not inject RUSTC_WRAPPER overrides.
+    let out_off = collect_sanitized_env(raw_env, SandboxProfile::Off, Some(ws.path()));
+    assert!(!out_off.contains_key("RUSTC_WRAPPER"));
+    assert!(!out_off.contains_key("CARGO_BUILD_RUSTC_WRAPPER"));
+
+    // 4. Minimal4 wire prompt enforces thorough single-command boundary checks and actionable rm -rf denial.
+    fs::write(ws.path().join("lib.rs"), "pub fn ok() -> bool { true }\n").expect("write lib");
+    let data = tempdir().expect("data");
+    let (url, cap, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "w10_rm",
+            "run_command",
+            json!({ "command": "rm -rf .verify" }),
+        )]),
+        stop_sse("w10 ok"),
+    ])
+    .await;
+    let bridge = open_bridge(data.path(), ws.path(), &url);
+    bridge.set_tool_loading_mode(ToolLoadingMode::Minimal);
+    create_sess(&bridge, "w10-minimal");
+    bridge
+        .set_permission_mode("w10-minimal", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let _ = bridge
+        .submit_turn(
+            "w10-minimal",
+            SubmitTurnRequest {
+                content: "verify and clean up".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 3_000,
+            },
+        )
+        .await
+        .expect("w10 turn");
+    {
+        let reqs = cap.lock();
+        assert_eq!(reqs.len(), 2);
+        let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys.contains("edge/invalid inputs"), "sys={sys}");
+        assert!(sys.contains("rm -f"), "sys={sys}");
+        assert!(sys.contains("rmdir"), "sys={sys}");
+        assert!(sys.contains("Prefer `edit_file`"), "sys={sys}");
+        assert!(sys.contains("/tmp") && sys.contains("$PWD"), "sys={sys}");
+        assert!(!sys.contains("stop as soon as it passes"), "sys={sys}");
+        assert!(!sys.contains("load_tools"), "sys={sys}");
+
+        let deny_msg = reqs[1].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            deny_msg.contains("rm -rf")
+                && deny_msg.contains("rm -f")
+                && deny_msg.contains("rmdir")
+                && !deny_msg.contains("load_tools"),
+            "unexpected Minimal rm -rf denial: {deny_msg}"
+        );
+    }
+    srv.abort();
+}
+
+#[tokio::test]
+async fn w10_02_large_repo_tail_discipline_only_when_snapshot_absent() {
+    // Case A: Small workspace (2 files) under Auto -> Minimal must NOT receive Large-repo focus.
+    let small_ws = tempdir().expect("small ws");
+    fs::write(small_ws.path().join("a.rs"), "pub fn a() {}\n").expect("write a");
+    fs::write(small_ws.path().join("b.rs"), "pub fn b() {}\n").expect("write b");
+    let small_data = tempdir().expect("small data");
+    let (small_url, small_cap, small_srv) = spawn_mock_openai(vec![stop_sse("small ok")]).await;
+    let small_bridge = open_bridge(small_data.path(), small_ws.path(), &small_url);
+    small_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&small_bridge, "w10-small");
+    let _ = small_bridge
+        .submit_turn(
+            "w10-small",
+            SubmitTurnRequest {
+                content: "check small".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 4_000,
+            },
+        )
+        .await
+        .expect("small turn");
+    {
+        let reqs = small_cap.lock();
+        assert_eq!(reqs.len(), 1);
+        let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(
+            !sys.contains("Large-repo focus"),
+            "small workspace prompt must stay unchanged: {sys}"
+        );
+        assert!(!sys.contains("load_tools"), "sys={sys}");
+    }
+    small_srv.abort();
+
+    // Case B: Large workspace (26 files) under Auto -> Minimal receives Large-repo focus,
+    // no load_tools, and stays byte-identical across tool rounds (zero KV drift).
+    let big_ws = tempdir().expect("big ws");
+    for i in 0..26 {
+        fs::write(
+            big_ws.path().join(format!("mod_{i:02}.rs")),
+            format!("pub fn f{i}() -> usize {{ {i} }}\n"),
+        )
+        .expect("write big file");
+    }
+    let big_data = tempdir().expect("big data");
+    let (big_url, big_cap, big_srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("r1", "read_file", json!({ "path": "mod_00.rs" }))]),
+        stop_sse("big ok"),
+    ])
+    .await;
+    let big_bridge = open_bridge(big_data.path(), big_ws.path(), &big_url);
+    big_bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&big_bridge, "w10-big");
+    let _ = big_bridge
+        .submit_turn(
+            "w10-big",
+            SubmitTurnRequest {
+                content: "check big".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 5_000,
+            },
+        )
+        .await
+        .expect("big turn");
+    {
+        let reqs = big_cap.lock();
+        assert_eq!(reqs.len(), 2);
+        let sys0 = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        let sys1 = reqs[1].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert_eq!(
+            sys0, sys1,
+            "system prompt must stay byte-identical across rounds"
+        );
+        assert!(sys0.contains("Large-repo focus"), "sys0={sys0}");
+        assert!(
+            sys0.contains("Preserve existing public APIs/exports"),
+            "sys0={sys0}"
+        );
+        assert!(sys0.contains("conclude immediately"), "sys0={sys0}");
+        assert!(!sys0.contains("load_tools"), "sys0={sys0}");
+        assert_eq!(reqs[0].1["tools"], reqs[1].1["tools"]);
+    }
+    big_srv.abort();
 }
 
 #[tokio::test]

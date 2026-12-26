@@ -1005,6 +1005,12 @@ def run_multi_harness_arena(
                                 candidate = Path(orig_home) / subdir
                                 if candidate.is_dir():
                                     merged_env[env_name] = str(candidate)
+                        if os.name == "nt" and not any(
+                            k.upper() in ("RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "SCCACHE_DIR")
+                            for k in os.environ
+                        ):
+                            merged_env["RUSTC_WRAPPER"] = ""
+                            merged_env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
                         m = run_harbor_task(
                             task_id=task_id,
                             instruction=task["_instruction"],
