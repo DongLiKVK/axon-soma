@@ -1,0 +1,268 @@
+use axon_protocol::{
+    MAX_INLINE_IMAGE_BYTES, PromptPlan, ProviderUsageReceipt, UsageProvenance, base64_decode,
+};
+use serde_json::{Map, Value, json};
+
+use crate::GatewayError;
+
+pub(crate) const MAX_TOOL_CALL_INDEX: usize = 1024;
+pub(crate) const MAX_TOOL_CALLS_PER_RESPONSE: usize = 256;
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+const REASONING_TOKENS_TAG: &str = ";reasoning_tokens=";
+
+/// Validates inline `data:` image attachments pre-I/O so oversized or malformed
+/// image payloads fail loudly without leaking base64 content in error messages.
+///
+/// Non-`data:` URIs (such as `cas://`, `file://`, or dehydrated references) are ignored.
+pub(crate) fn validate_inline_image_attachments(plan: &PromptPlan) -> Result<(), GatewayError> {
+    for seg in plan
+        .stable_prefix_segments
+        .iter()
+        .chain(plan.dynamic_suffix_segments.iter())
+    {
+        for att in &seg.attachments {
+            let is_data_uri = att.uri.len() >= 5 && att.uri[..5].eq_ignore_ascii_case("data:");
+            if !is_data_uri {
+                continue;
+            }
+            let is_data_image =
+                att.uri.len() >= 11 && att.uri[..11].eq_ignore_ascii_case("data:image/");
+            if !att.is_image() && !is_data_image {
+                continue;
+            }
+            if att.parse_inline_image_base64().is_none() {
+                if is_oversized_inline_image(&att.uri) {
+                    return Err(GatewayError::InvalidConfig(format!(
+                        "inline image attachment '{}' exceeds maximum allowed size of {} bytes",
+                        att.id, MAX_INLINE_IMAGE_BYTES
+                    )));
+                }
+                return Err(GatewayError::InvalidConfig(format!(
+                    "invalid inline image attachment '{}': unsupported image media type or malformed base64",
+                    att.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_oversized_inline_image(uri: &str) -> bool {
+    let Some(comma_idx) = uri.find(',') else {
+        return false;
+    };
+    let meta = &uri[5..comma_idx];
+    let Some(mime) = meta.strip_suffix(";base64") else {
+        return false;
+    };
+    if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+        return false;
+    }
+    let b64 = &uri[comma_idx + 1..];
+    if b64.is_empty() {
+        return false;
+    }
+    let estimated_bytes = (b64.len() / 4).saturating_mul(3);
+    if estimated_bytes > MAX_INLINE_IMAGE_BYTES.saturating_add(2) {
+        return true;
+    }
+    base64_decode(b64).is_ok_and(|decoded| decoded.len() > MAX_INLINE_IMAGE_BYTES)
+}
+
+/// Validates and parses an optional tool call index field against [`MAX_TOOL_CALL_INDEX`].
+pub(crate) fn parse_tool_index(
+    val: Option<&Value>,
+    default_idx: usize,
+    field_name: &str,
+) -> Result<usize, GatewayError> {
+    let Some(val) = val else {
+        return Ok(default_idx);
+    };
+    if val.is_null() {
+        return Ok(default_idx);
+    }
+    let Some(raw) = val.as_u64() else {
+        return Err(GatewayError::Decode(format!(
+            "invalid tool call {field_name}: expected non-negative integer"
+        )));
+    };
+    if raw > MAX_TOOL_CALL_INDEX as u64 {
+        return Err(GatewayError::Decode(format!(
+            "tool call {field_name} {raw} exceeds maximum allowed index {MAX_TOOL_CALL_INDEX}"
+        )));
+    }
+    Ok(raw as usize)
+}
+
+/// Parses a buffered tool-call argument JSON string and enforces that it is a JSON object.
+pub(crate) fn parse_tool_arguments_object(
+    raw: &str,
+    tool_name: &str,
+) -> Result<Value, GatewayError> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let parsed: Value = serde_json::from_str(raw).map_err(|err| {
+        GatewayError::Decode(format!(
+            "malformed tool call arguments for '{tool_name}': {err}"
+        ))
+    })?;
+    if !parsed.is_object() {
+        return Err(GatewayError::Decode(format!(
+            "malformed tool call arguments for '{tool_name}': expected JSON object"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Parses an optional `u64` field from a JSON object, flagging non-null invalid values.
+pub(crate) fn parse_optional_u64(
+    map: &Map<String, Value>,
+    key: &str,
+    invalid_observed: &mut bool,
+) -> Option<u64> {
+    let val = map.get(key)?;
+    if val.is_null() {
+        return None;
+    }
+    match val.as_u64() {
+        Some(n) => Some(n),
+        None => {
+            *invalid_observed = true;
+            None
+        }
+    }
+}
+
+/// Parses a nested optional `u64` field from a JSON object, flagging non-null invalid values.
+pub(crate) fn parse_nested_u64(
+    map: &Map<String, Value>,
+    parent_key: &str,
+    child_key: &str,
+    invalid_observed: &mut bool,
+) -> Option<u64> {
+    let parent = map.get(parent_key)?;
+    if parent.is_null() {
+        return None;
+    }
+    let Some(parent_obj) = parent.as_object() else {
+        *invalid_observed = true;
+        return None;
+    };
+    parse_optional_u64(parent_obj, child_key, invalid_observed)
+}
+
+/// Accumulated token usage across fragmented SSE chunks with strict validity tracking.
+#[derive(Debug, Default)]
+pub(crate) struct UsageAccum {
+    pub(crate) total_input_tokens: Option<u64>,
+    pub(crate) cached_input_tokens: Option<u64>,
+    pub(crate) uncached_input_tokens: Option<u64>,
+    pub(crate) cache_creation_input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) reasoning_tokens: Option<u64>,
+    pub(crate) invalid_observed: bool,
+}
+
+impl UsageAccum {
+    pub(crate) fn mark_invalid(&mut self) {
+        self.invalid_observed = true;
+    }
+
+    /// Finalizes accumulated usage into an honest [`ProviderUsageReceipt`].
+    ///
+    /// Missing, invalid, overflowing, or inconsistent usage strictly yields all-`None`
+    /// counts with [`UsageProvenance::EstimatedUnavailable`] and `raw_source: None`.
+    pub(crate) fn finalize(
+        self,
+        expected_provenance: UsageProvenance,
+        protocol_tag: &str,
+        provider_id: &str,
+        sum_anthropic_input: bool,
+    ) -> ProviderUsageReceipt {
+        if self.invalid_observed {
+            return unavailable_receipt();
+        }
+
+        let (total_input_tokens, uncached_input_tokens) = if sum_anthropic_input {
+            let total = match self.uncached_input_tokens {
+                Some(uncached) => {
+                    let Some(sum) = uncached
+                        .checked_add(self.cached_input_tokens.unwrap_or(0))
+                        .and_then(|s| s.checked_add(self.cache_creation_input_tokens.unwrap_or(0)))
+                    else {
+                        return unavailable_receipt();
+                    };
+                    Some(sum)
+                }
+                None => None,
+            };
+            (total, self.uncached_input_tokens)
+        } else {
+            let uncached = match (self.total_input_tokens, self.cached_input_tokens) {
+                (Some(total), Some(cached)) => {
+                    let Some(diff) = total.checked_sub(cached) else {
+                        return unavailable_receipt();
+                    };
+                    Some(diff)
+                }
+                _ => None,
+            };
+            (self.total_input_tokens, uncached)
+        };
+
+        let has_any_usage = total_input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cached_input_tokens.is_some()
+            || uncached_input_tokens.is_some()
+            || self.cache_creation_input_tokens.is_some()
+            || self.reasoning_tokens.is_some();
+
+        if !has_any_usage {
+            return unavailable_receipt();
+        }
+
+        let raw_source = match self.reasoning_tokens {
+            Some(rt) => Some(format!(
+                "{protocol_tag}:{provider_id}{REASONING_TOKENS_TAG}{rt}"
+            )),
+            None => Some(format!("{protocol_tag}:{provider_id}")),
+        };
+
+        ProviderUsageReceipt {
+            total_input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            uncached_input_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            output_tokens: self.output_tokens,
+            provenance: expected_provenance,
+            raw_source,
+        }
+    }
+}
+
+pub(crate) fn unavailable_receipt() -> ProviderUsageReceipt {
+    ProviderUsageReceipt {
+        total_input_tokens: None,
+        cached_input_tokens: None,
+        uncached_input_tokens: None,
+        cache_creation_input_tokens: None,
+        output_tokens: None,
+        provenance: UsageProvenance::EstimatedUnavailable,
+        raw_source: None,
+    }
+}
+
+/// Extracts provider-reported reasoning/thinking token counts encoded in `receipt.raw_source`.
+#[must_use]
+pub fn extract_reasoning_tokens(receipt: &ProviderUsageReceipt) -> Option<u64> {
+    let raw = receipt.raw_source.as_deref()?;
+    let idx = raw.rfind(REASONING_TOKENS_TAG)?;
+    let tail = &raw[idx + REASONING_TOKENS_TAG.len()..];
+    let digits = tail.split(';').next().unwrap_or(tail);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()
+}

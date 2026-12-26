@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_budget::BudgetLedger;
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
@@ -21,9 +21,10 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
+use crate::hardening::unavailable_receipt;
 use crate::{
-    CancelToken, GatewayConfig, GatewayError, ProviderAuth, SseDecoder, SseEvent,
-    build_rustls_client_config,
+    CancelToken, DEFAULT_MAX_SSE_FRAME_BYTES, GatewayConfig, GatewayError, ProviderAuth,
+    SseDecoder, SseEvent, build_rustls_client_config,
 };
 
 const PROTOCOL_VERSION_HEADER: &str = "x-axon-protocol-version";
@@ -62,7 +63,7 @@ impl RetryPolicy {
 
     /// Computes the backoff delay for retry `attempt` (0-indexed) using exponential
     /// backoff capped at `max_backoff_ms` plus deterministic jitter, honoring any
-    /// server-supplied `Retry-After` duration when present.
+    /// server-supplied `Retry-After` duration capped at `max_backoff_ms`.
     #[must_use]
     pub fn backoff_delay(
         &self,
@@ -70,8 +71,9 @@ impl RetryPolicy {
         seed: u64,
         retry_after: Option<Duration>,
     ) -> Duration {
+        let cap = Duration::from_millis(self.max_backoff_ms);
         if let Some(ra) = retry_after {
-            return ra;
+            return ra.min(cap);
         }
         let shift = (attempt as u32).min(30);
         let exp = self
@@ -87,18 +89,184 @@ impl RetryPolicy {
             x ^= x >> 31;
             x % self.jitter_ms.saturating_add(1)
         };
-        Duration::from_millis(exp.saturating_add(jitter))
+        Duration::from_millis(exp.saturating_add(jitter)).min(cap)
     }
 }
 
-/// Parses a numeric `Retry-After` header value (in seconds) into a [`Duration`].
+/// Parses a `Retry-After` header value (delay-seconds or RFC 9110 HTTP-date) into a
+/// [`Duration`] relative to [`SystemTime::now`].
 #[must_use]
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    parse_retry_after_at(value, SystemTime::now())
+}
+
+/// Parses a `Retry-After` header value (delay-seconds or RFC 9110 HTTP-date) into a
+/// [`Duration`] relative to the supplied `now` timestamp.
+#[must_use]
+pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = value.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if trimmed.is_empty() {
         return None;
     }
-    trimmed.parse::<u64>().ok().map(Duration::from_secs)
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let target = parse_http_date(trimmed)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let (year, month, day, hms) = match parts.as_slice() {
+        // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+        [dow, day_s, mon_s, year_s, hms_s, "GMT"] => {
+            let dow_name = dow.strip_suffix(',')?;
+            if !is_short_weekday(dow_name) {
+                return None;
+            }
+            let day = parse_ascii_u32(day_s)?;
+            let month = parse_month(mon_s)?;
+            if year_s.len() != 4 {
+                return None;
+            }
+            let year = parse_ascii_u32(year_s)? as i64;
+            (year, month, day, *hms_s)
+        }
+        // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+        [dow, dmy_s, hms_s, "GMT"] => {
+            let dow_name = dow.strip_suffix(',')?;
+            if !is_long_weekday(dow_name) {
+                return None;
+            }
+            let mut dmy = dmy_s.split('-');
+            let (Some(day_s), Some(mon_s), Some(yy_s), None) =
+                (dmy.next(), dmy.next(), dmy.next(), dmy.next())
+            else {
+                return None;
+            };
+            let day = parse_ascii_u32(day_s)?;
+            let month = parse_month(mon_s)?;
+            if yy_s.len() != 2 {
+                return None;
+            }
+            let yy = parse_ascii_u32(yy_s)? as i64;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (year, month, day, *hms_s)
+        }
+        // ANSI C asctime(): Sun Nov  6 08:49:37 1994
+        [dow, mon_s, day_s, hms_s, year_s] => {
+            if !is_short_weekday(dow) {
+                return None;
+            }
+            let month = parse_month(mon_s)?;
+            let day = parse_ascii_u32(day_s)?;
+            if year_s.len() != 4 {
+                return None;
+            }
+            let year = parse_ascii_u32(year_s)? as i64;
+            (year, month, day, *hms_s)
+        }
+        _ => return None,
+    };
+
+    if year < 1970 {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let (hour, min, sec) = parse_hms(hms)?;
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600)?
+        .checked_add(u64::from(min) * 60)?
+        .checked_add(u64::from(sec))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn is_short_weekday(s: &str) -> bool {
+    matches!(s, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun")
+}
+
+fn is_long_weekday(s: &str) -> bool {
+    matches!(
+        s,
+        "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+    )
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    match s {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = s.split(':');
+    let (Some(h_s), Some(m_s), Some(s_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if h_s.len() != 2 || m_s.len() != 2 || s_s.len() != 2 {
+        return None;
+    }
+    let hour = parse_ascii_u32(h_s)?;
+    let min = parse_ascii_u32(m_s)?;
+    let sec = parse_ascii_u32(s_s)?;
+    if hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    Some((hour, min, sec.min(59)))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
@@ -120,7 +288,7 @@ pub(crate) fn is_retryable_error(err: &GatewayError) -> bool {
 }
 
 pub(crate) fn extract_retry_after(resp: &Response<Incoming>) -> Option<Duration> {
-    if !matches!(resp.status().as_u16(), 429 | 503) {
+    if !is_retryable_status(resp.status()) {
         return None;
     }
     let raw = resp
@@ -156,6 +324,42 @@ pub(crate) async fn sleep_with_cancel(
     }
 }
 
+/// Abort-on-drop guard for the spawned hyper HTTP/1.1 connection driver task.
+#[derive(Debug)]
+pub(crate) struct ConnectionGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ConnectionGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// HTTP response paired with its owning connection driver guard so cancellation
+/// or early return closes the underlying TCP/TLS socket immediately.
+#[derive(Debug)]
+pub(crate) struct ActiveResponse {
+    pub(crate) response: Response<Incoming>,
+    conn_guard: ConnectionGuard,
+}
+
+impl ActiveResponse {
+    pub(crate) fn into_parts(self) -> (Response<Incoming>, ConnectionGuard) {
+        (self.response, self.conn_guard)
+    }
+}
+
 /// Pure-Rust HTTP/1.1 + `rustls` client for versioned gateway requests, SSE streams,
 /// and 6-probe capability discovery.
 #[derive(Debug, Clone)]
@@ -164,6 +368,7 @@ pub struct GatewayClient {
     pub(crate) base_url: Url,
     tls_config: Arc<ClientConfig>,
     pub(crate) retry_policy: RetryPolicy,
+    pub(crate) max_sse_frame_bytes: usize,
 }
 
 impl GatewayClient {
@@ -176,6 +381,7 @@ impl GatewayClient {
             base_url,
             tls_config,
             retry_policy: RetryPolicy::default(),
+            max_sse_frame_bytes: DEFAULT_MAX_SSE_FRAME_BYTES,
         })
     }
 
@@ -190,6 +396,19 @@ impl GatewayClient {
     #[must_use]
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
+    }
+
+    /// Configures the maximum byte length allowed for a single SSE line or frame payload.
+    #[must_use]
+    pub fn with_max_sse_frame_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_sse_frame_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Returns the active maximum SSE line/frame byte limit.
+    #[must_use]
+    pub const fn max_sse_frame_bytes(&self) -> usize {
+        self.max_sse_frame_bytes
     }
 
     /// Returns the validated [`GatewayConfig`].
@@ -221,7 +440,7 @@ impl GatewayClient {
             Bytes::from(body),
         )?;
 
-        let resp = self.execute_http(http_req).await?;
+        let (resp, _conn_guard) = self.execute_http_guarded(http_req).await?.into_parts();
         let status = resp.status();
         let header_version = parse_version_header(&resp)?;
         let bytes = self.collect_body(resp.into_body()).await?;
@@ -326,7 +545,7 @@ impl GatewayClient {
             Bytes::from(body),
         )?;
 
-        let resp = self.execute_http(http_req).await?;
+        let (resp, _conn_guard) = self.execute_http_guarded(http_req).await?.into_parts();
         let status = resp.status();
         let header_version = parse_version_header(&resp)?;
         if !status.is_success() {
@@ -338,7 +557,7 @@ impl GatewayClient {
         }
 
         let mut body_stream = resp.into_body();
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
         let mut events = Vec::new();
         let deadline = Duration::from_millis(self.config.timeout_ms);
 
@@ -389,7 +608,7 @@ impl GatewayClient {
             Bytes::from(body),
         )?;
 
-        let resp = self.execute_http(http_req).await?;
+        let (resp, _conn_guard) = self.execute_http_guarded(http_req).await?.into_parts();
         let status = resp.status();
         let header_version = parse_version_header(&resp)?;
         if !status.is_success() {
@@ -401,7 +620,7 @@ impl GatewayClient {
         }
 
         let mut body_stream = resp.into_body();
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
         let mut output_text = String::new();
         let mut tool_calls = Vec::new();
         let mut usage: Option<ProviderUsageReceipt> = None;
@@ -448,15 +667,7 @@ impl GatewayClient {
             }
         }
 
-        let usage = usage.unwrap_or(ProviderUsageReceipt {
-            total_input_tokens: None,
-            cached_input_tokens: None,
-            uncached_input_tokens: None,
-            cache_creation_input_tokens: None,
-            output_tokens: None,
-            provenance: self.config.expected_provenance,
-            raw_source: Some(format!("axon_stream:{}", self.config.provider_id)),
-        });
+        let usage = usage.unwrap_or_else(unavailable_receipt);
 
         Ok(GatewayResponse {
             protocol_version: req.protocol_version,
@@ -496,7 +707,7 @@ impl GatewayClient {
             Bytes::new(),
         )?;
 
-        let resp = self.execute_http(http_req).await?;
+        let (resp, _conn_guard) = self.execute_http_guarded(http_req).await?.into_parts();
         let status = resp.status();
         let header_version = parse_version_header(&resp)?;
         let bytes = self.collect_body(resp.into_body()).await?;
@@ -576,10 +787,10 @@ impl GatewayClient {
             .map_err(|err| GatewayError::Transport(format!("failed to build HTTP request: {err}")))
     }
 
-    pub(crate) async fn execute_http(
+    pub(crate) async fn execute_http_guarded(
         &self,
         request: Request<Full<Bytes>>,
-    ) -> Result<Response<Incoming>, GatewayError> {
+    ) -> Result<ActiveResponse, GatewayError> {
         let host = self
             .base_url
             .host_str()
@@ -626,16 +837,16 @@ impl GatewayClient {
         &self,
         request: Request<Full<Bytes>>,
         cancel: Option<&CancelToken>,
-    ) -> Result<Response<Incoming>, GatewayError> {
+    ) -> Result<ActiveResponse, GatewayError> {
         match cancel {
             Some(c) => {
                 tokio::select! {
                     biased;
                     () = c.cancelled() => Err(GatewayError::Cancelled),
-                    res = self.execute_http(request) => res,
+                    res = self.execute_http_guarded(request) => res,
                 }
             }
-            None => self.execute_http(request).await,
+            None => self.execute_http_guarded(request).await,
         }
     }
 
@@ -649,12 +860,63 @@ impl GatewayClient {
             })?;
         Ok(collected.to_bytes())
     }
+
+    pub(crate) async fn collect_body_cancellable(
+        &self,
+        mut body: Incoming,
+        cancel: Option<&CancelToken>,
+        max_bytes: usize,
+    ) -> Result<Bytes, GatewayError> {
+        let deadline = Duration::from_millis(self.config.timeout_ms);
+        let mut out = Vec::new();
+        loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(GatewayError::Cancelled);
+            }
+            let next_frame = match cancel {
+                Some(c) => {
+                    tokio::select! {
+                        biased;
+                        () = c.cancelled() => return Err(GatewayError::Cancelled),
+                        res = timeout(deadline, body.frame()) => res,
+                    }
+                }
+                None => timeout(deadline, body.frame()).await,
+            };
+            let frame = match next_frame {
+                Ok(Some(Ok(frame))) => frame,
+                Ok(Some(Err(err))) => {
+                    return Err(GatewayError::Transport(format!(
+                        "failed reading HTTP response body: {err}"
+                    )));
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return Err(GatewayError::Transport(
+                        "timed out reading HTTP response body".into(),
+                    ));
+                }
+            };
+            if let Ok(data) = frame.into_data() {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = data.len().min(remaining);
+                out.extend_from_slice(&data[..take]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+        }
+        Ok(Bytes::from(out))
+    }
 }
 
 async fn send_http1<S>(
     stream: S,
     request: Request<Full<Bytes>>,
-) -> Result<Response<Incoming>, GatewayError>
+) -> Result<ActiveResponse, GatewayError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -662,13 +924,17 @@ where
     let (mut sender, conn) = http1::handshake(io)
         .await
         .map_err(|err| GatewayError::Transport(format!("HTTP/1.1 handshake failed: {err}")))?;
-    tokio::spawn(async move {
+    let conn_guard = ConnectionGuard::new(tokio::spawn(async move {
         let _ = conn.await;
-    });
-    sender
+    }));
+    let response = sender
         .send_request(request)
         .await
-        .map_err(|err| GatewayError::Transport(format!("HTTP/1.1 request failed: {err}")))
+        .map_err(|err| GatewayError::Transport(format!("HTTP/1.1 request failed: {err}")))?;
+    Ok(ActiveResponse {
+        response,
+        conn_guard,
+    })
 }
 
 fn format_host_header(url: &Url) -> Result<String, GatewayError> {

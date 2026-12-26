@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axon_cache::{CacheBreakpointPolicy, canonicalize_segment, plan_cache_breakpoints};
 use axon_protocol::{
-    CanonicalSegment, GatewayRequest, GatewayResponse, ProviderUsageReceipt, SegmentKind,
-    ToolAccessMode, ToolCallRequest, ToolSchema,
+    CanonicalSegment, GatewayRequest, GatewayResponse, SegmentKind, ToolAccessMode,
+    ToolCallRequest, ToolSchema,
 };
 use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use http::{Method, Request};
@@ -16,6 +16,11 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 use url::Url;
 
+use crate::hardening::{
+    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, parse_nested_u64,
+    parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
+    validate_inline_image_attachments,
+};
 use crate::{
     CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, ProviderAuth, SseDecoder,
     extract_retry_after, http_status_error, is_retryable_error, is_retryable_status,
@@ -153,6 +158,7 @@ struct PendingAnthropicToolCall {
     id: String,
     name: String,
     input_buf: String,
+    initial_input: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -161,10 +167,7 @@ struct AnthropicAccum {
     output_text: String,
     reasoning_content: String,
     stop_reason: Option<String>,
-    input_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingAnthropicToolCall>,
 }
 
@@ -198,6 +201,7 @@ impl GatewayClient {
             return Err(GatewayError::Cancelled);
         }
         req.plan.validate_tools()?;
+        validate_inline_image_attachments(&req.plan)?;
 
         let payload = build_anthropic_messages_payload(req)?;
         let body_bytes =
@@ -216,8 +220,8 @@ impl GatewayClient {
                 return Err(GatewayError::Cancelled);
             }
             let http_req = self.build_anthropic_http_request(&url, body_bytes.clone())?;
-            let resp = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(resp) => resp,
+            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
+                Ok(active) => active.into_parts(),
                 Err(err) => {
                     if attempt + 1 < max_attempts && is_retryable_error(&err) {
                         let delay = self.retry_policy.backoff_delay(attempt, seed, None);
@@ -231,7 +235,20 @@ impl GatewayClient {
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = extract_retry_after(&resp);
-                let bytes = self.collect_body(resp.into_body()).await?;
+                let bytes = match self
+                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let err = http_status_error(status, &bytes);
                 if attempt + 1 < max_attempts && is_retryable_status(status) {
                     let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
@@ -242,7 +259,7 @@ impl GatewayClient {
             }
 
             let mut body_stream = resp.into_body();
-            let mut decoder = SseDecoder::new();
+            let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
             let mut acc = AnthropicAccum::default();
             let mut emitted_any_delta = false;
             let mut retry_stream = false;
@@ -317,21 +334,12 @@ impl GatewayClient {
                 )?;
             }
 
-            let total_input_tokens = acc.input_tokens.map(|uncached| {
-                uncached
-                    .saturating_add(acc.cache_read_input_tokens.unwrap_or(0))
-                    .saturating_add(acc.cache_creation_input_tokens.unwrap_or(0))
-            });
-
-            let usage = ProviderUsageReceipt {
-                total_input_tokens,
-                cached_input_tokens: acc.cache_read_input_tokens,
-                uncached_input_tokens: acc.input_tokens,
-                cache_creation_input_tokens: acc.cache_creation_input_tokens,
-                output_tokens: acc.output_tokens,
-                provenance: self.config.expected_provenance,
-                raw_source: Some(format!("anthropic_messages:{}", self.config.provider_id)),
-            };
+            let usage = acc.usage.finalize(
+                self.config.expected_provenance,
+                "anthropic_messages",
+                &self.config.provider_id,
+                true,
+            );
 
             let tool_calls = finalize_anthropic_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
 
@@ -671,39 +679,50 @@ where
                 {
                     acc.model = Some(model.to_string());
                 }
-                if let Some(usage) = message.get("usage").and_then(Value::as_object) {
-                    apply_anthropic_usage(usage, acc);
+                if let Some(usage_val) = message.get("usage").filter(|v| !v.is_null()) {
+                    apply_anthropic_usage_value(usage_val, acc);
                 }
             }
         }
         "content_block_start" => {
-            let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = parse_tool_index(chunk.get("index"), 0, "index")?;
             if let Some(block) = chunk.get("content_block")
                 && block.get("type").and_then(Value::as_str) == Some("tool_use")
             {
+                if !acc.tool_calls.contains_key(&index)
+                    && acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE
+                {
+                    return Err(GatewayError::Decode(format!(
+                        "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+                    )));
+                }
                 *emitted_any_delta = true;
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                acc.tool_calls.insert(
-                    index,
-                    PendingAnthropicToolCall {
-                        id,
-                        name,
-                        input_buf: String::new(),
-                    },
-                );
+                let entry = acc.tool_calls.entry(index).or_default();
+                if let Some(id) = block.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = id.to_string();
+                }
+                if let Some(name) = block.get("name").and_then(Value::as_str)
+                    && !name.is_empty()
+                {
+                    entry.name = name.to_string();
+                }
+                if let Some(input_val) = block.get("input").filter(|v| !v.is_null()) {
+                    let Some(input_obj) = input_val.as_object() else {
+                        return Err(GatewayError::Decode(format!(
+                            "malformed Anthropic tool_use input for '{}': expected JSON object",
+                            entry.name
+                        )));
+                    };
+                    if !input_obj.is_empty() {
+                        entry.initial_input = Some(input_val.clone());
+                    }
+                }
             }
         }
         "content_block_delta" => {
-            let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let index = parse_tool_index(chunk.get("index"), 0, "index")?;
             if let Some(delta) = chunk.get("delta") {
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
@@ -725,10 +744,16 @@ where
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
-                            && let Some(pending) = acc.tool_calls.get_mut(&index)
-                        {
+                        if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
+                            if !acc.tool_calls.contains_key(&index)
+                                && acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE
+                            {
+                                return Err(GatewayError::Decode(format!(
+                                    "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+                                )));
+                            }
                             *emitted_any_delta = true;
+                            let pending = acc.tool_calls.entry(index).or_default();
                             pending.input_buf.push_str(partial);
                         }
                     }
@@ -744,8 +769,8 @@ where
             {
                 acc.stop_reason = Some(stop_reason.to_string());
             }
-            if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
-                apply_anthropic_usage(usage, acc);
+            if let Some(usage_val) = chunk.get("usage").filter(|v| !v.is_null()) {
+                apply_anthropic_usage_value(usage_val, acc);
             }
         }
         "error" => {
@@ -767,21 +792,41 @@ where
     Ok(())
 }
 
-fn apply_anthropic_usage(usage: &serde_json::Map<String, Value>, acc: &mut AnthropicAccum) {
-    if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
-        acc.input_tokens = Some(v);
+fn apply_anthropic_usage_value(usage_val: &Value, acc: &mut AnthropicAccum) {
+    let Some(usage) = usage_val.as_object() else {
+        acc.usage.mark_invalid();
+        return;
+    };
+    if let Some(v) = parse_optional_u64(usage, "input_tokens", &mut acc.usage.invalid_observed) {
+        acc.usage.uncached_input_tokens = Some(v);
     }
-    if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-        acc.cache_read_input_tokens = Some(v);
+    if let Some(v) = parse_optional_u64(
+        usage,
+        "cache_read_input_tokens",
+        &mut acc.usage.invalid_observed,
+    ) {
+        acc.usage.cached_input_tokens = Some(v);
     }
-    if let Some(v) = usage
-        .get("cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-    {
-        acc.cache_creation_input_tokens = Some(v);
+    if let Some(v) = parse_optional_u64(
+        usage,
+        "cache_creation_input_tokens",
+        &mut acc.usage.invalid_observed,
+    ) {
+        acc.usage.cache_creation_input_tokens = Some(v);
     }
-    if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
-        acc.output_tokens = Some(v);
+    if let Some(v) = parse_optional_u64(usage, "output_tokens", &mut acc.usage.invalid_observed) {
+        acc.usage.output_tokens = Some(v);
+    }
+    let thinking = parse_optional_u64(usage, "thinking_tokens", &mut acc.usage.invalid_observed);
+    let reasoning = parse_optional_u64(usage, "reasoning_tokens", &mut acc.usage.invalid_observed);
+    let reasoning_detail = parse_nested_u64(
+        usage,
+        "output_tokens_details",
+        "reasoning_tokens",
+        &mut acc.usage.invalid_observed,
+    );
+    if let Some(v) = thinking.or(reasoning).or(reasoning_detail) {
+        acc.usage.reasoning_tokens = Some(v);
     }
 }
 
@@ -792,17 +837,20 @@ fn finalize_anthropic_tool_calls(
     let mut out = Vec::with_capacity(pending.len());
     for (idx, tc) in pending {
         if tc.name.trim().is_empty() {
+            if !tc.id.trim().is_empty()
+                || !tc.input_buf.trim().is_empty()
+                || tc.initial_input.is_some()
+            {
+                return Err(GatewayError::Decode(format!(
+                    "incomplete Anthropic tool_use block at index {idx}: missing tool name"
+                )));
+            }
             continue;
         }
         let arguments = if tc.input_buf.trim().is_empty() {
-            json!({})
+            tc.initial_input.unwrap_or_else(|| json!({}))
         } else {
-            serde_json::from_str::<Value>(&tc.input_buf).map_err(|err| {
-                GatewayError::Decode(format!(
-                    "malformed tool call arguments for '{}': {err}",
-                    tc.name
-                ))
-            })?
+            parse_tool_arguments_object(&tc.input_buf, &tc.name)?
         };
         let access_mode = active_tools
             .iter()

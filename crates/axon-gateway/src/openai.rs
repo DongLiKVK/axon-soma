@@ -3,8 +3,8 @@ use std::fmt;
 use std::time::Duration;
 
 use axon_protocol::{
-    CanonicalSegment, GatewayRequest, GatewayResponse, ProviderUsageReceipt, SegmentKind,
-    ToolAccessMode, ToolCallRequest, ToolSchema,
+    CanonicalSegment, GatewayRequest, GatewayResponse, SegmentKind, ToolAccessMode,
+    ToolCallRequest, ToolSchema,
 };
 use http::Method;
 use http_body_util::BodyExt;
@@ -13,6 +13,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+use crate::hardening::{
+    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALL_INDEX, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum,
+    parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
+    validate_inline_image_attachments,
+};
 use crate::{
     CancelToken, GatewayClient, GatewayError, SseDecoder, extract_retry_after, http_status_error,
     is_retryable_error, is_retryable_status, sleep_with_cancel,
@@ -129,23 +134,35 @@ struct OpenAiAccum {
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
-    total_input_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingOpenAiToolCall>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ResponsesAccum {
     model: Option<String>,
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
-    total_input_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingOpenAiToolCall>,
     item_id_to_index: HashMap<String, usize>,
+    next_synthetic_index: usize,
+}
+
+impl Default for ResponsesAccum {
+    fn default() -> Self {
+        Self {
+            model: None,
+            output_text: String::new(),
+            reasoning_content: String::new(),
+            finish_reason: None,
+            usage: UsageAccum::default(),
+            tool_calls: BTreeMap::new(),
+            item_id_to_index: HashMap::new(),
+            next_synthetic_index: MAX_TOOL_CALL_INDEX.saturating_add(1),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -154,9 +171,7 @@ struct GeminiAccum {
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
-    total_input_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    usage: UsageAccum,
     tool_calls: Vec<ToolCallRequest>,
 }
 
@@ -196,6 +211,7 @@ impl GatewayClient {
             return Err(GatewayError::Cancelled);
         }
         req.plan.validate_tools()?;
+        validate_inline_image_attachments(&req.plan)?;
         let messages = build_openai_messages(
             &req.plan.stable_prefix_segments,
             &req.plan.dynamic_suffix_segments,
@@ -240,8 +256,8 @@ impl GatewayClient {
                 body_bytes.clone(),
             )?;
 
-            let resp = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(resp) => resp,
+            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
+                Ok(active) => active.into_parts(),
                 Err(err) => {
                     if attempt + 1 < max_attempts && is_retryable_error(&err) {
                         let delay = self.retry_policy.backoff_delay(attempt, seed, None);
@@ -255,7 +271,20 @@ impl GatewayClient {
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = extract_retry_after(&resp);
-                let bytes = self.collect_body(resp.into_body()).await?;
+                let bytes = match self
+                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let err = http_status_error(status, &bytes);
                 if attempt + 1 < max_attempts && is_retryable_status(status) {
                     let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
@@ -266,7 +295,7 @@ impl GatewayClient {
             }
 
             let mut body_stream = resp.into_body();
-            let mut decoder = SseDecoder::new();
+            let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
             let mut acc = OpenAiAccum::default();
             let mut emitted_any_delta = false;
             let mut retry_stream = false;
@@ -334,20 +363,12 @@ impl GatewayClient {
                 apply_openai_sse_data(&sse.data, &mut acc, &mut emitted_any_delta, &mut on_event)?;
             }
 
-            let uncached_input_tokens = acc
-                .total_input_tokens
-                .zip(acc.cached_input_tokens)
-                .and_then(|(total, cached)| total.checked_sub(cached));
-
-            let usage = ProviderUsageReceipt {
-                total_input_tokens: acc.total_input_tokens,
-                cached_input_tokens: acc.cached_input_tokens,
-                uncached_input_tokens,
-                cache_creation_input_tokens: None,
-                output_tokens: acc.output_tokens,
-                provenance: self.config.expected_provenance,
-                raw_source: Some(format!("openai_compat:{}", self.config.provider_id)),
-            };
+            let usage = acc.usage.finalize(
+                self.config.expected_provenance,
+                "openai_compat",
+                &self.config.provider_id,
+                false,
+            );
 
             let tool_calls = finalize_openai_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
 
@@ -385,6 +406,7 @@ impl GatewayClient {
             return Err(GatewayError::Cancelled);
         }
         req.plan.validate_tools()?;
+        validate_inline_image_attachments(&req.plan)?;
 
         let payload = build_openai_responses_payload(req);
         let body_bytes = Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
@@ -410,8 +432,8 @@ impl GatewayClient {
                 body_bytes.clone(),
             )?;
 
-            let resp = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(resp) => resp,
+            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
+                Ok(active) => active.into_parts(),
                 Err(err) => {
                     if attempt + 1 < max_attempts && is_retryable_error(&err) {
                         let delay = self.retry_policy.backoff_delay(attempt, seed, None);
@@ -425,7 +447,20 @@ impl GatewayClient {
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = extract_retry_after(&resp);
-                let bytes = self.collect_body(resp.into_body()).await?;
+                let bytes = match self
+                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let err = http_status_error(status, &bytes);
                 if attempt + 1 < max_attempts && is_retryable_status(status) {
                     let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
@@ -436,7 +471,7 @@ impl GatewayClient {
             }
 
             let mut body_stream = resp.into_body();
-            let mut decoder = SseDecoder::new();
+            let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
             let mut acc = ResponsesAccum::default();
             let mut emitted_any_delta = false;
             let mut retry_stream = false;
@@ -513,20 +548,12 @@ impl GatewayClient {
                 )?;
             }
 
-            let uncached_input_tokens = acc
-                .total_input_tokens
-                .zip(acc.cached_input_tokens)
-                .and_then(|(total, cached)| total.checked_sub(cached));
-
-            let usage = ProviderUsageReceipt {
-                total_input_tokens: acc.total_input_tokens,
-                cached_input_tokens: acc.cached_input_tokens,
-                uncached_input_tokens,
-                cache_creation_input_tokens: None,
-                output_tokens: acc.output_tokens,
-                provenance: self.config.expected_provenance,
-                raw_source: Some(format!("openai_responses:{}", self.config.provider_id)),
-            };
+            let usage = acc.usage.finalize(
+                self.config.expected_provenance,
+                "openai_responses",
+                &self.config.provider_id,
+                false,
+            );
 
             let tool_calls = finalize_openai_tool_calls(acc.tool_calls, &req.plan.active_tools)?;
 
@@ -564,6 +591,7 @@ impl GatewayClient {
             return Err(GatewayError::Cancelled);
         }
         req.plan.validate_tools()?;
+        validate_inline_image_attachments(&req.plan)?;
 
         let payload = build_gemini_payload(req);
         let body_bytes = Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
@@ -589,8 +617,8 @@ impl GatewayClient {
                 body_bytes.clone(),
             )?;
 
-            let resp = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(resp) => resp,
+            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
+                Ok(active) => active.into_parts(),
                 Err(err) => {
                     if attempt + 1 < max_attempts && is_retryable_error(&err) {
                         let delay = self.retry_policy.backoff_delay(attempt, seed, None);
@@ -604,7 +632,20 @@ impl GatewayClient {
             let status = resp.status();
             if !status.is_success() {
                 let retry_after = extract_retry_after(&resp);
-                let bytes = self.collect_body(resp.into_body()).await?;
+                let bytes = match self
+                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
+                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
+                            sleep_with_cancel(delay, cancel).await?;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
                 let err = http_status_error(status, &bytes);
                 if attempt + 1 < max_attempts && is_retryable_status(status) {
                     let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
@@ -615,7 +656,7 @@ impl GatewayClient {
             }
 
             let mut body_stream = resp.into_body();
-            let mut decoder = SseDecoder::new();
+            let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
             let mut acc = GeminiAccum::default();
             let mut emitted_any_delta = false;
             let mut retry_stream = false;
@@ -690,20 +731,12 @@ impl GatewayClient {
                 )?;
             }
 
-            let uncached_input_tokens = acc
-                .total_input_tokens
-                .zip(acc.cached_input_tokens)
-                .and_then(|(total, cached)| total.checked_sub(cached));
-
-            let usage = ProviderUsageReceipt {
-                total_input_tokens: acc.total_input_tokens,
-                cached_input_tokens: acc.cached_input_tokens,
-                uncached_input_tokens,
-                cache_creation_input_tokens: None,
-                output_tokens: acc.output_tokens,
-                provenance: self.config.expected_provenance,
-                raw_source: Some(format!("gemini:{}", self.config.provider_id)),
-            };
+            let usage = acc.usage.finalize(
+                self.config.expected_provenance,
+                "gemini",
+                &self.config.provider_id,
+                false,
+            );
 
             return Ok(GatewayResponse {
                 protocol_version: req.protocol_version,
@@ -745,18 +778,14 @@ fn finalize_openai_tool_calls(
     let mut out = Vec::with_capacity(pending.len());
     for (idx, tc) in pending {
         if tc.name.trim().is_empty() {
+            if !tc.id.trim().is_empty() || !tc.arguments_buf.trim().is_empty() {
+                return Err(GatewayError::Decode(format!(
+                    "incomplete tool call at index {idx}: missing function name"
+                )));
+            }
             continue;
         }
-        let arguments = if tc.arguments_buf.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str::<Value>(&tc.arguments_buf).map_err(|err| {
-                GatewayError::Decode(format!(
-                    "malformed tool call arguments for '{}': {err}",
-                    tc.name
-                ))
-            })?
-        };
+        let arguments = parse_tool_arguments_object(&tc.arguments_buf, &tc.name)?;
         let access_mode = active_tools
             .iter()
             .find(|s| s.name == tc.name)
@@ -980,77 +1009,135 @@ where
     let chunk: Value = serde_json::from_str(trimmed)
         .map_err(|err| GatewayError::Decode(format!("failed to decode OpenAI SSE JSON: {err}")))?;
 
+    if let Some(err_val) = chunk.get("error").filter(|v| !v.is_null()) {
+        let msg = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        return Err(GatewayError::Decode(format!("openai stream error: {msg}")));
+    }
+
     if let Some(model) = chunk.get("model").and_then(Value::as_str)
         && !model.trim().is_empty()
     {
         acc.model = Some(model.to_string());
     }
 
-    if let Some(choice) = chunk
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-    {
-        if let Some(delta_obj) = choice.get("delta") {
-            let reasoning = delta_obj
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .or_else(|| delta_obj.get("reasoning").and_then(Value::as_str));
-            if let Some(reasoning) = reasoning
-                && !reasoning.is_empty()
-            {
-                *emitted_any_delta = true;
-                acc.reasoning_content.push_str(reasoning);
-                on_event(OpenAiStreamDelta::Reasoning(reasoning));
-            }
-            if let Some(delta) = delta_obj.get("content").and_then(Value::as_str)
-                && !delta.is_empty()
-            {
-                *emitted_any_delta = true;
-                acc.output_text.push_str(delta);
-                on_event(OpenAiStreamDelta::Text(delta));
-            }
-            if let Some(tc_arr) = delta_obj.get("tool_calls").and_then(Value::as_array) {
-                for item in tc_arr {
+    if let Some(choices_val) = chunk.get("choices").filter(|v| !v.is_null()) {
+        let Some(choices) = choices_val.as_array() else {
+            return Err(GatewayError::Decode(
+                "invalid OpenAI SSE payload: 'choices' must be an array".to_string(),
+            ));
+        };
+        if let Some(choice) = choices.first() {
+            if let Some(delta_obj) = choice.get("delta") {
+                let reasoning = delta_obj
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .or_else(|| delta_obj.get("reasoning").and_then(Value::as_str));
+                if let Some(reasoning) = reasoning
+                    && !reasoning.is_empty()
+                {
                     *emitted_any_delta = true;
-                    let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let entry = acc.tool_calls.entry(index).or_default();
-                    if let Some(id) = item.get("id").and_then(Value::as_str)
-                        && !id.is_empty()
-                    {
-                        entry.id = id.to_string();
-                    }
-                    if let Some(func) = item.get("function") {
-                        if let Some(name) = func.get("name").and_then(Value::as_str)
-                            && !name.is_empty()
-                        {
-                            entry.name.push_str(name);
+                    acc.reasoning_content.push_str(reasoning);
+                    on_event(OpenAiStreamDelta::Reasoning(reasoning));
+                }
+                if let Some(delta) = delta_obj.get("content").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    *emitted_any_delta = true;
+                    acc.output_text.push_str(delta);
+                    on_event(OpenAiStreamDelta::Text(delta));
+                }
+                if let Some(tc_val) = delta_obj.get("tool_calls").filter(|v| !v.is_null()) {
+                    let Some(tc_arr) = tc_val.as_array() else {
+                        return Err(GatewayError::Decode(
+                            "invalid OpenAI SSE payload: 'delta.tool_calls' must be an array"
+                                .to_string(),
+                        ));
+                    };
+                    for item in tc_arr {
+                        if !item.is_object() {
+                            return Err(GatewayError::Decode(
+                                "invalid OpenAI SSE payload: tool call delta must be an object"
+                                    .to_string(),
+                            ));
                         }
-                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                            entry.arguments_buf.push_str(args);
+                        *emitted_any_delta = true;
+                        let index = parse_tool_index(item.get("index"), 0, "index")?;
+                        if !acc.tool_calls.contains_key(&index)
+                            && acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE
+                        {
+                            return Err(GatewayError::Decode(format!(
+                                "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+                            )));
+                        }
+                        let entry = acc.tool_calls.entry(index).or_default();
+                        if let Some(id) = item.get("id").and_then(Value::as_str)
+                            && !id.is_empty()
+                        {
+                            entry.id = id.to_string();
+                        }
+                        if let Some(func) = item.get("function") {
+                            if let Some(name) = func.get("name").and_then(Value::as_str)
+                                && !name.is_empty()
+                            {
+                                entry.name.push_str(name);
+                            }
+                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                entry.arguments_buf.push_str(args);
+                            }
                         }
                     }
                 }
             }
-        }
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            acc.finish_reason = Some(reason.to_string());
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                acc.finish_reason = Some(reason.to_string());
+            }
         }
     }
 
-    if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
-        if let Some(v) = usage.get("prompt_tokens").and_then(Value::as_u64) {
-            acc.total_input_tokens = Some(v);
-        }
-        if let Some(v) = usage.get("completion_tokens").and_then(Value::as_u64) {
-            acc.output_tokens = Some(v);
-        }
-        if let Some(v) = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-        {
-            acc.cached_input_tokens = Some(v);
+    if let Some(usage_val) = chunk.get("usage").filter(|v| !v.is_null()) {
+        match usage_val.as_object() {
+            Some(usage) => {
+                if let Some(v) =
+                    parse_optional_u64(usage, "prompt_tokens", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.total_input_tokens = Some(v);
+                }
+                if let Some(v) =
+                    parse_optional_u64(usage, "completion_tokens", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.output_tokens = Some(v);
+                }
+                let cached_detail = parse_nested_u64(
+                    usage,
+                    "prompt_tokens_details",
+                    "cached_tokens",
+                    &mut acc.usage.invalid_observed,
+                );
+                let cached_fallback = parse_optional_u64(
+                    usage,
+                    "prompt_cache_hit_tokens",
+                    &mut acc.usage.invalid_observed,
+                );
+                if let Some(v) = cached_detail.or(cached_fallback) {
+                    acc.usage.cached_input_tokens = Some(v);
+                }
+                let reasoning_detail = parse_nested_u64(
+                    usage,
+                    "completion_tokens_details",
+                    "reasoning_tokens",
+                    &mut acc.usage.invalid_observed,
+                );
+                let reasoning_fallback =
+                    parse_optional_u64(usage, "reasoning_tokens", &mut acc.usage.invalid_observed);
+                if let Some(v) = reasoning_detail.or(reasoning_fallback) {
+                    acc.usage.reasoning_tokens = Some(v);
+                }
+            }
+            None => acc.usage.mark_invalid(),
         }
     }
 
@@ -1209,16 +1296,136 @@ fn build_responses_user_content(text: &str, seg: &CanonicalSegment) -> Value {
     Value::Array(parts)
 }
 
-fn resolve_responses_tool_index(chunk: &Value, acc: &mut ResponsesAccum) -> usize {
-    if let Some(idx) = chunk.get("output_index").and_then(Value::as_u64) {
-        return idx as usize;
+fn resolve_responses_tool_index(
+    chunk: &Value,
+    acc: &mut ResponsesAccum,
+) -> Result<usize, GatewayError> {
+    if let Some(raw_idx) = chunk.get("output_index").filter(|v| !v.is_null()) {
+        return parse_tool_index(Some(raw_idx), 0, "output_index");
     }
     if let Some(item_id) = chunk.get("item_id").and_then(Value::as_str)
-        && let Some(&idx) = acc.item_id_to_index.get(item_id)
+        && !item_id.is_empty()
     {
-        return idx;
+        if let Some(&idx) = acc.item_id_to_index.get(item_id) {
+            return Ok(idx);
+        }
+        if acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
+            return Err(GatewayError::Decode(format!(
+                "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+            )));
+        }
+        let synthetic = acc.next_synthetic_index;
+        acc.next_synthetic_index = acc.next_synthetic_index.saturating_add(1);
+        acc.item_id_to_index.insert(item_id.to_string(), synthetic);
+        return Ok(synthetic);
     }
-    0
+    Ok(0)
+}
+
+fn ensure_responses_tool_slot(acc: &mut ResponsesAccum, idx: usize) -> Result<(), GatewayError> {
+    if !acc.tool_calls.contains_key(&idx) && acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
+        return Err(GatewayError::Decode(format!(
+            "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+        )));
+    }
+    Ok(())
+}
+
+fn migrate_responses_tool_slot(
+    acc: &mut ResponsesAccum,
+    item_id: Option<&str>,
+    explicit_idx: Option<usize>,
+) -> Result<usize, GatewayError> {
+    let existing = item_id
+        .filter(|s| !s.is_empty())
+        .and_then(|id| acc.item_id_to_index.get(id).copied());
+
+    let final_idx = match (explicit_idx, existing) {
+        (Some(target), Some(prev)) if target != prev => {
+            if let Some(prev_entry) = acc.tool_calls.remove(&prev) {
+                let dst = acc.tool_calls.entry(target).or_default();
+                if dst.id.is_empty() {
+                    dst.id = prev_entry.id;
+                }
+                if dst.name.is_empty() {
+                    dst.name = prev_entry.name;
+                }
+                if dst.arguments_buf.is_empty() {
+                    dst.arguments_buf = prev_entry.arguments_buf;
+                }
+            }
+            target
+        }
+        (Some(target), _) => target,
+        (None, Some(prev)) => prev,
+        (None, None) => {
+            if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+                if acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
+                    return Err(GatewayError::Decode(format!(
+                        "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+                    )));
+                }
+                let synthetic = acc.next_synthetic_index;
+                acc.next_synthetic_index = acc.next_synthetic_index.saturating_add(1);
+                acc.item_id_to_index.insert(id.to_string(), synthetic);
+                synthetic
+            } else {
+                acc.tool_calls.len()
+            }
+        }
+    };
+
+    if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+        acc.item_id_to_index.insert(id.to_string(), final_idx);
+    }
+    ensure_responses_tool_slot(acc, final_idx)?;
+    Ok(final_idx)
+}
+
+fn apply_responses_metadata_and_usage(resp_obj: &Value, acc: &mut ResponsesAccum) {
+    if let Some(model) = resp_obj.get("model").and_then(Value::as_str)
+        && !model.trim().is_empty()
+    {
+        acc.model = Some(model.to_string());
+    }
+    if let Some(status) = resp_obj.get("status").and_then(Value::as_str)
+        && !status.trim().is_empty()
+    {
+        acc.finish_reason = Some(status.to_string());
+    }
+    if let Some(usage_val) = resp_obj.get("usage").filter(|v| !v.is_null()) {
+        match usage_val.as_object() {
+            Some(usage) => {
+                if let Some(v) =
+                    parse_optional_u64(usage, "input_tokens", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.total_input_tokens = Some(v);
+                }
+                if let Some(v) = parse_nested_u64(
+                    usage,
+                    "input_tokens_details",
+                    "cached_tokens",
+                    &mut acc.usage.invalid_observed,
+                ) {
+                    acc.usage.cached_input_tokens = Some(v);
+                }
+                if let Some(v) =
+                    parse_optional_u64(usage, "output_tokens", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.output_tokens = Some(v);
+                }
+                if let Some(v) = parse_nested_u64(
+                    usage,
+                    "output_tokens_details",
+                    "reasoning_tokens",
+                    &mut acc.usage.invalid_observed,
+                ) {
+                    acc.usage.reasoning_tokens = Some(v);
+                }
+            }
+            None => acc.usage.mark_invalid(),
+        }
+    }
 }
 
 fn apply_openai_responses_sse_event<F>(
@@ -1270,20 +1477,15 @@ where
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
             {
                 *emitted_any_delta = true;
-                let idx = chunk
+                let explicit_idx = chunk
                     .get("output_index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(acc.tool_calls.len() as u64) as usize;
-                if let Some(item_id) = item.get("id").and_then(Value::as_str)
-                    && !item_id.is_empty()
-                {
-                    acc.item_id_to_index.insert(item_id.to_string(), idx);
-                }
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_tool_index(Some(v), 0, "output_index"))
+                    .transpose()?;
+                let item_id = item.get("id").and_then(Value::as_str);
+                let idx = migrate_responses_tool_slot(acc, item_id, explicit_idx)?;
                 let entry = acc.tool_calls.entry(idx).or_default();
-                if let Some(cid) = item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("id").and_then(Value::as_str))
+                if let Some(cid) = item.get("call_id").and_then(Value::as_str).or(item_id)
                     && !cid.is_empty()
                 {
                     entry.id = cid.to_string();
@@ -1295,6 +1497,7 @@ where
                 }
                 if let Some(args) = item.get("arguments").and_then(Value::as_str)
                     && !args.is_empty()
+                    && entry.arguments_buf.is_empty()
                 {
                     entry.arguments_buf = args.to_string();
                 }
@@ -1303,7 +1506,8 @@ where
         "response.function_call_arguments.delta" => {
             if let Some(delta) = chunk.get("delta").and_then(Value::as_str) {
                 *emitted_any_delta = true;
-                let idx = resolve_responses_tool_index(&chunk, acc);
+                let idx = resolve_responses_tool_index(&chunk, acc)?;
+                ensure_responses_tool_slot(acc, idx)?;
                 let entry = acc.tool_calls.entry(idx).or_default();
                 entry.arguments_buf.push_str(delta);
                 if let Some(cid) = chunk.get("call_id").and_then(Value::as_str)
@@ -1319,7 +1523,8 @@ where
             }
         }
         "response.function_call_arguments.done" => {
-            let idx = resolve_responses_tool_index(&chunk, acc);
+            let idx = resolve_responses_tool_index(&chunk, acc)?;
+            ensure_responses_tool_slot(acc, idx)?;
             let entry = acc.tool_calls.entry(idx).or_default();
             if let Some(args) = chunk.get("arguments").and_then(Value::as_str)
                 && !args.is_empty()
@@ -1343,21 +1548,15 @@ where
                 && item.get("type").and_then(Value::as_str) == Some("function_call")
             {
                 *emitted_any_delta = true;
-                let idx = chunk
+                let explicit_idx = chunk
                     .get("output_index")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .or_else(|| {
-                        item.get("id")
-                            .and_then(Value::as_str)
-                            .and_then(|id| acc.item_id_to_index.get(id).copied())
-                    })
-                    .unwrap_or(acc.tool_calls.len());
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_tool_index(Some(v), 0, "output_index"))
+                    .transpose()?;
+                let item_id = item.get("id").and_then(Value::as_str);
+                let idx = migrate_responses_tool_slot(acc, item_id, explicit_idx)?;
                 let entry = acc.tool_calls.entry(idx).or_default();
-                if let Some(cid) = item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| item.get("id").and_then(Value::as_str))
+                if let Some(cid) = item.get("call_id").and_then(Value::as_str).or(item_id)
                     && !cid.is_empty()
                 {
                     entry.id = cid.to_string();
@@ -1374,33 +1573,12 @@ where
                 }
             }
         }
-        "response.completed" => {
+        "response.created"
+        | "response.in_progress"
+        | "response.completed"
+        | "response.incomplete" => {
             let resp_obj = chunk.get("response").unwrap_or(&chunk);
-            if let Some(model) = resp_obj.get("model").and_then(Value::as_str)
-                && !model.trim().is_empty()
-            {
-                acc.model = Some(model.to_string());
-            }
-            if let Some(status) = resp_obj.get("status").and_then(Value::as_str)
-                && !status.trim().is_empty()
-            {
-                acc.finish_reason = Some(status.to_string());
-            }
-            if let Some(usage) = resp_obj.get("usage").and_then(Value::as_object) {
-                if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
-                    acc.total_input_tokens = Some(v);
-                }
-                if let Some(v) = usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    acc.cached_input_tokens = Some(v);
-                }
-                if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
-                    acc.output_tokens = Some(v);
-                }
-            }
+            apply_responses_metadata_and_usage(resp_obj, acc);
         }
         "error" | "response.failed" => {
             let msg = chunk
@@ -1610,77 +1788,130 @@ where
         acc.model = Some(model.to_string());
     }
 
-    if let Some(candidate) = chunk
-        .get("candidates")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-    {
-        if let Some(parts) = candidate
-            .get("content")
-            .and_then(|c| c.get("parts"))
-            .and_then(Value::as_array)
-        {
-            for part in parts {
-                if let Some(text) = part.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    *emitted_any_delta = true;
-                    let is_thought = part
-                        .get("thought")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if is_thought {
-                        acc.reasoning_content.push_str(text);
-                        on_event(OpenAiStreamDelta::Reasoning(text));
-                    } else {
-                        acc.output_text.push_str(text);
-                        on_event(OpenAiStreamDelta::Text(text));
+    if let Some(candidates_val) = chunk.get("candidates").filter(|v| !v.is_null()) {
+        let Some(candidates) = candidates_val.as_array() else {
+            return Err(GatewayError::Decode(
+                "invalid Gemini SSE payload: 'candidates' must be an array".to_string(),
+            ));
+        };
+        if let Some(candidate) = candidates.first() {
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        *emitted_any_delta = true;
+                        let is_thought = part
+                            .get("thought")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_thought {
+                            acc.reasoning_content.push_str(text);
+                            on_event(OpenAiStreamDelta::Reasoning(text));
+                        } else {
+                            acc.output_text.push_str(text);
+                            on_event(OpenAiStreamDelta::Text(text));
+                        }
+                    }
+                    if let Some(fc_val) = part.get("functionCall").filter(|v| !v.is_null()) {
+                        let Some(fc) = fc_val.as_object() else {
+                            return Err(GatewayError::Decode(
+                                "invalid Gemini SSE payload: 'functionCall' must be an object"
+                                    .to_string(),
+                            ));
+                        };
+                        let Some(name) = fc
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        else {
+                            return Err(GatewayError::Decode(
+                                "invalid Gemini functionCall: missing non-empty name".to_string(),
+                            ));
+                        };
+                        if acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
+                            return Err(GatewayError::Decode(format!(
+                                "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
+                            )));
+                        }
+                        let args = match fc.get("args") {
+                            None | Some(Value::Null) => json!({}),
+                            Some(Value::Object(_)) => {
+                                fc.get("args").cloned().unwrap_or_else(|| json!({}))
+                            }
+                            Some(Value::String(raw_args)) => {
+                                parse_tool_arguments_object(raw_args, name)?
+                            }
+                            Some(_) => {
+                                return Err(GatewayError::Decode(format!(
+                                    "malformed Gemini functionCall args for '{name}': expected JSON object"
+                                )));
+                            }
+                        };
+                        *emitted_any_delta = true;
+                        let access_mode = active_tools
+                            .iter()
+                            .find(|s| s.name == name)
+                            .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
+                        let call_id = fc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("gemini_call_{}", acc.tool_calls.len()));
+                        let call = ToolCallRequest {
+                            call_id,
+                            tool_name: name.to_string(),
+                            arguments: args,
+                            access_mode,
+                            timeout_ms: None,
+                        };
+                        call.validate()?;
+                        acc.tool_calls.push(call);
                     }
                 }
-                if let Some(fc) = part.get("functionCall").and_then(Value::as_object)
-                    && let Some(name) = fc.get("name").and_then(Value::as_str)
-                    && !name.trim().is_empty()
-                {
-                    *emitted_any_delta = true;
-                    let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                    let access_mode = active_tools
-                        .iter()
-                        .find(|s| s.name == name)
-                        .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
-                    let call_id = fc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("gemini_call_{}", acc.tool_calls.len()));
-                    let call = ToolCallRequest {
-                        call_id,
-                        tool_name: name.to_string(),
-                        arguments: args,
-                        access_mode,
-                        timeout_ms: None,
-                    };
-                    call.validate()?;
-                    acc.tool_calls.push(call);
-                }
             }
-        }
-        if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
-            && !reason.trim().is_empty()
-        {
-            acc.finish_reason = Some(reason.to_string());
+            if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str)
+                && !reason.trim().is_empty()
+            {
+                acc.finish_reason = Some(reason.to_string());
+            }
         }
     }
 
-    if let Some(usage) = chunk.get("usageMetadata").and_then(Value::as_object) {
-        if let Some(v) = usage.get("promptTokenCount").and_then(Value::as_u64) {
-            acc.total_input_tokens = Some(v);
-        }
-        if let Some(v) = usage.get("cachedContentTokenCount").and_then(Value::as_u64) {
-            acc.cached_input_tokens = Some(v);
-        }
-        if let Some(v) = usage.get("candidatesTokenCount").and_then(Value::as_u64) {
-            acc.output_tokens = Some(v);
+    if let Some(usage_val) = chunk.get("usageMetadata").filter(|v| !v.is_null()) {
+        match usage_val.as_object() {
+            Some(usage) => {
+                if let Some(v) =
+                    parse_optional_u64(usage, "promptTokenCount", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.total_input_tokens = Some(v);
+                }
+                if let Some(v) = parse_optional_u64(
+                    usage,
+                    "cachedContentTokenCount",
+                    &mut acc.usage.invalid_observed,
+                ) {
+                    acc.usage.cached_input_tokens = Some(v);
+                }
+                if let Some(v) = parse_optional_u64(
+                    usage,
+                    "candidatesTokenCount",
+                    &mut acc.usage.invalid_observed,
+                ) {
+                    acc.usage.output_tokens = Some(v);
+                }
+                if let Some(v) =
+                    parse_optional_u64(usage, "thoughtsTokenCount", &mut acc.usage.invalid_observed)
+                {
+                    acc.usage.reasoning_tokens = Some(v);
+                }
+            }
+            None => acc.usage.mark_invalid(),
         }
     }
 
