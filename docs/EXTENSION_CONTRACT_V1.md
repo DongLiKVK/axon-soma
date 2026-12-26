@@ -13,14 +13,29 @@
 ## 受支持的 v1 能力
 
 - `skills.v1`：声明式提示词片段，统一以 `SegmentKind::Developer` + `TrustTier::Tool` 注入（按 `(ext_id, skill_id)` 确定性排序以保持 KV-Cache 前缀稳定，绝不冒充 `System` 或 `User`）。
+  - **静态校验与 HarnessTax 提示词体积门禁**（`validate_skill_package` / `lint_skills_directory` / `lint_workspace_skills` / `lint_extension_manifest_v1`）：
+    - 校验 `SKILL.md` YAML frontmatter 存在且包含非空 `name` 与 `description`。
+    - 检测跨包 / 跨目录重名冲突（`duplicate_skill_name`）、路径穿越与符号链接逃逸（`path_traversal`）。
+    - 执行提示词体积门禁（默认：单 Skill 描述 `> 512 B` 告警、正文 `> 16 KiB` 告警、`> 64 KiB` 报错；目录合计正文 `> 64 KiB` 告警），防止第三方 Skill 悄悄膨胀系统提示词拉高 HarnessTax。
 - `mcp.stdio.v1`：进程外 MCP stdio JSON-RPC 2.0 运行时（纯 Rust 零新依赖实现）：
   - 启动前 `env_clear()`，仅保留最小系统基础变量（Windows：`PATH`/`SYSTEMROOT`/`COMSPEC`/`TEMP`/`TMP`/`PATHEXT`；非 Windows：`PATH`/`HOME`/`TMPDIR`/`LANG`），并仅透传 `env_keys` 中明确声明且不含敏感保留前缀（`AXON_`、`SOMA_INTERNAL_`、`AWS_SECRET_`、`AWS_SESSION_`、`LD_`、`DYLD_` 等）与敏感密钥名的变量。
   - 禁止空命令、shell 元字符（`| & ; \` $ > < \r \n`）、重复 server 名及参数中的 NUL 字节。
   - 外部工具统一命名空间化为 `ext.<ext_id>.<server_name>.<tool_name>`，严禁覆盖内置工具名（`list_files`/`read_file`/`search_text`/`write_file`/`run_command`）。
   - 权限判定：仅当 server 声明 `read_only_hint: true` **且**工具未声明 `destructiveHint: true` 或 `readOnlyHint: false` 时允许映射为 `ReadOnly`；其余一律强制映射为 `Mutating`，进入 `PendingToolApproval` 等待用户显式确认后才发送 `tools/call`。
-  - 默认超时 `15_000 ms`（可通过 `mcp_servers[].timeout_ms` 按 server 配置，范围 `100..=120_000 ms`），输出执行 L0 密钥脱敏，超过 `4 KiB` 自动卸载到 `ResultStore`。
+  - 默认请求超时 `15_000 ms`（`initialize` 握手默认超时 `10_000 ms`，可通过 `mcp_servers[].timeout_ms` 按 server 配置，范围 `100..=120_000 ms`）；握手时校验协商的 `protocolVersion`（支持 `2024-11-05`、`2025-03-26`），不匹配或缺失立即终止进程并输出诊断。
+  - **崩溃退避与僵尸回收**：`McpRuntime` 维护按扩展计数的崩溃指数退避与熔断上限（默认 `max_restarts: 3`、`base_backoff_ms: 500`、`max_backoff_ms: 30_000`、`reset_window_ms: 60_000`）；`reap_dead_processes()` 与调用前 `try_wait()` 主动回收已意外退出的子进程句柄，防止僵尸进程泄漏。
+  - 输出执行 L0 密钥脱敏，超过 `4 KiB` 自动卸载到 `ResultStore`。
   - 任一子进程启动失败、握手超时、运行中崩溃或返回非法 JSON-RPC 帧时，仅将该扩展隔离为 `degraded` 并硬杀整棵进程树（Windows：`taskkill /PID <pid> /T /F` + `kill()`/`wait()`）。
   - 每个子进程绑定 `ExtensionScope.scope_id`：停用、卸载、`reload()` 清单变更或 `SessionBridge` 析构时立即彻底回收。
+- `mcp.http.v1`：远程 Streamable HTTP/SSE MCP 客户端（纯 Rust 零新依赖实现）：
+  - `Mcp-Session-Id` 失效（HTTP `404` / `410`）时自动清空旧会话并执行**最多一次** `initialize` 重握手后重试原 RPC，避免无限循环。
+  - 对 HTTP `429` / `502` / `503` 执行有限指数退避重试（默认最多 `3` 次、`200 ms..=2_000 ms`，尊重整数秒 `Retry-After` 响应头，且不突破总超时预算）；非重试类 `4xx`（如 `401`/`403`）直接快速失败。
+  - 使用 `SseDecoder::with_max_frame_bytes` 强制执行单帧 SSE 大小硬上限（默认 `256 KiB`），防范恶意或异常长帧耗尽内存。
+  - 所有 `Debug` 输出、诊断文本与错误体均对 `Authorization` / `Proxy-Authorization` / `X-API-Key` / `Cookie` / `Set-Cookie` 及 `Bearer` / `Basic` 凭据与原始 `auth_env` 值执行脱敏（`[REDACTED]`）。
+- `hooks.v1`：确定性生命周期子进程钩子（`pre_tool_use` / `post_tool_use` / `stop`）：
+  - `stdin` 异步写入、`stdout`/`stderr` 带硬上限与停止标志的后台线程读取（默认 `64 KiB` / 流），结合 `try_wait` 轮询超时硬截断与进程树清理，确保挂起钩子或其孙进程不会阻塞主循环。
+  - 明确区分三类结果（`HookOutcomeKind`）：`Allow`、`PolicyBlock`（退出码 `2` 或 JSON `decision: "deny" | "block"`，`ok: true`，不标为扩展降级）与 `RuntimeError`（命令非法、启动失败、超时、非预期非零退出、信号终止、畸形 JSON 控制输出；`ok: false` 并记入 `degraded_extensions`）。
+  - 畸形 JSON 对象输出（如以 `{` 开头但解析失败或含非法 `decision` 值）显式归类为 `RuntimeError(MalformedOutput)`，严禁静默吞错。
 - `presets.routing.v1`：建议性路由与成本档位提示（`ExtensionsOverview.active_routing_hints`，`advisory_only: true`）；成本档位强制收敛为 `free_pool`，永不覆盖用户 `/v1/gateway` 配置或自动升级付费档位。
 - `ui.theme.v1`：白名单 CSS 主题变量（`theme_tokens`）：
   - 仅允许键：`--accent`、`--accent-soft`、`--accent-ink`、`--bg-canvas`、`--bg-rail`、`--bg-surface`、`--bg-user-bubble`。

@@ -8,6 +8,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::SomaError;
+pub use crate::skills_discovery::{
+    DEFAULT_SKILL_BODY_ERROR_BYTES, DEFAULT_SKILL_BODY_WARN_BYTES, DEFAULT_SKILL_DESC_WARN_BYTES,
+    DEFAULT_SKILLS_TOTAL_WARN_BYTES, SkillDiagnostic, SkillDiagnosticSeverity, SkillLintLimits,
+    SkillValidationReport, SkillsDirectoryLintReport, lint_skills_directory,
+    lint_skills_directory_with_limits, lint_workspace_skills, validate_skill_package,
+    validate_skill_package_with_limits,
+};
 
 /// Current stable major contract version for declarative Axon Soma extensions.
 pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
@@ -781,6 +788,39 @@ pub fn validate_manifest_v1(
         }
     }
 
+    let mut seen_skill_ids = BTreeSet::new();
+    for skill in &manifest.skills {
+        let skill_id = skill.id.trim();
+        if skill_id.is_empty() || skill.title.trim().is_empty() {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("extension skill '{}' has empty id or title", skill.id),
+            ));
+        }
+        if crate::skills_discovery::contains_traversal_token(skill_id) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("extension skill id '{skill_id}' contains forbidden path traversal token"),
+            ));
+        }
+        if !seen_skill_ids.insert(skill_id.to_string()) {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!("duplicate extension skill id '{skill_id}' in manifest"),
+            ));
+        }
+        if skill.prompt_fragment.len() > DEFAULT_SKILL_BODY_ERROR_BYTES {
+            return Err((
+                ExtensionHealth::Degraded,
+                format!(
+                    "extension skill '{skill_id}' prompt_fragment is {} bytes (hard limit: {} bytes)",
+                    skill.prompt_fragment.len(),
+                    DEFAULT_SKILL_BODY_ERROR_BYTES
+                ),
+            ));
+        }
+    }
+
     let mut seen_servers = BTreeSet::new();
     for server in &manifest.mcp_servers {
         let srv_name = server.name.trim();
@@ -910,6 +950,138 @@ pub fn validate_manifest_v1(
     }
 
     Ok(())
+}
+
+/// Statically lints a parsed v1 extension manifest using [`SkillLintLimits::default`].
+#[must_use]
+pub fn lint_extension_manifest_v1(manifest: &ExtensionManifestV1) -> Vec<SkillDiagnostic> {
+    lint_extension_manifest_v1_with_limits(manifest, &SkillLintLimits::default())
+}
+
+/// Statically lints a parsed v1 extension manifest, surfacing manifest validation errors,
+/// skill ID collisions, path traversal tokens, and HarnessTax prompt-volume diagnostics.
+#[must_use]
+pub fn lint_extension_manifest_v1_with_limits(
+    manifest: &ExtensionManifestV1,
+    limits: &SkillLintLimits,
+) -> Vec<SkillDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let manifest_path = PathBuf::from(format!("extension:{}/{MANIFEST_FILE_NAME}", manifest.id));
+
+    if let Err((_health, message)) = validate_manifest_v1(manifest) {
+        diagnostics.push(SkillDiagnostic {
+            code: "invalid_manifest".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: manifest_path.clone(),
+            message,
+            byte_count: None,
+        });
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut total_bytes = 0usize;
+    for skill in &manifest.skills {
+        let skill_id = skill.id.trim();
+        let skill_path = PathBuf::from(format!("extension:{}/skills/{skill_id}", manifest.id));
+        if skill_id.is_empty() {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_frontmatter_name".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: skill_path.clone(),
+                message: "extension skill entry has empty 'id'".to_string(),
+                byte_count: None,
+            });
+        } else if crate::skills_discovery::contains_traversal_token(skill_id) {
+            diagnostics.push(SkillDiagnostic {
+                code: "path_traversal".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: Some(skill_id.to_string()),
+                path: skill_path.clone(),
+                message: format!(
+                    "extension skill id '{skill_id}' contains forbidden path traversal token"
+                ),
+                byte_count: None,
+            });
+        } else if !seen_ids.insert(skill_id.to_string()) {
+            diagnostics.push(SkillDiagnostic {
+                code: "duplicate_skill_name".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: Some(skill_id.to_string()),
+                path: skill_path.clone(),
+                message: format!(
+                    "duplicate skill id '{skill_id}' in extension '{}'",
+                    manifest.id
+                ),
+                byte_count: None,
+            });
+        }
+
+        if skill.title.trim().is_empty() {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_frontmatter_description".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: (!skill_id.is_empty()).then(|| skill_id.to_string()),
+                path: skill_path.clone(),
+                message: format!("extension skill '{skill_id}' has empty 'title'"),
+                byte_count: None,
+            });
+        }
+
+        let frag_bytes = skill.prompt_fragment.len();
+        total_bytes = total_bytes.saturating_add(frag_bytes);
+        if skill.prompt_fragment.trim().is_empty() {
+            diagnostics.push(SkillDiagnostic {
+                code: "empty_skill_body".to_string(),
+                severity: SkillDiagnosticSeverity::Warning,
+                skill_name: (!skill_id.is_empty()).then(|| skill_id.to_string()),
+                path: skill_path.clone(),
+                message: format!("extension skill '{skill_id}' prompt_fragment is empty"),
+                byte_count: Some(frag_bytes),
+            });
+        } else if frag_bytes > limits.max_body_error_bytes {
+            diagnostics.push(SkillDiagnostic {
+                code: "prompt_body_oversize_error".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: (!skill_id.is_empty()).then(|| skill_id.to_string()),
+                path: skill_path,
+                message: format!(
+                    "extension skill '{skill_id}' prompt_fragment is {frag_bytes} bytes (hard limit: {} bytes)",
+                    limits.max_body_error_bytes
+                ),
+                byte_count: Some(frag_bytes),
+            });
+        } else if frag_bytes > limits.max_body_warn_bytes {
+            diagnostics.push(SkillDiagnostic {
+                code: "prompt_body_oversize_warn".to_string(),
+                severity: SkillDiagnosticSeverity::Warning,
+                skill_name: (!skill_id.is_empty()).then(|| skill_id.to_string()),
+                path: skill_path,
+                message: format!(
+                    "extension skill '{skill_id}' prompt_fragment is {frag_bytes} bytes (warning threshold: {} bytes)",
+                    limits.max_body_warn_bytes
+                ),
+                byte_count: Some(frag_bytes),
+            });
+        }
+    }
+
+    if total_bytes > limits.max_total_warn_bytes {
+        diagnostics.push(SkillDiagnostic {
+            code: "total_prompt_budget_exceeded".to_string(),
+            severity: SkillDiagnosticSeverity::Warning,
+            skill_name: None,
+            path: manifest_path,
+            message: format!(
+                "extension '{}' combined skill prompt_fragments total {total_bytes} bytes (warning budget: {} bytes)",
+                manifest.id, limits.max_total_warn_bytes
+            ),
+            byte_count: Some(total_bytes),
+        });
+    }
+
+    diagnostics
 }
 
 /// Validates allowlisted `ui.theme.v1` CSS variable keys and safe color literal values.

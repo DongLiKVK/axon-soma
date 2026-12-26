@@ -1,13 +1,134 @@
 //! Multi-level instructions, `SKILL.md` progressive discovery, and custom `/commands` expansion
 //! for Harness v3.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::SomaError;
+
+/// Default warning threshold for a single `SKILL.md` body (16 KiB).
+pub const DEFAULT_SKILL_BODY_WARN_BYTES: usize = 16 * 1024;
+
+/// Default hard error threshold for a single `SKILL.md` body (64 KiB).
+pub const DEFAULT_SKILL_BODY_ERROR_BYTES: usize = 64 * 1024;
+
+/// Default warning threshold for a skill description in frontmatter (512 bytes).
+pub const DEFAULT_SKILL_DESC_WARN_BYTES: usize = 512;
+
+/// Default warning threshold for combined skill bodies across a directory (64 KiB).
+pub const DEFAULT_SKILLS_TOTAL_WARN_BYTES: usize = 64 * 1024;
+
+const MAX_SKILL_NAME_BYTES: usize = 64;
+const MAX_SKILL_SYMLINK_CHECK_DEPTH: usize = 3;
+
+/// Severity level for a static skill or extension prompt diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillDiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+/// Structured static validation diagnostic for a `SKILL.md` package or extension manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDiagnostic {
+    pub code: String,
+    pub severity: SkillDiagnosticSeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    pub path: PathBuf,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_count: Option<usize>,
+}
+
+/// Byte thresholds enforcing HarnessTax prompt-volume discipline on skills and extensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillLintLimits {
+    pub max_body_warn_bytes: usize,
+    pub max_body_error_bytes: usize,
+    pub max_description_warn_bytes: usize,
+    pub max_total_warn_bytes: usize,
+}
+
+impl Default for SkillLintLimits {
+    fn default() -> Self {
+        Self {
+            max_body_warn_bytes: DEFAULT_SKILL_BODY_WARN_BYTES,
+            max_body_error_bytes: DEFAULT_SKILL_BODY_ERROR_BYTES,
+            max_description_warn_bytes: DEFAULT_SKILL_DESC_WARN_BYTES,
+            max_total_warn_bytes: DEFAULT_SKILLS_TOTAL_WARN_BYTES,
+        }
+    }
+}
+
+/// Static validation report for a single `SKILL.md` package directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillValidationReport {
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    pub package_dir: PathBuf,
+    pub body_bytes: usize,
+    pub description_bytes: usize,
+    #[serde(default)]
+    pub diagnostics: Vec<SkillDiagnostic>,
+}
+
+impl SkillValidationReport {
+    /// Returns `true` if any diagnostic has [`SkillDiagnosticSeverity::Error`].
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == SkillDiagnosticSeverity::Error)
+    }
+
+    /// Returns `true` if any diagnostic has [`SkillDiagnosticSeverity::Warning`].
+    #[must_use]
+    pub fn has_warnings(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == SkillDiagnosticSeverity::Warning)
+    }
+}
+
+/// Aggregated static lint report across one or more skills directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsDirectoryLintReport {
+    pub valid: bool,
+    #[serde(default)]
+    pub scanned_dirs: Vec<PathBuf>,
+    pub packages_checked: usize,
+    pub total_body_bytes: usize,
+    #[serde(default)]
+    pub diagnostics: Vec<SkillDiagnostic>,
+    #[serde(default)]
+    pub packages: Vec<SkillValidationReport>,
+}
+
+impl SkillsDirectoryLintReport {
+    /// Returns the total number of error diagnostics across the report.
+    #[must_use]
+    pub fn error_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == SkillDiagnosticSeverity::Error)
+            .count()
+    }
+
+    /// Returns the total number of warning diagnostics across the report.
+    #[must_use]
+    pub fn warning_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == SkillDiagnosticSeverity::Warning)
+            .count()
+    }
+}
 
 /// Maximum subdirectory walk depth relative to `workspace_root` (depth 0).
 const MAX_INSTRUCTION_WALK_DEPTH: usize = 4;
@@ -240,6 +361,403 @@ pub fn read_skill_body(
     Ok(truncated.to_string())
 }
 
+/// Statically validates a single skill package directory using [`SkillLintLimits::default`].
+#[must_use]
+pub fn validate_skill_package(package_dir: &Path) -> SkillValidationReport {
+    validate_skill_package_with_limits(package_dir, &SkillLintLimits::default())
+}
+
+/// Statically validates a single skill package directory against custom prompt-volume limits.
+#[must_use]
+pub fn validate_skill_package_with_limits(
+    package_dir: &Path,
+    limits: &SkillLintLimits,
+) -> SkillValidationReport {
+    let mut diagnostics = Vec::new();
+    let mut skill_name = None;
+    let mut body_bytes = 0usize;
+    let mut description_bytes = 0usize;
+
+    if contains_parent_dir_component(package_dir) {
+        diagnostics.push(SkillDiagnostic {
+            code: "path_traversal".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: package_dir.to_path_buf(),
+            message: format!(
+                "skill package path contains parent directory traversal ('..'): {}",
+                package_dir.display()
+            ),
+            byte_count: None,
+        });
+        return SkillValidationReport {
+            valid: false,
+            skill_name,
+            package_dir: package_dir.to_path_buf(),
+            body_bytes,
+            description_bytes,
+            diagnostics,
+        };
+    }
+
+    let skill_file = package_dir.join("SKILL.md");
+    let canonical_pkg = match fs::canonicalize(package_dir) {
+        Ok(path) if path.is_dir() => path,
+        Ok(_) => {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_skill_file".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: package_dir.to_path_buf(),
+                message: format!(
+                    "skill package path is not a directory: {}",
+                    package_dir.display()
+                ),
+                byte_count: None,
+            });
+            return SkillValidationReport {
+                valid: false,
+                skill_name,
+                package_dir: package_dir.to_path_buf(),
+                body_bytes,
+                description_bytes,
+                diagnostics,
+            };
+        }
+        Err(err) => {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_skill_file".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: package_dir.to_path_buf(),
+                message: format!(
+                    "skill package directory cannot be accessed '{}': {err}",
+                    package_dir.display()
+                ),
+                byte_count: None,
+            });
+            return SkillValidationReport {
+                valid: false,
+                skill_name,
+                package_dir: package_dir.to_path_buf(),
+                body_bytes,
+                description_bytes,
+                diagnostics,
+            };
+        }
+    };
+
+    check_nested_symlink_escapes(&canonical_pkg, &canonical_pkg, 0, &mut diagnostics);
+
+    let skill_meta = match fs::symlink_metadata(&skill_file) {
+        Ok(meta) => meta,
+        Err(err) => {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_skill_file".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: skill_file,
+                message: format!("missing or unreadable SKILL.md: {err}"),
+                byte_count: None,
+            });
+            return SkillValidationReport {
+                valid: false,
+                skill_name,
+                package_dir: package_dir.to_path_buf(),
+                body_bytes,
+                description_bytes,
+                diagnostics,
+            };
+        }
+    };
+
+    let canonical_skill = match fs::canonicalize(&skill_file) {
+        Ok(path) => path,
+        Err(err) => {
+            let code = if skill_meta.file_type().is_symlink() {
+                "path_traversal"
+            } else {
+                "missing_skill_file"
+            };
+            diagnostics.push(SkillDiagnostic {
+                code: code.to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: skill_file,
+                message: format!("failed to resolve SKILL.md target: {err}"),
+                byte_count: None,
+            });
+            return SkillValidationReport {
+                valid: false,
+                skill_name,
+                package_dir: package_dir.to_path_buf(),
+                body_bytes,
+                description_bytes,
+                diagnostics,
+            };
+        }
+    };
+
+    if !canonical_skill.starts_with(&canonical_pkg) {
+        diagnostics.push(SkillDiagnostic {
+            code: "path_traversal".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: skill_file,
+            message: format!(
+                "SKILL.md resolves outside package directory '{}': {}",
+                canonical_pkg.display(),
+                canonical_skill.display()
+            ),
+            byte_count: None,
+        });
+        return SkillValidationReport {
+            valid: false,
+            skill_name,
+            package_dir: package_dir.to_path_buf(),
+            body_bytes,
+            description_bytes,
+            diagnostics,
+        };
+    }
+
+    if !canonical_skill.is_file() {
+        diagnostics.push(SkillDiagnostic {
+            code: "missing_skill_file".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: skill_file,
+            message: "SKILL.md is not a regular file".to_string(),
+            byte_count: None,
+        });
+        return SkillValidationReport {
+            valid: false,
+            skill_name,
+            package_dir: package_dir.to_path_buf(),
+            body_bytes,
+            description_bytes,
+            diagnostics,
+        };
+    }
+
+    let raw = match fs::read_to_string(&canonical_skill) {
+        Ok(content) => content,
+        Err(err) => {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_skill_file".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: skill_file,
+                message: format!("failed to read SKILL.md as UTF-8: {err}"),
+                byte_count: None,
+            });
+            return SkillValidationReport {
+                valid: false,
+                skill_name,
+                package_dir: package_dir.to_path_buf(),
+                body_bytes,
+                description_bytes,
+                diagnostics,
+            };
+        }
+    };
+
+    let (has_frontmatter, meta, body) = parse_frontmatter_with_presence(&raw);
+    body_bytes = body.len();
+
+    if !has_frontmatter {
+        diagnostics.push(SkillDiagnostic {
+            code: "missing_frontmatter".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: skill_file.clone(),
+            message: "SKILL.md is missing YAML frontmatter delimited by '---'".to_string(),
+            byte_count: None,
+        });
+    } else {
+        let parsed_name = meta
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if let Some(name) = parsed_name {
+            skill_name = Some(name.to_string());
+            if contains_traversal_token(name) {
+                diagnostics.push(SkillDiagnostic {
+                    code: "path_traversal".to_string(),
+                    severity: SkillDiagnosticSeverity::Error,
+                    skill_name: skill_name.clone(),
+                    path: skill_file.clone(),
+                    message: format!("skill name '{name}' contains forbidden path traversal token"),
+                    byte_count: None,
+                });
+            } else if name.len() > MAX_SKILL_NAME_BYTES || name.chars().any(char::is_control) {
+                diagnostics.push(SkillDiagnostic {
+                    code: "invalid_skill_name".to_string(),
+                    severity: SkillDiagnosticSeverity::Error,
+                    skill_name: skill_name.clone(),
+                    path: skill_file.clone(),
+                    message: format!(
+                        "skill name '{name}' must be 1..={MAX_SKILL_NAME_BYTES} bytes without control characters"
+                    ),
+                    byte_count: None,
+                });
+            }
+        } else {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_frontmatter_name".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: skill_file.clone(),
+                message: "SKILL.md frontmatter is missing required non-empty 'name' field"
+                    .to_string(),
+                byte_count: None,
+            });
+        }
+
+        let parsed_desc = meta
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty());
+        if let Some(desc) = parsed_desc {
+            description_bytes = desc.len();
+            if description_bytes > limits.max_description_warn_bytes {
+                diagnostics.push(SkillDiagnostic {
+                    code: "prompt_description_oversize".to_string(),
+                    severity: SkillDiagnosticSeverity::Warning,
+                    skill_name: skill_name.clone(),
+                    path: skill_file.clone(),
+                    message: format!(
+                        "skill description is {description_bytes} bytes (warning threshold: {} bytes)",
+                        limits.max_description_warn_bytes
+                    ),
+                    byte_count: Some(description_bytes),
+                });
+            }
+        } else {
+            diagnostics.push(SkillDiagnostic {
+                code: "missing_frontmatter_description".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: skill_name.clone(),
+                path: skill_file.clone(),
+                message: "SKILL.md frontmatter is missing required non-empty 'description' field"
+                    .to_string(),
+                byte_count: None,
+            });
+        }
+    }
+
+    if body.trim().is_empty() {
+        diagnostics.push(SkillDiagnostic {
+            code: "empty_skill_body".to_string(),
+            severity: SkillDiagnosticSeverity::Warning,
+            skill_name: skill_name.clone(),
+            path: skill_file.clone(),
+            message: "SKILL.md body is empty".to_string(),
+            byte_count: Some(body_bytes),
+        });
+    }
+
+    if body_bytes > limits.max_body_error_bytes {
+        diagnostics.push(SkillDiagnostic {
+            code: "prompt_body_oversize_error".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: skill_name.clone(),
+            path: skill_file,
+            message: format!(
+                "SKILL.md body is {body_bytes} bytes (hard limit: {} bytes); reduces HarnessTax budget",
+                limits.max_body_error_bytes
+            ),
+            byte_count: Some(body_bytes),
+        });
+    } else if body_bytes > limits.max_body_warn_bytes {
+        diagnostics.push(SkillDiagnostic {
+            code: "prompt_body_oversize_warn".to_string(),
+            severity: SkillDiagnosticSeverity::Warning,
+            skill_name: skill_name.clone(),
+            path: skill_file,
+            message: format!(
+                "SKILL.md body is {body_bytes} bytes (warning threshold: {} bytes); review HarnessTax impact",
+                limits.max_body_warn_bytes
+            ),
+            byte_count: Some(body_bytes),
+        });
+    }
+
+    let valid = !diagnostics
+        .iter()
+        .any(|d| d.severity == SkillDiagnosticSeverity::Error);
+
+    SkillValidationReport {
+        valid,
+        skill_name,
+        package_dir: package_dir.to_path_buf(),
+        body_bytes,
+        description_bytes,
+        diagnostics,
+    }
+}
+
+/// Statically lints a single skills root directory using [`SkillLintLimits::default`].
+#[must_use]
+pub fn lint_skills_directory(skills_root: &Path) -> SkillsDirectoryLintReport {
+    lint_skills_directory_with_limits(skills_root, &SkillLintLimits::default())
+}
+
+/// Statically lints a single skills root directory against custom prompt-volume limits.
+#[must_use]
+pub fn lint_skills_directory_with_limits(
+    skills_root: &Path,
+    limits: &SkillLintLimits,
+) -> SkillsDirectoryLintReport {
+    let mut report = SkillsDirectoryLintReport {
+        valid: true,
+        scanned_dirs: vec![skills_root.to_path_buf()],
+        packages_checked: 0,
+        total_body_bytes: 0,
+        diagnostics: Vec::new(),
+        packages: Vec::new(),
+    };
+    let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
+    lint_single_skills_root(skills_root, limits, &mut seen_names, &mut report);
+    finalize_directory_lint_report(&mut report, skills_root, limits);
+    report
+}
+
+/// Statically lints all global and workspace skills directories (`<global>/skills`,
+/// `<workspace>/.agents/skills`, `<workspace>/.soma/skills`) and flags cross-directory name collisions.
+#[must_use]
+pub fn lint_workspace_skills(
+    workspace_root: &Path,
+    global_dir: Option<&Path>,
+    limits: &SkillLintLimits,
+) -> SkillsDirectoryLintReport {
+    let mut roots = Vec::new();
+    if let Some(global) = global_dir {
+        roots.push(global.join("skills"));
+    }
+    roots.push(workspace_root.join(".agents").join("skills"));
+    roots.push(workspace_root.join(".soma").join("skills"));
+
+    let mut report = SkillsDirectoryLintReport {
+        valid: true,
+        scanned_dirs: roots.clone(),
+        packages_checked: 0,
+        total_body_bytes: 0,
+        diagnostics: Vec::new(),
+        packages: Vec::new(),
+    };
+    let mut seen_names: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for root in &roots {
+        if root.exists() {
+            lint_single_skills_root(root, limits, &mut seen_names, &mut report);
+        }
+    }
+    finalize_directory_lint_report(&mut report, workspace_root, limits);
+    report
+}
+
 /// Discovers custom slash commands from `<global_dir>/commands/*.md` and
 /// `<workspace_root>/.soma/commands/*.md`. Workspace commands override global commands with the
 /// same name.
@@ -468,6 +986,217 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
+fn contains_parent_dir_component(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+pub(crate) fn contains_traversal_token(value: &str) -> bool {
+    value.contains("..") || value.contains('/') || value.contains('\\') || value.contains('\0')
+}
+
+fn check_nested_symlink_escapes(
+    dir: &Path,
+    canonical_pkg: &Path,
+    depth: usize,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) {
+    if depth >= MAX_SKILL_SYMLINK_CHECK_DEPTH {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(String, PathBuf)> = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut seen_paths = BTreeSet::new();
+    for (name, path) in entries {
+        if !seen_paths.insert(path.clone()) {
+            continue;
+        }
+        if SKIPPED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            match fs::canonicalize(&path) {
+                Ok(target) if target.starts_with(canonical_pkg) => {}
+                Ok(target) => {
+                    diagnostics.push(SkillDiagnostic {
+                        code: "path_traversal".to_string(),
+                        severity: SkillDiagnosticSeverity::Error,
+                        skill_name: None,
+                        path,
+                        message: format!(
+                            "nested symlink escapes skill package root '{}': {}",
+                            canonical_pkg.display(),
+                            target.display()
+                        ),
+                        byte_count: None,
+                    });
+                }
+                Err(err) => {
+                    diagnostics.push(SkillDiagnostic {
+                        code: "path_traversal".to_string(),
+                        severity: SkillDiagnosticSeverity::Error,
+                        skill_name: None,
+                        path,
+                        message: format!("unresolvable symlink inside skill package: {err}"),
+                        byte_count: None,
+                    });
+                }
+            }
+        } else if meta.is_dir() {
+            check_nested_symlink_escapes(&path, canonical_pkg, depth + 1, diagnostics);
+        }
+    }
+}
+
+fn lint_single_skills_root(
+    skills_root: &Path,
+    limits: &SkillLintLimits,
+    seen_names: &mut BTreeMap<String, PathBuf>,
+    report: &mut SkillsDirectoryLintReport,
+) {
+    if contains_parent_dir_component(skills_root) {
+        report.diagnostics.push(SkillDiagnostic {
+            code: "path_traversal".to_string(),
+            severity: SkillDiagnosticSeverity::Error,
+            skill_name: None,
+            path: skills_root.to_path_buf(),
+            message: format!(
+                "skills directory path contains parent traversal ('..'): {}",
+                skills_root.display()
+            ),
+            byte_count: None,
+        });
+        return;
+    }
+
+    let Ok(canonical_root) = fs::canonicalize(skills_root) else {
+        return;
+    };
+    if !canonical_root.is_dir() {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(skills_root) else {
+        return;
+    };
+
+    let mut children: Vec<(String, PathBuf)> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() || meta.file_type().is_symlink() {
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                Some((dir_name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_, child_path) in children {
+        let canonical_child = match fs::canonicalize(&child_path) {
+            Ok(p) => p,
+            Err(err) => {
+                report.diagnostics.push(SkillDiagnostic {
+                    code: "path_traversal".to_string(),
+                    severity: SkillDiagnosticSeverity::Error,
+                    skill_name: None,
+                    path: child_path,
+                    message: format!("unresolvable skill directory entry: {err}"),
+                    byte_count: None,
+                });
+                continue;
+            }
+        };
+        if !canonical_child.starts_with(&canonical_root) {
+            report.diagnostics.push(SkillDiagnostic {
+                code: "path_traversal".to_string(),
+                severity: SkillDiagnosticSeverity::Error,
+                skill_name: None,
+                path: child_path,
+                message: format!(
+                    "skill directory escapes skills root '{}': {}",
+                    canonical_root.display(),
+                    canonical_child.display()
+                ),
+                byte_count: None,
+            });
+            continue;
+        }
+        if !canonical_child.is_dir() {
+            continue;
+        }
+
+        let pkg_report = validate_skill_package_with_limits(&child_path, limits);
+        report.packages_checked += 1;
+        report.total_body_bytes = report
+            .total_body_bytes
+            .saturating_add(pkg_report.body_bytes);
+        report
+            .diagnostics
+            .extend(pkg_report.diagnostics.iter().cloned());
+
+        if let Some(ref name) = pkg_report.skill_name {
+            if let Some(existing_path) = seen_names.get(name) {
+                report.diagnostics.push(SkillDiagnostic {
+                    code: "duplicate_skill_name".to_string(),
+                    severity: SkillDiagnosticSeverity::Error,
+                    skill_name: Some(name.clone()),
+                    path: child_path.clone(),
+                    message: format!(
+                        "duplicate skill name '{name}' conflicts between '{}' and '{}'",
+                        existing_path.display(),
+                        child_path.display()
+                    ),
+                    byte_count: None,
+                });
+            } else {
+                seen_names.insert(name.clone(), child_path);
+            }
+        }
+        report.packages.push(pkg_report);
+    }
+}
+
+fn finalize_directory_lint_report(
+    report: &mut SkillsDirectoryLintReport,
+    root_path: &Path,
+    limits: &SkillLintLimits,
+) {
+    if report.total_body_bytes > limits.max_total_warn_bytes {
+        report.diagnostics.push(SkillDiagnostic {
+            code: "total_prompt_budget_exceeded".to_string(),
+            severity: SkillDiagnosticSeverity::Warning,
+            skill_name: None,
+            path: root_path.to_path_buf(),
+            message: format!(
+                "combined skill bodies total {} bytes (warning budget: {} bytes)",
+                report.total_body_bytes, limits.max_total_warn_bytes
+            ),
+            byte_count: Some(report.total_body_bytes),
+        });
+    }
+    report.valid = !report
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == SkillDiagnosticSeverity::Error);
+}
+
 #[derive(Debug, Default)]
 struct FrontmatterMeta {
     name: Option<String>,
@@ -478,14 +1207,19 @@ struct FrontmatterMeta {
 /// `description:` (single/double quotes, folded `>` / literal `|` blocks, and indented
 /// multiline continuations).
 fn parse_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
+    let (_, meta, body) = parse_frontmatter_with_presence(raw);
+    (meta, body)
+}
+
+fn parse_frontmatter_with_presence(raw: &str) -> (bool, FrontmatterMeta, &str) {
     let input = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut offset = 0usize;
 
     let Some((first_line, next_offset)) = next_line_with_offset(input, offset) else {
-        return (FrontmatterMeta::default(), input);
+        return (false, FrontmatterMeta::default(), input);
     };
     if first_line.trim_end_matches('\r').trim() != "---" {
-        return (FrontmatterMeta::default(), input);
+        return (false, FrontmatterMeta::default(), input);
     }
     offset = next_offset;
 
@@ -504,13 +1238,13 @@ fn parse_frontmatter(raw: &str) -> (FrontmatterMeta, &str) {
     }
 
     let Some(fm_end) = fm_end else {
-        return (FrontmatterMeta::default(), input);
+        return (false, FrontmatterMeta::default(), input);
     };
 
     let fm_block = &input[fm_start..fm_end];
     let meta = parse_frontmatter_fields(fm_block);
     let body = input[body_start..].trim_start_matches(['\r', '\n']);
-    (meta, body)
+    (true, meta, body)
 }
 
 fn next_line_with_offset(s: &str, start: usize) -> Option<(&str, usize)> {

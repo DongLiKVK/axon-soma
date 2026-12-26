@@ -11,8 +11,10 @@ use axon_gateway::tokio_rustls::TlsConnector;
 use axon_gateway::{GatewayError, SseDecoder, SseEvent, build_rustls_client_config};
 use axon_ops_adapter::reject_legacy_ops_api;
 use axon_protocol::{ToolAccessMode, ToolSchema, validate_tool_identifier};
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
-use http::{Method, Request, Response};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, RETRY_AFTER,
+};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1;
@@ -33,6 +35,43 @@ const MAX_MCP_HTTP_TIMEOUT_MS: u64 = 120_000;
 const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
+
+/// Default hard cap for a single MCP SSE frame/line (256 KiB).
+pub const DEFAULT_MAX_MCP_SSE_FRAME_BYTES: usize = 256 * 1024;
+
+/// Default maximum retry count for transient HTTP 429/502/503 responses.
+pub const DEFAULT_MCP_HTTP_MAX_RETRIES: u32 = 3;
+
+/// Default initial exponential backoff delay for retryable HTTP statuses (200 ms).
+pub const DEFAULT_MCP_HTTP_INITIAL_BACKOFF_MS: u64 = 200;
+
+/// Default upper bound on exponential backoff delay (2 seconds).
+pub const DEFAULT_MCP_HTTP_MAX_BACKOFF_MS: u64 = 2_000;
+
+/// Finite exponential backoff policy for retryable HTTP statuses (`429`, `502`, `503`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpHttpRetryPolicy {
+    pub max_retries: u32,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl Default for McpHttpRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_MCP_HTTP_MAX_RETRIES,
+            initial_backoff_ms: DEFAULT_MCP_HTTP_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_MCP_HTTP_MAX_BACKOFF_MS,
+        }
+    }
+}
+
+/// Resilience telemetry counters observed by an [`McpHttpClient`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpHttpStats {
+    pub retry_count: u64,
+    pub session_rehandshakes: u64,
+}
 
 /// Configuration for a remote Streamable HTTP/SSE MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +110,10 @@ pub struct McpHttpClient {
     session_id: RwLock<Option<String>>,
     next_id: AtomicU64,
     credential: Option<RedactedCredential>,
+    retry_policy: McpHttpRetryPolicy,
+    max_sse_frame_bytes: usize,
+    retry_count: AtomicU64,
+    session_rehandshakes: AtomicU64,
 }
 
 impl McpHttpClient {
@@ -135,7 +178,55 @@ impl McpHttpClient {
             session_id: RwLock::new(None),
             next_id: AtomicU64::new(0),
             credential,
+            retry_policy: McpHttpRetryPolicy::default(),
+            max_sse_frame_bytes: DEFAULT_MAX_MCP_SSE_FRAME_BYTES,
+            retry_count: AtomicU64::new(0),
+            session_rehandshakes: AtomicU64::new(0),
         })
+    }
+
+    /// Configures a custom finite exponential backoff policy for HTTP `429`/`502`/`503` responses.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: McpHttpRetryPolicy) -> Self {
+        self.retry_policy = policy;
+        self
+    }
+
+    /// Configures a hard byte cap for individual SSE frames/lines.
+    #[must_use]
+    pub fn with_max_sse_frame_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_sse_frame_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Returns retry and automatic session re-handshake counts recorded by this client.
+    #[must_use]
+    pub fn stats(&self) -> McpHttpStats {
+        McpHttpStats {
+            retry_count: self.retry_count.load(Ordering::Relaxed),
+            session_rehandshakes: self.session_rehandshakes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns outbound HTTP header pairs with sensitive auth headers masked as `[REDACTED]`.
+    #[must_use]
+    pub fn redacted_request_headers(&self) -> Vec<(String, String)> {
+        let mut headers = vec![
+            (
+                "accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        if self.credential.is_some() {
+            headers.push(("authorization".to_string(), "[REDACTED]".to_string()));
+        }
+        if let Some(sid) = self.session_id()
+            && !sid.is_empty()
+        {
+            headers.push((MCP_SESSION_ID_HEADER.to_string(), sid));
+        }
+        headers
     }
 
     /// Returns the last `Mcp-Session-Id` captured from the server, if any.
@@ -316,6 +407,7 @@ impl McpHttpClient {
 
     fn redact_sensitive(&self, input: &str) -> String {
         let mut out = redact_mcp_output(input);
+        out = redact_auth_header_values(&out);
         if let Some(cred) = &self.credential
             && !cred.0.is_empty()
         {
@@ -337,32 +429,28 @@ impl McpHttpClient {
         }
     }
 
-    async fn send_rpc(&self, method: &str, params: Value) -> Result<Value, RpcCallError> {
+    async fn initialize_once(&self, deadline: Duration) -> Result<Value, RpcCallError> {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let payload = json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "method": method,
-            "params": params,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "axon-soma",
+                    "version": SOMA_CORE_VERSION,
+                }
+            },
         });
         let body = serde_json::to_vec(&payload).map_err(|err| {
             RpcCallError::InvalidRequest(format!("failed to serialize JSON-RPC request: {err}"))
         })?;
-
-        let http_req = self.build_http_request(Bytes::from(body))?;
-        let deadline = self.timeout_duration();
         let started = Instant::now();
+        let http_req = self.build_http_request(Bytes::from(body))?;
         let resp = self.execute_http(http_req, deadline).await?;
-
-        if let Some(session_hdr) = resp
-            .headers()
-            .get(MCP_SESSION_ID_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            *self.session_id.write() = Some(session_hdr.to_string());
-        }
+        self.capture_session_id(resp.headers());
 
         let status = resp.status();
         let content_type = resp
@@ -371,13 +459,13 @@ impl McpHttpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-
         let remaining = deadline.saturating_sub(started.elapsed());
+
         if !status.is_success() {
             let err_bytes = collect_bounded_body(resp.into_body(), remaining).await?;
             let err_body = String::from_utf8_lossy(&err_bytes);
             return Err(RpcCallError::Transport(format!(
-                "MCP HTTP server '{}' returned status {}: {}",
+                "MCP HTTP server '{}' re-handshake initialize returned status {}: {}",
                 self.config.name,
                 status.as_u16(),
                 self.redact_sensitive(&err_body)
@@ -393,6 +481,136 @@ impl McpHttpClient {
                 RpcCallError::Transport(format!("invalid JSON-RPC response body: {err}"))
             })?;
             parse_json_rpc_response(&parsed, req_id)
+        }
+    }
+
+    fn capture_session_id(&self, headers: &http::HeaderMap) {
+        if let Some(session_hdr) = headers
+            .get(MCP_SESSION_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.session_id.write() = Some(session_hdr.to_string());
+        }
+    }
+
+    async fn send_rpc(&self, method: &str, params: Value) -> Result<Value, RpcCallError> {
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        let body = serde_json::to_vec(&payload).map_err(|err| {
+            RpcCallError::InvalidRequest(format!("failed to serialize JSON-RPC request: {err}"))
+        })?;
+        let body_bytes = Bytes::from(body);
+
+        let deadline = self.timeout_duration();
+        let started = Instant::now();
+        let had_session_initial = self.session_id().is_some();
+        let mut rehandshook = false;
+        let mut retry_attempt = 0u32;
+
+        loop {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(RpcCallError::Transport(format!(
+                    "MCP HTTP request to '{}' timed out after {}ms",
+                    self.config.name,
+                    deadline.as_millis()
+                )));
+            }
+
+            let http_req = self.build_http_request(body_bytes.clone())?;
+            let resp = self.execute_http(http_req, remaining).await?;
+            let status = resp.status();
+
+            if (status == StatusCode::NOT_FOUND || status == StatusCode::GONE)
+                && method != "initialize"
+                && (had_session_initial || self.session_id().is_some())
+                && !rehandshook
+            {
+                let rem_after_headers = deadline.saturating_sub(started.elapsed());
+                let _ = collect_bounded_body(resp.into_body(), rem_after_headers).await;
+                *self.session_id.write() = None;
+                self.session_rehandshakes.fetch_add(1, Ordering::Relaxed);
+                rehandshook = true;
+                retry_attempt = 0;
+
+                let rem_init = deadline.saturating_sub(started.elapsed());
+                if rem_init.is_zero() {
+                    return Err(RpcCallError::Transport(format!(
+                        "MCP HTTP server '{}' session expired ({}) and timed out before re-handshake",
+                        self.config.name,
+                        status.as_u16()
+                    )));
+                }
+                self.initialize_once(rem_init).await?;
+                continue;
+            }
+
+            self.capture_session_id(resp.headers());
+
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let retry_after_ms =
+                parse_retry_after_ms(resp.headers(), self.retry_policy.max_backoff_ms);
+
+            let remaining_after = deadline.saturating_sub(started.elapsed());
+            if !status.is_success() {
+                if is_retryable_http_status(status) && retry_attempt < self.retry_policy.max_retries
+                {
+                    let backoff_ms = retry_after_ms.unwrap_or_else(|| {
+                        self.retry_policy
+                            .initial_backoff_ms
+                            .saturating_mul(1u64 << retry_attempt.min(10))
+                            .min(self.retry_policy.max_backoff_ms)
+                    });
+                    let _ = collect_bounded_body(resp.into_body(), remaining_after).await;
+                    let rem_sleep = deadline.saturating_sub(started.elapsed());
+                    if backoff_ms == 0 || Duration::from_millis(backoff_ms) < rem_sleep {
+                        retry_attempt = retry_attempt.saturating_add(1);
+                        self.retry_count.fetch_add(1, Ordering::Relaxed);
+                        if backoff_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        }
+                        continue;
+                    }
+                    return Err(RpcCallError::Transport(format!(
+                        "MCP HTTP server '{}' returned retryable status {} and exhausted timeout budget before retry #{}",
+                        self.config.name,
+                        status.as_u16(),
+                        retry_attempt.saturating_add(1)
+                    )));
+                }
+
+                let err_bytes = collect_bounded_body(resp.into_body(), remaining_after).await?;
+                let err_body = String::from_utf8_lossy(&err_bytes);
+                return Err(RpcCallError::Transport(format!(
+                    "MCP HTTP server '{}' returned status {}: {}",
+                    self.config.name,
+                    status.as_u16(),
+                    self.redact_sensitive(&err_body)
+                )));
+            }
+
+            if content_type.contains("text/event-stream") {
+                return self
+                    .decode_sse_response(resp.into_body(), req_id, remaining_after)
+                    .await;
+            }
+            let bytes = collect_bounded_body(resp.into_body(), remaining_after).await?;
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                RpcCallError::Transport(format!("invalid JSON-RPC response body: {err}"))
+            })?;
+            return parse_json_rpc_response(&parsed, req_id);
         }
     }
 
@@ -508,7 +726,7 @@ impl McpHttpClient {
         req_id: u64,
         deadline: Duration,
     ) -> Result<Value, RpcCallError> {
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
         let mut total_bytes = 0usize;
         let started = Instant::now();
 
@@ -536,26 +754,129 @@ impl McpHttpClient {
                     )));
                 }
                 let events = decoder.feed(&data).map_err(|err| {
-                    RpcCallError::Transport(format!("MCP SSE decode error: {err}"))
+                    RpcCallError::Transport(format!(
+                        "MCP SSE frame exceeded limit ({} bytes) or decode failed: {}",
+                        self.max_sse_frame_bytes,
+                        self.redact_sensitive(&err.to_string())
+                    ))
                 })?;
+                for ev in &events {
+                    if ev.data.len() > self.max_sse_frame_bytes {
+                        return Err(RpcCallError::Transport(format!(
+                            "MCP SSE frame exceeded maximum size of {} bytes",
+                            self.max_sse_frame_bytes
+                        )));
+                    }
+                }
                 if let Some(matched) = find_matching_sse_response(events, req_id)? {
                     return Ok(matched);
                 }
             }
         }
 
-        if let Some(last) = decoder
-            .finish()
-            .map_err(|err| RpcCallError::Transport(format!("MCP SSE finish error: {err}")))?
-            && let Some(matched) = find_matching_sse_response(vec![last], req_id)?
-        {
-            return Ok(matched);
+        if let Some(last) = decoder.finish().map_err(|err| {
+            RpcCallError::Transport(format!(
+                "MCP SSE finish error (frame cap {} bytes): {}",
+                self.max_sse_frame_bytes,
+                self.redact_sensitive(&err.to_string())
+            ))
+        })? {
+            if last.data.len() > self.max_sse_frame_bytes {
+                return Err(RpcCallError::Transport(format!(
+                    "MCP SSE frame exceeded maximum size of {} bytes",
+                    self.max_sse_frame_bytes
+                )));
+            }
+            if let Some(matched) = find_matching_sse_response(vec![last], req_id)? {
+                return Ok(matched);
+            }
         }
 
         Err(RpcCallError::Transport(format!(
             "MCP SSE stream ended without a response matching request id {req_id}"
         )))
     }
+}
+
+fn is_retryable_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+fn parse_retry_after_ms(headers: &http::HeaderMap, max_backoff_ms: u64) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1_000).min(max_backoff_ms))
+}
+
+fn redact_auth_header_values(input: &str) -> String {
+    let mut out = redact_prefixed_auth_scheme(input, "basic ");
+    for hdr_prefix in [
+        "authorization:",
+        "proxy-authorization:",
+        "x-api-key:",
+        "cookie:",
+        "set-cookie:",
+    ] {
+        out = redact_header_line_value(&out, hdr_prefix);
+    }
+    out
+}
+
+fn redact_prefixed_auth_scheme(input: &str, scheme_with_space: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let lower = input.to_ascii_lowercase();
+    while let Some(rel) = lower[cursor..].find(scheme_with_space) {
+        let start = cursor + rel;
+        let token_start = start + scheme_with_space.len();
+        result.push_str(&input[cursor..token_start]);
+        let rest = &input[token_start..];
+        let token_len = rest
+            .bytes()
+            .take_while(|b| {
+                !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b'}' | b')' | b']')
+            })
+            .count();
+        if token_len >= 4 {
+            result.push_str("[REDACTED]");
+        } else {
+            result.push_str(&input[token_start..token_start + token_len]);
+        }
+        cursor = token_start + token_len;
+    }
+    result.push_str(&input[cursor..]);
+    result
+}
+
+fn redact_header_line_value(input: &str, header_prefix_lower: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let lower = input.to_ascii_lowercase();
+    while let Some(rel) = lower[cursor..].find(header_prefix_lower) {
+        let start = cursor + rel;
+        let val_start = start + header_prefix_lower.len();
+        result.push_str(&input[cursor..val_start]);
+        let rest = &input[val_start..];
+        let leading_ws = rest
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        result.push_str(&rest[..leading_ws]);
+        let after_ws = &rest[leading_ws..];
+        let val_len = after_ws
+            .bytes()
+            .take_while(|b| *b != b'\r' && *b != b'\n' && *b != b',' && *b != b'}')
+            .count();
+        if val_len > 0 {
+            result.push_str("[REDACTED]");
+        }
+        cursor = val_start + leading_ws + val_len;
+    }
+    result.push_str(&input[cursor..]);
+    result
 }
 
 async fn send_http1<S>(
