@@ -872,10 +872,11 @@ async fn p1_1_timeout_clamping_and_lean_schema_prompt() {
     );
     for sys in [&oai_sys, &anth_sys] {
         assert!(
-            sys.contains("avoid full-file")
+            sys.contains("no blind rewrites")
+                && sys.contains("targeted")
                 && sys.contains("write_file")
                 && sys.contains("edit_file"),
-            "missing targeted-edit / avoid full-file rewrite rule: {sys}"
+            "missing targeted-edit / no blind rewrites rule: {sys}"
         );
     }
 }

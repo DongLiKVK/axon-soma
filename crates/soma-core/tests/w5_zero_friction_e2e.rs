@@ -632,10 +632,10 @@ async fn p2_1_progressive_core_tools_schema_under_3800_bytes_and_concise_prompt(
             "missing concise output rule in system prompt: {sys}"
         );
         assert!(
-            sys.contains("Batch independent read-only calls")
+            sys.contains("Read target files and callers upfront in parallel")
                 && sys.contains("read_file")
-                && sys.contains("list_files")
-                && sys.contains("search_text"),
+                && sys.contains("paths[]")
+                && sys.contains("list_files"),
             "missing parallel read-only batching hint in system prompt: {sys}"
         );
     }
