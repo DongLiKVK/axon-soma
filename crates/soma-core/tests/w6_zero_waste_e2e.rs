@@ -743,7 +743,10 @@ async fn p1_1_timeout_clamping_and_lean_schema_prompt() {
         false,
         ManagedSandboxConfig::disabled(),
     );
-    let sleep_cmd = if cfg!(windows) {
+    let sleep_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "ping -n 20 127.0.0.1 >nul"
     } else {
         "sleep 20"

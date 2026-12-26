@@ -475,7 +475,10 @@ fn p0_2_read_file_24kb_line_boundary_and_run_command_head_tail() {
     long_log.push_str("TAIL_ERROR_STACKTRACE: AssertionError at test_foo.py:42\n");
     fs::write(ws.path().join("big.log"), &long_log).expect("write log");
 
-    let dump_cmd = if cfg!(windows) {
+    let dump_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "type big.log"
     } else {
         "cat big.log"

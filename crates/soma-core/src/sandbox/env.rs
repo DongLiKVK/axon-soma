@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Command;
 
-use crate::sandbox::SandboxProfile;
+use crate::sandbox::{SandboxProfile, WindowsShellBackend};
 
 const SENSITIVE_ENV_PREFIXES: &[&str] = &[
     "AXON_",
@@ -103,6 +103,8 @@ const STRICT_ALLOWLIST_KEYS: &[&str] = &[
     "CARGO_HOME",
     "GOPATH",
     "GOROOT",
+    "MSYS_NO_PATHCONV",
+    "MSYS2_ARG_CONV_EXCL",
 ];
 
 #[cfg(windows)]
@@ -134,6 +136,8 @@ const STRICT_ALLOWLIST_KEYS: &[&str] = &[
     "CARGO_HOME",
     "GOPATH",
     "GOROOT",
+    "MSYS_NO_PATHCONV",
+    "MSYS2_ARG_CONV_EXCL",
 ];
 
 #[cfg(not(windows))]
@@ -331,7 +335,30 @@ where
 /// Clears `cmd`'s environment and populates it strictly from the current process environment
 /// filtered through `profile`.
 pub fn apply_sandboxed_env(cmd: &mut Command, profile: SandboxProfile, workspace_root: &Path) {
-    apply_sandboxed_env_from_iter(cmd, std::env::vars_os(), profile, workspace_root);
+    apply_sandboxed_env_from_iter_for_windows_shell(
+        cmd,
+        std::env::vars_os(),
+        profile,
+        workspace_root,
+        None,
+    );
+}
+
+/// Clears `cmd`'s environment and populates it strictly from the current process environment
+/// filtered through `profile`, applying Git Bash `PATH`/`MSYS_NO_PATHCONV` settings when active.
+pub fn apply_sandboxed_env_for_windows_shell(
+    cmd: &mut Command,
+    profile: SandboxProfile,
+    workspace_root: &Path,
+    windows_shell: Option<&WindowsShellBackend>,
+) {
+    apply_sandboxed_env_from_iter_for_windows_shell(
+        cmd,
+        std::env::vars_os(),
+        profile,
+        workspace_root,
+        windows_shell,
+    );
 }
 
 /// Clears `cmd`'s environment and populates it strictly from `source` filtered through `profile`.
@@ -348,10 +375,72 @@ pub fn apply_sandboxed_env_from_iter<I, K, V>(
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
-    let filtered = collect_sanitized_env_os(source, profile, Some(workspace_root));
+    apply_sandboxed_env_from_iter_for_windows_shell(cmd, source, profile, workspace_root, None);
+}
+
+/// Clears `cmd`'s environment and populates it strictly from `source` filtered through `profile`,
+/// applying Git Bash `usr/bin` tail-append and `MSYS_NO_PATHCONV=1` when `windows_shell` selects
+/// [`WindowsShellBackend::GitBash`].
+pub fn apply_sandboxed_env_from_iter_for_windows_shell<I, K, V>(
+    cmd: &mut Command,
+    source: I,
+    profile: SandboxProfile,
+    workspace_root: &Path,
+    windows_shell: Option<&WindowsShellBackend>,
+) where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let mut filtered = collect_sanitized_env_os(source, profile, Some(workspace_root));
+    if let Some(WindowsShellBackend::GitBash { usr_bin, .. }) = windows_shell {
+        let has_no_pathconv = filtered
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("MSYS_NO_PATHCONV"));
+        if !has_no_pathconv {
+            filtered.insert(OsString::from("MSYS_NO_PATHCONV"), OsString::from("1"));
+        }
+        if let Some(usr_bin_dir) = usr_bin
+            && usr_bin_dir.is_dir()
+        {
+            append_dir_to_path_tail(&mut filtered, usr_bin_dir);
+        }
+    }
     cmd.env_clear();
     for (k, v) in filtered {
         cmd.env(k, v);
+    }
+}
+
+fn append_dir_to_path_tail(env_map: &mut BTreeMap<OsString, OsString>, dir_to_append: &Path) {
+    let target_norm = dir_to_append
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let existing_key = env_map
+        .keys()
+        .find(|k| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .cloned();
+    if let Some(key) = existing_key {
+        let current_val = env_map.get(&key).cloned().unwrap_or_default();
+        let mut paths: Vec<_> = std::env::split_paths(&current_val).collect();
+        let already_present = paths.iter().any(|p| {
+            let norm = p
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            norm == target_norm
+        });
+        if !already_present {
+            paths.push(dir_to_append.to_path_buf());
+            if let Ok(joined) = std::env::join_paths(paths) {
+                env_map.insert(key, joined);
+            }
+        }
+    } else if let Ok(joined) = std::env::join_paths([dir_to_append]) {
+        env_map.insert(OsString::from("PATH"), joined);
     }
 }
 

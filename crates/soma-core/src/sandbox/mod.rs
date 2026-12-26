@@ -12,13 +12,227 @@ pub use guard::*;
 pub use managed::*;
 pub use unix::*;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::SomaError;
+
+/// Active Windows command shell backend selected by [`detect_windows_shell`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsShellBackend {
+    GitBash {
+        bash_exe: PathBuf,
+        usr_bin: Option<PathBuf>,
+    },
+    CmdExe,
+}
+
+static AUTO_WINDOWS_SHELL: OnceLock<WindowsShellBackend> = OnceLock::new();
+
+/// Returns `true` when `path` points to a disallowed WSL or Windows Store `bash.exe` stub
+/// (`System32\bash.exe`, `SysWOW64\bash.exe`, or `WindowsApps\bash.exe`), including when
+/// canonicalized through symlinks.
+#[must_use]
+pub fn is_disallowed_windows_bash_path(path: &Path) -> bool {
+    let is_disallowed_raw = |p: &Path| {
+        let s = p.to_string_lossy();
+        let stripped = s
+            .strip_prefix(r"\\?\")
+            .or_else(|| s.strip_prefix("//?/"))
+            .unwrap_or(&s);
+        let norm = stripped.replace('\\', "/").to_ascii_lowercase();
+        norm.contains("/system32/bash.exe")
+            || norm.contains("/syswow64/bash.exe")
+            || norm.contains("/windowsapps/bash.exe")
+    };
+    if is_disallowed_raw(path) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && is_disallowed_raw(&canon)
+    {
+        return true;
+    }
+    false
+}
+
+fn derive_git_bash_usr_bin(bash_exe: &Path) -> Option<PathBuf> {
+    let parent = bash_exe.parent()?;
+    let parent_name = parent
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if parent_name == "bin"
+        && let Some(grandparent) = parent.parent()
+    {
+        let gp_name = grandparent
+            .file_name()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if gp_name == "usr" {
+            return Some(parent.to_path_buf());
+        }
+        let sibling_usr_bin = grandparent.join("usr").join("bin");
+        if sibling_usr_bin.is_dir() {
+            return Some(sibling_usr_bin);
+        }
+    }
+    if parent.join("ls.exe").is_file() {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+fn try_git_bash_candidate(path: &Path) -> Option<WindowsShellBackend> {
+    if is_disallowed_windows_bash_path(path) {
+        return None;
+    }
+    let has_exe = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if !has_exe || !path.is_file() {
+        return None;
+    }
+    Some(WindowsShellBackend::GitBash {
+        bash_exe: path.to_path_buf(),
+        usr_bin: derive_git_bash_usr_bin(path),
+    })
+}
+
+fn trim_wrapping_quotes_str(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Resolves the Windows shell backend deterministically using an injected environment lookup.
+///
+/// Honors `SOMA_WINDOWS_SHELL` (`auto`/`bash`/`cmd`), explicit path overrides
+/// (`SOMA_WINDOWS_BASH`, `CLAUDE_CODE_GIT_BASH_PATH`), `git.exe`-relative discovery on `PATH`,
+/// standard install paths derived from `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA`,
+/// and strictly excludes WSL / WindowsApps `bash.exe` stubs.
+#[must_use]
+pub fn resolve_windows_shell_with_env<F>(get_env: F) -> WindowsShellBackend
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(mode_os) = get_env("SOMA_WINDOWS_SHELL")
+        && mode_os.to_string_lossy().trim().eq_ignore_ascii_case("cmd")
+    {
+        return WindowsShellBackend::CmdExe;
+    }
+
+    // Priority 1: Explicit override variables.
+    for key in ["SOMA_WINDOWS_BASH", "CLAUDE_CODE_GIT_BASH_PATH"] {
+        if let Some(val) = get_env(key) {
+            let s = val.to_string_lossy();
+            let cleaned = trim_wrapping_quotes_str(&s);
+            if !cleaned.is_empty()
+                && let Some(found) = try_git_bash_candidate(Path::new(cleaned))
+            {
+                return found;
+            }
+        }
+    }
+
+    // Priority 2: Derive Git install root from `git.exe` in `PATH`.
+    if let Some(path_var) = get_env("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.join("git.exe").is_file() {
+                continue;
+            }
+            for root in [dir.parent(), dir.parent().and_then(Path::parent)]
+                .into_iter()
+                .flatten()
+            {
+                for rel in [
+                    root.join("bin").join("bash.exe"),
+                    root.join("usr").join("bin").join("bash.exe"),
+                ] {
+                    if let Some(found) = try_git_bash_candidate(&rel) {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 3: Standard Git for Windows install directories from env vars.
+    let fixed_bases = [
+        ("ProgramFiles", Path::new("Git")),
+        ("ProgramFiles(x86)", Path::new("Git")),
+        ("LOCALAPPDATA", Path::new(r"Programs\Git")),
+    ];
+    for (env_key, git_sub) in fixed_bases {
+        if let Some(base) = get_env(env_key) {
+            let base_str = base.to_string_lossy();
+            let trimmed = base_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let git_root = Path::new(trimmed).join(git_sub);
+            for rel in [
+                git_root.join("bin").join("bash.exe"),
+                git_root.join("usr").join("bin").join("bash.exe"),
+            ] {
+                if let Some(found) = try_git_bash_candidate(&rel) {
+                    return found;
+                }
+            }
+        }
+    }
+
+    // Priority 4: Graceful fallback to cmd.exe.
+    WindowsShellBackend::CmdExe
+}
+
+/// Detects the active Windows shell backend for the current process environment.
+#[must_use]
+pub fn detect_windows_shell() -> WindowsShellBackend {
+    if let Some(mode_os) = std::env::var_os("SOMA_WINDOWS_SHELL")
+        && mode_os.to_string_lossy().trim().eq_ignore_ascii_case("cmd")
+    {
+        return WindowsShellBackend::CmdExe;
+    }
+
+    let has_explicit_override = ["SOMA_WINDOWS_BASH", "CLAUDE_CODE_GIT_BASH_PATH"]
+        .iter()
+        .any(|key| {
+            std::env::var_os(key).is_some_and(|v| {
+                let s = v.to_string_lossy();
+                !trim_wrapping_quotes_str(&s).is_empty()
+            })
+        });
+    if has_explicit_override {
+        return resolve_windows_shell_with_env(|k| std::env::var_os(k));
+    }
+
+    AUTO_WINDOWS_SHELL
+        .get_or_init(|| {
+            resolve_windows_shell_with_env(|k| {
+                if let Some(v) = std::env::var_os(k) {
+                    return Some(v);
+                }
+                if cfg!(windows) && k == "ProgramFiles" {
+                    return Some(OsString::from(r"C:\Program Files"));
+                }
+                None
+            })
+        })
+        .clone()
+}
 
 /// RAII guard that removes a temporary Windows `.cmd` script on drop.
 #[derive(Debug)]
@@ -249,9 +463,15 @@ pub fn prepare_sandboxed_command_with_config(
             channel,
         ));
     }
+    let win_shell = detect_windows_shell();
     let mut prepared =
-        wrap_platform_command_prepared(workspace_root, command, profile, &mut report)?;
-    apply_sandboxed_env(&mut prepared.command, profile, workspace_root);
+        wrap_platform_command_prepared(workspace_root, command, profile, &mut report, &win_shell)?;
+    apply_sandboxed_env_for_windows_shell(
+        &mut prepared.command,
+        profile,
+        workspace_root,
+        Some(&win_shell),
+    );
     Ok((prepared, report, channel))
 }
 
@@ -358,31 +578,47 @@ pub fn build_sandboxed_command(
     command: &str,
     profile: SandboxProfile,
 ) -> (Command, SandboxProbeReport) {
+    let win_shell = detect_windows_shell();
     let mut report = probe_sandbox(profile);
-    let mut cmd =
-        match wrap_platform_command_prepared(workspace_root, command, profile, &mut report) {
-            Ok(prepared) => prepared.command,
-            Err(_) => {
-                #[cfg(target_os = "windows")]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let sanitized = command.trim_end_matches(['\r', '\n']);
-                    let mut cmd_exe = Command::new("cmd.exe");
-                    cmd_exe
-                        .args(["/D", "/S", "/C"])
-                        .raw_arg(format!("\"{sanitized}\""))
-                        .current_dir(workspace_root);
-                    cmd_exe
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let mut sh = Command::new("sh");
-                    sh.args(["-c", command]).current_dir(workspace_root);
-                    sh
+    let mut cmd = match wrap_platform_command_prepared(
+        workspace_root,
+        command,
+        profile,
+        &mut report,
+        &win_shell,
+    ) {
+        Ok(prepared) => prepared.command,
+        Err(_) => {
+            #[cfg(target_os = "windows")]
+            {
+                match &win_shell {
+                    WindowsShellBackend::GitBash { bash_exe, .. } => {
+                        let mut bash = Command::new(bash_exe);
+                        bash.args(["--noprofile", "--norc", "-c", command])
+                            .current_dir(workspace_root);
+                        bash
+                    }
+                    WindowsShellBackend::CmdExe => {
+                        use std::os::windows::process::CommandExt;
+                        let sanitized = command.trim_end_matches(['\r', '\n']);
+                        let mut cmd_exe = Command::new("cmd.exe");
+                        cmd_exe
+                            .args(["/D", "/S", "/C"])
+                            .raw_arg(format!("\"{sanitized}\""))
+                            .current_dir(workspace_root);
+                        cmd_exe
+                    }
                 }
             }
-        };
-    apply_sandboxed_env(&mut cmd, profile, workspace_root);
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut sh = Command::new("sh");
+                sh.args(["-c", command]).current_dir(workspace_root);
+                sh
+            }
+        }
+    };
+    apply_sandboxed_env_for_windows_shell(&mut cmd, profile, workspace_root, Some(&win_shell));
     (cmd, report)
 }
 
@@ -402,11 +638,34 @@ pub fn prepare_sandboxed_command_checked(
     command: &str,
     profile: SandboxProfile,
 ) -> Result<(SandboxedCommand, SandboxProbeReport), SomaError> {
+    let win_shell = detect_windows_shell();
+    prepare_sandboxed_command_with_shell(workspace_root, command, profile, &win_shell)
+}
+
+/// Validates `command` against sandbox preflight policy and builds a wrapped [`SandboxedCommand`]
+/// using the explicitly provided [`WindowsShellBackend`] (useful for deterministic dual-backend
+/// testing without mutating global process environment).
+pub fn prepare_sandboxed_command_with_shell(
+    workspace_root: &Path,
+    command: &str,
+    profile: SandboxProfile,
+    windows_shell: &WindowsShellBackend,
+) -> Result<(SandboxedCommand, SandboxProbeReport), SomaError> {
     validate_command_policy(workspace_root, command, profile)?;
     let mut report = probe_sandbox(profile);
-    let mut prepared =
-        wrap_platform_command_prepared(workspace_root, command, profile, &mut report)?;
-    apply_sandboxed_env(&mut prepared.command, profile, workspace_root);
+    let mut prepared = wrap_platform_command_prepared(
+        workspace_root,
+        command,
+        profile,
+        &mut report,
+        windows_shell,
+    )?;
+    apply_sandboxed_env_for_windows_shell(
+        &mut prepared.command,
+        profile,
+        workspace_root,
+        Some(windows_shell),
+    );
     Ok((prepared, report))
 }
 
@@ -423,11 +682,46 @@ where
     K: AsRef<OsStr>,
     V: AsRef<OsStr>,
 {
+    let win_shell = detect_windows_shell();
+    build_sandboxed_command_with_env_and_shell(
+        workspace_root,
+        command,
+        profile,
+        env_source,
+        &win_shell,
+    )
+}
+
+/// Validates `command` and builds a wrapped [`Command`] using an explicit environment iterator
+/// and explicit [`WindowsShellBackend`].
+pub fn build_sandboxed_command_with_env_and_shell<I, K, V>(
+    workspace_root: &Path,
+    command: &str,
+    profile: SandboxProfile,
+    env_source: I,
+    windows_shell: &WindowsShellBackend,
+) -> Result<(Command, SandboxProbeReport), SomaError>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
     validate_command_policy(workspace_root, command, profile)?;
     let mut report = probe_sandbox(profile);
-    let mut prepared =
-        wrap_platform_command_prepared(workspace_root, command, profile, &mut report)?;
-    apply_sandboxed_env_from_iter(&mut prepared.command, env_source, profile, workspace_root);
+    let mut prepared = wrap_platform_command_prepared(
+        workspace_root,
+        command,
+        profile,
+        &mut report,
+        windows_shell,
+    )?;
+    apply_sandboxed_env_from_iter_for_windows_shell(
+        &mut prepared.command,
+        env_source,
+        profile,
+        workspace_root,
+        Some(windows_shell),
+    );
     Ok((prepared.command, report))
 }
 
@@ -436,9 +730,11 @@ fn wrap_platform_command_prepared(
     command: &str,
     profile: SandboxProfile,
     report: &mut SandboxProbeReport,
+    windows_shell: &WindowsShellBackend,
 ) -> Result<SandboxedCommand, SomaError> {
     #[cfg(target_os = "linux")]
     {
+        let _ = windows_shell;
         if profile != SandboxProfile::Off && report.backend == "bubblewrap" {
             let wrapped = wrap_unix_rlimit_command(command, 64, 1024 * 1024);
             let mut bwrap = Command::new("bwrap");
@@ -458,6 +754,7 @@ fn wrap_platform_command_prepared(
 
     #[cfg(target_os = "macos")]
     {
+        let _ = windows_shell;
         if profile != SandboxProfile::Off && report.backend == "macos_seatbelt" {
             match build_macos_seatbelt_args(workspace_root, command, profile) {
                 Ok(args) => {
@@ -489,6 +786,15 @@ fn wrap_platform_command_prepared(
         use std::os::windows::process::CommandExt;
 
         let _ = (profile, report);
+        if let WindowsShellBackend::GitBash { bash_exe, .. } = windows_shell {
+            let mut bash = Command::new(bash_exe);
+            bash.args(["--noprofile", "--norc", "-c", command])
+                .current_dir(workspace_root);
+            return Ok(SandboxedCommand {
+                command: bash,
+                cleanup_guard: None,
+            });
+        }
         let sanitized = command.trim_end_matches(['\r', '\n']);
 
         // 1. Single-line command: preserve W5 cmd.exe /D /S /C raw_arg quoting verbatim.
@@ -552,7 +858,7 @@ fn wrap_platform_command_prepared(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (profile, report);
+        let _ = (profile, report, windows_shell);
         let mut sh = Command::new("sh");
         sh.args(["-c", command]).current_dir(workspace_root);
         Ok(SandboxedCommand {

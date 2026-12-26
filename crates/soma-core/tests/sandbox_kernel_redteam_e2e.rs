@@ -107,7 +107,10 @@ fn phase0_foreground_run_command_enforces_preflight_env_and_probe_report() {
     );
 
     // 3. Attaches honest sandbox_probe report and hides fake credentials from stdout.
-    let cmd = if cfg!(windows) {
+    let cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "echo OPENAI_CHECK=%OPENAI_API_KEY% AWS_CHECK=%AWS_SECRET_ACCESS_KEY%"
     } else {
         "echo OPENAI_CHECK=$OPENAI_API_KEY AWS_CHECK=$AWS_SECRET_ACCESS_KEY"

@@ -480,7 +480,10 @@ fn check_segment_command_policy(
                 idx += 1;
                 while idx < tokens.len() {
                     let next_clean = strip_wrapping_quotes(&tokens[idx]).to_ascii_lowercase();
-                    if matches!(next_clean.as_str(), "/c" | "-c" | "-command" | "-noprofile") {
+                    if matches!(
+                        next_clean.as_str(),
+                        "/c" | "-c" | "-command" | "-noprofile" | "--noprofile" | "--norc"
+                    ) {
                         idx += 1;
                         continue;
                     }

@@ -1421,6 +1421,11 @@ async fn live_openai_tool_call_queues_approval_without_silent_mutation() {
 fn run_command_succeeds_fast_and_hard_kills_on_timeout() {
     let ws = TempDir::new().unwrap();
     let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+    ops.configure_sandbox(
+        crate::SandboxProfile::WorkspaceStandard,
+        false,
+        crate::sandbox::ManagedSandboxConfig::disabled(),
+    );
 
     let fast = ops
         .execute_single_approved(
@@ -1441,7 +1446,9 @@ fn run_command_succeeds_fast_and_hard_kills_on_timeout() {
     assert!(fast.output_preview.contains("hello_soma"));
     assert!(fast.error.is_none());
 
-    let slow_cmd = if cfg!(windows) {
+    let slow_cmd = if cfg!(windows)
+        && crate::sandbox::detect_windows_shell() == crate::sandbox::WindowsShellBackend::CmdExe
+    {
         "for /L %i in (1,1,99999999) do @rem"
     } else {
         "sleep 15"
@@ -3513,6 +3520,11 @@ fn run_command_strips_sensitive_env_streams_chunks_and_cancels() {
     // 2. Streaming chunk callback fires during execute_single_approved_with_hooks.
     let ws = TempDir::new().unwrap();
     let ops = crate::LocalWorkspaceOps::new(ws.path().to_path_buf()).unwrap();
+    ops.configure_sandbox(
+        crate::SandboxProfile::WorkspaceStandard,
+        false,
+        crate::sandbox::ManagedSandboxConfig::disabled(),
+    );
     let chunks = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let chunks_cb = Arc::clone(&chunks);
     let on_chunk = move |_stream: &str, chunk: &str| {
@@ -3543,7 +3555,9 @@ fn run_command_strips_sensitive_env_streams_chunks_and_cancels() {
     );
 
     // 3. CancelToken cleanly aborts a sleeping command well before timeout.
-    let slow_cmd = if cfg!(windows) {
+    let slow_cmd = if cfg!(windows)
+        && crate::sandbox::detect_windows_shell() == crate::sandbox::WindowsShellBackend::CmdExe
+    {
         "for /L %i in (1,1,99999999) do @rem"
     } else {
         "sleep 15"

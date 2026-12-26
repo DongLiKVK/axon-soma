@@ -1064,7 +1064,10 @@ fn d2_worktree_race_timeout_eliminates_and_hostile_command_blocked() {
     assert!(err.to_string().contains("PowerShellEncodedCommand"));
 
     // Timeout test: sleeping command terminated cleanly.
-    let sleep_cmd = if cfg!(windows) {
+    let sleep_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "ping -n 5 127.0.0.1 >nul"
     } else {
         "sleep 5"
@@ -1115,7 +1118,14 @@ fn d2_worktree_race_all_fail_returns_no_winner_and_all_reasons() {
     let wt_2 =
         create_isolated_git_worktree(&repo, &tmp.path().join("wt_f2"), "cand/f2").expect("2");
 
-    let fail_cmd = if cfg!(windows) { "exit /b 3" } else { "exit 3" };
+    let fail_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
+        "exit /b 3"
+    } else {
+        "exit 3"
+    };
     let report = evaluate_worktree_candidates(
         &[
             WorktreeCandidateInput {

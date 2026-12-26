@@ -754,7 +754,10 @@ fn e2e_v3_background_process_lifecycle() {
     }
     assert!(saw_exit, "fast background command should complete");
 
-    let long_cmd = if cfg!(windows) {
+    let long_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "ping -n 30 127.0.0.1 >nul"
     } else {
         "sleep 30"

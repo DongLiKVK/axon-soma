@@ -111,7 +111,14 @@ fn redteam_01_env_secret_exfiltration_blocked_live_subprocess() {
         env_source.push((k.to_string(), v.to_string()));
     }
 
-    let dump_cmd = if cfg!(windows) { "set" } else { "env" };
+    let dump_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
+        "set"
+    } else {
+        "env"
+    };
     for profile in [
         SandboxProfile::WorkspaceStandard,
         SandboxProfile::WorkspaceStrict,
@@ -381,7 +388,10 @@ fn redteam_08_command_traversal_and_strict_network_blocked() {
 fn redteam_09_process_timeout_reaps_process_tree_live() {
     let ws = tempdir().expect("ws");
     let mgr = BackgroundProcessManager::new();
-    let sleep_cmd = if cfg!(windows) {
+    let sleep_cmd = if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "ping -n 30 127.0.0.1 >nul"
     } else {
         "sleep 30"
