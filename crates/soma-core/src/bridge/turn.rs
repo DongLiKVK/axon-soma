@@ -85,6 +85,17 @@ impl SessionBridge {
         session_id: &str,
         req: SubmitTurnRequest,
     ) -> Result<TurnOutcome, SomaError> {
+        self.submit_turn_with_deadline(session_id, req, None).await
+    }
+
+    /// Runs L3 context assembly and a bounded multi-turn tool loop with an optional enclosing turn
+    /// deadline used to dynamically clamp `run_command` timeouts.
+    pub async fn submit_turn_with_deadline(
+        &self,
+        session_id: &str,
+        req: SubmitTurnRequest,
+        turn_deadline: Option<Instant>,
+    ) -> Result<TurnOutcome, SomaError> {
         validate_session_id(session_id)?;
         require_non_empty("content", &req.content)?;
 
@@ -140,6 +151,7 @@ impl SessionBridge {
                 req.timestamp_ms,
                 max_rounds,
                 &cancel,
+                turn_deadline,
             )
             .await?
         };
@@ -170,6 +182,7 @@ impl SessionBridge {
         timestamp_ms: u64,
         max_rounds: usize,
         cancel: &CancelToken,
+        turn_deadline: Option<Instant>,
     ) -> Result<TurnOutcome, SomaError> {
         let mut round = 0usize;
         let mut doom_guard = DoomLoopGuard::default();
@@ -206,6 +219,13 @@ impl SessionBridge {
                 }
             }
 
+            let remaining_after_round = max_rounds.saturating_sub(round + 1);
+            let round_budget_hint = if !any_pending_approval {
+                super::round_budget_convergence_hint(max_rounds, remaining_after_round)
+            } else {
+                None
+            };
+
             let mut round_records: Vec<(String, String, bool)> = Vec::new();
             let mut idx = 0usize;
             while idx < ready_calls.len() {
@@ -232,6 +252,10 @@ impl SessionBridge {
                     if batch.len() == 1 {
                         let (call, wrapper) = &batch[0];
                         let args_hash = tool_args_sha256(&call.arguments);
+                        let is_last_in_round = start + 1 == ready_calls.len();
+                        let hint = is_last_in_round
+                            .then_some(round_budget_hint.as_deref())
+                            .flatten();
                         if let Ok(res) = self
                             .execute_and_record_tool_async_with_wrapper(
                                 session_id,
@@ -240,6 +264,8 @@ impl SessionBridge {
                                 wrapper.as_deref(),
                                 timestamp_ms,
                                 Some(cancel),
+                                turn_deadline,
+                                hint,
                             )
                             .await
                         {
@@ -271,6 +297,7 @@ impl SessionBridge {
                                         Some(&cancel_tok),
                                         Some(&events_tx),
                                         Some(&sess_id),
+                                        turn_deadline,
                                     )
                                 })
                                 .await
@@ -295,13 +322,17 @@ impl SessionBridge {
                         }
                         completed.sort_by_key(|(offset, _, _, _)| *offset);
 
-                        for (_, call, wrapper, exec_res) in completed {
+                        for (offset, call, wrapper, exec_res) in completed {
                             if let Ok((exec, degraded)) = exec_res {
                                 if let Some((ext_id, diag)) = degraded {
                                     self.handle_mcp_degraded(&ext_id, diag);
                                 }
                                 let ok = exec.ok;
                                 let args_hash = tool_args_sha256(&call.arguments);
+                                let is_last_in_round = start + offset + 1 == ready_calls.len();
+                                let hint = is_last_in_round
+                                    .then_some(round_budget_hint.as_deref())
+                                    .flatten();
                                 let _ = self.record_tool_execution_with_wrapper(
                                     session_id,
                                     outcome.turn_index,
@@ -309,6 +340,7 @@ impl SessionBridge {
                                     wrapper.as_deref(),
                                     exec,
                                     timestamp_ms,
+                                    hint,
                                 )?;
                                 round_records.push((call.tool_name.clone(), args_hash, ok));
                             }
@@ -318,6 +350,10 @@ impl SessionBridge {
                     let (call, wrapper) = &ready_calls[idx];
                     idx += 1;
                     let args_hash = tool_args_sha256(&call.arguments);
+                    let is_last_in_round = idx == ready_calls.len();
+                    let hint = is_last_in_round
+                        .then_some(round_budget_hint.as_deref())
+                        .flatten();
                     if let Ok(res) = self
                         .execute_and_record_tool_async_with_wrapper(
                             session_id,
@@ -326,6 +362,8 @@ impl SessionBridge {
                             wrapper.as_deref(),
                             timestamp_ms,
                             Some(cancel),
+                            turn_deadline,
+                            hint,
                         )
                         .await
                     {

@@ -1253,9 +1253,10 @@ where
         timestamp_ms: now_ms(),
     };
 
+    let turn_deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let turn_result = tokio::time::timeout(
         Duration::from_secs(timeout_secs),
-        bridge.submit_turn(&session_id, turn_req),
+        bridge.submit_turn_with_deadline(&session_id, turn_req, Some(turn_deadline)),
     )
     .await;
 

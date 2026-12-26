@@ -67,7 +67,7 @@ pub(super) const BUILTIN_HARNESS_SYSTEM_PROMPT: &str = "\
 You are Axon Soma, a local coding assistant in a sandboxed workspace.
 Rules:
 - Inspect before editing: read relevant files before modifying code.
-- Use `edit_file` for targeted edits to existing files; `write_file` for new files or full rewrites; `multi_replace` for atomic multi-hunk edits.
+- For existing files, prefer `edit_file`/`multi_replace` targeted edits; avoid full-file `write_file` rewrites (reserve `write_file` for new files).
 - Batch independent read-only calls (`read_file`/`list_files`/`search_text`) in parallel in one turn; do not re-list small workspaces.
 - After editing, run the narrowest relevant test or typecheck command to verify. Never run destructive or unapproved commands.
 - Never fabricate outputs, file contents, or test results; report only what you observed.
@@ -1211,6 +1211,25 @@ impl DoomLoopGuard {
     }
 }
 
+pub(super) fn round_budget_convergence_hint(
+    max_rounds: usize,
+    remaining_rounds: usize,
+) -> Option<String> {
+    if max_rounds < 4 {
+        return None;
+    }
+    match remaining_rounds {
+        1 | 2 => Some(format!(
+            "[Budget] {remaining_rounds} tool round(s) remaining before turn limit; finalize edits, remove any temporary files, and conclude."
+        )),
+        0 => Some(
+            "[Budget] 0 tool round(s) remaining before turn limit; do not call more tools, summarize changes and conclude now."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 pub(super) fn repeat_failure_recovery_hint(
     tool_name: &str,
     consecutive_failures: usize,
@@ -1220,7 +1239,7 @@ pub(super) fn repeat_failure_recovery_hint(
     }
     match tool_name {
         "run_command" => Some(
-            "[Hint] run_command failed repeatedly; check syntax/env or write a temp test script in the workspace with write_file, run it, then remove it, or switch strategy.",
+            "[Hint] run_command failed repeatedly; check syntax/env, or write a temporary verification script using a workspace-relative path (not ../ or %TEMP%) with write_file, run it, and delete it before concluding.",
         ),
         "edit_file" | "multi_replace" => Some(
             "[Hint] edit failed repeatedly; re-read target lines with read_file to verify exact text/indentation, or use write_file if rewriting.",

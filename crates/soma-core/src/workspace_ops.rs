@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -135,10 +135,37 @@ const MAX_SYMBOLS_LIMIT: usize = 1_000;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 pub const DEFAULT_CMD_TIMEOUT_MS: u64 = 30_000;
 const MIN_CMD_TIMEOUT_MS: u64 = 100;
-const MAX_CMD_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_CMD_TIMEOUT_MS: u64 = 120_000;
+const TURN_DEADLINE_SAFETY_BUFFER_MS: u64 = 5_000;
+const TURN_DEADLINE_MIN_CLAMP_MS: u64 = 2_000;
 const MAX_CMD_STREAM_BYTES: usize = 256 * 1024;
 const CMD_POLL_INTERVAL_MS: u64 = 15;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
+
+/// Computes effective `run_command` timeout in ms, optionally clamped by the enclosing turn deadline.
+#[must_use]
+pub fn effective_command_timeout_ms(
+    requested_ms: Option<u64>,
+    turn_deadline: Option<Instant>,
+    now: Instant,
+) -> u64 {
+    let base = requested_ms
+        .unwrap_or(DEFAULT_CMD_TIMEOUT_MS)
+        .clamp(MIN_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS);
+    match turn_deadline {
+        Some(deadline) => {
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let budget_cap = remaining_ms
+                .saturating_sub(TURN_DEADLINE_SAFETY_BUFFER_MS)
+                .max(TURN_DEADLINE_MIN_CLAMP_MS);
+            base.min(budget_cap)
+        }
+        None => base,
+    }
+}
 
 /// Streaming output callback receiving `(stream_name, chunk)` from `run_command`.
 pub type CommandChunkFn = dyn Fn(&str, &str) + Send + Sync;
@@ -316,7 +343,7 @@ impl LocalWorkspaceOps {
                     resolve_safe_path(&root, &rel, false)?;
                 }
             }
-            "list_files" | "search_text" => {
+            "list_files" | "glob_files" | "search_text" => {
                 if let Some(rel) = call
                     .arguments
                     .get("path")
@@ -399,11 +426,42 @@ impl LocalWorkspaceOps {
         call: &ToolCallRequest,
         mode: Option<PermissionMode>,
     ) -> ExecDecision {
+        let root = self.workspace_root();
         let policy = self.policy.read();
         if call.tool_name != "multi_replace" {
+            let normalized_call;
+            let call_ref = if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
+                && let Some(obj) = call.arguments.as_object()
+            {
+                let mut cloned_obj = obj.clone();
+                let mut changed = false;
+                for key in ["path", "file_path"] {
+                    if let Some(raw) = cloned_obj.get(key).and_then(Value::as_str) {
+                        let norm = normalize_workspace_rel_for_policy(&root, raw);
+                        if norm != raw {
+                            cloned_obj.insert(key.to_string(), Value::String(norm));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    normalized_call = ToolCallRequest {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.tool_name.clone(),
+                        arguments: Value::Object(cloned_obj),
+                        access_mode: call.access_mode,
+                        timeout_ms: call.timeout_ms,
+                    };
+                    &normalized_call
+                } else {
+                    call
+                }
+            } else {
+                call
+            };
             return match mode {
-                Some(m) => policy.evaluate_with_mode(call, m),
-                None => policy.evaluate(call),
+                Some(m) => policy.evaluate_with_mode(call_ref, m),
+                None => policy.evaluate(call_ref),
             };
         }
 
@@ -429,7 +487,10 @@ impl LocalWorkspaceOps {
         }
 
         let rules = policy.workspace_rules();
-        let target_paths = extract_multi_replace_paths(&call.arguments);
+        let target_paths: Vec<String> = extract_multi_replace_paths(&call.arguments)
+            .into_iter()
+            .map(|p| normalize_workspace_rel_for_policy(&root, &p))
+            .collect();
         for path in &target_paths {
             if let Some(glob) = rules
                 .deny_write_globs
@@ -562,6 +623,19 @@ impl LocalWorkspaceOps {
         cancel: Option<&axon_gateway::CancelToken>,
         on_chunk: Option<&CommandChunkFn>,
     ) -> Result<ToolExecutionOutput, SomaError> {
+        self.execute_single_approved_with_options(call, inline_byte_budget, cancel, on_chunk, None)
+    }
+
+    /// Executes a single validated/approved tool call with optional cancellation, streaming chunk
+    /// hooks, and enclosing turn deadline for dynamic `run_command` timeout clamping.
+    pub fn execute_single_approved_with_options(
+        &self,
+        call: &ToolCallRequest,
+        inline_byte_budget: usize,
+        cancel: Option<&axon_gateway::CancelToken>,
+        on_chunk: Option<&CommandChunkFn>,
+        turn_deadline: Option<Instant>,
+    ) -> Result<ToolExecutionOutput, SomaError> {
         reject_legacy_ops_api(&call.tool_name)
             .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
         let started = Instant::now();
@@ -620,6 +694,7 @@ impl LocalWorkspaceOps {
                     &managed,
                     cancel,
                     on_chunk,
+                    turn_deadline,
                 ) {
                     Ok((cmd_ok, text, cmd_err, probe)) => {
                         (cmd_ok, text, None, cmd_err, Some(probe))
@@ -1086,7 +1161,8 @@ impl CapabilityProbe for LocalWorkspaceOps {
     }
 }
 
-/// Resolves a relative path strictly inside `root`, rejecting escapes and traversal.
+/// Resolves a relative or workspace-internal absolute path strictly inside `root`, rejecting
+/// escapes, traversal, ADS, DOS device names, UNC/device paths, and symlink/junction escapes.
 pub fn resolve_safe_path(
     root: &Path,
     rel: &str,
@@ -1098,57 +1174,39 @@ pub fn resolve_safe_path(
         ));
     }
     let normalized = rel.trim();
-    let candidate = Path::new(normalized);
-    if candidate.is_absolute() {
-        return Err(SomaError::InvalidRequest(format!(
-            "absolute path forbidden outside workspace sandbox: {rel}"
-        )));
-    }
-    for comp in candidate.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(SomaError::InvalidRequest(format!(
-                    "path traversal or drive prefix forbidden: {rel}"
-                )));
+    match crate::sandbox::validate_workspace_path(root, Path::new(normalized), allow_missing) {
+        Ok(path) => Ok(path),
+        Err(violation) => match violation.kind {
+            crate::sandbox::SandboxViolationKind::AbsolutePathOutsideWorkspace => {
+                Err(SomaError::InvalidRequest(format!(
+                    "path outside workspace sandbox: {rel} (use a workspace-relative path instead)"
+                )))
             }
-            Component::CurDir | Component::Normal(_) => {}
-        }
+            crate::sandbox::SandboxViolationKind::InvalidWorkspace
+                if violation.detail.contains("path not found") =>
+            {
+                Err(SomaError::InvalidRequest(format!("path not found: {rel}")))
+            }
+            _ => Err(SomaError::InvalidRequest(violation.to_string())),
+        },
     }
+}
 
-    let canon_root = fs::canonicalize(root)
-        .map_err(|err| SomaError::Io(format!("canonicalize workspace root: {err}")))?;
-    let joined = canon_root.join(candidate);
-
-    if joined.exists() {
-        let canon_target = fs::canonicalize(&joined)
-            .map_err(|err| SomaError::Io(format!("canonicalize target path: {err}")))?;
-        if !canon_target.starts_with(&canon_root) {
-            return Err(SomaError::InvalidRequest(format!(
-                "path escapes workspace sandbox: {rel}"
-            )));
-        }
-        return Ok(canon_target);
+/// Normalizes a workspace-relative or workspace-internal absolute path into a forward-slash
+/// workspace-relative path for glob/allowlist policy matching.
+pub(crate) fn normalize_workspace_rel_for_policy(root: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ".".to_string();
     }
-
-    if !allow_missing {
-        return Err(SomaError::InvalidRequest(format!("path not found: {rel}")));
+    if let Ok(resolved) = crate::sandbox::validate_workspace_path(root, Path::new(trimmed), true)
+        && let Ok(canon_root) = fs::canonicalize(root)
+        && let Ok(rel) = resolved.strip_prefix(&canon_root)
+    {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
     }
-
-    // Walk up to the nearest existing ancestor and verify it stays inside canon_root.
-    let mut ancestor = joined.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor
-            .parent()
-            .ok_or_else(|| SomaError::InvalidRequest(format!("invalid path: {rel}")))?;
-    }
-    let canon_ancestor = fs::canonicalize(ancestor)
-        .map_err(|err| SomaError::Io(format!("canonicalize parent path: {err}")))?;
-    if !canon_ancestor.starts_with(&canon_root) {
-        return Err(SomaError::InvalidRequest(format!(
-            "path parent escapes workspace sandbox: {rel}"
-        )));
-    }
-    Ok(joined)
+    trimmed.replace('\\', "/")
 }
 
 /// Generates a compact, readable unified diff between `old_text` and `new_text`.
@@ -3055,6 +3113,7 @@ fn exec_run_command(
     managed: &crate::sandbox::ManagedSandboxConfig,
     cancel: Option<&axon_gateway::CancelToken>,
     on_chunk: Option<&CommandChunkFn>,
+    turn_deadline: Option<Instant>,
 ) -> Result<
     (
         bool,
@@ -3072,11 +3131,11 @@ fn exec_run_command(
     }
 
     let command = require_string_arg(args, "command")?;
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CMD_TIMEOUT_MS)
-        .clamp(MIN_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS);
+    let timeout_ms = effective_command_timeout_ms(
+        args.get("timeout_ms").and_then(Value::as_u64),
+        turn_deadline,
+        Instant::now(),
+    );
 
     // 1. Static command preflight guard (shared with process_manager).
     crate::sandbox::validate_command_policy(root, &command, profile)?;
@@ -3160,20 +3219,24 @@ fn exec_run_command(
     }
 
     // 4. Unified local/container sandboxed subprocess path (zero raw shell bypass).
-    let (mut cmd, mut report, _ch) = crate::sandbox::build_sandboxed_command_with_config(
+    let (mut prepared, mut report, _ch) = crate::sandbox::prepare_sandboxed_command_with_config(
         root,
         &command,
         profile,
         &effective_managed,
     )?;
+    let _script_guard = prepared.cleanup_guard;
     if let Some(reason) = auth_degraded_reason {
         report.degraded_reason = Some(reason);
     }
     crate::sandbox::enforce_fail_closed(profile, &report, fail_closed)?;
-    cmd.stdin(Stdio::null())
+    prepared
+        .command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
+    let mut child = prepared
+        .command
         .spawn()
         .map_err(|err| SomaError::Io(format!("spawn sandboxed command failed: {err}")))?;
 

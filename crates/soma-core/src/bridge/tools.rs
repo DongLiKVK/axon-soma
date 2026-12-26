@@ -157,6 +157,7 @@ impl SessionBridge {
                         wrapper.as_deref(),
                         exec,
                         timestamp_ms,
+                        None,
                     );
                 }
                 let budget = crate::inline_budget_for_tool(&call.tool_name);
@@ -168,6 +169,7 @@ impl SessionBridge {
                     None,
                     Some(&self.events),
                     Some(session_id),
+                    None,
                 )?;
                 if let Some((ext_id, diag)) = degraded {
                     self.handle_mcp_degraded(&ext_id, diag);
@@ -179,6 +181,7 @@ impl SessionBridge {
                     wrapper.as_deref(),
                     exec,
                     timestamp_ms,
+                    None,
                 )
             }
         }
@@ -202,12 +205,15 @@ impl SessionBridge {
                     wrapper.as_deref(),
                     timestamp_ms,
                     None,
+                    None,
+                    None,
                 )
                 .await
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_and_record_tool_async_with_wrapper(
         &self,
         session_id: &str,
@@ -216,6 +222,8 @@ impl SessionBridge {
         wrapper_tool_name: Option<&str>,
         timestamp_ms: u64,
         cancel: Option<&CancelToken>,
+        turn_deadline: Option<Instant>,
+        budget_hint: Option<&str>,
     ) -> Result<InvokeToolResponse, SomaError> {
         if let Some(exec_fut) = self.execute_async_subagent_tool(session_id, &call) {
             let exec = exec_fut.await?;
@@ -226,6 +234,7 @@ impl SessionBridge {
                 wrapper_tool_name,
                 exec,
                 timestamp_ms,
+                budget_hint,
             );
         }
         if let Some(exec_res) = self.execute_async_v3_builtin_tool(session_id, &call).await {
@@ -237,6 +246,7 @@ impl SessionBridge {
                 wrapper_tool_name,
                 exec,
                 timestamp_ms,
+                budget_hint,
             );
         }
         if let Some(exec_res) = self.execute_session_builtin_tool(session_id, &call, timestamp_ms) {
@@ -248,6 +258,7 @@ impl SessionBridge {
                 wrapper_tool_name,
                 exec,
                 timestamp_ms,
+                budget_hint,
             );
         }
         // Dispatch MCP extension tools (stdio + HTTP/SSE) asynchronously with fault isolation.
@@ -331,31 +342,37 @@ impl SessionBridge {
                 wrapper_tool_name,
                 exec,
                 timestamp_ms,
+                budget_hint,
             );
         }
         // Capture a content-addressed checkpoint before edit_file / write_file mutates disk.
         if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
-            && let Some(rel_path) = call
+            && let Some(raw_path) = call
                 .arguments
                 .get("path")
                 .or_else(|| call.arguments.get("file_path"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Ok(store) = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)
-            && let Ok(cp) = store.capture_before_write(
-                &self.ops.workspace_root(),
-                turn_index,
-                &format!("{} {}", call.tool_name, rel_path),
-                &[rel_path.to_string()],
-                timestamp_ms,
-            )
         {
-            self.emit(BridgeEvent::CheckpointCreated {
-                session_id: session_id.to_string(),
-                checkpoint_id: cp.checkpoint_id,
-                turn_index: cp.turn_index,
-            });
+            let ws_root = self.ops.workspace_root();
+            let rel_path =
+                crate::workspace_ops::normalize_workspace_rel_for_policy(&ws_root, raw_path);
+            if let Ok(store) = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)
+                && let Ok(cp) = store.capture_before_write(
+                    &ws_root,
+                    turn_index,
+                    &format!("{} {}", call.tool_name, rel_path),
+                    &[rel_path],
+                    timestamp_ms,
+                )
+            {
+                self.emit(BridgeEvent::CheckpointCreated {
+                    session_id: session_id.to_string(),
+                    checkpoint_id: cp.checkpoint_id,
+                    turn_index: cp.turn_index,
+                });
+            }
         }
         let ops = Arc::clone(&self.ops);
         let mcp = Arc::clone(&self.mcp);
@@ -373,6 +390,7 @@ impl SessionBridge {
                 cancel_owned.as_ref(),
                 Some(&events_tx),
                 Some(&sess_id),
+                turn_deadline,
             )
         })
         .await
@@ -386,7 +404,8 @@ impl SessionBridge {
                 "edit_file" | "multi_replace" | "write_file"
             )
         {
-            let edited_paths = extract_edited_rel_paths(&call.arguments);
+            let edited_paths =
+                extract_edited_rel_paths(&self.ops.workspace_root(), &call.arguments);
             if !edited_paths.is_empty() {
                 let lsp = Arc::clone(&self.lsp);
                 if let Ok(Some(diag_summary)) = tokio::task::spawn_blocking(move || {
@@ -410,6 +429,7 @@ impl SessionBridge {
             wrapper_tool_name,
             exec,
             timestamp_ms,
+            budget_hint,
         )
     }
 
@@ -1305,6 +1325,7 @@ impl SessionBridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_tool_execution_with_wrapper(
         &self,
         session_id: &str,
@@ -1313,6 +1334,7 @@ impl SessionBridge {
         wrapper_tool_name: Option<&str>,
         exec: ToolExecutionOutput,
         timestamp_ms: u64,
+        budget_hint: Option<&str>,
     ) -> Result<InvokeToolResponse, SomaError> {
         let mut coprocessor_trigger: Option<(String, String)> = None;
         let recorded_tool_name = wrapper_tool_name.unwrap_or(&call.tool_name).to_string();
@@ -1397,6 +1419,12 @@ impl SessionBridge {
                     }
                     final_preview.push_str(hint);
                 }
+            }
+            if let Some(hint) = budget_hint {
+                if !final_preview.is_empty() && !final_preview.ends_with('\n') {
+                    final_preview.push('\n');
+                }
+                final_preview.push_str(hint);
             }
 
             let mut output_json = if call.tool_name == "todo_write"
@@ -1587,6 +1615,7 @@ impl CapabilityProbe for BridgeOpsView<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_tool_call_blocking_with_hooks(
     ops: &LocalWorkspaceOps,
     mcp: &McpRuntime,
@@ -1595,6 +1624,7 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
     cancel: Option<&CancelToken>,
     events: Option<&broadcast::Sender<BridgeEvent>>,
     session_id: Option<&str>,
+    turn_deadline: Option<Instant>,
 ) -> Result<(ToolExecutionOutput, Option<(String, String)>), SomaError> {
     if ops.lookup_access_mode(&call.tool_name).is_ok() {
         let on_chunk_cb = events.zip(session_id).map(|(tx, sid)| {
@@ -1614,8 +1644,13 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
         });
         let on_chunk_ref: Option<&crate::CommandChunkFn> =
             on_chunk_cb.as_ref().map(|cb| cb as &crate::CommandChunkFn);
-        let out =
-            ops.execute_single_approved_with_hooks(call, inline_byte_budget, cancel, on_chunk_ref)?;
+        let out = ops.execute_single_approved_with_options(
+            call,
+            inline_byte_budget,
+            cancel,
+            on_chunk_ref,
+            turn_deadline,
+        )?;
         return Ok((out, None));
     }
     match mcp.call_tool(&call.tool_name, &call.arguments, call.timeout_ms) {
@@ -1728,7 +1763,10 @@ fn parse_race_worktree_request(
     })
 }
 
-fn extract_edited_rel_paths(args: &serde_json::Value) -> Vec<String> {
+fn extract_edited_rel_paths(
+    workspace_root: &std::path::Path,
+    args: &serde_json::Value,
+) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(p) = args
         .get("path")
@@ -1737,7 +1775,8 @@ fn extract_edited_rel_paths(args: &serde_json::Value) -> Vec<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        out.push(p.to_string());
+        let norm = crate::workspace_ops::normalize_workspace_rel_for_policy(workspace_root, p);
+        out.push(norm);
     }
     if let Some(files) = args.get("files").and_then(serde_json::Value::as_array) {
         for item in files {
@@ -1747,9 +1786,12 @@ fn extract_edited_rel_paths(args: &serde_json::Value) -> Vec<String> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && !out.iter().any(|existing| existing == p)
             {
-                out.push(p.to_string());
+                let norm =
+                    crate::workspace_ops::normalize_workspace_rel_for_policy(workspace_root, p);
+                if !out.iter().any(|existing| existing == &norm) {
+                    out.push(norm);
+                }
             }
         }
     }

@@ -346,23 +346,28 @@ fn derive_safe_rule(
         }
         "edit_file" | "write_file" | "multi_replace" => {
             let paths = extract_call_write_paths(&call.arguments);
-            let Some(first_rel) = paths.first() else {
+            if paths.is_empty() {
                 return Err(SomaError::InvalidRequest(
                     "cannot derive write approval rule without target path".to_string(),
                 ));
-            };
+            }
+            let mut norm_paths = Vec::with_capacity(paths.len());
             for rel in &paths {
                 let _ = resolve_safe_path(workspace_root, rel, true)?;
+                let norm =
+                    crate::workspace_ops::normalize_workspace_rel_for_policy(workspace_root, rel);
                 if existing_rules
                     .deny_write_globs
                     .iter()
-                    .any(|g| glob_matches(g, rel))
+                    .any(|g| glob_matches(g, &norm))
                 {
                     return Err(SomaError::InvalidRequest(format!(
                         "refusing to allow write path '{rel}' matching deny_write_globs"
                     )));
                 }
+                norm_paths.push(norm);
             }
+            let first_rel = &norm_paths[0];
             let glob = match first_rel.rsplit_once('/') {
                 Some((dir, _)) if !dir.trim().is_empty() && dir != "." => {
                     format!("{dir}/*")
@@ -581,6 +586,8 @@ impl SessionBridge {
                 approval.wrapper_tool_name.as_deref(),
                 req.timestamp_ms,
                 Some(&cancel),
+                None,
+                None,
             )
             .await?
         };
@@ -624,6 +631,7 @@ impl SessionBridge {
                     req.timestamp_ms,
                     max_rounds,
                     &cancel,
+                    None,
                 )
                 .await?
             };
@@ -662,11 +670,12 @@ impl SessionBridge {
             stored_mode
         };
         let mut decision = self.ops.evaluate_with_mode(&call, permission_mode);
+        let ws_root = self.ops.workspace_root();
         // Hard owned_files boundary enforcement for local writer subagents:
         // cannot be bypassed even under PermissionMode::AutoEdit or session approvals.
         if !matches!(decision, ExecDecision::Deny { .. })
             && let Some(ref allowed_paths) = *self.owned_files_allowlist.read()
-            && let Some(violated) = check_owned_files_violation(&call, allowed_paths)
+            && let Some(violated) = check_owned_files_violation(&ws_root, &call, allowed_paths)
         {
             decision = ExecDecision::Deny {
                 reason: format!(
@@ -701,7 +710,8 @@ impl SessionBridge {
                 decision = self.ops.evaluate_with_mode(&call, permission_mode);
                 if !matches!(decision, ExecDecision::Deny { .. })
                     && let Some(ref allowed_paths) = *self.owned_files_allowlist.read()
-                    && let Some(violated) = check_owned_files_violation(&call, allowed_paths)
+                    && let Some(violated) =
+                        check_owned_files_violation(&ws_root, &call, allowed_paths)
                 {
                     decision = ExecDecision::Deny {
                         reason: format!(
@@ -1150,7 +1160,11 @@ impl SessionBridge {
     }
 }
 
-fn check_owned_files_violation(call: &ToolCallRequest, allowed: &[String]) -> Option<String> {
+fn check_owned_files_violation(
+    workspace_root: &Path,
+    call: &ToolCallRequest,
+    allowed: &[String],
+) -> Option<String> {
     if !matches!(
         call.tool_name.as_str(),
         "write_file" | "edit_file" | "multi_replace"
@@ -1166,7 +1180,10 @@ fn check_owned_files_violation(call: &ToolCallRequest, allowed: &[String]) -> Op
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        paths.push(p.replace('\\', "/"));
+        paths.push(crate::workspace_ops::normalize_workspace_rel_for_policy(
+            workspace_root,
+            p,
+        ));
     }
     if call.tool_name == "multi_replace"
         && let Some(files) = call
@@ -1182,7 +1199,10 @@ fn check_owned_files_violation(call: &ToolCallRequest, allowed: &[String]) -> Op
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                paths.push(p.replace('\\', "/"));
+                paths.push(crate::workspace_ops::normalize_workspace_rel_for_policy(
+                    workspace_root,
+                    p,
+                ));
             }
         }
     }

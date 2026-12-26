@@ -273,16 +273,16 @@ fn p0_1_windows_run_command_preserves_double_quotes_and_guards() {
         exit_out.output_preview
     );
 
-    // 4. Multiline command rejected cleanly; NUL byte, EncodedCommand, traversal stay blocked.
-    let multi_err = validate_command_policy(
-        &space_ws,
-        "echo a\necho b",
-        SandboxProfile::WorkspaceStandard,
-    )
-    .expect_err("multiline must be rejected on Windows");
-    assert_eq!(
-        multi_err.kind,
-        SandboxViolationKind::MultilineCommandUnsupported
+    // 4. Wave 6 allows multiline commands through policy validation while keeping NUL byte,
+    //    EncodedCommand, and traversal blocked.
+    assert!(
+        validate_command_policy(
+            &space_ws,
+            "echo a\necho b",
+            SandboxProfile::WorkspaceStandard,
+        )
+        .is_ok(),
+        "multiline commands are now handled safely by Wave 6"
     );
 
     let nul_err =

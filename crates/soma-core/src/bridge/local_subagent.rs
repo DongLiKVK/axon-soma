@@ -437,17 +437,20 @@ fn run_sandboxed_verify_command(
     verify_command: &str,
     timeout_ms: u64,
 ) -> Result<(bool, bool, Option<i32>, u64, String), SomaError> {
-    let (mut cmd, _report) = crate::sandbox::build_sandboxed_command_checked(
+    let (mut prepared, _report) = crate::sandbox::prepare_sandboxed_command_checked(
         worktree_path,
         verify_command,
         crate::SandboxProfile::WorkspaceStandard,
     )?;
-    cmd.stdin(Stdio::null())
+    let _script_guard = prepared.cleanup_guard;
+    prepared
+        .command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = prepared.command.spawn().map_err(|err| {
         SomaError::Io(format!(
             "failed to spawn verify command in '{}': {err}",
             worktree_path.display()

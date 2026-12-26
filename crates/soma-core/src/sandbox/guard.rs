@@ -338,16 +338,6 @@ pub fn validate_command_policy(
             "command must not be empty",
         ));
     }
-    #[cfg(target_os = "windows")]
-    if command
-        .trim_end_matches(['\r', '\n'])
-        .contains(['\r', '\n'])
-    {
-        return Err(SandboxViolation::new(
-            SandboxViolationKind::MultilineCommandUnsupported,
-            "multiline commands containing embedded newline/CR are not supported by Windows cmd.exe /D /S /C; combine commands with '&&' on one line or write a workspace script with write_file and execute it",
-        ));
-    }
     if profile == SandboxProfile::Off {
         return Ok(());
     }

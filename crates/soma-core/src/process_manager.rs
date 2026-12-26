@@ -172,6 +172,7 @@ struct ManagedProcess {
     stdout_drainer: Option<JoinHandle<()>>,
     stderr_drainer: Option<JoinHandle<()>>,
     stop_signal: Arc<(StdMutex<bool>, Condvar)>,
+    cleanup_guard: Option<crate::sandbox::TempCommandScriptGuard>,
 }
 
 impl ManagedProcess {
@@ -186,6 +187,7 @@ impl ManagedProcess {
     fn refresh(&mut self) {
         if !self.info.running {
             self.try_join_finished_drainers();
+            self.cleanup_guard = None;
             return;
         }
         match self.child.try_wait() {
@@ -195,6 +197,7 @@ impl ManagedProcess {
                 self.info.finished_at_ms = Some(now_epoch_ms());
                 self.signal_stop();
                 self.try_join_drainers(Duration::from_millis(100));
+                self.cleanup_guard = None;
             }
             Ok(None) => {}
             Err(_) => {
@@ -202,6 +205,7 @@ impl ManagedProcess {
                 self.info.finished_at_ms = Some(now_epoch_ms());
                 self.signal_stop();
                 self.try_join_drainers(Duration::from_millis(100));
+                self.cleanup_guard = None;
             }
         }
     }
@@ -210,6 +214,7 @@ impl ManagedProcess {
         self.signal_stop();
         self.refresh();
         if !self.info.running {
+            self.cleanup_guard = None;
             return self.info.clone();
         }
 
@@ -228,6 +233,7 @@ impl ManagedProcess {
             self.try_join_drainers(Duration::from_millis(200));
         }
 
+        self.cleanup_guard = None;
         self.info.clone()
     }
 
@@ -386,21 +392,25 @@ impl BackgroundProcessManager {
             crate::sandbox::probe_sandbox_with_config(sandbox_profile, managed);
         crate::sandbox::enforce_fail_closed(sandbox_profile, &probe_report, fail_closed)?;
 
-        let (mut cmd, sandbox_report, _exec_channel) =
-            crate::sandbox::build_sandboxed_command_with_config(
+        let (mut prepared, sandbox_report, _exec_channel) =
+            crate::sandbox::prepare_sandboxed_command_with_config(
                 workspace_root,
                 command,
                 sandbox_profile,
                 managed,
             )?;
         crate::sandbox::enforce_fail_closed(sandbox_profile, &sandbox_report, fail_closed)?;
-        cmd.stdin(Stdio::null())
+        prepared
+            .command
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
+        let mut child = prepared
+            .command
             .spawn()
             .map_err(|err| SomaError::Io(format!("failed to spawn background command: {err}")))?;
+        let cleanup_guard = prepared.cleanup_guard;
         let pid = child.id();
         let proc_id = format!("bg-{}", Uuid::new_v4().simple());
         let started_at_ms = now_epoch_ms();
@@ -452,6 +462,7 @@ impl BackgroundProcessManager {
             stdout_drainer,
             stderr_drainer,
             stop_signal: Arc::clone(&stop_signal),
+            cleanup_guard,
         }));
 
         let watchdog = if limits.timeout_ms.is_some() || limits.max_total_output_bytes.is_some() {
