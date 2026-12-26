@@ -18,6 +18,7 @@ const SENSITIVE_HOME_REGEX_SUFFIXES: &[&str] = &[
     r"\.npmrc$",
     r"\.netrc$",
     r"\.pypirc$",
+    r"\.cargo/credentials(\.toml)?$",
     r"Library/Keychains(/|$)",
 ];
 
@@ -67,13 +68,17 @@ pub fn generate_macos_seatbelt_policy(
     lines.push("(allow sysctl-read)".to_string());
     lines.push("(allow mach-lookup)".to_string());
 
-    // Read-only system runtime paths.
+    // Read-only system runtime paths and metadata traversal for symlinked roots.
+    lines.push("(allow file-read-metadata)".to_string());
     lines.push(
         "(allow file-read* (literal \"/\") (subpath \"/System\") (subpath \"/usr\") \
          (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library\") \
-         (subpath \"/private/var/db\") (subpath \"/dev\"))"
+         (subpath \"/private/var/db\") (subpath \"/private/var/select\") \
+         (subpath \"/var/select\") (subpath \"/opt/homebrew\") \
+         (subpath \"/private/etc\") (subpath \"/etc\") (subpath \"/dev\"))"
             .to_string(),
     );
+    lines.push("(allow file-read* (regex #\"^/Users/[^/]+/\\.(cargo|rustup)(/|$)\"))".to_string());
     lines.push(
         "(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") \
          (literal \"/dev/tty\"))"
