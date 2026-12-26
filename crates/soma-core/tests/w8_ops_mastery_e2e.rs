@@ -1034,6 +1034,8 @@ async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
     assert!(niu_prompt.contains("Read target files and callers upfront"));
     assert!(niu_prompt.contains("Verify proportionally"));
     assert!(niu_prompt.contains("paths[]"));
+    assert!(niu_prompt.contains("no blind rewrites"));
+    assert!(niu_prompt.contains("rm -f"));
     assert!(
         niu_prompt.len() <= 1_400,
         "system prompt bloated: {} B",
@@ -1217,7 +1219,9 @@ async fn w8_07_policy_denied_tool_call_returns_error_result_to_llm() {
             .expect("denied tool call must return a tool message to LLM");
         let content = tool_msg["content"].as_str().unwrap_or("");
         assert!(
-            content.contains("status=error") && content.contains("rm -rf"),
+            content.contains("status=error")
+                && content.contains("rm -rf")
+                && content.contains("rm -f"),
             "unexpected denied tool message content: {content}"
         );
     }
@@ -1330,4 +1334,79 @@ async fn w8_08_small_workspace_snapshot_and_kv_freeze() {
     assert_eq!(sys0, sys1, "snapshot must stay frozen across rounds");
     assert!(!sys1.contains("created_mid_session.txt"));
     srv.abort();
+}
+
+// ============================================================================
+// 9. DoomLoopGuard tolerates distinct debugging progress, still stops loops
+// ============================================================================
+
+#[tokio::test]
+async fn w8_09_doom_loop_allows_distinct_debugging_progress() {
+    let ws = tempdir().expect("ws");
+    let data_dir = tempdir().expect("data");
+
+    // 4 consecutive DISTINCT failing read_file calls must NOT be killed at round 4.
+    let (url_ok, cap_ok, srv_ok) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("d1", "read_file", json!({ "path": "missing_1.txt" }))]),
+        multi_tool_call_sse(&[("d2", "read_file", json!({ "path": "missing_2.txt" }))]),
+        multi_tool_call_sse(&[("d3", "read_file", json!({ "path": "missing_3.txt" }))]),
+        multi_tool_call_sse(&[("d4", "read_file", json!({ "path": "missing_4.txt" }))]),
+        stop_sse("debugged and done"),
+    ])
+    .await;
+    let bridge = open_bridge(data_dir.path(), ws.path(), &url_ok);
+    create_sess(&bridge, "w85-doom-ok");
+    let out = bridge
+        .submit_turn(
+            "w85-doom-ok",
+            SubmitTurnRequest {
+                content: "debug".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(8),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("distinct debug turn");
+    assert_eq!(out.output_text.as_deref(), Some("debugged and done"));
+    assert_eq!(cap_ok.lock().len(), 5);
+    srv_ok.abort();
+
+    // 3 consecutive IDENTICAL failing calls MUST still trip DoomLoopGuard cleanly.
+    let (url_loop, cap_loop, srv_loop) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[("l1", "read_file", json!({ "path": "same_missing.txt" }))]),
+        multi_tool_call_sse(&[("l2", "read_file", json!({ "path": "same_missing.txt" }))]),
+        multi_tool_call_sse(&[("l3", "read_file", json!({ "path": "same_missing.txt" }))]),
+        stop_sse("should not reach round 4"),
+    ])
+    .await;
+    let data_dir_loop = tempdir().expect("data loop");
+    let bridge_loop = open_bridge(data_dir_loop.path(), ws.path(), &url_loop);
+    create_sess(&bridge_loop, "w85-doom-loop");
+    let _ = bridge_loop
+        .submit_turn(
+            "w85-doom-loop",
+            SubmitTurnRequest {
+                content: "loop".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(8),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect("identical loop turn");
+    assert_eq!(
+        cap_loop.lock().len(),
+        3,
+        "identical failing calls must still stop at 3"
+    );
+    srv_loop.abort();
 }

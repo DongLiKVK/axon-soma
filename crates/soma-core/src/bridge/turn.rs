@@ -414,12 +414,19 @@ impl SessionBridge {
                             let hint = is_last_in_round
                                 .then_some(round_budget_hint.as_deref())
                                 .flatten();
+                            let error_msg = if reason.contains("rm -rf") {
+                                format!(
+                                    "{reason} (use 'rm -f <file>' for files, 'rmdir' for empty dirs, or load_tools 'remove_file')"
+                                )
+                            } else {
+                                reason
+                            };
                             let exec = ToolExecutionOutput {
                                 ok: false,
                                 output_preview: String::new(),
                                 offloaded_handle: None,
                                 unified_diff: None,
-                                error: Some(reason),
+                                error: Some(error_msg),
                                 duration_ms: 0,
                                 sandbox_probe: None,
                             };
