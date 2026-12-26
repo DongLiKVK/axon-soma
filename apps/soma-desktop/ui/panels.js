@@ -165,14 +165,20 @@
   }
 
   function renderAnnotations(items) {
+    const arr = Array.isArray(items) ? items : [];
+    state.annotations = arr;
+    if (typeof UI.syncReviewAnnotationsUi === "function") {
+      UI.syncReviewAnnotationsUi(arr);
+    }
     const box = $("annotations-list");
     if (!box) return;
     box.replaceChildren();
-    if (!items.length) {
+    if (!arr.length) {
       box.appendChild(el("div", { className: "empty-hint", text: "暂无暂存批注。" }));
       return;
     }
-    for (const ann of items) {
+    for (const ann of arr) {
+      const annId = ann.id || ann.annotation_id;
       const range =
         ann.end_line && ann.end_line !== ann.start_line
           ? `${ann.start_line}-${ann.end_line}`
@@ -184,7 +190,7 @@
       });
       delBtn.addEventListener("click", async () => {
         try {
-          await API.deleteAnnotation(state.activeSessionId, ann.annotation_id);
+          await API.deleteAnnotation(state.activeSessionId, annId);
           await refreshAnnotations();
         } catch (err) {
           showToast(err.message, true);
@@ -610,6 +616,19 @@
       if ($("usage-cache-hit")) {
         $("usage-cache-hit").textContent = `${fmtPct(b.overall_cache_hit_rate_pct)} / ${fmtPct(b.real_cache_hit_rate_pct)}`;
       }
+      const meta = UI.getSessionMeta(state.activeSessionId);
+      if (typeof b.real_cache_hit_rate_pct === "number" && !Number.isNaN(b.real_cache_hit_rate_pct)) {
+        meta.cacheHitRatePct = b.real_cache_hit_rate_pct;
+      } else if (typeof b.overall_cache_hit_rate_pct === "number" && !Number.isNaN(b.overall_cache_hit_rate_pct)) {
+        meta.cacheHitRatePct = b.overall_cache_hit_rate_pct;
+      } else if (calls.length) {
+        const last = calls[calls.length - 1];
+        if (last && Number(last.input_tokens || 0) > 0) {
+          meta.cacheHitRatePct =
+            (Number(last.cached_input_tokens || 0) / Number(last.input_tokens)) * 100;
+        }
+      }
+      UI.renderSessions();
       if ($("usage-in-cached")) {
         $("usage-in-cached").textContent = `${b.total_input_tokens || 0} / ${b.total_cached_input_tokens || 0}`;
       }

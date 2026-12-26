@@ -56,7 +56,7 @@
     getAttachment: (id) => requestJson("GET", `/v1/attachments/${encodeURIComponent(id)}`),
     setWorkspace: (workspaceRoot) =>
       requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
-    getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/diff"),
+    getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/git/diff"),
     applyWorktree: (payload) => requestJson("POST", "/v1/workspace/apply", payload),
     commitWorkspace: (payload) => requestJson("POST", "/v1/workspace/commit", payload),
     createPrDraft: (payload) => requestJson("POST", "/v1/workspace/pr-draft", payload),

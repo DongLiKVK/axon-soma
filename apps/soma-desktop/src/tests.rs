@@ -1355,3 +1355,208 @@ fn ui_js_modules_are_registered_pure_dom_and_syntax_valid() {
         "ui/styles.css missing Wave-1 sandbox pill or usage filter styles"
     );
 }
+
+#[tokio::test]
+async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
+    let tmp = TempDir::new().expect("tempdir");
+    // Initialize a tiny git repo with one committed file and one local modification.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "w1b@example.local"]);
+    run_git(&["config", "user.name", "W1B Tester"]);
+    std::fs::write(tmp.path().join("hello.txt"), "line1\nline2\n").expect("write hello.txt");
+    run_git(&["add", "hello.txt"]);
+    run_git(&["commit", "-m", "init"]);
+    std::fs::write(tmp.path().join("hello.txt"), "line1\nline2-edited\nline3\n")
+        .expect("modify hello.txt");
+
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(Arc::clone(&bridge)),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start embedded desktop");
+    let addr = handle.addr();
+
+    // 1. Verify new JS assets are embedded and served with javascript MIME.
+    for path in ["/timeline.js", "/review_workbench.js"] {
+        let (st, ct, body) = send_http(addr, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 for {path}");
+        assert!(ct.contains("javascript"), "expected js MIME for {path}");
+        assert!(!body.is_empty(), "{path} must be non-empty");
+    }
+
+    // 2. Verify zero external CDN links & zero forbidden DOM sinks across all UI assets.
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read styles.css");
+    let mut combined_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let file = ui_dir.join(path.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&file).expect("read js asset");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(
+                !content.contains(cdn),
+                "{path} must not reference CDN {cdn}"
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+    }
+    for (name, text) in [("index.html", &html), ("styles.css", &css)] {
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(!text.contains(cdn), "{name} must not reference CDN {cdn}");
+        }
+    }
+
+    // 3. Verify W1-B markers across HTML, CSS, and split JS.
+    for marker in [
+        "review-workbench-dialog",
+        "review-confirm-dialog",
+        "btn-rw-feed-annotations",
+        "data-diff-mode=\"split\"",
+        "data-diff-mode=\"unified\"",
+        "command-palette-dialog",
+        "cmd-palette-input",
+        "topbar-permission-pill",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing W1-B marker: {marker}"
+        );
+    }
+    for marker in [
+        "/v1/workspace/git/diff",
+        "buildSplitDiffView",
+        "kind-timeline",
+        "timeline-step",
+        "sandbox_probe",
+        "offloaded_handle",
+        "Alt+Y",
+        "Alt+N",
+        "setPermissionMode",
+        "geek_tui",
+        "MAX_DOM_CARDS = 80",
+    ] {
+        assert!(
+            combined_js.contains(marker),
+            "split JS missing W1-B marker: {marker}"
+        );
+    }
+    assert!(
+        css.contains(".review-workbench-dialog")
+            && css.contains(".diff-split-grid")
+            && css.contains(".cmd-palette-dialog")
+            && css.contains(".timeline-step"),
+        "styles.css missing W1-B layout classes"
+    );
+
+    // 4. Verify Embedded GET /v1/workspace/git/diff and permission-mode switch.
+    let (st, _, diff_bytes) = send_http(addr, Method::GET, "/v1/workspace/git/diff", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_bytes).expect("parse git diff");
+    let diff_text = diff_json["diff_text"].as_str().unwrap_or("");
+    assert!(diff_text.contains("-line2") && diff_text.contains("+line2-edited"));
+    assert!(
+        diff_json["changed_files"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("hello.txt")))
+    );
+
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "w1b-perm".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 100,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, perm_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/w1b-perm/permission-mode",
+        Some(serde_json::json!({ "permission_mode": "auto_edit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&perm_bytes).contains("\"permission_mode\":\"auto_edit\""));
+
+    // 5. Verify Attached mode proxies GET /v1/workspace/git/diff -> upstream /v1/workspace/diff.
+    let upstream = start_bridge_server(
+        Arc::clone(&bridge),
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .expect("start upstream bridge");
+    let attached = start_desktop_server(
+        DesktopBackend::Attached {
+            bridge_url: Url::parse(&upstream.base_url()).expect("parse upstream url"),
+        },
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start attached desktop");
+    let (st, _, p_diff_bytes) =
+        send_http(attached.addr(), Method::GET, "/v1/workspace/git/diff", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let p_diff: serde_json::Value =
+        serde_json::from_slice(&p_diff_bytes).expect("parse proxy diff");
+    assert!(
+        p_diff["diff_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+line2-edited")
+    );
+
+    attached.shutdown();
+    upstream.shutdown();
+    handle.shutdown();
+}

@@ -2,6 +2,8 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const API_JS: &str = include_str!("../ui/api.js");
 const DOM_JS: &str = include_str!("../ui/dom.js");
+const TIMELINE_JS: &str = include_str!("../ui/timeline.js");
+const REVIEW_WORKBENCH_JS: &str = include_str!("../ui/review_workbench.js");
 const RENDER_CHAT_JS: &str = include_str!("../ui/render_chat.js");
 const PANELS_JS: &str = include_str!("../ui/panels.js");
 const GATEWAY_DRAWER_JS: &str = include_str!("../ui/gateway_drawer.js");
@@ -13,6 +15,8 @@ const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 pub const JS_ASSET_PATHS: &[&str] = &[
     "/api.js",
     "/dom.js",
+    "/timeline.js",
+    "/review_workbench.js",
     "/render_chat.js",
     "/panels.js",
     "/gateway_drawer.js",
@@ -28,6 +32,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
         "/api.js" => Some(("application/javascript; charset=utf-8", API_JS.as_bytes())),
         "/dom.js" => Some(("application/javascript; charset=utf-8", DOM_JS.as_bytes())),
+        "/timeline.js" => Some((
+            "application/javascript; charset=utf-8",
+            TIMELINE_JS.as_bytes(),
+        )),
+        "/review_workbench.js" => Some((
+            "application/javascript; charset=utf-8",
+            REVIEW_WORKBENCH_JS.as_bytes(),
+        )),
         "/render_chat.js" => Some((
             "application/javascript; charset=utf-8",
             RENDER_CHAT_JS.as_bytes(),

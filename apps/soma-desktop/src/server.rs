@@ -278,6 +278,18 @@ async fn route_desktop_request(
         return handle_window_event(state, req, true).await;
     }
 
+    if method == Method::GET && path == "/v1/workspace/git/diff" {
+        return match &state.backend {
+            DesktopBackend::Embedded(bridge) => match bridge.workspace_diff() {
+                Ok(diff) => json_response(StatusCode::OK, &diff),
+                Err(err) => error_response(DesktopError::from(err)),
+            },
+            DesktopBackend::Attached { bridge_url } => {
+                proxy_to_bridge_with_path(bridge_url, req, Some("/v1/workspace/diff")).await
+            }
+        };
+    }
+
     match &state.backend {
         DesktopBackend::Embedded(bridge) => route_bridge_request(Arc::clone(bridge), req).await,
         DesktopBackend::Attached { bridge_url } => proxy_to_bridge(bridge_url, req).await,
@@ -622,14 +634,30 @@ async fn handle_open_tui(state: Arc<DesktopState>, req: Request<Incoming>) -> Re
 }
 
 async fn proxy_to_bridge(base_url: &Url, req: Request<Incoming>) -> Response<BridgeBody> {
+    proxy_to_bridge_with_path(base_url, req, None).await
+}
+
+async fn proxy_to_bridge_with_path(
+    base_url: &Url,
+    req: Request<Incoming>,
+    path_override: Option<&str>,
+) -> Response<BridgeBody> {
     let method = req.method().clone();
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string());
+    let path_and_query = match path_override {
+        Some(override_path) => match req.uri().query() {
+            Some(q) => format!("{override_path}?{q}"),
+            None => override_path.to_string(),
+        },
+        None => req
+            .uri()
+            .path_and_query()
+            .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string()),
+    };
     let req_content_type = req.headers().get(CONTENT_TYPE).cloned();
     let req_accept = req.headers().get(ACCEPT).cloned();
-    let is_sse_path = req.uri().path().ends_with("/events");
+    let is_sse_path = path_override
+        .unwrap_or_else(|| req.uri().path())
+        .ends_with("/events");
 
     let body_bytes = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),

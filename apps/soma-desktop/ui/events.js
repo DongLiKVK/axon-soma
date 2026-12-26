@@ -40,23 +40,20 @@
         UI.appendFeed("system", "CLIENT DETACHED", ev.client_id, [], false, true);
         UI.refreshActiveDetail();
         break;
-      case "prompt_planned":
-        UI.appendFeed(
-          "plan",
-          `PROMPT PLAN · TURN #${ev.turn_index}`,
-          `Prefix SHA-256: ${ev.prefix_sha256}`,
-          [
-            `bytes=${ev.prefix_bytes}`,
-            `compacted=${ev.compacted}`,
-            `folded=${ev.folded_segments}`,
-          ],
-          false,
-          true
-        );
+      case "prompt_planned": {
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).running = true;
+          UI.renderSessions();
+        }
+        if (typeof UI.recordPromptPlanned === "function") {
+          UI.recordPromptPlanned(ev);
+        }
         if (ev.compacted) {
-          $("ribbon-live-cut").textContent = `Compacted (${ev.folded_segments})`;
+          const cutEl = $("ribbon-live-cut");
+          if (cutEl) cutEl.textContent = `Compacted (${ev.folded_segments})`;
         }
         break;
+      }
       case "prefill_heartbeat":
         UI.showPrefillHeartbeat(ev.elapsed_secs, ev.estimated_context_tokens);
         break;
@@ -76,6 +73,9 @@
       }
       case "turn_completed":
         UI.hidePrefillHeartbeat();
+        if (typeof UI.completeTurnTimeline === "function") {
+          UI.completeTurnTimeline(ev.turn_index, "completed", ev.usage);
+        }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           const card = state.streamingCard.card;
           card.classList.remove("is-streaming");
@@ -92,9 +92,18 @@
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
         }
+        if (ev.session_id) {
+          const meta = UI.getSessionMeta(ev.session_id);
+          meta.running = false;
+          if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+            meta.cacheHitRatePct =
+              (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
+          }
+        }
         state.reasoningCard = null;
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
+        UI.renderSessions();
         UI.refreshActiveDetail();
         if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
           UI.refreshUsageCalls();
@@ -102,9 +111,16 @@
         break;
       case "turn_failed":
         UI.hidePrefillHeartbeat();
+        if (typeof UI.completeTurnTimeline === "function") {
+          UI.completeTurnTimeline(ev.turn_index, "failed", { error: ev.error });
+        }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           state.streamingCard.card.classList.remove("is-streaming");
           state.streamingCard = null;
+        }
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).running = false;
+          UI.renderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
@@ -113,11 +129,18 @@
         break;
       case "turn_cancelled":
         UI.hidePrefillHeartbeat();
+        if (typeof UI.completeTurnTimeline === "function") {
+          UI.completeTurnTimeline(ev.turn_index, "cancelled", { reason: ev.reason });
+        }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           state.streamingCard.card.classList.remove("is-streaming");
           const titleNode = state.streamingCard.card.querySelector(".feed-title");
           if (titleNode) titleNode.textContent = `TURN CANCELLED #${ev.turn_index}`;
           state.streamingCard = null;
+        }
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).running = false;
+          UI.renderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
@@ -134,77 +157,54 @@
         break;
       case "reasoning_delta": {
         if (!ev.delta) break;
-        if (!state.reasoningCard || state.reasoningCard.turnIndex !== ev.turn_index) {
-          const card = UI.appendFeed(
-            "plan",
-            `THINKING · TURN #${ev.turn_index}`,
-            ev.delta,
-            ["reasoning=true"],
-            false,
-            true
-          );
-          state.reasoningCard = { turnIndex: ev.turn_index, card, text: ev.delta };
-        } else {
-          state.reasoningCard.text += ev.delta;
-          const bodyNode = state.reasoningCard.card.querySelector(".feed-body");
-          if (bodyNode) bodyNode.textContent = state.reasoningCard.text;
-          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+        if (typeof UI.appendReasoningDelta === "function") {
+          UI.appendReasoningDelta(ev);
         }
         break;
       }
       case "tool_output_delta": {
         if (!ev.chunk) break;
-        const key = ev.call_id || ev.tool_name || "tool";
-        if (!state.toolOutputCard || state.toolOutputCard.callId !== key) {
-          const card = UI.appendFeed(
-            "tool",
-            `RUNNING · ${ev.tool_name || "tool"}`,
-            ev.chunk,
-            [`stream=${ev.stream || "stdout"}`, `call=${String(key).slice(0, 14)}`],
-            false,
-            true
-          );
-          state.toolOutputCard = { callId: key, card, text: ev.chunk };
-        } else {
-          state.toolOutputCard.text += ev.chunk;
-          const bodyNode = state.toolOutputCard.card.querySelector(".feed-body");
-          if (bodyNode) bodyNode.textContent = state.toolOutputCard.text;
-          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+        if (typeof UI.appendToolOutputDelta === "function") {
+          UI.appendToolOutputDelta(ev);
         }
         break;
       }
       case "tool_call_proposed":
-        UI.appendFeed(
-          "tool",
-          `TOOL PROPOSED · ${ev.tool_name}`,
-          ev.arguments_preview || "{}",
-          [`mode=${ev.access_mode}`, `call=${ev.call_id.slice(0, 14)}`],
-          false,
-          true
-        );
+      case "tool_call_started":
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).running = true;
+          UI.renderSessions();
+        }
+        if (typeof UI.recordToolStarted === "function") {
+          UI.recordToolStarted(ev);
+        }
         break;
       case "approval_requested":
+        if (ev.session_id) {
+          const meta = UI.getSessionMeta(ev.session_id);
+          meta.pendingApprovals = Math.max(meta.pendingApprovals + 1, state.pendingApprovals.size + 1);
+        }
         UI.renderApprovalCard(ev.approval);
+        UI.renderSessions();
         break;
       case "approval_resolved":
         UI.markApprovalResolved(ev.approval_id, ev.approved, ev.reason);
+        if (ev.session_id) {
+          const meta = UI.getSessionMeta(ev.session_id);
+          meta.pendingApprovals =
+            ev.session_id === state.activeSessionId
+              ? state.pendingApprovals.size
+              : Math.max(0, meta.pendingApprovals - 1);
+        }
+        UI.renderSessions();
         break;
       case "tool_call_finished": {
         if (state.toolOutputCard && state.toolOutputCard.callId === ev.call_id) {
           state.toolOutputCard = null;
         }
-        const meta = [`ok=${ev.ok}`, `call=${ev.call_id.slice(0, 14)}`];
-        if (ev.offloaded_handle) {
-          meta.push(`offloaded=${ev.offloaded_handle.byte_len}B`);
+        if (typeof UI.recordToolFinished === "function") {
+          UI.recordToolFinished(ev);
         }
-        let body = ev.output_preview || "(empty)";
-        if (ev.unified_diff) {
-          body += `\n\`\`\`diff\n${ev.unified_diff}\n\`\`\``;
-        }
-        const friendlyTitle = ev.ok
-          ? `已执行：${ev.tool_name}`
-          : `执行失败：${ev.tool_name}`;
-        UI.appendFeed(ev.ok ? "tool" : "error", friendlyTitle, body, meta, true, false);
         break;
       }
       case "engine_dispatched":
@@ -226,7 +226,18 @@
           showToast(`扩展 ${ev.extension_id} 状态：${ev.status}`);
         }
         break;
-      case "permission_mode_switched":
+      case "permission_mode_switched": {
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
+        }
+        const topPerm = $("topbar-permission-pill-label");
+        if (topPerm && ev.session_id === state.activeSessionId) {
+          topPerm.textContent = String(ev.permission_mode || "safe_auto");
+        }
+        const geekPerm = $("geek-permission-pill-label");
+        if (geekPerm && ev.session_id === state.activeSessionId) {
+          geekPerm.textContent = String(ev.permission_mode || "safe_auto");
+        }
         UI.appendFeed(
           "system",
           "PERMISSION MODE SWITCHED",
@@ -236,8 +247,10 @@
           true
         );
         showToast(`权限模式已切换：${ev.permission_mode}`);
+        UI.renderSessions();
         UI.refreshActiveDetail();
         break;
+      }
       case "subagent_status_updated":
         UI.appendFeed(
           "dispatch",
@@ -290,6 +303,12 @@
       case "call_usage_recorded":
         if (ev.record) {
           state.usageCallsCache.push(ev.record);
+          const inputTok = Number(ev.record.input_tokens || 0);
+          const cachedTok = Number(ev.record.cached_input_tokens || 0);
+          if (ev.session_id && inputTok > 0) {
+            UI.getSessionMeta(ev.session_id).cacheHitRatePct = (cachedTok / inputTok) * 100;
+            UI.renderSessions();
+          }
           UI.renderUsageFilterBar(state.usageCallsCache);
           UI.renderUsageCallsList();
         }

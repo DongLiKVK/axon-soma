@@ -36,6 +36,7 @@
     meta: null,
     gateway: null,
     sessions: [],
+    sessionMeta: new Map(),
     activeSessionId: null,
     activeDetail: null,
     viewMode: "studio",
@@ -52,6 +53,12 @@
     streamingCard: null,
     reasoningCard: null,
     toolOutputCard: null,
+    activeTurnTimeline: null,
+    annotations: [],
+    reviewDiffMode: "split",
+    reviewDiffData: null,
+    reviewSelectedFile: null,
+    reviewInlineEditor: null,
     pendingApprovals: new Map(),
     approvalCards: new Map(),
     hasConversation: false,
@@ -63,12 +70,35 @@
     allowDryRunWithoutGateway: false,
     engineAvailable: false,
     sandboxProbe: null,
+    sandboxFailClosed: true,
     usageCallsCache: [],
     usageBreakdownCache: null,
     usageProvenanceFilter: "all",
     engineTimer: null,
     toastTimer: null,
   };
+
+  function getSessionMeta(sessionId) {
+    if (!sessionId) {
+      return {
+        running: false,
+        pendingApprovals: 0,
+        permissionMode: "safe_auto",
+        cacheHitRatePct: null,
+      };
+    }
+    let entry = state.sessionMeta.get(sessionId);
+    if (!entry) {
+      entry = {
+        running: false,
+        pendingApprovals: 0,
+        permissionMode: "safe_auto",
+        cacheHitRatePct: null,
+      };
+      state.sessionMeta.set(sessionId, entry);
+    }
+    return entry;
+  }
 
   function sendWindowHeartbeat() {
     fetch("/desktop/heartbeat", {
@@ -310,14 +340,14 @@
   }
 
   function applyViewMode(mode, silent) {
-    const normalized = "studio";
+    const normalized = mode === "geek_tui" ? "geek_tui" : "studio";
     const doUpdate = () => {
       state.viewMode = normalized;
       document.documentElement.setAttribute("data-mode", normalized);
       const btnStudio = $("btn-mode-studio");
-      if (btnStudio) btnStudio.classList.toggle("is-active", true);
+      if (btnStudio) btnStudio.classList.toggle("is-active", normalized === "studio");
       const btnGeek = $("btn-mode-geek");
-      if (btnGeek) btnGeek.classList.toggle("is-active", false);
+      if (btnGeek) btnGeek.classList.toggle("is-active", normalized === "geek_tui");
       const ribbonMode = $("ribbon-view-mode");
       if (ribbonMode) ribbonMode.textContent = normalized;
       const statusBadge = $("status-mode-badge");
@@ -327,8 +357,8 @@
     };
     const routeFocus = () => {
       if (silent) return;
-      const studioInput = $("studio-input");
-      if (studioInput) studioInput.focus();
+      const target = normalized === "geek_tui" ? $("geek-input") : $("studio-input");
+      if (target) target.focus();
     };
     if (!silent && document.startViewTransition) {
       const tx = document.startViewTransition(doUpdate);
@@ -416,8 +446,56 @@
     }
   }
 
+  function formatSandboxBadge(sandboxProbe, failClosed = true) {
+    if (!sandboxProbe) {
+      return {
+        text: "沙箱: 检测中",
+        cls: "badge-subtle",
+        title: "OS 沙箱能力检测中",
+      };
+    }
+    const backend = String(sandboxProbe.backend || "none");
+    const active = String(sandboxProbe.active || "off");
+    const reason = sandboxProbe.degraded_reason ? String(sandboxProbe.degraded_reason) : "";
+    const isStrict = active === "workspace_strict" || active === "container_strict";
+    const kernelBackends = {
+      axon_lpac_job: "LPAC+Job",
+      bubblewrap: "bwrap",
+      macos_seatbelt: "Seatbelt",
+      container_oci: "OCI",
+    };
+
+    if (active === "off" || backend === "none") {
+      return {
+        text: "沙箱: off",
+        cls: "badge-subtle",
+        title: "OS 沙箱当前已关闭",
+      };
+    }
+    if (!reason && kernelBackends[backend]) {
+      return {
+        text: `内核沙箱: ${kernelBackends[backend]}`,
+        cls: "badge-emerald",
+        title: `OS 内核沙箱已启用：${kernelBackends[backend]} · ${active}`,
+      };
+    }
+    if (failClosed && isStrict) {
+      return {
+        text: "FAIL-CLOSED",
+        cls: "badge-rose",
+        title: `OS 沙箱 Fail-Closed 硬阻断：${backend} (${active}) — ${reason || "未检测到内核隔离后端"}`,
+      };
+    }
+    return {
+      text: `DEGRADED (${active})`,
+      cls: "badge-amber",
+      title: `OS 沙箱降级：${backend} (${active}) — ${reason || "用户态隔离"}`,
+    };
+  }
+
   function renderSandboxPill(sandboxProbe, failClosed = true) {
     state.sandboxProbe = sandboxProbe || null;
+    state.sandboxFailClosed = Boolean(failClosed);
     applySandboxPillState(
       $("sandbox-boundary-pill"),
       $("sandbox-pill-label"),
@@ -442,6 +520,7 @@
     ALLOWED_IMAGE_TYPES,
     PANEL_LABELS,
     state,
+    getSessionMeta,
     sendWindowHeartbeat,
     notifyWindowClosed,
     el,
@@ -465,6 +544,7 @@
     applyViewMode,
     provenanceBadgeInfo,
     fmtPct,
+    formatSandboxBadge,
     renderSandboxPill,
   });
 })();

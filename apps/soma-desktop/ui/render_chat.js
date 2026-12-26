@@ -191,6 +191,7 @@
     state.streamingCard = null;
     state.reasoningCard = null;
     state.toolOutputCard = null;
+    if (typeof UI.resetTimelineState === "function") UI.resetTimelineState();
     state.hasConversation = false;
     $("event-stream").replaceChildren();
     if (!detail) {
@@ -250,17 +251,57 @@
 
   function renderSessions() {
     const list = $("session-list");
+    if (!list) return;
     list.replaceChildren();
     const filter = (state.sessionFilter || "").trim().toLowerCase();
     const filtered = filter
       ? state.sessions.filter((s) => String(s.session_id || "").toLowerCase().includes(filter))
       : state.sessions;
+
+    const overviewChip = $("sessions-overview-summary");
+    if (overviewChip) {
+      let runningCount = 0;
+      let pendingCount = 0;
+      for (const s of state.sessions) {
+        const meta = UI.getSessionMeta(s.session_id);
+        if (meta.running || (s.session_id === state.activeSessionId && state.turnRunning)) {
+          runningCount += 1;
+        }
+        pendingCount +=
+          s.session_id === state.activeSessionId
+            ? state.pendingApprovals.size
+            : meta.pendingApprovals || 0;
+      }
+      const parts = [`${state.sessions.length} 会话`];
+      if (runningCount > 0) parts.push(`${runningCount} 运行`);
+      if (pendingCount > 0) parts.push(`${pendingCount} 待审`);
+      overviewChip.textContent = parts.join(" · ");
+    }
+
     if (!filtered.length) {
       list.appendChild(el("div", { className: "empty-hint", text: filter ? "无匹配对话" : "暂无会话" }));
       return;
     }
     for (const s of filtered) {
       const active = s.session_id === state.activeSessionId;
+      const meta = UI.getSessionMeta(s.session_id);
+      if (s.permission_mode) meta.permissionMode = s.permission_mode;
+      const isRunning = Boolean(meta.running || (active && state.turnRunning));
+      const pendingApprovals = active
+        ? state.pendingApprovals.size
+        : Number(meta.pendingApprovals || 0);
+      const dotCls = isRunning || pendingApprovals > 0 ? "is-busy" : "is-idle";
+      const dotLabel = pendingApprovals > 0
+        ? `待审批 ${pendingApprovals}`
+        : isRunning
+          ? "运行中"
+          : "空闲就绪";
+      const permLabel = String(s.permission_mode || meta.permissionMode || "safe_auto");
+      const cacheLabel =
+        typeof meta.cacheHitRatePct === "number" && !Number.isNaN(meta.cacheHitRatePct)
+          ? `缓存 ${meta.cacheHitRatePct.toFixed(0)}%`
+          : "缓存 —";
+
       const btn = el(
         "button",
         {
@@ -269,15 +310,23 @@
         },
         [
           el("div", { className: "session-item-top" }, [
-            el("span", { className: "session-item-id", text: s.session_id }),
             el("span", {
-              className: `badge ${s.view_mode === "geek_tui" ? "badge-emerald" : s.view_mode === "native_tui" ? "badge-violet" : "badge-cyan"}`,
-              text: s.view_mode,
+              className: `session-live-dot ${dotCls}`,
+              title: dotLabel,
+              "aria-label": dotLabel,
             }),
+            el("span", { className: "session-item-id", text: s.session_id }),
+            pendingApprovals > 0
+              ? el("span", {
+                  className: "badge badge-amber session-approval-badge",
+                  text: `${pendingApprovals} 待审`,
+                })
+              : null,
           ]),
           el("div", { className: "session-item-meta" }, [
-            el("span", { text: s.model_id }),
-            el("span", { text: `turns:${s.turn_count}` }),
+            el("span", { className: "badge badge-subtle session-perm-pill", text: permLabel }),
+            el("span", { className: "mono session-cache-pill", text: cacheLabel }),
+            el("span", { className: "mono session-turn-pill", text: `T${s.turn_count || 0}` }),
           ]),
         ]
       );
@@ -289,6 +338,14 @@
   function renderHeaderAndRibbon(detail) {
     if (!detail) return;
     const s = detail.summary;
+    const meta = UI.getSessionMeta(s.session_id);
+    if (s.permission_mode) meta.permissionMode = s.permission_mode;
+    const permText = String(s.permission_mode || meta.permissionMode || "safe_auto");
+    const topPerm = $("topbar-permission-pill-label");
+    if (topPerm) topPerm.textContent = permText;
+    const geekPerm = $("geek-permission-pill-label");
+    if (geekPerm) geekPerm.textContent = permText;
+
     $("pill-session-id").textContent = s.session_id;
     $("pill-model-id").textContent = s.model_id;
     $("pill-session-mode").textContent = s.mode;
@@ -373,6 +430,26 @@
     return `需要你确认：${tool}`;
   }
 
+  function syncApprovalHotkeyTarget() {
+    let lastId = null;
+    for (const id of state.pendingApprovals.keys()) lastId = id;
+    for (const [id, rec] of state.approvalCards.entries()) {
+      if (rec && rec.card) {
+        rec.card.classList.toggle("is-hotkey-target", id === lastId);
+      }
+    }
+  }
+
+  function resolveActiveApprovalByHotkey(approved) {
+    let targetId = null;
+    for (const id of state.pendingApprovals.keys()) targetId = id;
+    if (!targetId) return false;
+    const rec = state.approvalCards.get(targetId);
+    if (!rec || typeof rec.resolve !== "function") return false;
+    rec.resolve(Boolean(approved));
+    return true;
+  }
+
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
     state.hasConversation = true;
@@ -381,62 +458,96 @@
     updateApprovalsBadge();
 
     const stream = $("event-stream");
+    const sbInfo = UI.formatSandboxBadge(state.sandboxProbe, state.sandboxFailClosed);
+    const sandboxBadge = el("span", {
+      className: `badge ${sbInfo.cls}`,
+      text: sbInfo.text,
+      title: sbInfo.title,
+    });
     const statusBadge = el("span", { className: "badge badge-amber", text: "等待确认" });
     const body = el("div", { className: "feed-body" });
     const hint =
       approval.call.tool_name === "write_file"
-        ? "以下是将要应用的改动对比，确认后才会写入文件。"
-        : "请确认以下操作内容是否安全，同意后才会执行。";
+        ? "以下是将要应用的改动对比，确认后才会写入文件（Alt+Y 批准 / Alt+N 拒绝）。"
+        : "请确认以下操作内容是否安全，同意后才会执行（Alt+Y 批准 / Alt+N 拒绝）。";
     body.appendChild(el("p", { className: "rich-p", text: hint }));
+
     if (approval.unified_diff) {
-      body.appendChild(buildCodeBlock("diff", approval.unified_diff));
+      let previewMode = "split";
+      const diffHost = el("div", { className: "approval-diff-host" });
+      const btnSplit = el("button", { type: "button", className: "btn btn-ghost btn-xs is-active", text: "Split" });
+      const btnUnified = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "Unified" });
+      const renderPreview = () => {
+        btnSplit.classList.toggle("is-active", previewMode === "split");
+        btnUnified.classList.toggle("is-active", previewMode === "unified");
+        if (typeof UI.buildSplitDiffView === "function") {
+          diffHost.replaceChildren(
+            UI.buildSplitDiffView(approval.unified_diff, {
+              mode: previewMode,
+              maxLines: 200,
+            })
+          );
+        } else {
+          diffHost.replaceChildren(buildCodeBlock("diff", approval.unified_diff));
+        }
+      };
+      btnSplit.addEventListener("click", () => {
+        previewMode = "split";
+        renderPreview();
+      });
+      btnUnified.addEventListener("click", () => {
+        previewMode = "unified";
+        renderPreview();
+      });
+      body.appendChild(
+        el("div", { className: "approval-diff-toolbar" }, [
+          el("span", { className: "mono", text: "改动预览" }),
+          el("div", { className: "approval-diff-switch" }, [btnSplit, btnUnified]),
+        ])
+      );
+      body.appendChild(diffHost);
+      renderPreview();
     }
 
-    const approveBtn = el("button", { type: "button", className: "btn btn-sm btn-approve", text: "确认并应用" });
-    const rejectBtn = el("button", { type: "button", className: "btn btn-sm btn-reject", text: "取消" });
+    const approveBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-approve",
+      text: "确认并应用 (Alt+Y)",
+    });
+    const rejectBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-reject",
+      text: "取消 (Alt+N)",
+    });
     const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
 
-    approveBtn.addEventListener("click", async () => {
+    const doResolve = async (approved) => {
+      if (approveBtn.disabled || rejectBtn.disabled) return;
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
       try {
         const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
-          approve: true,
+          approve: Boolean(approved),
+          reason: approved ? undefined : "已取消",
           timestamp_ms: Date.now(),
         });
         if (res && res.continuation) {
-          showToast("已确认执行并完成后续回复");
+          showToast(approved ? "已确认执行并完成后续回复" : "已取消操作并同步后续回复");
         }
       } catch (err) {
-        showToast(`确认失败: ${err.message}`, true);
+        showToast(`${approved ? "确认" : "取消"}失败: ${err.message}`, true);
         approveBtn.disabled = false;
         rejectBtn.disabled = false;
       }
-    });
+    };
 
-    rejectBtn.addEventListener("click", async () => {
-      approveBtn.disabled = true;
-      rejectBtn.disabled = true;
-      try {
-        const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
-          approve: false,
-          reason: "已取消",
-          timestamp_ms: Date.now(),
-        });
-        if (res && res.continuation) {
-          showToast("已取消操作并同步后续回复");
-        }
-      } catch (err) {
-        showToast(`取消失败: ${err.message}`, true);
-        approveBtn.disabled = false;
-        rejectBtn.disabled = false;
-      }
-    });
+    approveBtn.addEventListener("click", () => doResolve(true));
+    rejectBtn.addEventListener("click", () => doResolve(false));
 
     const card = el("article", { className: "feed-card kind-approval" }, [
-      el("div", { className: "feed-head" }, [
+      el("div", { className: "feed-head approval-head" }, [
         el("span", { className: "feed-title", text: friendlyApprovalTitle(approval) }),
-        statusBadge,
+        el("div", { className: "approval-head-badges" }, [sandboxBadge, statusBadge]),
       ]),
       body,
       actions,
@@ -445,10 +556,12 @@
         el("div", { className: "tech-details-body" }, [
           el("span", { text: `id=${approval.approval_id}` }),
           el("span", { text: `tool=${approval.call.tool_name}` }),
+          el("span", { text: sbInfo.text }),
         ]),
       ]),
     ]);
-    state.approvalCards.set(approval.approval_id, { card, statusBadge, actions });
+    state.approvalCards.set(approval.approval_id, { card, statusBadge, actions, resolve: doResolve });
+    syncApprovalHotkeyTarget();
     stream.appendChild(card);
     while (stream.children.length > MAX_DOM_CARDS) {
       stream.removeChild(stream.firstElementChild);
@@ -461,10 +574,15 @@
     state.pendingApprovals.delete(approvalId);
     updateApprovalsBadge();
     const rec = state.approvalCards.get(approvalId);
-    if (!rec) return;
+    if (!rec) {
+      syncApprovalHotkeyTarget();
+      return;
+    }
+    rec.card.classList.remove("is-hotkey-target");
     rec.statusBadge.textContent = approved ? "已应用" : `已取消${reason ? `（${reason}）` : ""}`;
     rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
     rec.actions.remove();
+    syncApprovalHotkeyTarget();
   }
 
   function clearStagedAttachments() {
@@ -576,6 +694,7 @@
     friendlyApprovalTitle,
     renderApprovalCard,
     markApprovalResolved,
+    resolveActiveApprovalByHotkey,
     clearStagedAttachments,
     renderStagedAttachments,
     readFileAsDataUrl,
