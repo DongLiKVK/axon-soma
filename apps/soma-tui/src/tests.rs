@@ -1219,3 +1219,79 @@ fn setup_command_and_bilingual_standalone_guide_render_cleanly() {
     assert!(wide.contains("FIRST-RUN SETUP"));
     assert!(wide.contains("OPENAI_API_KEY"));
 }
+
+#[test]
+fn doctor_v3_displays_sandbox_degraded_reason_and_shortcuts_cheatsheet() {
+    let health = serde_json::json!({
+        "ok": true,
+        "version": "0.1.0",
+        "protocol_version": "1.0.0",
+        "active_sessions": 1
+    });
+    let cfg = soma_core::ConfigResponseView {
+        config: soma_core::SomaConfigV1::default(),
+        source_report: soma_core::ConfigSourceReport::default(),
+        sandbox_probe: soma_core::SandboxProbeReport {
+            requested: soma_core::SandboxProfile::WorkspaceStrict,
+            active: soma_core::SandboxProfile::WorkspaceStandard,
+            backend: "process_confined".to_string(),
+            degraded_reason: Some("bubblewrap missing".to_string()),
+        },
+    };
+    let report = crate::format_doctor_report_v3(
+        Ok(&health),
+        Err("offline"),
+        Err("unconfigured"),
+        Err("none"),
+        Err("none"),
+        Ok(&cfg),
+        Ok(&[]),
+    );
+    assert!(report.contains("DEGRADED"));
+    assert!(report.contains("process_confined"));
+    assert!(report.contains("workspace_standard"));
+    assert!(report.contains("degraded_reason: bubblewrap missing"));
+    assert!(report.contains("Keys:"));
+}
+
+#[test]
+fn status_bar_and_header_highlight_degraded_sandbox_and_usage_provenance() {
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-w1");
+    state.real_billed_receipts = 3;
+    state.simulated_receipts = 2;
+    state.sandbox_probe = Some(soma_core::SandboxProbeReport {
+        requested: soma_core::SandboxProfile::WorkspaceStandard,
+        active: soma_core::SandboxProfile::WorkspaceStandard,
+        backend: "process_confined".to_string(),
+        degraded_reason: Some("no kernel sandbox".to_string()),
+    });
+
+    let wide = sample_buffer_text(140, 36, &state);
+    assert!(wide.contains("SBOX:"));
+    assert!(wide.contains("DEGRADED"));
+    assert!(wide.contains("Real:3"));
+    assert!(wide.contains("Mock:2"));
+
+    let narrow = sample_buffer_text(80, 24, &state);
+    assert!(narrow.contains("AXON SOMA"));
+    assert!(narrow.contains("Real:3"));
+    assert!(narrow.contains("Mock:2"));
+}
+
+#[test]
+fn keys_slash_command_parses_and_cheatsheet_lists_core_shortcuts() {
+    assert_eq!(SlashCommand::parse("/keys"), Some(SlashCommand::Keys));
+    assert_eq!(SlashCommand::parse("/shortcuts"), Some(SlashCommand::Keys));
+    assert_eq!(
+        crate::usage_provenance_badge(axon_protocol::UsageProvenance::RealProviderReceipt),
+        "REAL"
+    );
+    assert_eq!(
+        crate::usage_provenance_badge(axon_protocol::UsageProvenance::SimulatedMockServer),
+        "MOCK"
+    );
+    let sheet = crate::KEYBOARD_SHORTCUTS_CHEATSHEET;
+    for needle in ["Ctrl+B", "Alt+1..5", "Ctrl+T", "PgUp", "/doctor", "Esc"] {
+        assert!(sheet.contains(needle), "cheatsheet missing {needle}");
+    }
+}

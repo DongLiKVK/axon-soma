@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
-use soma_core::{ExtensionHealth, McpRuntimeStatus};
+use soma_core::{ExtensionHealth, McpRuntimeStatus, SandboxProfile};
 
 use crate::{
     AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel,
@@ -121,13 +121,45 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some(sp) = &state.sandbox_probe {
+        spans.push(Span::raw("  │  "));
+        if sp.degraded_reason.is_some() {
+            spans.push(Span::styled(
+                format!(" SBOX:{} [DEGRADED] ", sp.backend),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(WARN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if sp.is_kernel_enforced() {
+            spans.push(Span::styled(
+                format!("SBOX:{}({})", sp.backend, sp.active.as_str()),
+                Style::default().fg(OK),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("SBOX:{}", sp.active.as_str()),
+                Style::default().fg(MUTED),
+            ));
+        }
+    }
     spans.push(Span::raw("  │  "));
     spans.push(Span::styled(
-        format!(
-            "Real:{} Sim:{}",
-            state.real_billed_receipts, state.simulated_receipts
-        ),
-        Style::default().fg(MUTED),
+        format!("Real:{}", state.real_billed_receipts),
+        Style::default().fg(if state.real_billed_receipts > 0 {
+            OK
+        } else {
+            MUTED
+        }),
+    ));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(
+        format!("Mock:{}", state.simulated_receipts),
+        Style::default().fg(if state.simulated_receipts > 0 {
+            WARN
+        } else {
+            MUTED
+        }),
     ));
 
     let header = Paragraph::new(Line::from(spans)).block(
@@ -545,11 +577,11 @@ fn render_usage_panel(frame: &mut Frame, area: Rect, state: &AppState) {
                         Style::default().fg(FG).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("R:{} ", bd.real_billed_calls),
+                        format!("Real:{} ", bd.real_billed_calls),
                         Style::default().fg(OK),
                     ),
                     Span::styled(
-                        format!("S:{}", bd.simulated_calls),
+                        format!("Mock:{}", bd.simulated_calls),
                         Style::default().fg(WARN),
                     ),
                 ]),
@@ -591,8 +623,8 @@ fn render_usage_panel(frame: &mut Frame, area: Rect, state: &AppState) {
                         format!("calls:{} ", state.usage_calls.len()),
                         Style::default().fg(FG).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("R:{real} "), Style::default().fg(OK)),
-                    Span::styled(format!("S:{sim}"), Style::default().fg(WARN)),
+                    Span::styled(format!("Real:{real} "), Style::default().fg(OK)),
+                    Span::styled(format!("Mock:{sim}"), Style::default().fg(WARN)),
                 ]),
                 Line::from(format!("in:{total_in} out:{total_out}")),
                 Line::from(format!("reas:{total_reas}")),
@@ -733,7 +765,7 @@ fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         MUTED
     };
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(" Ctx:[", Style::default().fg(MUTED)),
         Span::styled(bar, Style::default().fg(ACCENT)),
         Span::styled(
@@ -748,13 +780,40 @@ fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(t.speed_label(), Style::default().fg(speed_color)),
         Span::raw(" │ "),
         Span::styled(
-            format!(
-                "Real:{} Sim:{}",
-                state.real_billed_receipts, state.simulated_receipts
-            ),
-            Style::default().fg(MUTED),
+            format!("Real:{}", state.real_billed_receipts),
+            Style::default().fg(if state.real_billed_receipts > 0 {
+                OK
+            } else {
+                MUTED
+            }),
         ),
-    ]);
+        Span::raw(" "),
+        Span::styled(
+            format!("Mock:{}", state.simulated_receipts),
+            Style::default().fg(if state.simulated_receipts > 0 {
+                WARN
+            } else {
+                MUTED
+            }),
+        ),
+    ];
+    if let Some(sp) = &state.sandbox_probe {
+        spans.push(Span::raw(" │ "));
+        if sp.degraded_reason.is_some() {
+            spans.push(Span::styled(
+                format!("Sbox:{} DEGRADED", sp.backend),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ));
+        } else if sp.active == SandboxProfile::Off {
+            spans.push(Span::styled("Sbox:off", Style::default().fg(MUTED)));
+        } else {
+            spans.push(Span::styled(
+                format!("Sbox:{}", sp.backend),
+                Style::default().fg(OK),
+            ));
+        }
+    }
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line), area);
 }
 
@@ -775,7 +834,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send Tab:@file !cmd /setup /doctor Ctrl+B:Panel Alt+1-5 Ctrl+T:Mode Esc:Quit",
+        " Enter:Send | Tab:@file | !cmd | /setup | /doctor | ?:Keys | Ctrl+B:Panel | Alt+1-5 | Alt+[/] | Ctrl+T:Mode | Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

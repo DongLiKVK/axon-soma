@@ -1,0 +1,1037 @@
+(() => {
+  "use strict";
+
+  const UI = (window.SomaUI = window.SomaUI || {});
+  const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
+
+  function setDrawerView(viewName) {
+    const view = PANEL_LABELS[viewName] ? viewName : "home";
+    const drawer = $("right-drawer");
+    if (drawer) drawer.setAttribute("data-panel-view", view);
+
+    document.querySelectorAll("[data-drawer-tab]").forEach((b) =>
+      b.classList.toggle("is-active", b.dataset.drawerTab === view)
+    );
+    document.querySelectorAll(".drawer-pane").forEach((p) =>
+      p.classList.toggle("is-active", p.id === `pane-${view}`)
+    );
+
+    const homeLabel = $("drawer-home-label");
+    const crumb = $("drawer-current-label");
+    if (view === "home") {
+      if (homeLabel) homeLabel.textContent = "开始";
+      if (crumb) {
+        crumb.textContent = "";
+        crumb.classList.add("is-hidden");
+      }
+    } else {
+      if (homeLabel) homeLabel.textContent = "← 开始";
+      if (crumb) {
+        crumb.textContent = `· ${PANEL_LABELS[view]}`;
+        crumb.classList.remove("is-hidden");
+      }
+    }
+
+    if (view === "dispatch") refreshEngine();
+    if (view === "extensions") refreshExtensions();
+    if (view === "tokens") refreshUsageCalls();
+    if (view === "checkpoints") refreshCheckpoints();
+    if (view === "harness") refreshHarnessPanel();
+  }
+
+  function setInspectorOpen(open, tabName) {
+    const drawer = $("right-drawer");
+    const toggle = $("btn-toggle-inspector");
+    if (!drawer) return;
+    drawer.classList.toggle("is-collapsed", !open);
+    drawer.inert = !open;
+    if (toggle) toggle.setAttribute("aria-expanded", String(open));
+    if (open) {
+      setDrawerView(tabName || "home");
+    }
+  }
+
+  async function refreshEngine() {
+    const standaloneLabel = "独立单机模式（可选接入 Axon 算力池）";
+    const banner = $("engine-standalone-banner");
+    const menuHint = $("menu-engine-hint");
+    const dot = $("engine-dot");
+    const label = $("engine-label");
+    const jobsContainer = $("engine-jobs-list");
+
+    const applyStandalone = () => {
+      state.engineAvailable = false;
+      if (dot) dot.className = "status-dot is-standalone";
+      if (label) label.textContent = standaloneLabel;
+      if (menuHint) menuHint.textContent = "独立单机模式";
+      if (banner) banner.classList.remove("is-hidden");
+      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "standalone";
+      if ($("eng-writer")) $("eng-writer").textContent = "—";
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = "0";
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = "0";
+      if ($("eng-running")) $("eng-running").textContent = "0";
+      if ($("eng-queued")) $("eng-queued").textContent = "0";
+      if (jobsContainer) {
+        jobsContainer.replaceChildren(
+          el("div", {
+            className: "empty-hint",
+            text: "独立单机模式 · 无需 :4771 即可正常对话与使用工作区工具。",
+          })
+        );
+      }
+      renderSwarmProjection({
+        workers: [],
+        needs_human_count: 0,
+        stopped_count: 0,
+      });
+    };
+
+    try {
+      const ov = await API.getEngineOverview();
+      if (!ov || !ov.available || !ov.status) {
+        applyStandalone();
+        return;
+      }
+
+      const status = ov.status;
+      state.engineAvailable = true;
+      if (banner) banner.classList.add("is-hidden");
+      if (dot) dot.className = `status-dot ${status.ok ? "is-ok" : "is-standalone"}`;
+      if (label) {
+        label.textContent = ov.label || `算力引擎 · ${status.freeReadonlyIdle ?? 0} 空闲`;
+      }
+      if (menuHint) menuHint.textContent = "算力池在线";
+      if ($("eng-mode-pid")) {
+        $("eng-mode-pid").textContent = `${status.mode || "daemon"} · ${status.pid || 0}`;
+      }
+      if ($("eng-writer")) {
+        $("eng-writer").textContent = status.writerEnabled ? "enabled" : "disabled";
+      }
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = String(status.freeWriterIdle ?? 0);
+      if ($("eng-running")) $("eng-running").textContent = String(status.runningJobs ?? 0);
+      if ($("eng-queued")) $("eng-queued").textContent = String(status.queuedJobs ?? 0);
+
+      if (jobsContainer) {
+        const jobsPayload = ov.jobs;
+        const jobs = Array.isArray(jobsPayload)
+          ? jobsPayload
+          : [
+              ...(Array.isArray(jobsPayload && jobsPayload.active) ? jobsPayload.active : []),
+              ...(Array.isArray(jobsPayload && jobsPayload.recent) ? jobsPayload.recent : []),
+              ...(Array.isArray(jobsPayload && jobsPayload.jobs) ? jobsPayload.jobs : []),
+            ];
+        jobsContainer.replaceChildren();
+        if (!jobs.length) {
+          jobsContainer.appendChild(el("div", { className: "empty-hint", text: "当前无近期任务。" }));
+        } else {
+          for (const j of jobs.slice(0, 6)) {
+            const id = j.jobId || j.job_id || j.id || "job";
+            const st = j.status || j.state || "unknown";
+            const badgeClass =
+              st === "completed"
+                ? "badge-emerald"
+                : st === "failed"
+                  ? "badge-rose"
+                  : st === "running"
+                    ? "badge-cyan"
+                    : "badge-subtle";
+            jobsContainer.appendChild(
+              el("div", { className: "job-item" }, [
+                el("span", { className: "mono", text: id.slice(0, 18) }),
+                el("span", { className: `badge ${badgeClass}`, text: st }),
+              ])
+            );
+          }
+        }
+      }
+
+      if (ov.swarm) {
+        renderSwarmProjection(ov.swarm);
+      }
+    } catch {
+      applyStandalone();
+    }
+  }
+
+  async function refreshAnnotations() {
+    if (!state.activeSessionId) return;
+    try {
+      const list = await API.listAnnotations(state.activeSessionId);
+      renderAnnotations(Array.isArray(list) ? list : []);
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function renderAnnotations(items) {
+    const box = $("annotations-list");
+    if (!box) return;
+    box.replaceChildren();
+    if (!items.length) {
+      box.appendChild(el("div", { className: "empty-hint", text: "暂无暂存批注。" }));
+      return;
+    }
+    for (const ann of items) {
+      const range =
+        ann.end_line && ann.end_line !== ann.start_line
+          ? `${ann.start_line}-${ann.end_line}`
+          : String(ann.start_line);
+      const delBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "删除",
+      });
+      delBtn.addEventListener("click", async () => {
+        try {
+          await API.deleteAnnotation(state.activeSessionId, ann.annotation_id);
+          await refreshAnnotations();
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      });
+      box.appendChild(
+        el("div", { className: "annotation-item" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono", text: `${ann.file_path}:${range}` }),
+            delBtn,
+          ]),
+          el("div", { text: ann.comment }),
+        ])
+      );
+    }
+  }
+
+  async function refreshSwarmProjection() {
+    try {
+      const proj = await API.getSwarmProjection();
+      renderSwarmProjection(proj);
+    } catch {
+      // ignore offline engine errors
+    }
+  }
+
+  function renderSwarmProjection(projection) {
+    const list = $("swarm-workers-list");
+    if (!list) return;
+    const workers =
+      projection && Array.isArray(projection.workers) ? projection.workers : [];
+    const needsHumanCount =
+      projection && typeof projection.needs_human_count === "number"
+        ? projection.needs_human_count
+        : workers.filter((w) => w.state === "needs_human").length;
+    const stoppedCount =
+      projection && typeof projection.stopped_count === "number"
+        ? projection.stopped_count
+        : workers.filter((w) => w.state === "stopped").length;
+
+    const nhEl = $("swarm-needs-human-count");
+    if (nhEl) nhEl.textContent = `needs_human: ${needsHumanCount}`;
+    const stEl = $("swarm-stopped-count");
+    if (stEl) stEl.textContent = `stopped: ${stoppedCount}`;
+
+    list.replaceChildren();
+    if (!workers.length) {
+      list.appendChild(el("div", { className: "empty-hint", text: "暂无 Swarm Worker 投影。" }));
+      return;
+    }
+    for (const w of workers) {
+      const isNeedsHuman = w.state === "needs_human";
+      const isStopped = w.state === "stopped";
+      const stateCls = isNeedsHuman
+        ? "swarm-state-needs-human"
+        : isStopped
+          ? "swarm-state-stopped"
+          : "";
+      const badgeCls = isNeedsHuman
+        ? "badge-amber"
+        : isStopped
+          ? "badge-subtle"
+          : w.state === "running"
+            ? "badge-cyan"
+            : w.state === "completed"
+              ? "badge-emerald"
+              : "badge-rose";
+      const badgeLabel = isNeedsHuman ? "needs_human" : isStopped ? "stopped" : String(w.state || "unknown");
+      const children = [
+        el("div", { className: "card-head-inline" }, [
+          el("span", { className: "mono", text: `${w.job_id || "job"} · ${w.role || "worker"}` }),
+          el("span", { className: `badge ${badgeCls}`, text: badgeLabel }),
+        ]),
+      ];
+      if (w.slot_id) {
+        children.push(el("div", { className: "mono", text: `slot: ${w.slot_id}` }));
+      }
+      if (w.worktree_path) {
+        children.push(el("div", { className: "mono", text: `worktree: ${w.worktree_path}` }));
+      }
+      if (w.diff_summary) {
+        children.push(el("div", { text: `diff: ${w.diff_summary}` }));
+      }
+      if (w.block_reason) {
+        children.push(el("div", { className: "ext-diag", text: `reason: ${w.block_reason}` }));
+      }
+      list.appendChild(
+        el("article", { className: `swarm-worker-card${stateCls ? ` ${stateCls}` : ""}` }, children)
+      );
+    }
+  }
+
+  async function refreshToolsOverview() {
+    try {
+      const ov = await API.getTools();
+      const input = $("ws-root-input");
+      if (input && ov.workspace_root) input.value = ov.workspace_root;
+      const wsLabel = $("composer-workspace-label");
+      if (wsLabel) wsLabel.textContent = UI.workspaceBasename(ov.workspace_root);
+    } catch {
+      // ignore
+    }
+  }
+
+  function extensionHealthMeta(health) {
+    if (health === "active") return { text: "已启用", cls: "badge-emerald", isolated: false };
+    if (health === "disabled") return { text: "已停用", cls: "badge-subtle", isolated: false };
+    if (health === "incompatible") return { text: "不兼容", cls: "badge-rose", isolated: true };
+    return { text: "已降级", cls: "badge-amber", isolated: true };
+  }
+
+  function mcpStatusMeta(status) {
+    if (status === "running") return { text: "MCP 运行中", cls: "badge-emerald" };
+    if (status === "degraded") return { text: "MCP 已降级", cls: "badge-amber" };
+    return { text: "MCP 已停用", cls: "badge-subtle" };
+  }
+
+  async function refreshExtensions() {
+    const list = $("extensions-list");
+    if (!list) return;
+    try {
+      const ov = await API.listExtensions();
+      const badge = $("ext-contract-badge");
+      if (badge) badge.textContent = `Contract v${ov.contract_version || 1}`;
+      state.activeThemeTokens =
+        ov.active_theme_tokens && typeof ov.active_theme_tokens === "object"
+          ? ov.active_theme_tokens
+          : {};
+      state.activeRoutingHints = Array.isArray(ov.active_routing_hints)
+        ? ov.active_routing_hints
+        : [];
+      UI.applyExtensionThemeTokens();
+
+      const items = Array.isArray(ov.extensions) ? ov.extensions : [];
+      list.replaceChildren();
+      if (state.activeRoutingHints.length) {
+        const hintLines = state.activeRoutingHints.map((h) => {
+          const parts = [h.extension_id];
+          if (h.preferred_model) parts.push(`model=${h.preferred_model}`);
+          if (h.preferred_cost_tier) parts.push(`tier=${h.preferred_cost_tier}`);
+          return parts.join(" · ");
+        });
+        list.appendChild(
+          el("div", { className: "ext-routing-hint" }, [
+            el("strong", { text: "路由建议（仅提示，不覆盖当前网关）" }),
+            el("div", { className: "mono", text: hintLines.join(" | ") }),
+          ])
+        );
+      }
+      if (!items.length) {
+        list.appendChild(
+          el("div", {
+            className: "empty-hint",
+            text: "尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。",
+          })
+        );
+        return;
+      }
+      for (const ext of items) {
+        const meta = extensionHealthMeta(ext.health);
+        const caps = Array.isArray(ext.required_capabilities) ? ext.required_capabilities : [];
+        const hasMcp = Number(ext.mcp_servers_count || 0) > 0;
+        const mcpTools = Array.isArray(ext.mcp_tools) ? ext.mcp_tools : [];
+        const mcpToolsCount = Number(ext.mcp_tools_count ?? mcpTools.length);
+        const badgeNodes = [];
+        if (hasMcp) {
+          const mMeta = mcpStatusMeta(ext.mcp_runtime_status || "stopped");
+          badgeNodes.push(el("span", { className: `badge ${mMeta.cls}`, text: mMeta.text }));
+        }
+        badgeNodes.push(el("span", { className: `badge ${meta.cls}`, text: meta.text }));
+
+        const cardChildren = [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "ext-title", text: `${ext.name} (${ext.version})` }),
+            el("div", { className: "ext-badges" }, badgeNodes),
+          ]),
+        ];
+        if (ext.description) {
+          cardChildren.push(el("div", { className: "ext-desc", text: ext.description }));
+        }
+        const metaLine = hasMcp
+          ? `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count} · tools=${mcpToolsCount}`
+          : `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count}`;
+        cardChildren.push(el("div", { className: "ext-desc mono", text: metaLine }));
+        if (caps.length) {
+          cardChildren.push(
+            el(
+              "div",
+              { className: "ext-caps" },
+              caps.map((cap) => el("span", { className: "ext-cap-chip", text: cap }))
+            )
+          );
+        }
+        if (mcpTools.length) {
+          cardChildren.push(
+            el("details", { className: "ext-tools-details" }, [
+              el("summary", {
+                className: "ext-tools-summary",
+                text: `已发现外部工具 (${mcpTools.length})`,
+              }),
+              el(
+                "ul",
+                { className: "ext-tools-list" },
+                mcpTools.map((t) => el("li", { className: "ext-tool-item mono", text: t }))
+              ),
+            ])
+          );
+        }
+        if (ext.diagnostic) {
+          cardChildren.push(el("div", { className: "ext-diag", text: ext.diagnostic }));
+        }
+
+        const actions = el("div", { className: "ext-actions" });
+        if (hasMcp && ext.health !== "incompatible") {
+          const restartBtn = el("button", {
+            type: "button",
+            className: "btn btn-secondary btn-xs",
+            text: "重启",
+          });
+          restartBtn.addEventListener("click", async () => {
+            restartBtn.disabled = true;
+            try {
+              const updated = await API.restartExtension(ext.id);
+              await refreshExtensions();
+              await refreshToolsOverview();
+              if (updated && updated.health === "degraded") {
+                showToast(`${ext.id} 重启后仍降级：${updated.diagnostic || "见诊断"}`, true);
+              } else {
+                showToast(`已重启扩展 ${ext.id}`);
+              }
+            } catch (err) {
+              showToast(`重启失败: ${err.message}`, true);
+            } finally {
+              restartBtn.disabled = false;
+            }
+          });
+          actions.appendChild(restartBtn);
+        }
+        const canDisable = Boolean(ext.enabled);
+        const canEnable = !meta.isolated || (hasMcp && ext.health === "degraded");
+        if (canDisable || canEnable) {
+          const toggleBtn = el("button", {
+            type: "button",
+            className: ext.enabled ? "btn btn-secondary btn-xs" : "btn btn-primary btn-xs",
+            text: ext.enabled ? "停用" : "启用",
+          });
+          toggleBtn.addEventListener("click", async () => {
+            try {
+              const updated = await API.toggleExtension(ext.id, {
+                enabled: !ext.enabled,
+                timestamp_ms: Date.now(),
+              });
+              await refreshExtensions();
+              await refreshToolsOverview();
+              showToast(`${ext.id} 已${updated.enabled ? "启用" : "停用"}`);
+            } catch (err) {
+              showToast(err.message, true);
+            }
+          });
+          actions.appendChild(toggleBtn);
+        }
+        const removeBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "移除",
+        });
+        removeBtn.addEventListener("click", async () => {
+          try {
+            await API.removeExtension(ext.id);
+            await refreshExtensions();
+            await refreshToolsOverview();
+            showToast(`已移除扩展 ${ext.id}`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        actions.appendChild(removeBtn);
+        cardChildren.push(actions);
+
+        list.appendChild(
+          el(
+            "article",
+            { className: `ext-card${meta.isolated ? " is-isolated" : ""}` },
+            cardChildren
+          )
+        );
+      }
+    } catch (err) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: `加载扩展失败: ${err.message}` })
+      );
+    }
+  }
+
+  async function installSampleExtension() {
+    const manifest = {
+      manifest_version: 1,
+      id: "rust-review-helper",
+      name: "Rust 审阅助手",
+      version: "1.0.0",
+      description: "声明式 Skill 包示例：提供克制、最小改动的代码审阅指引。",
+      required_capabilities: ["skills.v1"],
+      skills: [
+        {
+          id: "minimal-diff",
+          title: "最小改动与回归意识",
+          prompt_fragment: "优先给出最小修复差异，并补充一条针对根因的回归测试。",
+          trigger_hint: "审阅或修复 Rust 代码",
+        },
+      ],
+    };
+    const res = await API.installExtension({
+      manifest,
+      enable: true,
+      timestamp_ms: Date.now(),
+    });
+    await refreshExtensions();
+    showToast(`示例扩展 ${res.id} 状态：${res.health}`);
+  }
+
+  function syncToolFormFields() {
+    const name = $("tool-name-select").value;
+    const isMut = name === "write_file" || name === "run_command";
+    const badge = $("tool-mode-badge");
+    badge.textContent = isMut ? "需确认" : "只读";
+    badge.className = isMut ? "badge badge-amber" : "badge badge-cyan";
+    $("tool-arg-path").classList.toggle("is-hidden", name === "run_command");
+    $("tool-arg-query").classList.toggle("is-hidden", name !== "search_text" && name !== "run_command");
+    $("tool-arg-query").placeholder = name === "run_command" ? "shell command (e.g. cargo --version)" : "search query";
+    $("tool-arg-content").classList.toggle("is-hidden", name !== "write_file");
+  }
+
+  function matchesProvenanceFilter(call, filter) {
+    if (!filter || filter === "all") return true;
+    return provenanceBadgeInfo(call && call.provenance).text === filter;
+  }
+
+  function renderUsageFilterBar(calls) {
+    const list = Array.isArray(calls) ? calls : [];
+    const realCount = list.filter((c) => provenanceBadgeInfo(c && c.provenance).text === "RealProviderReceipt").length;
+    const mockCount = list.filter((c) => provenanceBadgeInfo(c && c.provenance).text === "SimulatedMockServer").length;
+    const counts = {
+      all: list.length,
+      RealProviderReceipt: realCount,
+      SimulatedMockServer: mockCount,
+    };
+    const labels = {
+      all: `全部 (${counts.all})`,
+      RealProviderReceipt: `Real (${counts.RealProviderReceipt})`,
+      SimulatedMockServer: `Mock (${counts.SimulatedMockServer})`,
+    };
+    document.querySelectorAll("[data-usage-filter]").forEach((btn) => {
+      const key = btn.dataset.usageFilter || "all";
+      const active = key === state.usageProvenanceFilter;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+      if (Object.prototype.hasOwnProperty.call(labels, key)) {
+        btn.textContent = labels[key];
+      }
+    });
+  }
+
+  function renderUsageCallsList() {
+    const callsBox = $("usage-calls-list");
+    if (!callsBox) return;
+    callsBox.replaceChildren();
+    const allCalls = Array.isArray(state.usageCallsCache) ? state.usageCallsCache : [];
+    if (!allCalls.length) {
+      callsBox.appendChild(el("div", { className: "empty-hint", text: "尚无 Token 调用记录。" }));
+      return;
+    }
+    const filtered = allCalls.filter((c) => matchesProvenanceFilter(c, state.usageProvenanceFilter));
+    if (!filtered.length) {
+      const label = state.usageProvenanceFilter === "RealProviderReceipt"
+        ? "RealProviderReceipt"
+        : state.usageProvenanceFilter === "SimulatedMockServer"
+          ? "SimulatedMockServer"
+          : state.usageProvenanceFilter;
+      callsBox.appendChild(
+        el("div", { className: "empty-hint", text: `筛选「${label}」下暂无调用记录。` })
+      );
+      return;
+    }
+    for (const c of filtered.slice().reverse()) {
+      const pBadge = provenanceBadgeInfo(c.provenance);
+      callsBox.appendChild(
+        el("article", { className: "usage-call-card" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono truncate", text: `${c.model_id || "model"} · ${c.purpose || "turn"}` }),
+            el("span", { className: `badge ${pBadge.cls}`, text: pBadge.text }),
+          ]),
+          el("div", {
+            className: "mono usage-call-meta",
+            text: `in:${c.input_tokens ?? "-"} · cached:${c.cached_input_tokens ?? 0} · out:${c.output_tokens ?? "-"} · rsn:${c.reasoning_tokens ?? 0} · ${c.latency_ms ?? 0}ms`,
+          }),
+        ])
+      );
+    }
+  }
+
+  function setUsageProvenanceFilter(filter) {
+    const allowed = new Set(["all", "RealProviderReceipt", "SimulatedMockServer"]);
+    state.usageProvenanceFilter = allowed.has(filter) ? filter : "all";
+    renderUsageFilterBar(state.usageCallsCache);
+    renderUsageCallsList();
+  }
+
+  async function refreshUsageCalls() {
+    if (!state.activeSessionId) return;
+    const callsBox = $("usage-calls-list");
+    const byModelBox = $("usage-by-model");
+    const byPurposeBox = $("usage-by-purpose");
+    try {
+      const data = await API.getUsageCalls(state.activeSessionId);
+      const b = (data && data.breakdown) || {};
+      const calls = Array.isArray(data && data.calls) ? data.calls : [];
+      state.usageCallsCache = calls;
+      state.usageBreakdownCache = b;
+
+      if ($("usage-total-calls")) {
+        $("usage-total-calls").textContent = `${b.total_calls || 0} / ${b.real_billed_calls || 0}`;
+      }
+      if ($("usage-cache-hit")) {
+        $("usage-cache-hit").textContent = `${fmtPct(b.overall_cache_hit_rate_pct)} / ${fmtPct(b.real_cache_hit_rate_pct)}`;
+      }
+      if ($("usage-in-cached")) {
+        $("usage-in-cached").textContent = `${b.total_input_tokens || 0} / ${b.total_cached_input_tokens || 0}`;
+      }
+      if ($("usage-out-reason")) {
+        $("usage-out-reason").textContent = `${b.total_output_tokens || 0} / ${b.total_reasoning_tokens || 0}`;
+      }
+
+      if (byModelBox) {
+        byModelBox.replaceChildren();
+        const byModel = Array.isArray(b.by_model) ? b.by_model : [];
+        if (!byModel.length) {
+          byModelBox.appendChild(el("div", { className: "empty-hint", text: "暂无模型调用记录。" }));
+        } else {
+          for (const m of byModel) {
+            byModelBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { className: "mono truncate", text: `${m.model_id} (${m.calls}x)` }),
+                el("span", {
+                  className: "mono",
+                  text: `in:${m.input_tokens || 0} cached:${m.cached_input_tokens || 0} out:${m.output_tokens || 0}`,
+                }),
+              ])
+            );
+          }
+        }
+      }
+
+      if (byPurposeBox) {
+        byPurposeBox.replaceChildren();
+        const byPurpose = Array.isArray(b.by_purpose) ? b.by_purpose : [];
+        if (!byPurpose.length) {
+          byPurposeBox.appendChild(el("div", { className: "empty-hint", text: "暂无用途分类记录。" }));
+        } else {
+          for (const p of byPurpose) {
+            byPurposeBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { className: "mono truncate", text: `${p.purpose} (${p.calls}x)` }),
+                el("span", {
+                  className: "mono",
+                  text: `in:${p.input_tokens || 0} out:${p.output_tokens || 0} rsn:${p.reasoning_tokens || 0}`,
+                }),
+              ])
+            );
+          }
+        }
+      }
+
+      renderUsageFilterBar(calls);
+      renderUsageCallsList();
+    } catch (err) {
+      if (callsBox) {
+        callsBox.replaceChildren(
+          el("div", { className: "empty-hint", text: `加载用量失败: ${err.message}` })
+        );
+      }
+    }
+  }
+
+  async function refreshCheckpoints() {
+    if (!state.activeSessionId) return;
+    const list = $("checkpoints-list");
+    if (!list) return;
+    try {
+      const items = await API.listCheckpoints(state.activeSessionId);
+      const checkpoints = Array.isArray(items) ? items : [];
+      list.replaceChildren();
+      if (!checkpoints.length) {
+        list.appendChild(el("div", { className: "empty-hint", text: "当前会话暂无 Checkpoint 快照。" }));
+        return;
+      }
+      for (const cp of checkpoints) {
+        const filesCount = Array.isArray(cp.files) ? cp.files.length : 0;
+        const previewBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "预览 Diff",
+        });
+        previewBtn.addEventListener("click", async () => {
+          try {
+            const res = await API.rewindSession(state.activeSessionId, {
+              checkpoint_id: cp.checkpoint_id,
+              preview: true,
+            });
+            state.pendingRewindCheckpointId = cp.checkpoint_id;
+            const wrap = $("rewind-preview-wrap");
+            const title = $("rewind-preview-title");
+            const box = $("rewind-preview-box");
+            if (title) title.textContent = `Rewind 预览 · ${cp.checkpoint_id} (Turn #${cp.turn_index})`;
+            if (box) box.textContent = JSON.stringify(res.restore_preview || res, null, 2);
+            if (wrap) wrap.classList.remove("is-hidden");
+            showToast(`已生成 ${cp.checkpoint_id} 恢复预览`);
+          } catch (err) {
+            showToast(`预览失败: ${err.message}`, true);
+          }
+        });
+
+        const forkHereBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "设为分叉点",
+        });
+        forkHereBtn.addEventListener("click", () => {
+          if ($("fork-target-turn")) $("fork-target-turn").value = String(cp.turn_index ?? 0);
+          if ($("fork-new-session-id") && !$("fork-new-session-id").value.trim()) {
+            $("fork-new-session-id").value = `${state.activeSessionId}-fork-t${cp.turn_index ?? 0}`;
+          }
+          showToast(`已填入分叉轮次 #${cp.turn_index ?? 0}`);
+        });
+
+        list.appendChild(
+          el("article", { className: "checkpoint-card" }, [
+            el("div", { className: "card-head-inline" }, [
+              el("span", { className: "mono truncate", text: `Turn #${cp.turn_index} · ${cp.label || cp.checkpoint_id}` }),
+              el("span", { className: "badge badge-subtle", text: `${filesCount} files` }),
+            ]),
+            el("div", { className: "ext-desc mono", text: `id=${cp.checkpoint_id}` }),
+            el("div", { className: "ext-actions" }, [forkHereBtn, previewBtn]),
+          ])
+        );
+      }
+    } catch (err) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: `加载 Checkpoints 失败: ${err.message}` })
+      );
+    }
+  }
+
+  function parseRuleListInput(raw) {
+    return String(raw || "")
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function renderConfigAndSandbox(cfgView) {
+    UI.renderSandboxPill(cfgView && cfgView.sandbox_probe);
+
+    const srcBox = $("config-source-report");
+    const sbBox = $("sandbox-probe-box");
+    if (srcBox) {
+      srcBox.replaceChildren();
+      const rep = cfgView && cfgView.source_report;
+      if (!rep) {
+        srcBox.appendChild(el("div", { className: "empty-hint", text: "无配置来源信息。" }));
+      } else {
+        const sources = Array.isArray(rep.loaded_sources)
+          ? rep.loaded_sources
+          : Array.isArray(rep.sources)
+            ? rep.sources
+            : [];
+        const agents = Array.isArray(rep.instruction_files)
+          ? rep.instruction_files
+          : Array.isArray(rep.agents_files)
+            ? rep.agents_files
+            : [];
+        if (sources.length) {
+          for (const s of sources) {
+            srcBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { text: "Config" }),
+                el("span", { className: "mono truncate", text: typeof s === "string" ? s : JSON.stringify(s) }),
+              ])
+            );
+          }
+        }
+        if (agents.length) {
+          for (const a of agents) {
+            srcBox.appendChild(
+              el("div", { className: "audit-row" }, [
+                el("span", { text: "AGENTS.md" }),
+                el("span", { className: "mono truncate", text: typeof a === "string" ? a : JSON.stringify(a) }),
+              ])
+            );
+          }
+        }
+        if (!sources.length && !agents.length) {
+          srcBox.appendChild(
+            el("div", { className: "audit-row" }, [
+              el("span", { text: "Source Report" }),
+              el("span", { className: "mono truncate", text: JSON.stringify(rep) }),
+            ])
+          );
+        }
+      }
+    }
+    if (sbBox) {
+      sbBox.replaceChildren();
+      const sb = cfgView && cfgView.sandbox_probe;
+      if (!sb) {
+        sbBox.appendChild(el("div", { className: "empty-hint", text: "无沙箱诊断信息。" }));
+      } else {
+        sbBox.appendChild(
+          el("div", { className: "audit-row" }, [
+            el("span", { text: "Profile (requested / active)" }),
+            el("span", { className: "mono", text: `${sb.requested || "off"} / ${sb.active || "off"}` }),
+          ])
+        );
+        sbBox.appendChild(
+          el("div", { className: "audit-row" }, [
+            el("span", { text: "Backend" }),
+            el("span", { className: "mono", text: String(sb.backend || "none") }),
+          ])
+        );
+        if (sb.degraded_reason) {
+          sbBox.appendChild(el("div", { className: "ext-diag", text: sb.degraded_reason }));
+        }
+      }
+    }
+  }
+
+  function renderSkillsAndCommands(skills, commands) {
+    const skillsBox = $("skills-list");
+    if (skillsBox) {
+      skillsBox.replaceChildren();
+      const arr = Array.isArray(skills) ? skills : [];
+      if (!arr.length) {
+        skillsBox.appendChild(el("div", { className: "empty-hint", text: "未发现本地 SKILL.md。" }));
+      } else {
+        for (const sk of arr) {
+          skillsBox.appendChild(
+            el("div", { className: "harness-item" }, [
+              el("div", { className: "card-head-inline" }, [
+                el("span", { className: "mono truncate", text: sk.name || "skill" }),
+                el("span", { className: "badge badge-cyan", text: sk.scope || "local" }),
+              ]),
+              sk.description ? el("div", { className: "ext-desc", text: sk.description }) : null,
+              sk.path ? el("div", { className: "ext-desc mono", text: sk.path }) : null,
+            ])
+          );
+        }
+      }
+    }
+
+    const cmdsBox = $("commands-list");
+    if (cmdsBox) {
+      cmdsBox.replaceChildren();
+      const arr = Array.isArray(commands) ? commands : [];
+      if (!arr.length) {
+        cmdsBox.appendChild(el("div", { className: "empty-hint", text: "未发现自定义命令。" }));
+      } else {
+        for (const cmd of arr) {
+          cmdsBox.appendChild(
+            el("div", { className: "harness-item" }, [
+              el("div", { className: "card-head-inline" }, [
+                el("span", { className: "mono truncate", text: `/${cmd.name || "cmd"}` }),
+                el("span", { className: "badge badge-subtle", text: cmd.scope || "local" }),
+              ]),
+              cmd.description ? el("div", { className: "ext-desc", text: cmd.description }) : null,
+            ])
+          );
+        }
+      }
+    }
+  }
+
+  function populatePermissionRulesForm(rules) {
+    if (!rules) return;
+    if ($("rule-allow-tools")) $("rule-allow-tools").value = (rules.allow_tools || []).join(", ");
+    if ($("rule-deny-tools")) $("rule-deny-tools").value = (rules.deny_tools || []).join(", ");
+    if ($("rule-allow-cmd")) $("rule-allow-cmd").value = (rules.allow_command_prefixes || []).join(", ");
+    if ($("rule-deny-cmd")) $("rule-deny-cmd").value = (rules.deny_command_prefixes || []).join(", ");
+    if ($("rule-allow-globs")) $("rule-allow-globs").value = (rules.allow_write_globs || []).join(", ");
+    if ($("rule-deny-globs")) $("rule-deny-globs").value = (rules.deny_write_globs || []).join(", ");
+  }
+
+  function renderBgProcesses(procs) {
+    const box = $("bg-processes-list");
+    if (!box) return;
+    box.replaceChildren();
+    const arr = Array.isArray(procs) ? procs : [];
+    if (!arr.length) {
+      box.appendChild(el("div", { className: "empty-hint", text: "当前会话无后台进程。" }));
+      return;
+    }
+    for (const p of arr) {
+      const running = Boolean(p.running);
+      const statusBadge = el("span", {
+        className: `badge ${running ? "badge-cyan" : "badge-subtle"}`,
+        text: running ? "running" : `exited (${p.exit_code ?? "-"})`,
+      });
+      const actions = [];
+      if (running) {
+        const stopBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "Stop",
+        });
+        stopBtn.addEventListener("click", async () => {
+          stopBtn.disabled = true;
+          try {
+            await API.stopBgProcess(state.activeSessionId, p.proc_id);
+            showToast(`已停止后台进程 ${p.proc_id}`);
+            await refreshHarnessPanel();
+          } catch (err) {
+            showToast(`停止失败: ${err.message}`, true);
+            stopBtn.disabled = false;
+          }
+        });
+        actions.push(stopBtn);
+      }
+      box.appendChild(
+        el("article", { className: "harness-item" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono truncate", text: `${p.proc_id} · pid:${p.pid ?? "-"}` }),
+            statusBadge,
+          ]),
+          el("div", { className: "ext-desc mono", text: p.command || "" }),
+          p.sandbox_report
+            ? el("div", {
+                className: "ext-desc mono",
+                text: `sandbox: ${p.sandbox_report.active || "off"} (${p.sandbox_report.backend || "none"})`,
+              })
+            : null,
+          actions.length ? el("div", { className: "ext-actions" }, actions) : null,
+        ])
+      );
+    }
+  }
+
+  async function refreshHarnessPanel() {
+    const [cfgRes, skillsRes, cmdsRes, rulesRes, procsRes] = await Promise.allSettled([
+      API.getConfig(),
+      API.listSkills(),
+      API.listCommands(),
+      API.getPermissionRules(),
+      state.activeSessionId ? API.listBgProcesses(state.activeSessionId) : Promise.resolve([]),
+    ]);
+    if (cfgRes.status === "fulfilled") renderConfigAndSandbox(cfgRes.value);
+    renderSkillsAndCommands(
+      skillsRes.status === "fulfilled" ? skillsRes.value : [],
+      cmdsRes.status === "fulfilled" ? cmdsRes.value : []
+    );
+    if (rulesRes.status === "fulfilled") populatePermissionRulesForm(rulesRes.value);
+    renderBgProcesses(procsRes.status === "fulfilled" ? procsRes.value : []);
+  }
+
+  function renderRecallHits(hits) {
+    const box = $("recall-results");
+    box.replaceChildren();
+    if (!hits.length) {
+      box.appendChild(el("div", { className: "empty-hint", text: "未命中记忆。" }));
+      return;
+    }
+    for (const h of hits) {
+      box.appendChild(
+        el("div", { className: "recall-hit" }, [
+          el("div", { className: "card-head-inline" }, [
+            el("strong", { text: h.entry.topic }),
+            el("span", { className: "badge badge-violet", text: `score:${h.score} · ${h.entry.provenance.trust_tier}` }),
+          ]),
+          el("div", { text: h.entry.content }),
+        ])
+      );
+    }
+  }
+
+  async function runExportAudit() {
+    if (!state.activeSessionId) return;
+    const audit = await API.exportAudit(state.activeSessionId);
+    const p = audit.provenance_audit || {};
+    const summary = $("audit-summary");
+    summary.replaceChildren(
+      el("div", { className: "audit-row" }, [
+        el("span", { text: "Records" }),
+        el("span", { className: "mono", text: String(audit.record_count) }),
+      ]),
+      el("div", { className: "audit-row" }, [
+        el("span", { text: "Real Provider Receipts" }),
+        el("span", { className: "mono accent-emerald", text: String((p.real_provider && p.real_provider.receipt_count) || 0) }),
+      ]),
+      el("div", { className: "audit-row" }, [
+        el("span", { text: "Simulated Mock Receipts" }),
+        el("span", { className: "mono accent-amber", text: String((p.simulated_mock && p.simulated_mock.receipt_count) || 0) }),
+      ]),
+      el("div", { className: "audit-row" }, [
+        el("span", { text: "Estimated Unavailable" }),
+        el("span", { className: "mono", text: String((p.estimated_unavailable && p.estimated_unavailable.receipt_count) || 0) }),
+      ]),
+      el("div", { className: "audit-row" }, [
+        el("span", { text: "Export SHA-256" }),
+        el("span", { className: "mono", text: shortHash(audit.export_sha256) }),
+      ])
+    );
+    state.lastAuditJson = JSON.stringify(audit, null, 2);
+    const box = $("audit-json-box");
+    box.textContent = state.lastAuditJson;
+    box.classList.remove("is-hidden");
+    $("btn-copy-audit").classList.remove("is-hidden");
+    UI.appendFeed(
+      "system",
+      "AUDIT EXPORTED",
+      `records=${audit.record_count} · sha256=${shortHash(audit.export_sha256)}`
+    );
+  }
+
+  Object.assign(UI, {
+    setDrawerView,
+    setInspectorOpen,
+    refreshEngine,
+    refreshAnnotations,
+    renderAnnotations,
+    refreshSwarmProjection,
+    renderSwarmProjection,
+    refreshToolsOverview,
+    extensionHealthMeta,
+    mcpStatusMeta,
+    refreshExtensions,
+    installSampleExtension,
+    syncToolFormFields,
+    matchesProvenanceFilter,
+    renderUsageFilterBar,
+    renderUsageCallsList,
+    setUsageProvenanceFilter,
+    refreshUsageCalls,
+    refreshCheckpoints,
+    parseRuleListInput,
+    renderConfigAndSandbox,
+    renderSkillsAndCommands,
+    populatePermissionRulesForm,
+    renderBgProcesses,
+    refreshHarnessPanel,
+    renderRecallHits,
+    runExportAudit,
+  });
+})();

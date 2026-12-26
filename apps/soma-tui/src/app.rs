@@ -29,6 +29,19 @@ pub const MAX_SIDEBAR_WIDTH: u16 = 48;
 /// Default width (columns) for the right workspace panel.
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 32;
 
+/// Concise keyboard shortcuts quick-reference shown via `?:Keys` or `/keys`.
+pub const KEYBOARD_SHORTCUTS_CHEATSHEET: &str = "\
+Enter        Send message or slash command (Esc quits)
+Tab          Complete trailing @file path from workspace
+Ctrl+B       Toggle right workspace panel
+Alt+1..5     Switch panel (1:Sess 2:Appr 3:Jobs 4:Ext 5:Usage)
+Alt+[ / ]    Narrow / widen right panel (or [ / ] when input empty)
+Ctrl+T       Cycle ViewMode (native_tui <-> studio)
+PgUp / PgDn  Scroll conversation feed
+?            Show this keyboard shortcuts cheatsheet (when input empty)
+Ctrl+C       Cancel active turn (or quit when idle)
+Commands     /doctor | /usage | /perm <mode> | !cmd | @file#L1-20 | /keys";
+
 const CONTEXT_GAUGE_TARGET_BYTES: u64 = 64 * 1024;
 
 /// Active tab shown inside the resizable right workspace panel.
@@ -273,6 +286,7 @@ pub enum SlashCommand {
     BgStop(String),
     Attach(String),
     Model(String),
+    Keys,
     Help,
     Quit,
     SendTurn(String),
@@ -406,6 +420,7 @@ impl SlashCommand {
             "/bg" => parse_bg_slash(rest).or(Some(Self::Help)),
             "/attach" if !rest.is_empty() => Some(Self::Attach(rest.to_string())),
             "/model" if !rest.is_empty() => Some(Self::Model(rest.to_string())),
+            "/keys" | "/shortcuts" => Some(Self::Keys),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),
         }
@@ -432,6 +447,7 @@ pub struct AppState {
     pub custom_commands: Vec<CustomCommandEntry>,
     pub staged_attachments: Vec<AttachmentMetaView>,
     pub background_processes: Vec<BackgroundProcessInfo>,
+    pub sandbox_probe: Option<soma_core::SandboxProbeReport>,
     pub telemetry: TelemetryState,
     pub workspace_files_cache: Option<Vec<String>>,
     pub feed: Vec<FeedEntry>,
@@ -473,6 +489,7 @@ impl AppState {
             custom_commands: Vec::new(),
             staged_attachments: Vec::new(),
             background_processes: Vec::new(),
+            sandbox_probe: None,
             telemetry: TelemetryState::default(),
             workspace_files_cache: None,
             feed: vec![FeedEntry {
@@ -512,6 +529,11 @@ impl AppState {
     pub fn apply_extensions_overview(&mut self, ov: ExtensionsOverview) {
         self.extensions = ov.extensions;
         self.extensions_dirty = false;
+    }
+
+    /// Updates cached OS sandbox capability probe from `GET /v1/config`.
+    pub fn apply_config_view(&mut self, cfg: &ConfigResponseView) {
+        self.sandbox_probe = Some(cfg.sandbox_probe.clone());
     }
 
     /// Replaces per-call usage history and breakdown from `GET /v1/sessions/{id}/usage-calls`.
@@ -1165,7 +1187,7 @@ impl AppState {
 pub const fn usage_provenance_badge(provenance: UsageProvenance) -> &'static str {
     match provenance {
         UsageProvenance::RealProviderReceipt => "REAL",
-        UsageProvenance::SimulatedMockServer => "SIM",
+        UsageProvenance::SimulatedMockServer => "MOCK",
         UsageProvenance::EstimatedUnavailable => "EST",
     }
 }
@@ -1290,17 +1312,24 @@ pub fn format_doctor_report_v3(
             ));
 
             let sp = &cfg.sandbox_probe;
-            let degraded = sp
-                .degraded_reason
-                .as_deref()
-                .map(|r| format!(" | degraded={r}"))
-                .unwrap_or_default();
+            let status = if sp.degraded_reason.is_some() {
+                "DEGRADED"
+            } else if sp.active == soma_core::SandboxProfile::Off {
+                "OFF"
+            } else if sp.is_kernel_enforced() {
+                "KERNEL-ENFORCED"
+            } else {
+                "CONFINED"
+            };
             lines.push(format!(
-                "OS Sbox:  backend={} | active={} (req={}){degraded}",
+                "OS Sbox:  {status} | backend={} | active={} (req={})",
                 sp.backend,
                 sp.active.as_str(),
                 sp.requested.as_str()
             ));
+            if let Some(reason) = sp.degraded_reason.as_deref() {
+                lines.push(format!("  [!] degraded_reason: {reason}"));
+            }
         }
         Err(err) => {
             lines.push(format!("Config:   ERR ({err})"));
@@ -1355,6 +1384,11 @@ pub fn format_doctor_report_v3(
         }
         Err(err) => lines.push(format!("MCP/HTTP: ERR ({err})")),
     }
+
+    lines.push(
+        "Keys:     Enter Send | Tab @file | Ctrl+B Panel | Alt+1-5 Tabs | Alt+[/] Width | Ctrl+T Mode | ?:Keys | PgUp/Dn Scroll | Ctrl+C Cancel/Quit | Esc Quit"
+            .to_string(),
+    );
 
     lines.join("\n")
 }

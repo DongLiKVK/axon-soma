@@ -190,27 +190,31 @@ async fn serves_embedded_ui_assets() {
     assert!(ct.contains("text/css"));
     assert!(String::from_utf8_lossy(&css).contains("geek_tui"));
 
-    let (st, ct, api_js) = send_http(addr, Method::GET, "/api.js", None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(ct.contains("javascript"));
-    assert!(String::from_utf8_lossy(&api_js).contains("SomaAPI"));
-
-    let (st, ct, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
-    let app_js_str = String::from_utf8_lossy(&app_js);
-    assert_eq!(st, StatusCode::OK);
-    assert!(ct.contains("javascript"));
-    assert!(app_js_str.contains("writerEnabled"));
-    assert!(app_js_str.contains("freeReadonlyIdle"));
-    assert!(app_js_str.contains("freeWriterIdle"));
-    assert!(app_js_str.contains("runningJobs"));
-    assert!(app_js_str.contains("queuedJobs"));
-    assert!(app_js_str.contains("jobsPayload.recent"));
-    assert!(app_js_str.contains("listSessionRecords"));
-    assert!(app_js_str.contains("turn_delta"));
-    assert!(app_js_str.contains("MAX_DOM_CARDS"));
-    assert!(app_js_str.contains("configureGateway"));
-    assert!(app_js_str.contains("approval_requested"));
-    assert!(app_js_str.contains("resolveApproval"));
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (st, ct, js_bytes) = send_http(addr, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 OK for {path}");
+        assert!(
+            ct.contains("javascript"),
+            "expected javascript MIME for {path}, got {ct}"
+        );
+        let chunk = String::from_utf8_lossy(&js_bytes);
+        all_js.push_str(&chunk);
+        all_js.push('\n');
+    }
+    assert!(all_js.contains("SomaAPI"));
+    assert!(all_js.contains("writerEnabled"));
+    assert!(all_js.contains("freeReadonlyIdle"));
+    assert!(all_js.contains("freeWriterIdle"));
+    assert!(all_js.contains("runningJobs"));
+    assert!(all_js.contains("queuedJobs"));
+    assert!(all_js.contains("jobsPayload.recent"));
+    assert!(all_js.contains("listSessionRecords"));
+    assert!(all_js.contains("turn_delta"));
+    assert!(all_js.contains("MAX_DOM_CARDS"));
+    assert!(all_js.contains("configureGateway"));
+    assert!(all_js.contains("approval_requested"));
+    assert!(all_js.contains("resolveApproval"));
 
     let (st, ct, svg) = send_http(addr, Method::GET, "/favicon.svg", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -691,12 +695,16 @@ async fn extensions_endpoints_and_ui_markers_are_wired() {
     assert!(api_js_str.contains("listExtensions"));
     assert!(api_js_str.contains("restartExtension"));
 
-    let (st, _, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
-    assert_eq!(st, StatusCode::OK);
-    let app_js_str = String::from_utf8_lossy(&app_js);
-    assert!(app_js_str.contains("applyExtensionThemeTokens"));
-    assert!(app_js_str.contains("MCP 运行中"));
-    assert!(app_js_str.contains("active_routing_hints"));
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (st, _, js_bytes) = send_http(addr, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 OK for {path}");
+        all_js.push_str(&String::from_utf8_lossy(&js_bytes));
+        all_js.push('\n');
+    }
+    assert!(all_js.contains("applyExtensionThemeTokens"));
+    assert!(all_js.contains("MCP 运行中"));
+    assert!(all_js.contains("active_routing_hints"));
 
     let (st, _, list_bytes) = send_http(addr, Method::GET, "/v1/extensions", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -762,13 +770,17 @@ async fn v2_review_heartbeat_and_swarm_endpoints_and_ui_markers() {
     assert!(api_js_str.contains("applyWorktree"));
     assert!(api_js_str.contains("commitWorkspace"));
 
-    let (st, _, app_js) = send_http(addr, Method::GET, "/app.js", None).await;
-    assert_eq!(st, StatusCode::OK);
-    let app_js_str = String::from_utf8_lossy(&app_js);
-    assert!(app_js_str.contains("prefill_heartbeat"));
-    assert!(app_js_str.contains("needs_human"));
-    assert!(app_js_str.contains("stopped"));
-    assert!(app_js_str.contains("Thinking..."));
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (st, _, js_bytes) = send_http(addr, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 OK for {path}");
+        all_js.push_str(&String::from_utf8_lossy(&js_bytes));
+        all_js.push('\n');
+    }
+    assert!(all_js.contains("prefill_heartbeat"));
+    assert!(all_js.contains("needs_human"));
+    assert!(all_js.contains("stopped"));
+    assert!(all_js.contains("Thinking..."));
 
     let create = serde_json::to_value(CreateSessionRequest {
         session_id: "review-1".to_string(),
@@ -857,28 +869,46 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
     assert_eq!(st, StatusCode::OK);
     let api_str = String::from_utf8_lossy(&api_bytes);
 
-    let (st, _, app_bytes) = send_http(addr, Method::GET, "/app.js", None).await;
-    assert_eq!(st, StatusCode::OK);
-    let app_str = String::from_utf8_lossy(&app_bytes);
+    let mut js_sources = Vec::new();
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (st, _, js_bytes) = send_http(addr, Method::GET, path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 OK for {path}");
+        let body = String::from_utf8_lossy(&js_bytes).into_owned();
+        all_js.push_str(&body);
+        all_js.push('\n');
+        js_sources.push((*path, body));
+    }
 
-    // Strict pure-DOM invariant: ZERO innerHTML / outerHTML / document.write across all UI assets.
-    for (name, content) in [
-        ("index.html", html_str.as_ref()),
-        ("api.js", api_str.as_ref()),
-        ("app.js", app_str.as_ref()),
-    ] {
-        assert!(
-            !content.contains("innerHTML"),
-            "{name} must not contain innerHTML"
-        );
-        assert!(
-            !content.contains("outerHTML"),
-            "{name} must not contain outerHTML"
-        );
-        assert!(
-            !content.contains("document.write"),
-            "{name} must not contain document.write"
-        );
+    // Strict pure-DOM invariant: ZERO innerHTML / outerHTML / insertAdjacentHTML / document.write across all UI assets.
+    assert!(
+        !html_str.contains("innerHTML"),
+        "index.html must not contain innerHTML"
+    );
+    assert!(
+        !html_str.contains("outerHTML"),
+        "index.html must not contain outerHTML"
+    );
+    assert!(
+        !html_str.contains("insertAdjacentHTML"),
+        "index.html must not contain insertAdjacentHTML"
+    );
+    assert!(
+        !html_str.contains("document.write"),
+        "index.html must not contain document.write"
+    );
+    for (name, content) in &js_sources {
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "{name} must not contain {forbidden}"
+            );
+        }
     }
 
     // Verify all S14 UI markers across index.html, api.js, and app.js.
@@ -938,8 +968,8 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
         "attachment_ids",
     ] {
         assert!(
-            app_str.contains(app_marker),
-            "app.js missing S14 marker: {app_marker}"
+            all_js.contains(app_marker),
+            "split JS assets missing S14 marker: {app_marker}"
         );
     }
 
@@ -1209,4 +1239,119 @@ async fn unreachable_engine_overview_returns_http_200_standalone() {
     assert_eq!(ov["engine_configured"], true);
 
     handle.shutdown();
+}
+
+#[test]
+fn ui_js_modules_are_registered_pure_dom_and_syntax_valid() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html_path = ui_dir.join("index.html");
+    let html = std::fs::read_to_string(&html_path).expect("read ui/index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read ui/styles.css");
+
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+    ] {
+        assert!(
+            !html.contains(forbidden),
+            "ui/index.html must not contain {forbidden}"
+        );
+    }
+
+    let node_available = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    let mut disk_js_files = Vec::new();
+    for entry in std::fs::read_dir(&ui_dir).expect("read ui dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("js") {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 js filename")
+                .to_string();
+            disk_js_files.push((filename, path));
+        }
+    }
+    disk_js_files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        disk_js_files.len() >= 6,
+        "expected split JS modules in ui/, found {}",
+        disk_js_files.len()
+    );
+
+    let mut combined_js = String::new();
+    for (filename, path) in &disk_js_files {
+        let route = format!("/{filename}");
+        assert!(
+            crate::assets::lookup_asset(&route).is_some(),
+            "JS asset {route} is missing from assets::lookup_asset"
+        );
+        assert!(
+            crate::assets::JS_ASSET_PATHS.contains(&route.as_str()),
+            "JS asset {route} is missing from assets::JS_ASSET_PATHS"
+        );
+        assert!(
+            html.contains(&format!("<script src=\"{route}\"></script>")),
+            "ui/index.html missing script tag for {route}"
+        );
+
+        let content = std::fs::read_to_string(path).expect("read js file");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "ui/{filename} must not contain {forbidden}"
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+
+        if node_available {
+            let check = std::process::Command::new("node")
+                .arg("--check")
+                .arg(path)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check failed for ui/{filename}: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+    }
+
+    // Wave-1 Desktop UI markers & bounded window invariants.
+    for marker in [
+        "sandbox-boundary-pill",
+        "sandbox-pill-degraded",
+        "usage-provenance-filter",
+        "RealProviderReceipt",
+        "SimulatedMockServer",
+    ] {
+        assert!(
+            html.contains(marker),
+            "ui/index.html missing Wave-1 marker: {marker}"
+        );
+    }
+    assert!(
+        combined_js.contains("degraded_reason"),
+        "split JS must surface sandbox degraded_reason"
+    );
+    assert!(
+        combined_js.contains("MAX_DOM_CARDS = 80"),
+        "split JS must preserve MAX_DOM_CARDS = 80"
+    );
+    assert!(
+        css.contains(".sandbox-pill") && css.contains(".usage-filter-bar"),
+        "ui/styles.css missing Wave-1 sandbox pill or usage filter styles"
+    );
 }
