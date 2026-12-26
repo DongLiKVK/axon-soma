@@ -563,7 +563,7 @@ async fn security_rejects_non_loopback_bind_and_path_traversal_session_ids() {
 #[tokio::test]
 async fn live_turn_without_gateway_config_returns_invalid_request() {
     let tmp = TempDir::new().unwrap();
-    let bridge = SessionBridge::open(BridgeConfig {
+    let bridge = SessionBridge::open_without_env_discovery(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         workspace_root: None,
         gateway: None,
@@ -1070,7 +1070,7 @@ async fn paginated_records_endpoint_returns_bounded_windows_and_has_more() {
 #[test]
 fn gateway_clear_resets_runtime_gateway_status() {
     let tmp = TempDir::new().unwrap();
-    let bridge = SessionBridge::open(BridgeConfig {
+    let bridge = SessionBridge::open_without_env_discovery(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         workspace_root: None,
         gateway: None,
@@ -2814,7 +2814,12 @@ async fn mcp_stdio_timeout_hard_kill_and_single_point_isolation() {
         })
         .unwrap();
 
-    let hang_pids = bridge.extension_mcp_pids("ext-hang");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    let mut hang_pids = bridge.extension_mcp_pids("ext-hang");
+    while hang_pids.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        hang_pids = bridge.extension_mcp_pids("ext-hang");
+    }
     assert_eq!(hang_pids.len(), 1);
     let hang_pid = hang_pids[0];
     assert!(is_os_pid_alive(hang_pid));

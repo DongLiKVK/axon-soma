@@ -56,7 +56,7 @@ impl TuiSpawner for CountingTuiSpawner {
 }
 
 fn open_temp_bridge(tmp: &TempDir) -> Arc<SessionBridge> {
-    SessionBridge::open(BridgeConfig {
+    SessionBridge::open_without_env_discovery(BridgeConfig {
         data_dir: tmp.path().to_path_buf(),
         workspace_root: Some(tmp.path().to_path_buf()),
         gateway: None,

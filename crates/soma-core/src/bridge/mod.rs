@@ -332,12 +332,25 @@ fn resolve_gateway_auth_input(
 impl SessionBridge {
     /// Initializes persistent bridge directories and opens backing stores.
     pub fn open(config: BridgeConfig) -> Result<Self, SomaError> {
-        Self::open_with_depth(config, 0)
+        Self::open_with_depth_and_env(config, 0, true)
+    }
+
+    /// Initializes the bridge without adopting host environment gateway auto-discovery.
+    pub fn open_without_env_discovery(config: BridgeConfig) -> Result<Self, SomaError> {
+        Self::open_with_depth_and_env(config, 0, false)
     }
 
     pub(super) fn open_with_depth(
         config: BridgeConfig,
         subagent_depth: u8,
+    ) -> Result<Self, SomaError> {
+        Self::open_with_depth_and_env(config, subagent_depth, true)
+    }
+
+    fn open_with_depth_and_env(
+        config: BridgeConfig,
+        subagent_depth: u8,
+        allow_env_gateway_fallback: bool,
     ) -> Result<Self, SomaError> {
         let sessions_dir = config.data_dir.join("sessions");
         let memory_dir = config.data_dir.join("memory");
@@ -382,7 +395,7 @@ impl SessionBridge {
         }
 
         // Load layered configuration (env > workspace > user > default).
-        let resolved_cfg = crate::config::load_effective_config(
+        let mut resolved_cfg = crate::config::load_effective_config(
             Some(&workspace_root),
             crate::config::default_user_config_path().as_deref(),
         )
@@ -444,15 +457,11 @@ impl SessionBridge {
 
         let lsp_cfg = resolved_cfg.config.lsp.clone().unwrap_or_default();
         let lsp = Arc::new(LspManager::new(workspace_root.clone(), lsp_cfg));
-        let tier_router = resolved_cfg
-            .config
-            .routing_tiers
-            .as_ref()
-            .and_then(|routing| {
-                crate::config::build_tier_router_from_config(routing, |k| std::env::var(k).ok())
-                    .ok()
-                    .flatten()
-            });
+        let tier_router = resolved_cfg.config.routing_tiers.as_ref().and_then(|r| {
+            crate::config::build_tier_router_from_config(r, |k| std::env::var(k).ok())
+                .ok()
+                .flatten()
+        });
         let hard_cost_usd_limit = resolved_cfg.config.hard_cost_usd_limit.map(|l| l.get());
         let pricing_catalog = ModelPricingCatalog::builtin();
 
@@ -465,6 +474,11 @@ impl SessionBridge {
                 reasoning_effort: None,
                 thinking_budget_tokens: None,
             }),
+            None if !allow_env_gateway_fallback => {
+                resolved_cfg.source_report.auto_detected_provider = None;
+                resolved_cfg.source_report.has_resolved_auth = false;
+                None
+            }
             None => match resolved_cfg.gateway_config {
                 Some(gw_cfg) => Some(RuntimeGateway {
                     client: GatewayClient::new(gw_cfg)?,
@@ -485,10 +499,11 @@ impl SessionBridge {
                 None => None,
             },
         };
-        let engine = match &config.engine {
-            Some(eng_cfg) => Some(AxonEngineClient::new(eng_cfg.clone())?),
-            None => None,
-        };
+        let engine = config
+            .engine
+            .clone()
+            .map(AxonEngineClient::new)
+            .transpose()?;
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
 
         let bridge = Self {
@@ -683,6 +698,10 @@ impl SessionBridge {
     pub fn save_config(&self, config: SomaConfigV1) -> Result<ConfigResponseView, SomaError> {
         let ws = self.ops.workspace_root();
         let _ = crate::config::save_workspace_config(&ws, &config)?;
+        self.apply_saved_config(&config)
+    }
+
+    fn apply_saved_config(&self, config: &SomaConfigV1) -> Result<ConfigResponseView, SomaError> {
         if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
             *self.sandbox_profile.write() = profile;
         }
@@ -707,8 +726,8 @@ impl SessionBridge {
         if let Some(rounds) = config.max_auto_tool_rounds {
             self.set_max_auto_tool_rounds(rounds);
         }
-        self.apply_w2a_runtime_config(&config)?;
-        self.apply_w2b_runtime_config(&config);
+        self.apply_w2a_runtime_config(config)?;
+        self.apply_w2b_runtime_config(config);
         let view = self.config_view();
         *self.config_report.write() = view.source_report.clone();
         Ok(view)
@@ -873,35 +892,7 @@ impl SessionBridge {
             let ws = self.ops.workspace_root();
             let _ = crate::config::save_workspace_config(&ws, &config)?;
         }
-        if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
-            *self.sandbox_profile.write() = profile;
-        }
-        *self.sandbox_fail_closed.write() = config.sandbox_fail_closed;
-        {
-            let mut managed = self.managed_sandbox.write();
-            if let Some(ref ep) = config.sandbox_endpoint_url {
-                managed.daemon_endpoint = Some(ep.clone());
-            }
-            if let Some(ref hp) = config.sandbox_helper_path {
-                managed.helper_path = Some(PathBuf::from(hp));
-            }
-            if let Some(ref img) = config.sandbox_container_image {
-                managed.container_image = img.clone();
-            }
-            self.ops.configure_sandbox(
-                *self.sandbox_profile.read(),
-                config.sandbox_fail_closed,
-                managed.clone(),
-            );
-        }
-        if let Some(rounds) = config.max_auto_tool_rounds {
-            self.set_max_auto_tool_rounds(rounds);
-        }
-        self.apply_w2a_runtime_config(&config)?;
-        self.apply_w2b_runtime_config(&config);
-        let view = self.config_view();
-        *self.config_report.write() = view.source_report.clone();
-        Ok(view)
+        self.apply_saved_config(&config)
     }
 
     /// Lists discovered `SKILL.md` skills (global + workspace).
