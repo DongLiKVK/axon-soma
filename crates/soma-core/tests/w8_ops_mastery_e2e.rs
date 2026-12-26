@@ -2502,3 +2502,97 @@ for line in sys.stdin:
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn w11_01_multi_round_large_tool_outputs_no_premature_compaction_or_double_count() {
+    let ws = tempdir().expect("ws");
+    let markers = ["W11_ALPHA", "W11_BETA", "W11_GAMMA", "W11_DELTA"];
+    for (idx, marker) in markers.iter().enumerate() {
+        let mut content = format!("// {marker}_START\n");
+        for line in 0..550 {
+            content.push_str(&format!(
+                "pub fn f_{idx}_{line:04}() -> &'static str {{ \"{marker}_LINE_{line:04}\" }}\n"
+            ));
+        }
+        fs::write(ws.path().join(format!("mod_{idx}.rs")), content).expect("write large file");
+    }
+
+    let make_call = |call_id: &str, name: &str, args: Value, prompt_tokens: u64| {
+        let args_str = serde_json::to_string(&args).expect("args");
+        let escaped = serde_json::to_string(&args_str).expect("escaped");
+        format!(
+            "data: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{escaped}}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":20}}}}\n\ndata: [DONE]\n\n"
+        )
+    };
+    let make_stop = |text: &str, prompt_tokens: u64| {
+        format!(
+            "data: {{\"model\":\"mock-model\",\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":8}}}}\n\ndata: [DONE]\n\n"
+        )
+    };
+
+    let data = tempdir().expect("data");
+    let (url, cap, srv) = spawn_mock_openai(vec![
+        make_call("r0", "read_file", json!({ "path": "mod_0.rs" }), 2_000),
+        make_call("r1", "read_file", json!({ "path": "mod_1.rs" }), 8_500),
+        make_call("r2", "read_file", json!({ "path": "mod_2.rs" }), 15_000),
+        make_call("r3", "read_file", json!({ "path": "mod_3.rs" }), 21_500),
+        make_stop("all four large files retained", 28_000),
+    ])
+    .await;
+    let bridge = open_bridge(data.path(), ws.path(), &url);
+    bridge.set_tool_loading_mode(ToolLoadingMode::Minimal);
+    create_sess(&bridge, "w11-kv");
+    let out = bridge
+        .submit_turn(
+            "w11-kv",
+            SubmitTurnRequest {
+                content: "read all four modules".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(8),
+                timestamp_ms: 9_000,
+            },
+        )
+        .await
+        .expect("w11 turn");
+    assert_eq!(
+        out.output_text.as_deref(),
+        Some("all four large files retained")
+    );
+
+    let reqs = cap.lock();
+    assert_eq!(reqs.len(), 5, "expected 5 LLM rounds");
+    let lengths: Vec<usize> = reqs
+        .iter()
+        .map(|(_, body)| serde_json::to_vec(body).expect("ser").len())
+        .collect();
+    for pair in lengths.windows(2) {
+        assert!(
+            pair[1] >= pair[0],
+            "request body unexpectedly shrank (premature compaction / oscillation): {lengths:?}"
+        );
+    }
+    let sys0 = &reqs[0].1["messages"][0];
+    let tools0 = &reqs[0].1["tools"];
+    for (idx, (_, body)) in reqs.iter().enumerate() {
+        assert_eq!(
+            &body["messages"][0], sys0,
+            "system prompt drifted at round {idx}"
+        );
+        assert_eq!(
+            &body["tools"], tools0,
+            "tools schema drifted at round {idx}"
+        );
+    }
+    let r5_body = serde_json::to_string(&reqs[4].1).expect("r5 json");
+    for marker in markers {
+        assert!(
+            r5_body.contains(&format!("{marker}_START")),
+            "round 5 forgot {marker}_START due to premature folding/amnesia"
+        );
+    }
+    srv.abort();
+}

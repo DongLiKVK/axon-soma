@@ -468,7 +468,6 @@ impl SessionBridge {
         });
         let hard_cost_usd_limit = resolved_cfg.config.hard_cost_usd_limit.map(|l| l.get());
         let pricing_catalog = ModelPricingCatalog::builtin();
-
         let mcp = Arc::new(McpRuntime::new());
         let extensions = RwLock::new(ExtensionRegistry::open(extensions_dir)?);
         let gateway = match &config.gateway {
@@ -509,7 +508,8 @@ impl SessionBridge {
             .map(AxonEngineClient::new)
             .transpose()?;
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
-
+        let mut orchestrator = ContextOrchestrator::default();
+        orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
             config,
             sessions_dir,
@@ -523,7 +523,7 @@ impl SessionBridge {
             lsp,
             mcp,
             extensions,
-            orchestrator: ContextOrchestrator::default(),
+            orchestrator,
             gateway: RwLock::new(gateway),
             tier_router: RwLock::new(tier_router),
             pricing_catalog: RwLock::new(pricing_catalog),

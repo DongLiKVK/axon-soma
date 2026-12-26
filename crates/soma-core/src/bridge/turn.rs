@@ -1501,7 +1501,7 @@ impl SessionBridge {
                         .record_receipt(&resp.usage, cost_micros)
                         .map_err(|err| SomaError::Budget(err.to_string()))?;
                     active.cut_usage.observe_receipt(&resp.usage);
-                    if !compacted {
+                    if !compacted && assembly.plan.dynamic_suffix_segments.is_empty() {
                         let _ = active.calibrator.record_settled_input_usage(
                             assembly.prefix_identity.clone(),
                             &resp.usage,
