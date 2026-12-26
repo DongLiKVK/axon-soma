@@ -16,6 +16,7 @@ members = [
     "apps/soma-desktop",
     "tests",
 ]
+exclude = ["packaging/tauri"]
 
 [workspace.package]
 version = "0.1.0"

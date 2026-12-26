@@ -112,6 +112,16 @@ impl DesktopServerHandle {
             .await;
     }
 
+    /// Records that a desktop window closed so the `WindowLifecycle` watchdog can trigger exit.
+    pub fn notify_window_closed(&self, window_id: &str) {
+        self.lifecycle.record_closed(window_id);
+    }
+
+    /// Aborts the background accept loop without consuming `self`.
+    pub fn abort(&self) {
+        self.task.abort();
+    }
+
     /// Immediately stops the background accept loop.
     pub fn shutdown(self) {
         self.task.abort();

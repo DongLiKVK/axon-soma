@@ -1,0 +1,29 @@
+# Standalone Tauri v2 desktop packaging shell for Axon Soma.
+# Intentionally excluded from the root GNU workspace so local `cargo test --workspace --locked --offline`
+# stays zero-extra-dependency on x86_64-pc-windows-gnu.
+
+[workspace]
+
+[package]
+name = "soma-tauri"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+default-run = "axon-soma"
+
+[[bin]]
+name = "axon-soma"
+path = "src/main.rs"
+
+[dependencies]
+axon-budget = { path = "../../crates/axon-budget" }
+soma-core = { path = "../../crates/soma-core" }
+soma-desktop = { path = "../../apps/soma-desktop" }
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+url = "2.5"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

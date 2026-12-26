@@ -1,0 +1,226 @@
+name: Release Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_override:
+        description: "Optional version override (e.g. 0.1.0-preview.1); leave empty to use tauri.conf.json"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci-gate:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting, clippy, and workspace tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: Verify Tauri icon assets and JSON configs
+        shell: pwsh
+        run: |
+          python -B packaging/tauri/scripts/generate_icons.py --check
+          python -B -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('packaging/tauri/tauri.conf.json', 'packaging/tauri/capabilities/default.json')]; print('JSON configs OK')"
+
+  release-windows:
+    needs: ci-gate
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            packaging/tauri
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@cargo-binstall
+
+      - name: Install tauri-cli
+        run: |
+          cargo binstall -y tauri-cli --version "^2.0" || cargo install tauri-cli --version "^2.0" --locked
+
+      - name: Resolve version and optional Windows signing config
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $conf = Get-Content -Raw -Path "packaging/tauri/tauri.conf.json" | ConvertFrom-Json
+          $version = [string]$conf.version
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION_OVERRIDE)) {
+            $version = $env:INPUT_VERSION_OVERRIDE.Trim()
+          }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $override = @{}
+          if ($version -ne [string]$conf.version) {
+            $override["version"] = $version
+          }
+
+          $hasCert = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) -and (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD))
+          if ($hasCert) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "axon-soma-cert.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE.Trim()))
+            $secPwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $secPwd
+            Remove-Item -Force -Path $pfxPath -ErrorAction SilentlyContinue
+            $thumbprint = ($cert.Thumbprint -replace '\s+', '').ToUpperInvariant()
+            $override["bundle"] = @{
+              windows = @{
+                certificateThumbprint = $thumbprint
+                digestAlgorithm       = "sha256"
+                timestampUrl          = "http://timestamp.digicert.com"
+              }
+            }
+            "SIGNING_STATUS=signed" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Windows Authenticode signing enabled (thumbprint imported into CurrentUser\\My)."
+          } else {
+            "SIGNING_STATUS=unsigned" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "No WINDOWS_CERTIFICATE configured; building unsigned preview installers."
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            "UPDATER_SIGNED=yes" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Tauri updater signing key detected."
+          } else {
+            "UPDATER_SIGNED=no" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY configured; skipping updater signature generation."
+          }
+
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri-override.json"
+          $overrideJson = $override | ConvertTo-Json -Depth 6
+          Set-Content -Path $overridePath -Value $overrideJson -Encoding utf8
+          "TAURI_OVERRIDE_CONFIG=$overridePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify icon assets before bundling
+        run: python -B packaging/tauri/scripts/generate_icons.py --check
+
+      - name: Build Tauri v2 Windows installers (NSIS + MSI)
+        working-directory: packaging/tauri
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: cargo tauri build --bundles nsis,msi --config "$env:TAURI_OVERRIDE_CONFIG"
+
+      - name: Build standalone soma-tui.exe
+        run: cargo build --release --locked -p soma-tui
+
+      - name: Collect release artifacts and SHA256SUMS.txt
+        run: |
+          $dist = Join-Path $PWD "dist-release"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $nsisFiles = Get-ChildItem -Path "packaging/tauri/target/release/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue
+          $msiFiles  = Get-ChildItem -Path "packaging/tauri/target/release/bundle/msi"  -Filter "*.msi" -File -ErrorAction SilentlyContinue
+          if (-not $nsisFiles -or $nsisFiles.Count -eq 0) {
+            throw "Expected NSIS installer (*.exe) was not produced under packaging/tauri/target/release/bundle/nsis"
+          }
+          if (-not $msiFiles -or $msiFiles.Count -eq 0) {
+            throw "Expected MSI installer (*.msi) was not produced under packaging/tauri/target/release/bundle/msi"
+          }
+          Copy-Item -Path $nsisFiles.FullName -Destination $dist -Force
+          Copy-Item -Path $msiFiles.FullName  -Destination $dist -Force
+
+          $tuiZip = Join-Path $dist "axon-soma-tui-$($env:APP_VERSION)-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path @("target/release/soma-tui.exe", "LICENSE", "docs/RELEASE-INSTALL.md") -DestinationPath $tuiZip -Force
+
+          $sums = @()
+          foreach ($f in (Get-ChildItem -Path $dist -File | Sort-Object Name)) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$hash  $($f.Name)"
+          }
+          Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Value ($sums -join "`n") -Encoding utf8
+          Get-ChildItem -Path $dist -File | Format-Table Name, Length
+          Get-Content -Path (Join-Path $dist "SHA256SUMS.txt")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-soma-windows-${{ env.APP_VERSION }}
+          path: dist-release/*
+          if-no-files-found: error
+
+      - name: Create Draft GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $signingBanner = if ($env:SIGNING_STATUS -eq "signed") {
+            "> **代码签名状态**：已使用 Windows Authenticode 证书签名（SHA-256 时间戳）。"
+          } else {
+            "> **未签名测试包（Unsigned Pre-release Build）**：本版本未配置 Windows 代码签名证书，安装时 Windows SmartScreen 可能提示未知发布者；请先核对下方 ``SHA256SUMS.txt``。"
+          }
+          $fileList = (Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object { "- ``$($_.Name)`` ($($_.Length) bytes)" }) -join "`n"
+          $notes = @"
+          ## Axon Soma $tag
+
+          $signingBanner
+
+          ### 产物清单
+          $fileList
+
+          ### 校验与安装
+          1. 在 PowerShell 中校验哈希：
+             ``````powershell
+             Get-FileHash .\<安装包文件名> -Algorithm SHA256
+             Get-Content .\SHA256SUMS.txt
+             ``````
+          2. 安装 NSIS ``.exe``（推荐，当前用户目录免管理员）或 ``.msi``，或解压独立终端 ``soma-tui.exe``。
+          3. 上手指南见仓库 [docs/RELEASE-INSTALL.md](https://github.com/$($env:GITHUB_REPOSITORY)/blob/$tag/docs/RELEASE-INSTALL.md)。
+          "@
+          Set-Content -Path $notesPath -Value $notes -Encoding utf8
+
+          $ghArgs = @(
+            "release", "create", $tag,
+            "--draft",
+            "--title", "Axon Soma $tag",
+            "--notes-file", $notesPath
+          )
+          if ($env:SIGNING_STATUS -ne "signed" -or $tag -match "-") {
+            $ghArgs += "--prerelease"
+          }
+          $assets = (Get-ChildItem -Path "dist-release" -File).FullName
+          $ghArgs += $assets
+          & gh @ghArgs

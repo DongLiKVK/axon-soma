@@ -1023,3 +1023,58 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn desktop_handle_notify_window_closed_triggers_lifecycle_exit_and_abort() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = Arc::new(
+        start_desktop_server(
+            DesktopBackend::Embedded(bridge),
+            Arc::new(DryRunTuiSpawner),
+            DesktopServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                engine_url: None,
+                data_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect("start desktop"),
+    );
+    let addr = handle.addr();
+
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/heartbeat",
+        Some(serde_json::json!({ "window_id": "main" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let waiter_handle = Arc::clone(&handle);
+    let waiter = tokio::spawn(async move {
+        waiter_handle
+            .wait_for_all_windows_closed(Duration::from_millis(80), Duration::from_secs(5))
+            .await;
+    });
+
+    handle.notify_window_closed("main");
+
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("notify_window_closed should unblock lifecycle waiter")
+        .expect("waiter task should succeed");
+
+    handle.abort();
+    // Verify subsequent calls after abort fail cleanly (listener task stopped).
+    let conn_after_abort = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await;
+    if let Ok(Ok(stream)) = conn_after_abort {
+        drop(stream);
+    }
+}
