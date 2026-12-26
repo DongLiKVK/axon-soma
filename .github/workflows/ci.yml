@@ -48,3 +48,17 @@ jobs:
       - name: Run sandbox red-team E2E (Linux bwrap / macOS Seatbelt)
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: cargo test -p soma-core --test sandbox_redteam_e2e --locked
+
+      - name: Run code health gate and Python unit tests
+        shell: pwsh
+        run: |
+          $py = if ($IsWindows) { "python" } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
+          if (-not (Get-Command $py -ErrorAction SilentlyContinue)) {
+            throw "Python interpreter '$py' not found in PATH"
+          }
+          & $py scripts/check_code_health.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m unittest discover -s scripts -p "test_check_code_health.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m unittest discover -s benchmarks -p "test_*.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

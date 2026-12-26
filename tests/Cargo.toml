@@ -17,13 +17,15 @@ axon-memory.workspace = true
 axon-observability.workspace = true
 axon-live-cut.workspace = true
 axon-client-context.workspace = true
-axon-gateway.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+axon-gateway.workspace = true
+tempfile.workspace = true

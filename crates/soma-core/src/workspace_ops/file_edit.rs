@@ -244,19 +244,16 @@ fn is_protected_remove_rel_path(rel_norm: &str) -> bool {
         .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".soma"))
 }
 
+#[cfg(windows)]
 fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 pub(super) fn exec_remove_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {

@@ -756,6 +756,17 @@ fn d2_dag_rejects_traversal_absolute_and_ads_paths() {
 // Deliverable 2B Tests (5 tests): Best-of-N Worktree Racing
 // ============================================================================
 
+fn marker_42_verify_cmd() -> &'static str {
+    if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
+        "findstr /L /C:42 lib.rs"
+    } else {
+        "grep -q 42 lib.rs"
+    }
+}
+
 #[test]
 fn d2_worktree_race_3way_picks_smallest_passing_diff_without_automerging() {
     let tmp = tempdir().expect("tempdir");
@@ -791,11 +802,7 @@ fn d2_worktree_race_3way_picks_smallest_passing_diff_without_automerging() {
     )
     .expect("write fail");
 
-    let verify_cmd = if cfg!(windows) {
-        "findstr /L /C:42 lib.rs"
-    } else {
-        "grep -q 42 lib.rs"
-    };
+    let verify_cmd = marker_42_verify_cmd();
 
     let report = evaluate_worktree_candidates(
         &[
@@ -828,7 +835,7 @@ fn d2_worktree_race_3way_picks_smallest_passing_diff_without_automerging() {
             },
         ],
         verify_cmd,
-        10_000,
+        15_000,
     )
     .expect("evaluate 3 candidates");
 

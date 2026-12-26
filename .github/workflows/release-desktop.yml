@@ -93,6 +93,16 @@ jobs:
           }
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+          $isMsiCompatible = $version -match '^\d+\.\d+\.\d+(\.\d+)?$'
+          if ($isMsiCompatible) {
+            "WINDOWS_BUNDLES=nsis,msi" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "EXPECT_MSI=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            "WINDOWS_BUNDLES=nsis" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "EXPECT_MSI=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Pre-release or non-numeric version '$version' detected; skipping WiX MSI bundle (NSIS only)."
+          }
+
           $override = @{}
           if ($version -ne [string]$conf.version) {
             $override["version"] = $version
@@ -141,16 +151,16 @@ jobs:
       - name: Verify icon assets before bundling
         run: python -B packaging/tauri/scripts/generate_icons.py --check
 
-      - name: Build Tauri v2 Windows installers (NSIS + MSI)
+      - name: Build Tauri v2 Windows installers (dynamic bundles)
         working-directory: packaging/tauri
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if ($env:HAS_TAURI_OVERRIDE -eq "1") {
-            cargo tauri build --bundles nsis,msi --config "$env:TAURI_OVERRIDE_CONFIG"
+            cargo tauri build --bundles $env:WINDOWS_BUNDLES --config "$env:TAURI_OVERRIDE_CONFIG"
           } else {
-            cargo tauri build --bundles nsis,msi
+            cargo tauri build --bundles $env:WINDOWS_BUNDLES
           }
 
       - name: Build standalone soma, soma-core, and soma-tui binaries
@@ -162,15 +172,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
           $nsisFiles = Get-ChildItem -Path "packaging/tauri/target/release/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue
-          $msiFiles  = Get-ChildItem -Path "packaging/tauri/target/release/bundle/msi"  -Filter "*.msi" -File -ErrorAction SilentlyContinue
           if (-not $nsisFiles -or $nsisFiles.Count -eq 0) {
             throw "Expected NSIS installer (*.exe) was not produced under packaging/tauri/target/release/bundle/nsis"
           }
-          if (-not $msiFiles -or $msiFiles.Count -eq 0) {
-            throw "Expected MSI installer (*.msi) was not produced under packaging/tauri/target/release/bundle/msi"
-          }
           Copy-Item -Path $nsisFiles.FullName -Destination $dist -Force
-          Copy-Item -Path $msiFiles.FullName  -Destination $dist -Force
+
+          if ($env:EXPECT_MSI -eq "1") {
+            $msiFiles = Get-ChildItem -Path "packaging/tauri/target/release/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue
+            if (-not $msiFiles -or $msiFiles.Count -eq 0) {
+              throw "Expected MSI installer (*.msi) was not produced under packaging/tauri/target/release/bundle/msi"
+            }
+            Copy-Item -Path $msiFiles.FullName -Destination $dist -Force
+          } else {
+            Write-Host "Skipping MSI artifact collection because EXPECT_MSI=$($env:EXPECT_MSI)."
+          }
 
           $cliZip = Join-Path $dist "axon-soma-cli-$($env:APP_VERSION)-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path @(
@@ -240,6 +255,7 @@ jobs:
     needs: ci-gate
     strategy:
       fail-fast: false
+      # Keep fail-fast disabled so a queued or failed runner for one macOS arch does not cancel the other arch's artifact upload.
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
