@@ -689,10 +689,14 @@ fn soak_03d_bg_process_stop_and_drop_leave_no_zombie_children() {
     let pid_file = ws.path().join("child.pid");
     let mgr = BackgroundProcessManager::new();
 
-    let cmd = format!(
-        "python -c \"import os,time; open(r'{}','w').write(str(os.getpid())); time.sleep(30)\"",
-        pid_file.display()
-    );
+    let cmd = if cfg!(unix) {
+        "sleep 30 & echo $! > child.pid; wait".to_string()
+    } else {
+        format!(
+            "python -c \"import os,time; open(r'{}','w').write(str(os.getpid())); time.sleep(30)\"",
+            pid_file.display()
+        )
+    };
     let info = mgr
         .start(
             "soak-proc",
@@ -702,17 +706,21 @@ fn soak_03d_bg_process_stop_and_drop_leave_no_zombie_children() {
         )
         .expect("start bg process");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let child_pid: u32 = loop {
         if let Ok(txt) = fs::read_to_string(&pid_file)
             && let Ok(p) = txt.trim().parse::<u32>()
         {
             break p;
         }
-        assert!(
-            Instant::now() < deadline,
-            "child did not write PID file in time"
-        );
+        if Instant::now() >= deadline {
+            let st = mgr.status(&info.proc_id, 50).ok();
+            panic!(
+                "child did not write PID file in time (stdout={:?}, stderr={:?})",
+                st.as_ref().map(|s| s.stdout_tail.as_str()),
+                st.as_ref().map(|s| s.stderr_tail.as_str())
+            );
+        }
         std::thread::sleep(Duration::from_millis(30));
     };
 
@@ -730,11 +738,15 @@ fn soak_03d_bg_process_stop_and_drop_leave_no_zombie_children() {
     let pid_file_2 = ws.path().join("child2.pid");
     let child_pid_2 = {
         let mgr2 = BackgroundProcessManager::new();
-        let cmd2 = format!(
-            "python -c \"import os,time; open(r'{}','w').write(str(os.getpid())); time.sleep(30)\"",
-            pid_file_2.display()
-        );
-        let _ = mgr2
+        let cmd2 = if cfg!(unix) {
+            "sleep 30 & echo $! > child2.pid; wait".to_string()
+        } else {
+            format!(
+                "python -c \"import os,time; open(r'{}','w').write(str(os.getpid())); time.sleep(30)\"",
+                pid_file_2.display()
+            )
+        };
+        let info2 = mgr2
             .start(
                 "soak-proc-2",
                 ws.path(),
@@ -742,14 +754,21 @@ fn soak_03d_bg_process_stop_and_drop_leave_no_zombie_children() {
                 SandboxProfile::WorkspaceStandard,
             )
             .expect("start bg process 2");
-        let dl = Instant::now() + Duration::from_secs(5);
+        let dl = Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(txt) = fs::read_to_string(&pid_file_2)
                 && let Ok(p) = txt.trim().parse::<u32>()
             {
                 break p;
             }
-            assert!(Instant::now() < dl, "child2 did not write PID file");
+            if Instant::now() >= dl {
+                let st = mgr2.status(&info2.proc_id, 50).ok();
+                panic!(
+                    "child2 did not write PID file (stdout={:?}, stderr={:?})",
+                    st.as_ref().map(|s| s.stdout_tail.as_str()),
+                    st.as_ref().map(|s| s.stderr_tail.as_str())
+                );
+            }
             std::thread::sleep(Duration::from_millis(30));
         }
     }; // Drop mgr2 here
