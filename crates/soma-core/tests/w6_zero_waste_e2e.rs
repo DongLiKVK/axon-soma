@@ -21,9 +21,9 @@ use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use soma_core::config::ToolLoadingMode;
-use soma_core::sandbox::{
-    ManagedSandboxConfig, SandboxProfile, SandboxViolationKind, validate_command_policy,
-};
+use soma_core::sandbox::{ManagedSandboxConfig, SandboxProfile};
+#[cfg(target_os = "windows")]
+use soma_core::sandbox::{SandboxViolationKind, validate_command_policy};
 use soma_core::{
     BridgeConfig, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest,
     DEFAULT_CMD_TIMEOUT_MS, GatewayApiFormat, LocalWorkspaceOps, MAX_CMD_TIMEOUT_MS,
