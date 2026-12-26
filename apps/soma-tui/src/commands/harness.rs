@@ -1,9 +1,9 @@
 use axon_memory::{MemoryQuery, MemoryScope};
 use axon_protocol::TrustTier;
-use soma_core::WriteMemoryRequest;
+use soma_core::{ResolvePlanReviewRequest, SetModelTierRequest, WriteMemoryRequest};
 use soma_tui::{
     AppState, BridgeHttpClient, FeedKind, KEYBOARD_SHORTCUTS_CHEATSHEET, SlashCommand,
-    format_doctor_report_v3, format_setup_guide,
+    append_autonomy_doctor_lines, format_doctor_report_v3, format_setup_guide, model_tier_label,
 };
 
 use crate::now_ms;
@@ -22,7 +22,7 @@ pub(super) async fn execute(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/setup | /new <id> | /switch <id> | /fork <new_id> | /rewind [cp_id|turn] [--preview] | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|swarm|ext|usage> | /doctor | /keys | /usage | /skills | /rules | /bg [stop <proc_id>] | /attach <image_path> | /model <id> | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
+                "/setup | /new <id> | /switch <id> | /fork <new_id> | /rewind [cp_id|turn] [--preview] | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /tier [planner|executor|fast|fallback] | /plan-approve | /plan-reject [reason] | /reflect [promote|rollback <id>] | /panel <sessions|approvals|jobs|swarm|ext|usage> | /doctor | /keys | /usage | /skills | /rules | /bg [stop <proc_id>] | /attach <image_path> | /model <id> | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
             );
         }
         SlashCommand::Setup => {
@@ -51,6 +51,9 @@ pub(super) async fn execute(
             let extensions = client.list_extensions().await;
             let config = client.get_config().await;
             let skills = client.list_skills().await;
+            let lsp = client.lsp_status().await;
+            let tier = client.get_model_tier(session_id).await;
+            let candidates = client.list_evolved_candidates().await;
 
             if let Ok(st) = &engine {
                 state.engine_status = Some(st.clone());
@@ -72,6 +75,9 @@ pub(super) async fn execute(
             let x_err = extensions.as_ref().err().map(ToString::to_string);
             let c_err = config.as_ref().err().map(ToString::to_string);
             let s_err = skills.as_ref().err().map(ToString::to_string);
+            let l_err = lsp.as_ref().err().map(ToString::to_string);
+            let mt_err = tier.as_ref().err().map(ToString::to_string);
+            let ev_err = candidates.as_ref().err().map(ToString::to_string);
 
             let mut report = format_doctor_report_v3(
                 health.as_ref().map_err(|_| h_err.as_deref().unwrap_or("")),
@@ -85,6 +91,14 @@ pub(super) async fn execute(
                 skills
                     .as_deref()
                     .map_err(|_| s_err.as_deref().unwrap_or("")),
+            );
+            append_autonomy_doctor_lines(
+                &mut report,
+                lsp.as_ref().map_err(|_| l_err.as_deref().unwrap_or("")),
+                tier.as_ref().map_err(|_| mt_err.as_deref().unwrap_or("")),
+                candidates
+                    .as_deref()
+                    .map_err(|_| ev_err.as_deref().unwrap_or("")),
             );
             report.push_str(&format!(
                 "\nUsage:    Real={} | Mock={} (RealProviderReceipt vs SimulatedMockServer)",
@@ -259,6 +273,170 @@ pub(super) async fn execute(
                 state.push_feed(FeedKind::System, "PERMISSION RULES", body);
             }
             Err(err) => state.push_feed(FeedKind::Error, "RULES ERROR", err.to_string()),
+        },
+        SlashCommand::ModelTier(None) => match client.get_model_tier(session_id).await {
+            Ok(view) => {
+                let tier_name = model_tier_label(view.tier);
+                let tiers_list = if view.configured_tiers.is_empty() {
+                    "none".to_string()
+                } else {
+                    view.configured_tiers
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                state.push_feed(
+                    FeedKind::System,
+                    "MODEL TIER",
+                    format!(
+                        "Active: {tier_name} ({}) | Configured: {tiers_list}\nUsage: /tier <planner|executor|fast|fallback>",
+                        view.effective_model
+                    ),
+                );
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "TIER ERROR", err.to_string()),
+        },
+        SlashCommand::ModelTier(Some(tier)) => {
+            match client
+                .set_model_tier(session_id, &SetModelTierRequest { tier })
+                .await
+            {
+                Ok(view) => {
+                    let tier_name = model_tier_label(view.tier);
+                    if let Some(active) = state
+                        .active_session
+                        .as_mut()
+                        .filter(|s| s.session_id == view.session_id)
+                    {
+                        active.model_tier = view.tier;
+                    }
+                    state.status_line = format!("Tier -> {tier_name} ({})", view.effective_model);
+                    state.push_feed(
+                        FeedKind::System,
+                        "MODEL TIER",
+                        format!(
+                            "Switched {session_id} to {tier_name} ({})",
+                            view.effective_model
+                        ),
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "TIER ERROR", err.to_string()),
+            }
+        }
+        SlashCommand::PlanApprove => {
+            match client
+                .resolve_plan_review(
+                    session_id,
+                    &ResolvePlanReviewRequest {
+                        approve: true,
+                        feedback: None,
+                        switch_to_mode: None,
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(plan) => {
+                    state.status_line = format!("Plan approved: {}", plan.title);
+                    state.pending_plan_review = Some(plan.clone());
+                    state.push_feed(
+                        FeedKind::Plan,
+                        "PLAN APPROVED",
+                        format!("{} ({:?})", plan.title, plan.status),
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "PLAN APPROVE ERROR", err.to_string()),
+            }
+        }
+        SlashCommand::PlanReject(reason) => {
+            match client
+                .resolve_plan_review(
+                    session_id,
+                    &ResolvePlanReviewRequest {
+                        approve: false,
+                        feedback: reason.or_else(|| Some("rejected in soma-tui".to_string())),
+                        switch_to_mode: None,
+                        timestamp_ms: now_ms(),
+                    },
+                )
+                .await
+            {
+                Ok(plan) => {
+                    state.status_line = format!("Plan rejected: {}", plan.title);
+                    state.pending_plan_review = Some(plan.clone());
+                    state.push_feed(
+                        FeedKind::Plan,
+                        "PLAN REJECTED",
+                        format!("{} ({:?})", plan.title, plan.status),
+                    );
+                }
+                Err(err) => state.push_feed(FeedKind::Error, "PLAN REJECT ERROR", err.to_string()),
+            }
+        }
+        SlashCommand::Reflect => match client.reflect_session(session_id).await {
+            Ok(report) => {
+                let body = if report.candidates.is_empty() {
+                    format!(
+                        "extracted={} | (no candidate lessons)",
+                        report.extracted_from_rollout
+                    )
+                } else {
+                    let mut rows = vec![format!(
+                        "extracted={} | created={} | updated={}",
+                        report.extracted_from_rollout,
+                        report.extraction.created_candidates,
+                        report.extraction.updated_candidates
+                    )];
+                    for c in &report.candidates {
+                        let conf_pct = f64::from(c.confidence_bps) / 100.0;
+                        rows.push(format!(
+                            "{} | {} | {conf_pct:.1}% | {:?}",
+                            c.candidate_id, c.topic, c.status
+                        ));
+                    }
+                    rows.push("Use /reflect promote <id> or /reflect rollback <id>.".to_string());
+                    rows.join("\n")
+                };
+                state.push_feed(
+                    FeedKind::Memory,
+                    format!("REFLECT ({} candidates)", report.candidates.len()),
+                    body,
+                );
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "REFLECT ERROR", err.to_string()),
+        },
+        SlashCommand::ReflectPromote(cid) => match client.promote_candidate(&cid).await {
+            Ok(report) => {
+                state.push_feed(
+                    FeedKind::Memory,
+                    "CANDIDATE PROMOTED",
+                    format!(
+                        "{} promoted={} status={:?} entry={}",
+                        report.candidate_id,
+                        report.promoted,
+                        report.status,
+                        report.entry_id.as_deref().unwrap_or("-")
+                    ),
+                );
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "PROMOTE ERROR", err.to_string()),
+        },
+        SlashCommand::ReflectRollback(cid) => match client.rollback_candidate(&cid).await {
+            Ok(report) => {
+                state.push_feed(
+                    FeedKind::Memory,
+                    "CANDIDATE ROLLED BACK",
+                    format!(
+                        "{} rolled_back={} restored_prev={} ({})",
+                        report.candidate_id,
+                        report.rolled_back_entry_id,
+                        report.restored_previous_entry,
+                        report.reason
+                    ),
+                );
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "ROLLBACK ERROR", err.to_string()),
         },
         SlashCommand::BgList => match client.list_bg_processes(session_id).await {
             Ok(procs) => {

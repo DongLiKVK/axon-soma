@@ -36,6 +36,11 @@
   - `stdin` 异步写入、`stdout`/`stderr` 带硬上限与停止标志的后台线程读取（默认 `64 KiB` / 流），结合 `try_wait` 轮询超时硬截断与进程树清理，确保挂起钩子或其孙进程不会阻塞主循环。
   - 明确区分三类结果（`HookOutcomeKind`）：`Allow`、`PolicyBlock`（退出码 `2` 或 JSON `decision: "deny" | "block"`，`ok: true`，不标为扩展降级）与 `RuntimeError`（命令非法、启动失败、超时、非预期非零退出、信号终止、畸形 JSON 控制输出；`ok: false` 并记入 `degraded_extensions`）。
   - 畸形 JSON 对象输出（如以 `{` 开头但解析失败或含非法 `decision` 值）显式归类为 `RuntimeError(MalformedOutput)`，严禁静默吞错。
+- `hooks.v2`（向后兼容 `hooks.v1`）：完整生命周期与受控输入/上下文增强：
+  - 新增 5 个生命周期事件：`session_start`、`user_prompt_submit`、`pre_compact`、`subagent_stop`、`notification`。
+  - 支持阻塞判定（exit `2` 或 JSON `decision: "deny" | "block"`）与 `fail_closed` 的事件：`pre_tool_use`、`user_prompt_submit`、`pre_compact`。
+  - 可选 `additional_context`（字符串，经 L0 密钥脱敏并按 UTF-8 字符边界硬截断至单条 `<= 4 KiB`）：严格以 `TrustTier::Tool`、`cacheable = false` 注入**动态后缀**，绝不污染稳定前缀破坏 KV-Cache，绝不提权至 `TrustTier::User`。
+  - `pre_tool_use` 可选 `updated_arguments`（JSON 对象）：支持顺序钩子链式透传，且改写后的参数**强制再次通过完整策略门禁（`evaluate_with_mode` + 显式拒绝规则 + `owned_files` 边界）与 `precheck_tool_arguments`（路径穿越 Containment + OS 沙箱 Fail-Closed）**，严禁借改参绕过任何安全策略。
 - `presets.routing.v1`：建议性路由与成本档位提示（`ExtensionsOverview.active_routing_hints`，`advisory_only: true`）；成本档位强制收敛为 `free_pool`，永不覆盖用户 `/v1/gateway` 配置或自动升级付费档位。
 - `ui.theme.v1`：白名单 CSS 主题变量（`theme_tokens`）：
   - 仅允许键：`--accent`、`--accent-soft`、`--accent-ink`、`--bg-canvas`、`--bg-rail`、`--bg-surface`、`--bg-user-bubble`。

@@ -17,6 +17,9 @@ pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 5_000;
 /// Default maximum bytes captured from a single hook's stdout or stderr stream (64 KiB).
 pub const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// Hard maximum bytes for a single hook's `additional_context` injection (4 KiB).
+pub const MAX_HOOK_ADDITIONAL_CONTEXT_BYTES: usize = 4 * 1024;
+
 const MIN_HOOK_TIMEOUT_MS: u64 = 100;
 const MAX_HOOK_TIMEOUT_MS: u64 = 30_000;
 const MAX_HOOK_PREVIEW_BYTES: usize = 512;
@@ -82,6 +85,8 @@ pub struct HookInvocationOutcome {
     pub stderr_truncated: bool,
     pub degraded_diagnostic: Option<String>,
     pub detail: Option<String>,
+    pub additional_context: Option<String>,
+    pub updated_arguments: Option<Value>,
     pub duration_ms: u64,
 }
 
@@ -92,6 +97,8 @@ pub struct HookBatchReport {
     pub decision_kind: HookOutcomeKind,
     pub outcomes: Vec<HookInvocationOutcome>,
     pub degraded_extensions: Vec<(String, String)>,
+    pub additional_contexts: Vec<(String, String)>,
+    pub updated_arguments: Option<Value>,
 }
 
 impl HookBatchReport {
@@ -103,6 +110,8 @@ impl HookBatchReport {
             decision_kind: HookOutcomeKind::Allow,
             outcomes: Vec::new(),
             degraded_extensions: Vec::new(),
+            additional_contexts: Vec::new(),
+            updated_arguments: None,
         }
     }
 
@@ -197,6 +206,13 @@ pub(crate) fn run_hooks(
     )
 }
 
+fn hook_event_supports_blocking(event: HookEventV1) -> bool {
+    matches!(
+        event,
+        HookEventV1::PreToolUse | HookEventV1::UserPromptSubmit | HookEventV1::PreCompact
+    )
+}
+
 fn run_hooks_internal(
     hooks: &[(String, ExtensionHookV1)],
     event: HookEventV1,
@@ -207,6 +223,7 @@ fn run_hooks_internal(
 ) -> HookBatchReport {
     let mut report = HookBatchReport::allow_empty();
     let max_output_bytes = limits.max_output_bytes.max(1);
+    let mut effective_payload = payload.clone();
 
     for (extension_id, hook) in hooks {
         if hook.event != event || !hook_matches_tool(hook.tool_pattern.as_deref(), tool_name) {
@@ -215,7 +232,8 @@ fn run_hooks_internal(
 
         let started = Instant::now();
         let cmd_str = hook.command.trim();
-        let fail_closed = event == HookEventV1::PreToolUse && hook.fail_closed;
+        let can_block = hook_event_supports_blocking(event);
+        let fail_closed = can_block && hook.fail_closed;
 
         if cmd_str.is_empty()
             || cmd_str.contains('\0')
@@ -282,7 +300,7 @@ fn run_hooks_internal(
         // Write payload on a detached thread so a hung child that never reads stdin cannot
         // stall the main loop before timeout enforcement begins.
         if let Some(mut stdin) = child.stdin.take() {
-            let payload_bytes = serde_json::to_vec(payload).ok();
+            let payload_bytes = serde_json::to_vec(&effective_payload).ok();
             std::thread::spawn(move || {
                 if let Some(mut bytes) = payload_bytes {
                     bytes.push(b'\n');
@@ -417,16 +435,34 @@ fn run_hooks_internal(
                         stderr_truncated,
                         degraded_diagnostic: None,
                         detail: Some(reason.clone()),
+                        additional_context: None,
+                        updated_arguments: None,
                         duration_ms,
                     });
-                    if event == HookEventV1::PreToolUse {
+                    if can_block {
                         report.decision = HookDecision::Deny { reason };
                         report.decision_kind = HookOutcomeKind::PolicyBlock;
                         return report;
                     }
                 }
-                Some(0) => match parse_json_control_output(&stdout_text, stdout_truncated) {
-                    JsonControlDecision::Allow => {
+                Some(0) => match parse_json_control_output(&stdout_text, stdout_truncated, event) {
+                    JsonControlDecision::Allow {
+                        additional_context,
+                        updated_arguments,
+                    } => {
+                        if let Some(ref ctx) = additional_context {
+                            report
+                                .additional_contexts
+                                .push((extension_id.clone(), ctx.clone()));
+                        }
+                        if let Some(ref updated) = updated_arguments
+                            && event == HookEventV1::PreToolUse
+                        {
+                            if let Some(obj) = effective_payload.as_object_mut() {
+                                obj.insert("arguments".to_string(), updated.clone());
+                            }
+                            report.updated_arguments = Some(updated.clone());
+                        }
                         report.outcomes.push(HookInvocationOutcome {
                             extension_id: extension_id.clone(),
                             event,
@@ -438,10 +474,20 @@ fn run_hooks_internal(
                             stderr_truncated,
                             degraded_diagnostic: None,
                             detail: preview_opt(&stdout_text),
+                            additional_context,
+                            updated_arguments,
                             duration_ms,
                         });
                     }
-                    JsonControlDecision::Block(reason) => {
+                    JsonControlDecision::Block {
+                        reason,
+                        additional_context,
+                    } => {
+                        if let Some(ref ctx) = additional_context {
+                            report
+                                .additional_contexts
+                                .push((extension_id.clone(), ctx.clone()));
+                        }
                         report.outcomes.push(HookInvocationOutcome {
                             extension_id: extension_id.clone(),
                             event,
@@ -453,9 +499,11 @@ fn run_hooks_internal(
                             stderr_truncated,
                             degraded_diagnostic: None,
                             detail: Some(reason.clone()),
+                            additional_context,
+                            updated_arguments: None,
                             duration_ms,
                         });
-                        if event == HookEventV1::PreToolUse {
+                        if can_block {
                             report.decision = HookDecision::Deny { reason };
                             report.decision_kind = HookOutcomeKind::PolicyBlock;
                             return report;
@@ -549,6 +597,8 @@ fn record_runtime_error(
         stderr_truncated,
         degraded_diagnostic: Some(diagnostic.clone()),
         detail,
+        additional_context: None,
+        updated_arguments: None,
         duration_ms,
     });
     if fail_closed {
@@ -604,15 +654,28 @@ fn read_bounded_bytes<R: Read>(
 }
 
 enum JsonControlDecision {
-    Allow,
-    Block(String),
+    Allow {
+        additional_context: Option<String>,
+        updated_arguments: Option<Value>,
+    },
+    Block {
+        reason: String,
+        additional_context: Option<String>,
+    },
     Malformed(String),
 }
 
-fn parse_json_control_output(stdout_text: &str, stdout_truncated: bool) -> JsonControlDecision {
+fn parse_json_control_output(
+    stdout_text: &str,
+    stdout_truncated: bool,
+    event: HookEventV1,
+) -> JsonControlDecision {
     let trimmed = stdout_text.trim();
     if trimmed.is_empty() || !trimmed.starts_with('{') {
-        return JsonControlDecision::Allow;
+        return JsonControlDecision::Allow {
+            additional_context: None,
+            updated_arguments: None,
+        };
     }
     let parsed: Value = match serde_json::from_str(trimmed) {
         Ok(val) => val,
@@ -625,8 +688,44 @@ fn parse_json_control_output(stdout_text: &str, stdout_truncated: bool) -> JsonC
             return JsonControlDecision::Malformed(format!("{err}{suffix}"));
         }
     };
+
+    let additional_context = match parsed.get("additional_context") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let redacted = crate::mcp_runtime::redact_mcp_output(raw);
+            let t = redacted.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(truncate_preview(t, MAX_HOOK_ADDITIONAL_CONTEXT_BYTES))
+            }
+        }
+        Some(_) => {
+            return JsonControlDecision::Malformed(
+                "'additional_context' field must be a string".to_string(),
+            );
+        }
+    };
+
+    let updated_arguments = if event == HookEventV1::PreToolUse {
+        match parsed.get("updated_arguments") {
+            None | Some(Value::Null) => None,
+            Some(val @ Value::Object(_)) => Some(val.clone()),
+            Some(_) => {
+                return JsonControlDecision::Malformed(
+                    "'updated_arguments' field must be a JSON object".to_string(),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let Some(decision_val) = parsed.get("decision") else {
-        return JsonControlDecision::Allow;
+        return JsonControlDecision::Allow {
+            additional_context,
+            updated_arguments,
+        };
     };
     let Some(decision) = decision_val.as_str() else {
         return JsonControlDecision::Malformed(
@@ -634,7 +733,10 @@ fn parse_json_control_output(stdout_text: &str, stdout_truncated: bool) -> JsonC
         );
     };
     if decision.eq_ignore_ascii_case("allow") {
-        JsonControlDecision::Allow
+        JsonControlDecision::Allow {
+            additional_context,
+            updated_arguments,
+        }
     } else if decision.eq_ignore_ascii_case("deny") || decision.eq_ignore_ascii_case("block") {
         let reason = parsed
             .get("reason")
@@ -645,7 +747,10 @@ fn parse_json_control_output(stdout_text: &str, stdout_truncated: bool) -> JsonC
                 || "blocked by extension hook".to_string(),
                 |s| truncate_preview(s, MAX_HOOK_PREVIEW_BYTES),
             );
-        JsonControlDecision::Block(reason)
+        JsonControlDecision::Block {
+            reason,
+            additional_context,
+        }
     } else {
         JsonControlDecision::Malformed(format!(
             "unsupported 'decision' value '{decision}' (expected 'allow', 'deny', or 'block')"

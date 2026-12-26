@@ -1560,3 +1560,219 @@ async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
     upstream.shutdown();
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read styles.css");
+
+    let node_available = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    let mut combined_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let file = ui_dir.join(path.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&file).expect("read js asset");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(
+                !content.contains(cdn),
+                "{path} must not reference CDN {cdn}"
+            );
+        }
+        if node_available {
+            let check = std::process::Command::new("node")
+                .arg("--check")
+                .arg(&file)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check failed for {path}: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+    }
+
+    for (name, text) in [("index.html", &html), ("styles.css", &css)] {
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            if name == "index.html" {
+                assert!(!text.contains(forbidden), "{name} contains {forbidden}");
+            }
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(!text.contains(cdn), "{name} must not reference CDN {cdn}");
+        }
+    }
+
+    // New HTML element IDs
+    for marker in [
+        "id=\"lsp-status-pill\"",
+        "id=\"composer-tier-select\"",
+        "id=\"memory-evolve-card\"",
+        "id=\"evolve-candidates-list\"",
+        "id=\"btn-run-reflect\"",
+        "id=\"btn-refresh-candidates\"",
+        "value=\"planner\"",
+        "value=\"executor\"",
+        "value=\"fast\"",
+        "value=\"fallback\"",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing W2 autonomy marker: {marker}"
+        );
+    }
+
+    // 3-level approval, Plan Review, LSP, Model Tier, Self-Evolving Memory & SSE handlers
+    for marker in [
+        "getLspStatus",
+        "getPlanReview",
+        "resolvePlanReview",
+        "getModelTier",
+        "setModelTier",
+        "reflectSession",
+        "listEvolvedCandidates",
+        "gateEvolvedCandidate",
+        "promoteEvolvedCandidate",
+        "rollbackEvolvedCandidate",
+        "允许一次",
+        "本会话允许",
+        "永久规则",
+        "拒绝",
+        "doResolve(true, \"once\")",
+        "doResolve(true, \"session\")",
+        "doResolve(true, \"always\")",
+        "renderPlanReviewCard",
+        "markPlanReviewResolved",
+        "批准并执行",
+        "驳回计划",
+        "refreshLspStatus",
+        "refreshModelTier",
+        "refreshEvolvedCandidates",
+        "runSessionReflection",
+        "回归门禁",
+        "晋升",
+        "回滚",
+        "case \"plan_review_proposed\":",
+        "case \"plan_review_resolved\":",
+        "case \"model_tier_switched\":",
+        "case \"reflection_completed\":",
+        "case \"memory_candidate_updated\":",
+        "case \"notification\":",
+    ] {
+        assert!(
+            combined_js.contains(marker),
+            "split JS missing W2 autonomy marker: {marker}"
+        );
+    }
+
+    assert!(
+        css.contains(".topbar-lsp-pill")
+            && css.contains(".composer-tier-select")
+            && css.contains(".kind-plan-review")
+            && css.contains(".evolve-candidate-card"),
+        "styles.css missing W2 autonomy classes"
+    );
+
+    // Embedded route smoke checks for the new soma-core endpoints.
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let create = serde_json::to_value(CreateSessionRequest {
+        session_id: "w2-ui-smoke".to_string(),
+        model_id: "axon-default".to_string(),
+        provider_id: "axon-local".to_string(),
+        timestamp_ms: 100,
+    })
+    .expect("serialize create");
+    let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, lsp_bytes) = send_http(addr, Method::GET, "/v1/lsp/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let lsp_json: serde_json::Value = serde_json::from_slice(&lsp_bytes).expect("parse lsp status");
+    assert!(lsp_json.get("workspace_root").is_some());
+
+    let (st, _, tier_bytes) = send_http(
+        addr,
+        Method::GET,
+        "/v1/sessions/w2-ui-smoke/model-tier",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tier_json: serde_json::Value =
+        serde_json::from_slice(&tier_bytes).expect("parse model tier");
+    assert_eq!(tier_json["session_id"], "w2-ui-smoke");
+
+    let (st, _, set_tier_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/w2-ui-smoke/model-tier",
+        Some(serde_json::json!({ "tier": "planner" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let set_tier_json: serde_json::Value =
+        serde_json::from_slice(&set_tier_bytes).expect("parse set model tier");
+    assert_eq!(set_tier_json["tier"], "planner");
+
+    let (st, _, plan_bytes) = send_http(
+        addr,
+        Method::GET,
+        "/v1/sessions/w2-ui-smoke/plan-review",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&plan_bytes).trim(), "null");
+
+    let (st, _, cand_bytes) = send_http(addr, Method::GET, "/v1/memory/candidates", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cand_json: serde_json::Value =
+        serde_json::from_slice(&cand_bytes).expect("parse candidates");
+    assert!(cand_json.is_array());
+
+    handle.shutdown();
+}

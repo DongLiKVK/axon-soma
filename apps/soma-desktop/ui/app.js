@@ -44,6 +44,7 @@
     UI.resetFeed(detail, page, animate);
     state.pendingApprovals.clear();
     state.approvalCards.clear();
+    state.planReviewCards.clear();
     UI.updateApprovalsBadge();
     try {
       const approvals = await API.listApprovals(sessionId);
@@ -86,6 +87,18 @@
     if ($("pane-harness") && $("pane-harness").classList.contains("is-active")) {
       UI.refreshHarnessPanel();
     }
+    if ($("pane-memory") && $("pane-memory").classList.contains("is-active")) {
+      UI.refreshEvolvedCandidates();
+    }
+    UI.refreshLspStatus();
+    UI.refreshModelTier();
+    API.getPlanReview(sessionId)
+      .then((plan) => {
+        if (plan && plan.status === "pending") {
+          UI.renderPlanReviewCard(plan);
+        }
+      })
+      .catch(() => {});
     UI.connectSse(sessionId);
   }
 
@@ -303,6 +316,37 @@
 
     const refreshHarnessBtn = $("btn-refresh-harness");
     if (refreshHarnessBtn) refreshHarnessBtn.addEventListener("click", () => UI.refreshHarnessPanel());
+
+    const lspPill = $("lsp-status-pill");
+    if (lspPill) lspPill.addEventListener("click", () => UI.refreshLspStatus());
+
+    const tierSelect = $("composer-tier-select");
+    if (tierSelect) {
+      tierSelect.addEventListener("change", async () => {
+        if (!state.activeSessionId) return;
+        const prev = state.modelTier || "executor";
+        const nextTier = tierSelect.value;
+        try {
+          const view = await API.setModelTier(state.activeSessionId, nextTier);
+          state.modelTier = (view && view.tier) || nextTier;
+          tierSelect.value = state.modelTier;
+          const eff = view && view.effective_model ? ` · ${view.effective_model}` : "";
+          tierSelect.title = `模型路由档位: ${state.modelTier}${eff}`;
+          showToast(`已切换模型档位：${state.modelTier}${eff}`);
+        } catch (err) {
+          tierSelect.value = prev;
+          showToast(`切换模型档位失败: ${err.message}`, true);
+        }
+      });
+    }
+
+    const reflectBtn = $("btn-run-reflect");
+    if (reflectBtn) reflectBtn.addEventListener("click", () => UI.runSessionReflection());
+
+    const refreshCandidatesBtn = $("btn-refresh-candidates");
+    if (refreshCandidatesBtn) {
+      refreshCandidatesBtn.addEventListener("click", () => UI.refreshEvolvedCandidates());
+    }
 
     const rulesForm = $("permission-rules-form");
     if (rulesForm) {
@@ -1195,6 +1239,7 @@
 
     await UI.refreshGatewayStatus();
     await UI.refreshToolsOverview();
+    await UI.refreshLspStatus();
     await UI.refreshExtensions();
     await UI.refreshEngine();
     state.engineTimer = setInterval(UI.refreshEngine, 10000);

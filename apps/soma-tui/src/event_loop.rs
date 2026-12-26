@@ -10,11 +10,14 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use soma_core::{BridgeEvent, ResolveApprovalRequest, RewindSessionRequest, SubmitTurnRequest};
+use soma_core::{
+    ApprovalScope, BridgeEvent, ResolveApprovalRequest, ResolvePlanReviewRequest,
+    RewindSessionRequest, SubmitTurnRequest,
+};
 use soma_tui::{
     AppState, ApprovalKeyAction, BridgeHttpClient, CtrlCAction, EscAction, FeedKind,
-    KEYBOARD_SHORTCUTS_CHEATSHEET, RewindPickerState, SidebarPanel, SlashCommand, render,
-    route_approval_key,
+    KEYBOARD_SHORTCUTS_CHEATSHEET, PlanReviewKeyAction, RewindPickerState, SidebarPanel,
+    SlashCommand, render, route_approval_key, route_plan_review_key,
 };
 use tokio::sync::mpsc;
 
@@ -34,12 +37,16 @@ impl Drop for TerminalGuard {
 }
 
 enum AsyncActionResult {
-    LiveTurnDone {
+    LiveTurn {
         result: Result<(u64, Option<String>), String>,
     },
-    ApprovalDone {
+    Approval {
         approve: bool,
         result: Result<(String, Option<String>), String>,
+    },
+    PlanReview {
+        approve: bool,
+        result: Result<String, String>,
     },
 }
 
@@ -245,6 +252,39 @@ async fn handle_key_event(
                         active_session_id,
                         appr.approval_id,
                         true,
+                        ApprovalScope::Once,
+                        None,
+                        None,
+                        act_tx.clone(),
+                    );
+                }
+                return None;
+            }
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('s' | 'S')) => {
+                if let Some(appr) = state.focused_approval().cloned() {
+                    state.approval_focus.diff_modal_open = false;
+                    spawn_resolve_approval(
+                        client.clone(),
+                        active_session_id,
+                        appr.approval_id,
+                        true,
+                        ApprovalScope::Session,
+                        None,
+                        None,
+                        act_tx.clone(),
+                    );
+                }
+                return None;
+            }
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('a' | 'A')) => {
+                if let Some(appr) = state.focused_approval().cloned() {
+                    state.approval_focus.diff_modal_open = false;
+                    spawn_resolve_approval(
+                        client.clone(),
+                        active_session_id,
+                        appr.approval_id,
+                        true,
+                        ApprovalScope::AlwaysRule,
                         None,
                         None,
                         act_tx.clone(),
@@ -260,6 +300,7 @@ async fn handle_key_event(
                         active_session_id,
                         appr.approval_id,
                         false,
+                        ApprovalScope::Once,
                         Some("rejected in soma-tui".to_string()),
                         None,
                         act_tx.clone(),
@@ -406,13 +447,40 @@ async fn handle_key_event(
         modifiers,
     ) {
         match action {
-            ApprovalKeyAction::Approve(id) => {
-                state.status_line = format!("Approving {id}...");
+            ApprovalKeyAction::ApproveOnce(id) => {
+                state.status_line = format!("Approving {id} (once)...");
                 spawn_resolve_approval(
                     client.clone(),
                     active_session_id,
                     id,
                     true,
+                    ApprovalScope::Once,
+                    None,
+                    None,
+                    act_tx.clone(),
+                );
+            }
+            ApprovalKeyAction::ApproveSession(id) => {
+                state.status_line = format!("Approving {id} (session)...");
+                spawn_resolve_approval(
+                    client.clone(),
+                    active_session_id,
+                    id,
+                    true,
+                    ApprovalScope::Session,
+                    None,
+                    None,
+                    act_tx.clone(),
+                );
+            }
+            ApprovalKeyAction::ApproveAlways(id) => {
+                state.status_line = format!("Approving {id} (always)...");
+                spawn_resolve_approval(
+                    client.clone(),
+                    active_session_id,
+                    id,
+                    true,
+                    ApprovalScope::AlwaysRule,
                     None,
                     None,
                     act_tx.clone(),
@@ -425,6 +493,7 @@ async fn handle_key_event(
                     active_session_id,
                     id,
                     false,
+                    ApprovalScope::Once,
                     Some("rejected in soma-tui".to_string()),
                     None,
                     act_tx.clone(),
@@ -454,6 +523,40 @@ async fn handle_key_event(
                         state.approval_focus.selected_idx - 1
                     };
                 }
+            }
+        }
+        return None;
+    }
+
+    // 9b. Single-key inline Plan Review banner (only when no approvals/overlays block).
+    if let Some(action) = route_plan_review_key(
+        state.pending_plan_review.as_ref(),
+        state.pending_approvals.is_empty(),
+        state.composer.is_empty(),
+        state.has_blocking_overlay(),
+        code,
+        modifiers,
+    ) {
+        match action {
+            PlanReviewKeyAction::Approve(plan_id) => {
+                state.status_line = format!("Approving plan {plan_id}...");
+                spawn_resolve_plan_review(
+                    client.clone(),
+                    active_session_id,
+                    true,
+                    None,
+                    act_tx.clone(),
+                );
+            }
+            PlanReviewKeyAction::Reject(plan_id) => {
+                state.status_line = format!("Rejecting plan {plan_id}...");
+                spawn_resolve_plan_review(
+                    client.clone(),
+                    active_session_id,
+                    false,
+                    Some("rejected in soma-tui".to_string()),
+                    act_tx.clone(),
+                );
             }
         }
         return None;
@@ -530,6 +633,7 @@ async fn handle_key_event(
                     active_session_id,
                     appr_id,
                     false,
+                    ApprovalScope::Once,
                     Some(reason),
                     Some(true),
                     act_tx.clone(),
@@ -670,7 +774,7 @@ async fn dispatch_submitted_input(
                 .await
                 .map(|out| (out.turn_index, out.output_text))
                 .map_err(|e| e.to_string());
-            let _ = tx.send(AsyncActionResult::LiveTurnDone { result: res });
+            let _ = tx.send(AsyncActionResult::LiveTurn { result: res });
         });
         return None;
     }
@@ -683,11 +787,13 @@ async fn dispatch_submitted_input(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_resolve_approval(
     client: BridgeHttpClient,
     session_id: String,
     approval_id: String,
     approve: bool,
+    scope: ApprovalScope,
     reason: Option<String>,
     continue_turn: Option<bool>,
     tx: mpsc::UnboundedSender<AsyncActionResult>,
@@ -699,6 +805,7 @@ fn spawn_resolve_approval(
                 &approval_id,
                 &ResolveApprovalRequest {
                     approve,
+                    scope,
                     reason,
                     continue_turn,
                     timestamp_ms: now_ms(),
@@ -710,7 +817,35 @@ fn spawn_resolve_approval(
                 (r.status, cont)
             })
             .map_err(|e| e.to_string());
-        let _ = tx.send(AsyncActionResult::ApprovalDone {
+        let _ = tx.send(AsyncActionResult::Approval {
+            approve,
+            result: res,
+        });
+    });
+}
+
+fn spawn_resolve_plan_review(
+    client: BridgeHttpClient,
+    session_id: String,
+    approve: bool,
+    feedback: Option<String>,
+    tx: mpsc::UnboundedSender<AsyncActionResult>,
+) {
+    tokio::spawn(async move {
+        let res = client
+            .resolve_plan_review(
+                &session_id,
+                &ResolvePlanReviewRequest {
+                    approve,
+                    feedback,
+                    switch_to_mode: None,
+                    timestamp_ms: now_ms(),
+                },
+            )
+            .await
+            .map(|p| format!("{} ({:?})", p.title, p.status))
+            .map_err(|e| e.to_string());
+        let _ = tx.send(AsyncActionResult::PlanReview {
             approve,
             result: res,
         });
@@ -772,7 +907,7 @@ async fn run_rewind_action(
 
 fn handle_async_result(state: &mut AppState, done: AsyncActionResult) {
     match done {
-        AsyncActionResult::LiveTurnDone { result } => {
+        AsyncActionResult::LiveTurn { result } => {
             state.is_turn_running = false;
             match result {
                 Ok((turn_idx, Some(text))) if !text.is_empty() => {
@@ -786,7 +921,7 @@ fn handle_async_result(state: &mut AppState, done: AsyncActionResult) {
                 }
             }
         }
-        AsyncActionResult::ApprovalDone { approve, result } => {
+        AsyncActionResult::Approval { approve, result } => {
             let heading = if approve { "APPROVED" } else { "REJECTED" };
             let err_head = if approve {
                 "APPROVE ERROR"
@@ -808,6 +943,22 @@ fn handle_async_result(state: &mut AppState, done: AsyncActionResult) {
                 }
                 Err(err) => {
                     state.push_feed(FeedKind::Error, err_head, err);
+                }
+            }
+        }
+        AsyncActionResult::PlanReview { approve, result } => {
+            let heading = if approve {
+                "PLAN APPROVED"
+            } else {
+                "PLAN REJECTED"
+            };
+            match result {
+                Ok(detail) => {
+                    state.status_line = format!("{heading}: {detail}");
+                    state.push_feed(FeedKind::Plan, heading, detail);
+                }
+                Err(err) => {
+                    state.push_feed(FeedKind::Error, "PLAN REVIEW ERROR", err);
                 }
             }
         }

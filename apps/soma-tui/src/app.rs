@@ -1,15 +1,17 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use axon_memory::CandidateLesson;
 use axon_observability::PrefillHeartbeat;
 use axon_protocol::{UsageProvenance, base64_encode};
 use soma_core::skills_discovery::expand_custom_command;
 use soma_core::{
-    AttachmentMetaView, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent, CallUsageRecord,
-    ConfigResponseView, CustomCommandEntry, DiffAnnotation, ExtensionHealth, ExtensionRecordView,
-    ExtensionsOverview, GatewayStatusView, McpRuntimeStatus, PendingToolApproval, SessionDetail,
-    SessionSummary, SkillIndexEntry, SwarmProjection, ToolsOverview, UploadAttachmentRequest,
-    UsageBreakdown, UsageCallsResponse, ViewMode,
+    ApprovalScope, AttachmentMetaView, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent,
+    CallUsageRecord, ConfigResponseView, CustomCommandEntry, DiffAnnotation, ExtensionHealth,
+    ExtensionRecordView, ExtensionsOverview, GatewayStatusView, LspStatusOverview,
+    McpRuntimeStatus, ModelTier, ModelTierView, PendingToolApproval, PlanReviewItem,
+    PlanReviewStatus, SessionDetail, SessionSummary, SkillIndexEntry, SwarmProjection,
+    ToolsOverview, UploadAttachmentRequest, UsageBreakdown, UsageCallsResponse, ViewMode,
 };
 
 use crate::{
@@ -45,7 +47,8 @@ Tab / / / @  Floating slash command & @file fuzzy palette
 Esc          Close overlay / cancel turn / clear input (2x Esc: Rewind)
 Ctrl+C       Cancel turn / clear input (2x Ctrl+C: Quit when idle)
 Ctrl+D       Quit when input is empty (otherwise Delete char)
-y/n/e/v/Tab  Inline approval bar (approve/reject/reason/diff/cycle)
+y/s/a/n/e/v  [y] 一次  [s] 本会话  [a] 永久规则  [n] 拒绝  [e] 拒绝并反馈  [v] Diff  [Tab] 下一个
+p / r        Plan review banner ([p] 批准执行  [r] 驳回计划)
 Ctrl+O       Expand / collapse latest streaming tool output card
 Ctrl+B       Toggle right workspace panel
 Alt+1..5     Switch panel (1:Sess 2:Appr 3:Jobs 4:Ext 5:Usage)
@@ -53,7 +56,7 @@ Alt+[ / ]    Narrow / widen right panel (or [ / ] when input empty)
 Ctrl+T       Cycle ViewMode (native_tui <-> studio)
 PgUp / PgDn  Scroll conversation feed
 ?            Show this keyboard shortcuts cheatsheet (when input empty)
-Commands     /doctor | /usage | /perm <mode> | /rewind | !cmd | @file#L1-20 | /keys";
+Commands     /doctor | /reflect | /tier | /plan-approve | /usage | /perm <mode> | /keys";
 
 const CONTEXT_GAUGE_TARGET_BYTES: u64 = 64 * 1024;
 
@@ -300,6 +303,12 @@ pub enum SlashCommand {
     BgStop(String),
     Attach(String),
     Model(String),
+    ModelTier(Option<ModelTier>),
+    PlanApprove,
+    PlanReject(Option<String>),
+    Reflect,
+    ReflectPromote(String),
+    ReflectRollback(String),
     Keys,
     Help,
     Quit,
@@ -434,6 +443,22 @@ impl SlashCommand {
             "/bg" => parse_bg_slash(rest).or(Some(Self::Help)),
             "/attach" if !rest.is_empty() => Some(Self::Attach(rest.to_string())),
             "/model" if !rest.is_empty() => Some(Self::Model(rest.to_string())),
+            "/tier" => {
+                if rest.is_empty() {
+                    Some(Self::ModelTier(None))
+                } else {
+                    parse_model_tier(rest)
+                        .map(|t| Self::ModelTier(Some(t)))
+                        .or(Some(Self::Help))
+                }
+            }
+            "/plan-approve" => Some(Self::PlanApprove),
+            "/plan-reject" => Some(Self::PlanReject(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            })),
+            "/reflect" => parse_reflect_slash(rest).or(Some(Self::Help)),
             "/keys" | "/shortcuts" => Some(Self::Keys),
             "/quit" | "/exit" => Some(Self::Quit),
             _ => Some(Self::Help),
@@ -454,6 +479,7 @@ pub struct AppState {
     pub staged_annotations: Vec<DiffAnnotation>,
     pub gateway_status: Option<GatewayStatusView>,
     pub pending_approvals: Vec<PendingToolApproval>,
+    pub pending_plan_review: Option<PlanReviewItem>,
     pub extensions: Vec<ExtensionRecordView>,
     pub extensions_dirty: bool,
     pub usage_calls: Vec<CallUsageRecord>,
@@ -503,6 +529,7 @@ impl AppState {
             staged_annotations: Vec::new(),
             gateway_status: None,
             pending_approvals: Vec::new(),
+            pending_plan_review: None,
             extensions: Vec::new(),
             extensions_dirty: false,
             usage_calls: Vec::new(),
@@ -1219,6 +1246,7 @@ impl AppState {
             BridgeEvent::ApprovalResolved {
                 approval_id,
                 approved,
+                scope,
                 reason,
                 ..
             } => {
@@ -1226,11 +1254,18 @@ impl AppState {
                     .retain(|a| a.approval_id != approval_id);
                 self.clamp_approval_focus();
                 let label = if approved { "APPROVED" } else { "REJECTED" };
-                self.push_feed(
-                    FeedKind::System,
-                    format!("APPROVAL {label}"),
-                    format!("id={approval_id} {}", reason.unwrap_or_default()),
-                );
+                let scope_tag = match scope {
+                    ApprovalScope::Once => "once",
+                    ApprovalScope::Session => "session",
+                    ApprovalScope::AlwaysRule => "always_rule",
+                };
+                let extra = reason.unwrap_or_default();
+                let body = if extra.is_empty() {
+                    format!("id={approval_id} scope={scope_tag}")
+                } else {
+                    format!("id={approval_id} scope={scope_tag} {extra}")
+                };
+                self.push_feed(FeedKind::System, format!("APPROVAL {label}"), body);
             }
             BridgeEvent::ToolCallFinished {
                 call_id,
@@ -1334,6 +1369,121 @@ impl AppState {
                     FeedKind::System,
                     "PERMISSION MODE",
                     format!("switched to {}", permission_mode.as_str()),
+                );
+            }
+            BridgeEvent::ModelTierSwitched {
+                session_id,
+                tier,
+                model_id,
+            } => {
+                if let Some(active) = self
+                    .active_session
+                    .as_mut()
+                    .filter(|s| s.session_id == session_id)
+                {
+                    active.model_tier = tier;
+                }
+                let tier_name = model_tier_label(tier);
+                self.status_line = format!("Tier -> {tier_name} ({model_id})");
+                self.push_feed(
+                    FeedKind::System,
+                    "MODEL TIER",
+                    format!("{session_id} switched to {tier_name} ({model_id})"),
+                );
+            }
+            BridgeEvent::PlanReviewProposed { session_id, plan } => {
+                let title = plan.title.clone();
+                let step_count = plan.steps.len();
+                let summary = plan.summary.clone();
+                self.pending_plan_review = Some(plan);
+                self.status_line = format!("Plan review pending: {title} ({step_count} steps)");
+                self.push_feed(
+                    FeedKind::Plan,
+                    format!("PLAN REVIEW · {title} ({step_count} steps)"),
+                    format!("{summary}\n[p] 批准执行  [r] 驳回计划  ({session_id})"),
+                );
+            }
+            BridgeEvent::PlanReviewResolved {
+                session_id,
+                plan_id,
+                approved,
+                permission_mode,
+                feedback,
+            } => {
+                if let Some(active) = self
+                    .active_session
+                    .as_mut()
+                    .filter(|s| s.session_id == session_id)
+                {
+                    active.permission_mode = permission_mode;
+                }
+                if let Some(plan) = self
+                    .pending_plan_review
+                    .as_mut()
+                    .filter(|p| p.plan_id == plan_id)
+                {
+                    plan.status = if approved {
+                        PlanReviewStatus::Approved
+                    } else {
+                        PlanReviewStatus::Rejected
+                    };
+                    plan.feedback.clone_from(&feedback);
+                }
+                let verdict = if approved { "APPROVED" } else { "REJECTED" };
+                self.status_line = format!("Plan {verdict} ({})", permission_mode.as_str());
+                let fb = feedback
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" | {s}"))
+                    .unwrap_or_default();
+                self.push_feed(
+                    FeedKind::Plan,
+                    format!("PLAN {verdict}"),
+                    format!("id={plan_id} mode={}{fb}", permission_mode.as_str()),
+                );
+            }
+            BridgeEvent::ReflectionCompleted {
+                session_id,
+                candidate_count,
+                new_candidates,
+            } => {
+                self.status_line =
+                    format!("Reflection: {candidate_count} candidate(s), {new_candidates} new");
+                self.push_feed(
+                    FeedKind::Memory,
+                    "REFLECTION COMPLETED",
+                    format!(
+                        "{session_id}: {candidate_count} candidate(s), {new_candidates} new (run /reflect)"
+                    ),
+                );
+            }
+            BridgeEvent::MemoryCandidateUpdated {
+                session_id,
+                candidate_id,
+                status,
+            } => {
+                self.status_line = format!("Memory candidate {candidate_id}: {status}");
+                self.push_feed(
+                    FeedKind::Memory,
+                    "MEMORY CANDIDATE",
+                    format!("{candidate_id} -> {status} ({session_id})"),
+                );
+            }
+            BridgeEvent::Notification {
+                session_id,
+                kind,
+                message,
+            } => {
+                self.status_line = format!("[{kind}] {message}");
+                let feed_kind = if kind.to_ascii_lowercase().contains("err") {
+                    FeedKind::Error
+                } else {
+                    FeedKind::System
+                };
+                self.push_feed(
+                    feed_kind,
+                    format!("NOTIFY · {kind}"),
+                    format!("{message} ({session_id})"),
                 );
             }
             BridgeEvent::SubagentStatusUpdated {
@@ -1470,6 +1620,40 @@ impl AppState {
                     FeedKind::System,
                     "BG PROCESS",
                     format!("{proc_id}: {status}"),
+                );
+            }
+            BridgeEvent::TodoUpdated { todos, .. } => {
+                let done = todos
+                    .iter()
+                    .filter(|t| t.status == soma_core::TodoStatus::Completed)
+                    .count();
+                self.status_line = format!("Todos: {done}/{}", todos.len());
+            }
+            BridgeEvent::AskUserRequested { question, .. } => {
+                self.status_line = format!("Question pending: {}", question.question);
+                self.push_feed(FeedKind::System, "ASK USER", question.question);
+            }
+            BridgeEvent::PlanReadyForReview {
+                plan_id,
+                path,
+                summary,
+                ..
+            } => {
+                self.status_line = format!("Plan ready ({plan_id}): {path}");
+                self.push_feed(
+                    FeedKind::System,
+                    "PLAN READY",
+                    format!("{plan_id} ({path}): {summary}"),
+                );
+            }
+            BridgeEvent::PlanDecisionApplied {
+                plan_id, action, ..
+            } => {
+                self.status_line = format!("Plan {plan_id}: {action:?}");
+                self.push_feed(
+                    FeedKind::System,
+                    "PLAN DECISION",
+                    format!("{plan_id}: {action:?}"),
                 );
             }
         }
@@ -1810,6 +1994,93 @@ pub fn format_doctor_report_v3(
     );
 
     lines.join("\n")
+}
+
+/// Appends autonomy diagnostics (`LSP`, `Tier`, `Evolve`) to a `/doctor` report.
+pub fn append_autonomy_doctor_lines(
+    report: &mut String,
+    lsp: Result<&LspStatusOverview, &str>,
+    tier: Result<&ModelTierView, &str>,
+    candidates: Result<&[CandidateLesson], &str>,
+) {
+    let lsp_line = match lsp {
+        Ok(ov) => {
+            let summary = if ov.servers.is_empty() {
+                "none".to_string()
+            } else {
+                ov.servers
+                    .iter()
+                    .map(|s| format!("{}:{}", s.server_name, s.status))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "LSP:      {summary} (errors={}, warnings={})",
+                ov.total_errors, ov.total_warnings
+            )
+        }
+        Err(err) => format!("LSP:      ERR ({err})"),
+    };
+    let tier_line = match tier {
+        Ok(view) => format!(
+            "Tier:     {} ({})",
+            model_tier_label(view.tier),
+            view.effective_model
+        ),
+        Err(err) => format!("Tier:     ERR ({err})"),
+    };
+    let evolve_line = match candidates {
+        Ok(list) => format!(
+            "Evolve:   {} candidate(s) (run /reflect to review/promote)",
+            list.len()
+        ),
+        Err(err) => format!("Evolve:   ERR ({err})"),
+    };
+    report.push('\n');
+    report.push_str(&lsp_line);
+    report.push('\n');
+    report.push_str(&tier_line);
+    report.push('\n');
+    report.push_str(&evolve_line);
+}
+
+/// Canonical lowercase label for a [`ModelTier`].
+#[must_use]
+pub const fn model_tier_label(tier: ModelTier) -> &'static str {
+    match tier {
+        ModelTier::Planner => "planner",
+        ModelTier::Executor => "executor",
+        ModelTier::Fast => "fast",
+        ModelTier::Fallback => "fallback",
+    }
+}
+
+/// Parses a `/tier <name>` argument into a [`ModelTier`].
+#[must_use]
+pub fn parse_model_tier(raw: &str) -> Option<ModelTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "planner" => Some(ModelTier::Planner),
+        "executor" => Some(ModelTier::Executor),
+        "fast" => Some(ModelTier::Fast),
+        "fallback" => Some(ModelTier::Fallback),
+        _ => None,
+    }
+}
+
+fn parse_reflect_slash(rest: &str) -> Option<SlashCommand> {
+    if rest.is_empty() {
+        return Some(SlashCommand::Reflect);
+    }
+    let (action, id) = rest.split_once(char::is_whitespace)?;
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    match action.to_ascii_lowercase().as_str() {
+        "promote" => Some(SlashCommand::ReflectPromote(id.to_string())),
+        "rollback" => Some(SlashCommand::ReflectRollback(id.to_string())),
+        _ => None,
+    }
 }
 
 /// Parses `active` and `recent` jobs from `GET /v1/engine/jobs` (capped at 6 items).

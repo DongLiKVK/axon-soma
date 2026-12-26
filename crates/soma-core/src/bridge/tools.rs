@@ -18,9 +18,10 @@ use super::approvals::PreparedToolCall;
 use super::session_ops::validate_session_id;
 use super::{ActiveSession, DEFAULT_INLINE_TOOL_BUDGET, SessionBridge};
 use crate::{
-    BridgeEvent, HookEventV1, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps,
-    McpCallError, McpRuntime, SomaError, ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview,
-    WorkspaceCheckpointStore, WorkspaceConfigView,
+    BridgeEvent, HookEventV1, InvokeToolRequest, InvokeToolResponse, LocalWorkspaceOps, LspManager,
+    McpCallError, McpRuntime, PendingUserQuestion, PermissionMode, PlanSessionState, SomaError,
+    TodoItem, TodoStatus, ToolExecutionOutput, ToolSourceDescriptor, ToolsOverview,
+    WorkspaceCheckpointStore, WorkspaceConfigView, write_plan_markdown,
 };
 
 impl SessionBridge {
@@ -63,6 +64,7 @@ impl SessionBridge {
     /// Updates the sandboxed workspace root directory.
     pub fn set_workspace_root(&self, path: PathBuf) -> Result<WorkspaceConfigView, SomaError> {
         let canonical = self.ops.set_workspace_root(path)?;
+        self.lsp.set_workspace_root(canonical.clone());
         Ok(WorkspaceConfigView {
             workspace_root: canonical.display().to_string(),
         })
@@ -198,8 +200,8 @@ impl SessionBridge {
         timestamp_ms: u64,
         cancel: Option<&CancelToken>,
     ) -> Result<InvokeToolResponse, SomaError> {
-        if let Some(exec_res) = self.execute_async_subagent_tool(session_id, &call).await {
-            let exec = exec_res?;
+        if let Some(exec_fut) = self.execute_async_subagent_tool(session_id, &call) {
+            let exec = exec_fut.await?;
             return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
         }
         if let Some(exec_res) = self.execute_async_v3_builtin_tool(session_id, &call).await {
@@ -316,7 +318,7 @@ impl SessionBridge {
         let cancel_owned = cancel.cloned();
         let events_tx = self.events.clone();
         let sess_id = session_id.to_string();
-        let (exec, degraded) = tokio::task::spawn_blocking(move || {
+        let (mut exec, degraded) = tokio::task::spawn_blocking(move || {
             execute_tool_call_blocking_with_hooks(
                 ops.as_ref(),
                 mcp.as_ref(),
@@ -331,6 +333,28 @@ impl SessionBridge {
         .map_err(|err| SomaError::Io(format!("tool execution join failed: {err}")))??;
         if let Some((ext_id, diag)) = degraded {
             self.handle_mcp_degraded(&ext_id, diag);
+        }
+        if exec.ok
+            && matches!(
+                call.tool_name.as_str(),
+                "edit_file" | "multi_replace" | "write_file"
+            )
+        {
+            let edited_paths = extract_edited_rel_paths(&call.arguments);
+            if !edited_paths.is_empty() {
+                let lsp = Arc::clone(&self.lsp);
+                if let Ok(Some(diag_summary)) = tokio::task::spawn_blocking(move || {
+                    lsp.notify_files_changed_and_collect(&edited_paths)
+                })
+                .await
+                {
+                    if !exec.output_preview.is_empty() {
+                        exec.output_preview.push_str("\n\n");
+                    }
+                    exec.output_preview.push_str("[LSP diagnostics]\n");
+                    exec.output_preview.push_str(&diag_summary);
+                }
+            }
         }
         self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
     }
@@ -528,6 +552,19 @@ impl SessionBridge {
                     }),
                 }
             }
+            "lsp_diagnostics" | "lsp_definition" | "lsp_references" => {
+                let lsp = Arc::clone(&self.lsp);
+                let tool_name = call.tool_name.clone();
+                let args = call.arguments.clone();
+                match tokio::task::spawn_blocking(move || {
+                    exec_lsp_tool_blocking(&lsp, &tool_name, &args)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => Err(SomaError::Io(format!("LSP tool join failed: {err}"))),
+                }
+            }
             _ => return None,
         };
         Some(out)
@@ -544,20 +581,375 @@ impl SessionBridge {
             "compact_context" => {
                 Some(self.exec_compact_context(session_id, &call.arguments, timestamp_ms))
             }
-            "delegate_subagent" | "subagent_status" => Some(Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some(format!(
-                    "tool '{}' requires async execution via invoke_tool_async",
-                    call.tool_name
-                )),
-                duration_ms: 0,
-                sandbox_probe: None,
-            })),
+            "todo_write" => Some(self.exec_todo_write(session_id, &call.arguments)),
+            "ask_user" => Some(self.exec_ask_user(session_id, call, timestamp_ms)),
+            "enter_plan_mode" => Some(self.exec_enter_plan_mode(session_id, &call.arguments)),
+            "submit_plan" => Some(self.exec_submit_plan(session_id, &call.arguments)),
+            "lsp_diagnostics" | "lsp_definition" | "lsp_references" => Some(
+                exec_lsp_tool_blocking(self.lsp.as_ref(), &call.tool_name, &call.arguments),
+            ),
+            "delegate_subagent" | "subagent_status" | "wait_subagent" | "review_subagent_diff" => {
+                Some(Ok(ToolExecutionOutput {
+                    ok: false,
+                    output_preview: String::new(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some(format!(
+                        "tool '{}' requires async execution via invoke_tool_async",
+                        call.tool_name
+                    )),
+                    duration_ms: 0,
+                    sandbox_probe: None,
+                }))
+            }
             _ => None,
         }
+    }
+
+    fn exec_todo_write(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let Some(raw_items) = args.get("todos").and_then(serde_json::Value::as_array) else {
+            return Err(SomaError::InvalidRequest(
+                "todo_write requires a 'todos' array".to_string(),
+            ));
+        };
+        let mut todos = Vec::with_capacity(raw_items.len());
+        for (idx, item) in raw_items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SomaError::InvalidRequest(format!("todos[{idx}] requires non-empty 'id'"))
+                })?
+                .to_string();
+            let content = item
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SomaError::InvalidRequest(format!("todos[{idx}] requires non-empty 'content'"))
+                })?
+                .to_string();
+            let status_str = item
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pending");
+            let status = match status_str.trim().to_ascii_lowercase().as_str() {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                other => {
+                    return Err(SomaError::InvalidRequest(format!(
+                        "todos[{idx}] invalid status '{other}'; expected pending, in_progress, or completed"
+                    )));
+                }
+            };
+            todos.push(TodoItem {
+                id,
+                content,
+                status,
+            });
+        }
+        {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.todos = todos.clone();
+        }
+        self.emit(BridgeEvent::TodoUpdated {
+            session_id: session_id.to_string(),
+            todos: todos.clone(),
+        });
+        let preview = serde_json::to_string_pretty(&serde_json::json!({
+            "count": todos.len(),
+            "todos": todos,
+        }))
+        .unwrap_or_default();
+        Ok(ToolExecutionOutput {
+            ok: true,
+            output_preview: preview,
+            offloaded_handle: None,
+            unified_diff: None,
+            error: None,
+            duration_ms: 0,
+            sandbox_probe: None,
+        })
+    }
+
+    fn exec_ask_user(
+        &self,
+        session_id: &str,
+        call: &ToolCallRequest,
+        timestamp_ms: u64,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let question_text = call
+            .arguments
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SomaError::InvalidRequest("ask_user requires non-empty 'question'".to_string())
+            })?
+            .to_string();
+        let options = call
+            .arguments
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let context = call
+            .arguments
+            .get("context")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let allow_freeform = call
+            .arguments
+            .get("allow_freeform")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+
+        let question = PendingUserQuestion {
+            question_id: format!("q_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            session_id: session_id.to_string(),
+            call_id: call.call_id.clone(),
+            question: question_text,
+            options,
+            context,
+            allow_freeform,
+            created_at_ms: timestamp_ms,
+        };
+        {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.pending_question = Some(question.clone());
+        }
+        self.emit(BridgeEvent::AskUserRequested {
+            session_id: session_id.to_string(),
+            question: question.clone(),
+        });
+        Ok(ToolExecutionOutput {
+            ok: true,
+            output_preview: serde_json::to_string_pretty(&serde_json::json!({
+                "status": "awaiting_user_answer",
+                "question_id": question.question_id,
+                "question": question.question,
+                "options": question.options,
+            }))
+            .unwrap_or_default(),
+            offloaded_handle: None,
+            unified_diff: None,
+            error: None,
+            duration_ms: 0,
+            sandbox_probe: None,
+        })
+    }
+
+    fn exec_enter_plan_mode(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let requested_target = args
+            .get("target_permission_mode")
+            .and_then(serde_json::Value::as_str)
+            .and_then(PermissionMode::parse_str);
+        let reason = args
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (mode_changed, target_mode) = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let saved_target = requested_target.or_else(|| {
+                (active.permission_mode != PermissionMode::PlanOnly)
+                    .then_some(active.permission_mode)
+            });
+            let changed = active.permission_mode != PermissionMode::PlanOnly;
+            active.permission_mode = PermissionMode::PlanOnly;
+            active.plan_state = PlanSessionState::Drafting {
+                target_permission_mode: saved_target,
+                revision_feedback: None,
+                revision_count: 0,
+            };
+            (changed, saved_target)
+        };
+        if mode_changed {
+            self.emit(BridgeEvent::PermissionModeSwitched {
+                session_id: session_id.to_string(),
+                permission_mode: PermissionMode::PlanOnly,
+            });
+        }
+        Ok(ToolExecutionOutput {
+            ok: true,
+            output_preview: serde_json::to_string_pretty(&serde_json::json!({
+                "status": "drafting_plan",
+                "permission_mode": "plan_only",
+                "target_permission_mode": target_mode,
+                "reason": reason,
+            }))
+            .unwrap_or_default(),
+            offloaded_handle: None,
+            unified_diff: None,
+            error: None,
+            duration_ms: 0,
+            sandbox_probe: None,
+        })
+    }
+
+    fn exec_submit_plan(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let summary = args
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SomaError::InvalidRequest("submit_plan requires non-empty 'summary'".to_string())
+            })?
+            .to_string();
+        let markdown = args
+            .get("markdown")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SomaError::InvalidRequest("submit_plan requires non-empty 'markdown'".to_string())
+            })?
+            .to_string();
+        let title = args
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Implementation Plan")
+            .trim()
+            .to_string();
+
+        let (turn_index, target_permission_mode) = {
+            let sessions = self.sessions.read();
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let turn = active.turn_count().max(1);
+            let target = match &active.plan_state {
+                PlanSessionState::Drafting {
+                    target_permission_mode,
+                    ..
+                }
+                | PlanSessionState::AwaitingApproval {
+                    target_permission_mode,
+                    ..
+                } => *target_permission_mode,
+                _ => (active.permission_mode != PermissionMode::PlanOnly)
+                    .then_some(active.permission_mode),
+            };
+            (turn, target)
+        };
+
+        let (rel_path, _abs_path) = write_plan_markdown(
+            &self.ops.workspace_root(),
+            session_id,
+            turn_index,
+            &title,
+            &summary,
+            &markdown,
+        )?;
+        let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let steps: Vec<String> = markdown
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.starts_with("- ")
+                    || line.starts_with("* ")
+                    || line.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && line.contains(". ")
+            })
+            .take(12)
+            .map(str::to_string)
+            .collect();
+        let review_item = crate::PlanReviewItem {
+            plan_id: plan_id.clone(),
+            session_id: session_id.to_string(),
+            title: title.clone(),
+            summary: summary.clone(),
+            steps,
+            status: crate::PlanReviewStatus::Pending,
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            feedback: None,
+        };
+        let mode_changed = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let changed = active.permission_mode != PermissionMode::PlanOnly;
+            active.permission_mode = PermissionMode::PlanOnly;
+            active.plan_state = PlanSessionState::AwaitingApproval {
+                plan_id: plan_id.clone(),
+                path: rel_path.clone(),
+                summary: summary.clone(),
+                target_permission_mode,
+            };
+            active.pending_plan_review = Some(review_item.clone());
+            changed
+        };
+        if mode_changed {
+            self.emit(BridgeEvent::PermissionModeSwitched {
+                session_id: session_id.to_string(),
+                permission_mode: PermissionMode::PlanOnly,
+            });
+        }
+        self.emit(BridgeEvent::PlanReviewProposed {
+            session_id: session_id.to_string(),
+            plan: review_item,
+        });
+        self.emit(BridgeEvent::PlanReadyForReview {
+            session_id: session_id.to_string(),
+            plan_id: plan_id.clone(),
+            path: rel_path.clone(),
+            summary: summary.clone(),
+        });
+        Ok(ToolExecutionOutput {
+            ok: true,
+            output_preview: serde_json::to_string_pretty(&serde_json::json!({
+                "status": "awaiting_approval",
+                "plan_id": plan_id,
+                "path": rel_path,
+                "summary": summary,
+            }))
+            .unwrap_or_default(),
+            offloaded_handle: None,
+            unified_diff: None,
+            error: None,
+            duration_ms: 0,
+            sandbox_probe: None,
+        })
     }
 
     pub(super) fn record_tool_execution(
@@ -616,15 +1008,27 @@ impl SessionBridge {
                 outcome.content
             };
 
+            let output_json = if call.tool_name == "todo_write"
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&final_preview)
+            {
+                serde_json::json!({
+                    "preview": final_preview,
+                    "todos": parsed.get("todos").cloned().unwrap_or(serde_json::Value::Null),
+                    "offloaded_handle": exec.offloaded_handle,
+                    "sandbox_probe": exec.sandbox_probe,
+                })
+            } else {
+                serde_json::json!({
+                    "preview": final_preview,
+                    "offloaded_handle": exec.offloaded_handle,
+                    "sandbox_probe": exec.sandbox_probe,
+                })
+            };
             let result = ToolCallResult {
                 call_id: call.call_id.clone(),
                 tool_name: call.tool_name.clone(),
                 ok: exec.ok,
-                output: serde_json::json!({
-                    "preview": final_preview,
-                    "offloaded_handle": exec.offloaded_handle,
-                    "sandbox_probe": exec.sandbox_probe,
-                }),
+                output: output_json,
                 error: exec.error.clone(),
                 duration_ms: Some(exec.duration_ms),
             };
@@ -867,12 +1271,127 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
         tool_name,
         "context_recall"
             | "compact_context"
+            | "todo_write"
+            | "ask_user"
+            | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "enter_plan_mode"
+            | "submit_plan"
             | "delegate_subagent"
             | "subagent_status"
+            | "wait_subagent"
+            | "review_subagent_diff"
             | "load_skill"
             | "web_fetch"
             | "start_background_command"
             | "background_command_status"
             | "stop_background_command"
     )
+}
+
+fn extract_edited_rel_paths(args: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(p.to_string());
+    }
+    if let Some(files) = args.get("files").and_then(serde_json::Value::as_array) {
+        for item in files {
+            if let Some(p) = item
+                .get("path")
+                .or_else(|| item.get("file_path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !out.iter().any(|existing| existing == p)
+            {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn exec_lsp_tool_blocking(
+    lsp: &LspManager,
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Result<ToolExecutionOutput, SomaError> {
+    let started = Instant::now();
+    let preview = match tool_name {
+        "lsp_diagnostics" => {
+            let path = args.get("path").and_then(serde_json::Value::as_str);
+            let max_items = args
+                .get("max_items")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(50, |n| n as usize);
+            let report = lsp.diagnostics(path, max_items)?;
+            let text = LspManager::format_diagnostics_report(&report);
+            serde_json::to_string_pretty(&serde_json::json!({
+                "available": report.available,
+                "language": report.language,
+                "diagnostics": report.diagnostics,
+                "truncated": report.truncated,
+                "diagnostic": report.diagnostic,
+                "summary": text,
+            }))
+            .unwrap_or(text)
+        }
+        "lsp_definition" => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let line = args
+                .get("line")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            let character = args
+                .get("character")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            let report = lsp.definition(path, line, character)?;
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        }
+        "lsp_references" => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let line = args
+                .get("line")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            let character = args
+                .get("character")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1) as u32;
+            let include_decl = args
+                .get("include_declaration")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let report = lsp.references(path, line, character, include_decl)?;
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        }
+        other => {
+            return Err(SomaError::InvalidRequest(format!(
+                "unknown LSP tool: {other}"
+            )));
+        }
+    };
+    Ok(ToolExecutionOutput {
+        ok: true,
+        output_preview: preview,
+        offloaded_handle: None,
+        unified_diff: None,
+        error: None,
+        duration_ms: started.elapsed().as_millis() as u64,
+        sandbox_probe: None,
+    })
 }

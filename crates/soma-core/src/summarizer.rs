@@ -250,6 +250,108 @@ impl FoldSummarizer for GatewayFoldSummarizer {
     }
 }
 
+/// Routes a compaction fold summary through [`axon_gateway::ModelTierRouter`], falling back
+/// cleanly to [`DeterministicLocalSummarizer`] on timeout, error, or empty output.
+pub async fn summarize_fold_with_router(
+    router: &axon_gateway::ModelTierRouter,
+    tier: axon_gateway::ModelTier,
+    req: &FoldSummaryRequest,
+    cancel: Option<&CancelToken>,
+    timeout_ms: u64,
+) -> (
+    FoldSummaryResult,
+    Option<(ProviderUsageReceipt, axon_gateway::RouteExecutionReceipt)>,
+    bool,
+) {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return (local_fallback(req), None, true);
+    }
+
+    let system_seg = CanonicalSegment::new(
+        "compaction-system",
+        SegmentKind::System,
+        TrustTier::User,
+        true,
+        COMPACTION_SYSTEM_PROMPT,
+        Vec::new(),
+    );
+    let user_payload = serialize_segments_for_prompt(req);
+    let user_seg = CanonicalSegment::new(
+        format!("compaction-input-turn-{}", req.turn_index),
+        SegmentKind::UserMessage,
+        TrustTier::User,
+        false,
+        user_payload,
+        Vec::new(),
+    );
+    let prefix_bytes = system_seg.content.len() as u64;
+    let prefix_sha256 = system_seg.content_sha256.clone();
+    let plan_fingerprint =
+        sha256_hex(format!("{}:{}", prefix_sha256, user_seg.content_sha256).as_bytes());
+    let plan = PromptPlan {
+        plan_id: Uuid::new_v4(),
+        session_id: req.session_id.clone(),
+        session_mode: SessionMode::WarmSession,
+        model_id: "routed".to_string(),
+        provider_id: "routed".to_string(),
+        stable_prefix_segments: vec![system_seg],
+        dynamic_suffix_segments: vec![user_seg],
+        active_tools: Vec::new(),
+        prefix_bytes,
+        prefix_sha256,
+        plan_fingerprint,
+        compile_duration_us: 0,
+        reused_from_plan_id: None,
+    };
+    let max_output_tokens = (req.max_summary_bytes as u64 / 2).clamp(256, 2048);
+    let gateway_req = GatewayRequest {
+        protocol_version: ProtocolVersion::CURRENT,
+        request_id: Uuid::new_v4(),
+        model: "routed".to_string(),
+        plan,
+        stream: true,
+        max_output_tokens: Some(max_output_tokens),
+        temperature: Some(0.0),
+        reasoning_effort: None,
+        thinking_budget_tokens: None,
+    };
+
+    let call_result = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        router.send_routed_stream(tier, &gateway_req, cancel, |_: OpenAiStreamDelta<'_>| {}),
+    )
+    .await;
+
+    let Ok(Ok(routed)) = call_result else {
+        return (local_fallback(req), None, true);
+    };
+
+    let trimmed = routed.response.output_text.trim();
+    if trimmed.is_empty() {
+        return (local_fallback(req), None, true);
+    }
+    let max_bytes = if req.max_summary_bytes == 0 {
+        MIN_SUMMARY_BYTES
+    } else {
+        req.max_summary_bytes
+    };
+    let summary = truncate_utf8_bytes(trimmed, max_bytes);
+    if summary.trim().is_empty() {
+        return (local_fallback(req), None, true);
+    }
+    let title = resolve_title(req);
+    let key_points = extract_key_points(&summary);
+    (
+        FoldSummaryResult {
+            title,
+            summary,
+            key_points,
+        },
+        Some((routed.response.usage, routed.receipt)),
+        false,
+    )
+}
+
 fn local_fallback(req: &FoldSummaryRequest) -> FoldSummaryResult {
     DeterministicLocalSummarizer
         .summarize_fold(req)

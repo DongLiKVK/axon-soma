@@ -20,8 +20,13 @@ pub use crate::skills_discovery::{
 pub const EXTENSION_CONTRACT_VERSION: u32 = 1;
 
 /// Capabilities guaranteed by this Axon Soma runtime under Contract v1.
-pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] =
-    &["skills.v1", "mcp.stdio.v1", "mcp.http.v1", "hooks.v1"];
+pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &[
+    "skills.v1",
+    "mcp.stdio.v1",
+    "mcp.http.v1",
+    "hooks.v1",
+    "hooks.v2",
+];
 
 /// Frozen Contract v1 capabilities accepted in manifests for compatibility but currently inactive.
 pub const FROZEN_EXTENSION_CAPABILITIES: &[&str] = &["presets.routing.v1", "ui.theme.v1"];
@@ -106,13 +111,18 @@ pub struct ExtensionMcpServerV1 {
     pub timeout_ms: Option<u64>,
 }
 
-/// Lifecycle event supported by declarative `hooks.v1` extensions.
+/// Lifecycle event supported by declarative `hooks.v1` and `hooks.v2` extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEventV1 {
     PreToolUse,
     PostToolUse,
     Stop,
+    SessionStart,
+    UserPromptSubmit,
+    PreCompact,
+    SubagentStop,
+    Notification,
 }
 
 /// Declarative subprocess hook declared by a v1 extension manifest.

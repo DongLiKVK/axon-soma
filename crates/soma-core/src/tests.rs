@@ -1246,6 +1246,7 @@ async fn mutating_write_file_requires_approval_shows_diff_and_applies_only_after
             &appr.approval_id,
             crate::ResolveApprovalRequest {
                 approve: true,
+                scope: crate::ApprovalScope::Once,
                 reason: Some("looks good".to_string()),
                 continue_turn: None,
                 timestamp_ms: 3,
@@ -1316,6 +1317,7 @@ async fn rejected_approval_leaves_workspace_untouched_and_records_audit() {
             &appr_id,
             crate::ResolveApprovalRequest {
                 approve: false,
+                scope: crate::ApprovalScope::Once,
                 reason: Some("unsafe".to_string()),
                 continue_turn: None,
                 timestamp_ms: 3,
@@ -1707,6 +1709,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
             &appr1.approval_id,
             crate::ResolveApprovalRequest {
                 approve: true,
+                scope: crate::ApprovalScope::Once,
                 reason: None,
                 continue_turn: None,
                 timestamp_ms: 3,
@@ -1758,6 +1761,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
             &appr2.approval_id,
             crate::ResolveApprovalRequest {
                 approve: false,
+                scope: crate::ApprovalScope::Once,
                 reason: Some("no thanks".to_string()),
                 continue_turn: None,
                 timestamp_ms: 5,
@@ -1794,6 +1798,7 @@ async fn mutating_approval_and_rejection_automatically_continue_llm_turn() {
             &manual.approval_id,
             crate::ResolveApprovalRequest {
                 approve: true,
+                scope: crate::ApprovalScope::Once,
                 reason: None,
                 continue_turn: None,
                 timestamp_ms: 7,
@@ -2708,6 +2713,7 @@ async fn mcp_stdio_mutating_requires_approval_before_subprocess_call() {
             &pending[0].approval_id,
             crate::ResolveApprovalRequest {
                 approve: true,
+                scope: crate::ApprovalScope::Once,
                 reason: None,
                 continue_turn: None,
                 timestamp_ms: 4,

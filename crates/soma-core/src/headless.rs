@@ -1,7 +1,7 @@
 //! Headless CLI runner for automated benchmarks and CI evaluation in Harness v3.
 
 use std::fs;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,9 @@ pub const EXIT_CONFIG_ERROR: i32 = 5;
 
 /// Default wall-clock timeout for a single headless run in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
+
+/// Maximum bytes read from piped stdin when combined with `-p` or used directly (128 KiB).
+pub const MAX_PIPED_STDIN_BYTES: usize = 128 * 1024;
 
 /// Output serialization format for `soma-core run`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -97,6 +100,47 @@ pub struct HeadlessRunArgs {
     /// Disable connecting to the local `axon-rs` compute engine.
     #[arg(long)]
     pub no_engine: bool,
+
+    /// Continue the most recently updated session stored in `--data-dir`.
+    #[arg(long = "continue")]
+    pub continue_latest: bool,
+
+    /// Resume an existing persisted session by ID (fails if not found).
+    #[arg(long)]
+    pub resume: Option<String>,
+
+    /// Execute inside a newly created isolated git worktree (`soma-ci/<name>`).
+    #[arg(long)]
+    pub worktree: Option<String>,
+
+    /// Comma-separated allowlist of tool names permitted during this run.
+    #[arg(long, value_delimiter = ',')]
+    pub allowed_tools: Vec<String>,
+
+    /// Comma-separated denylist of tool names blocked during this run.
+    #[arg(long, value_delimiter = ',')]
+    pub disallowed_tools: Vec<String>,
+
+    /// Hard spending cap in USD for this run (returns exit code 3 when exceeded).
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
+
+    /// Path to a JSON Schema file used to validate the final assistant output.
+    #[arg(long)]
+    pub json_schema: Option<PathBuf>,
+}
+
+/// Summary of an isolated git worktree created for `soma-core run --worktree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadlessWorktreeSummary {
+    pub name: String,
+    pub branch: String,
+    pub path: String,
+    pub clean: bool,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    pub diff_stat: String,
+    pub diff_preview: String,
 }
 
 /// Structured event emitted during a headless run (`json` / `jsonl`).
@@ -148,6 +192,12 @@ pub struct HeadlessRunReport {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_tax: Option<HarnessTaxSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<HeadlessWorktreeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_valid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
     pub events: Vec<HeadlessEvent>,
 }
 
@@ -363,14 +413,21 @@ fn build_error_report(
         output_text: None,
         error: Some(error),
         harness_tax: Some(harness_tax),
+        worktree: None,
+        schema_valid: None,
+        estimated_cost_usd: None,
         events,
     }
 }
 
-/// Resolves the prompt from `--prompt` or `--prompt-file` (`-` reads stdin).
+/// Resolves the prompt from `--prompt`, `--prompt-file` (`-` reads stdin), and optional piped stdin.
 ///
-/// Rejects missing, conflicting, unreadable, or empty/whitespace-only prompts.
-pub fn resolve_prompt(args: &HeadlessRunArgs, stdin_text: Option<&str>) -> Result<String, String> {
+/// When both `--prompt` and non-empty piped stdin are provided, stdin is wrapped inside a bounded
+/// `<piped_stdin_context>` block ahead of the prompt text.
+pub fn resolve_prompt_with_piped_stdin(
+    args: &HeadlessRunArgs,
+    piped_stdin: Option<&str>,
+) -> Result<String, String> {
     if args.prompt.is_some() && args.prompt_file.is_some() {
         return Err("cannot specify both --prompt and --prompt-file".to_string());
     }
@@ -379,12 +436,19 @@ pub fn resolve_prompt(args: &HeadlessRunArgs, stdin_text: Option<&str>) -> Resul
         if prompt.trim().is_empty() {
             return Err("prompt must not be empty".to_string());
         }
+        if let Some(raw_stdin) = piped_stdin.filter(|s| !s.trim().is_empty()) {
+            let (bounded, truncated) = truncate_utf8_bytes(raw_stdin, MAX_PIPED_STDIN_BYTES);
+            return Ok(format!(
+                "<piped_stdin_context bytes=\"{}\" truncated=\"{truncated}\">\n{bounded}\n</piped_stdin_context>\n\n{prompt}",
+                raw_stdin.len()
+            ));
+        }
         return Ok(prompt.clone());
     }
 
     if let Some(ref path) = args.prompt_file {
         let content = if path == Path::new("-") {
-            match stdin_text {
+            match piped_stdin {
                 Some(text) => text.to_string(),
                 None => {
                     let mut buf = String::new();
@@ -408,13 +472,147 @@ pub fn resolve_prompt(args: &HeadlessRunArgs, stdin_text: Option<&str>) -> Resul
         return Ok(content);
     }
 
-    Err("missing prompt: specify --prompt <TEXT> or --prompt-file <PATH|->".to_string())
+    if let Some(raw_stdin) = piped_stdin.filter(|s| !s.trim().is_empty()) {
+        let (bounded, _) = truncate_utf8_bytes(raw_stdin, MAX_PIPED_STDIN_BYTES);
+        return Ok(bounded);
+    }
+
+    Err(
+        "missing prompt: specify --prompt <TEXT>, --prompt-file <PATH|->, or pipe stdin"
+            .to_string(),
+    )
+}
+
+/// Resolves the prompt from `--prompt` or `--prompt-file` (`-` reads stdin).
+///
+/// Rejects missing, conflicting, unreadable, or empty/whitespace-only prompts.
+pub fn resolve_prompt(args: &HeadlessRunArgs, stdin_text: Option<&str>) -> Result<String, String> {
+    resolve_prompt_with_piped_stdin(args, stdin_text)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn read_piped_stdin_if_available(args: &HeadlessRunArgs) -> Option<String> {
+    if args.prompt_file.is_some() {
+        return None;
+    }
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    // When `-p` is already supplied, probe briefly for a piped stream on a detached thread so an
+    // inherited non-TTY idle pipe (common under CI/test runners without stdin=DEVNULL) cannot hang.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdin.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let first_wait = if args.prompt.is_some() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(10)
+    };
+    let Ok(first) = rx.recv_timeout(first_wait) else {
+        return None;
+    };
+    let mut buf = first;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while buf.len() <= MAX_PIPED_STDIN_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(part) => {
+                let take = part.len().min((MAX_PIPED_STDIN_BYTES + 1) - buf.len());
+                buf.extend_from_slice(&part[..take]);
+                if take < part.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).to_string())
+    }
+}
+
+fn validate_worktree_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.contains('\\')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(format!(
+            "invalid --worktree name '{raw}': use [A-Za-z0-9._/-], no '..' or leading '-'"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn find_latest_session_id(data_dir: &Path) -> Result<String, String> {
+    let sessions_dir = data_dir.join("sessions");
+    let entries = fs::read_dir(&sessions_dir).map_err(|_| {
+        format!(
+            "no sessions directory found at '{}'",
+            sessions_dir.display()
+        )
+    })?;
+    let mut latest: Option<(SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if latest.as_ref().is_none_or(|(t, _)| mtime >= *t) {
+            latest = Some((mtime, stem.to_string()));
+        }
+    }
+    latest
+        .map(|(_, id)| id)
+        .ok_or_else(|| "no existing sessions found to --continue".to_string())
 }
 
 /// Executes a headless run using process environment variables and the default user config path.
 pub async fn execute_headless_run(args: HeadlessRunArgs) -> HeadlessRunReport {
     let user_cfg = crate::config::default_user_config_path();
-    execute_headless_run_with_env(args, user_cfg.as_deref(), |k| std::env::var(k).ok()).await
+    let piped = read_piped_stdin_if_available(&args);
+    execute_headless_run_with_env_and_stdin(args, user_cfg.as_deref(), piped.as_deref(), |k| {
+        std::env::var(k).ok()
+    })
+    .await
 }
 
 /// Executes a headless run with an injectable environment lookup and user config path.
@@ -428,11 +626,20 @@ pub async fn execute_headless_run_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    execute_headless_run_with_env_and_stdin(args, user_config_path, None, env_lookup).await
+}
+
+/// Executes a headless run with injectable user config path, piped stdin text, and env lookup.
+pub async fn execute_headless_run_with_env_and_stdin<F>(
+    args: HeadlessRunArgs,
+    user_config_path: Option<&Path>,
+    piped_stdin: Option<&str>,
+    env_lookup: F,
+) -> HeadlessRunReport
+where
+    F: Fn(&str) -> Option<String>,
+{
     let started = Instant::now();
-    let session_id = args
-        .session
-        .clone()
-        .unwrap_or_else(|| format!("headless-{}", Uuid::new_v4()));
     let fallback_model = args
         .model
         .as_deref()
@@ -440,6 +647,52 @@ where
         .filter(|s| !s.is_empty())
         .unwrap_or("unconfigured")
         .to_string();
+    let mode_label = args
+        .permission_mode
+        .clone()
+        .unwrap_or_else(|| PermissionMode::SafeAuto.as_str().to_string());
+
+    // Validate mutually exclusive session selection flags.
+    let explicit_selectors = usize::from(args.continue_latest)
+        + usize::from(args.resume.is_some())
+        + usize::from(args.session.is_some());
+    if explicit_selectors > 1 {
+        return build_error_report(
+            EXIT_CONFIG_ERROR,
+            "invalid".to_string(),
+            fallback_model,
+            mode_label,
+            "cannot combine --continue, --resume, and --session".to_string(),
+            Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+        );
+    }
+
+    let (session_id, must_exist) = if args.continue_latest {
+        match find_latest_session_id(&args.data_dir) {
+            Ok(id) => (id, true),
+            Err(err) => {
+                return build_error_report(
+                    EXIT_CONFIG_ERROR,
+                    "continue".to_string(),
+                    fallback_model,
+                    mode_label,
+                    err,
+                    Vec::new(),
+                    empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+                );
+            }
+        }
+    } else if let Some(ref resume_id) = args.resume {
+        (resume_id.clone(), true)
+    } else {
+        (
+            args.session
+                .clone()
+                .unwrap_or_else(|| format!("headless-{}", Uuid::new_v4())),
+            false,
+        )
+    };
 
     if let Err(err) = validate_session_id(&session_id) {
         return build_error_report(
@@ -510,7 +763,105 @@ where
         );
     }
 
-    let prompt = match resolve_prompt(&args, None) {
+    if let Some(budget_usd) = args.max_budget_usd
+        && (!budget_usd.is_finite() || budget_usd <= 0.0)
+    {
+        return build_error_report(
+            EXIT_CONFIG_ERROR,
+            session_id,
+            fallback_model,
+            cli_permission_mode
+                .unwrap_or(PermissionMode::SafeAuto)
+                .as_str()
+                .to_string(),
+            format!("--max-budget-usd must be a positive finite number, got {budget_usd}"),
+            Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+        );
+    }
+
+    let json_schema = match args.json_schema.as_deref() {
+        Some(schema_path) => {
+            let raw = match fs::read_to_string(schema_path) {
+                Ok(text) => text,
+                Err(err) => {
+                    return build_error_report(
+                        EXIT_CONFIG_ERROR,
+                        session_id,
+                        fallback_model,
+                        cli_permission_mode
+                            .unwrap_or(PermissionMode::SafeAuto)
+                            .as_str()
+                            .to_string(),
+                        format!(
+                            "failed to read --json-schema '{}': {err}",
+                            schema_path.display()
+                        ),
+                        Vec::new(),
+                        empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+                    );
+                }
+            };
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(val) if val.is_object() => Some(val),
+                Ok(_) => {
+                    return build_error_report(
+                        EXIT_CONFIG_ERROR,
+                        session_id,
+                        fallback_model,
+                        cli_permission_mode
+                            .unwrap_or(PermissionMode::SafeAuto)
+                            .as_str()
+                            .to_string(),
+                        "--json-schema file must contain a top-level JSON object".to_string(),
+                        Vec::new(),
+                        empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+                    );
+                }
+                Err(err) => {
+                    return build_error_report(
+                        EXIT_CONFIG_ERROR,
+                        session_id,
+                        fallback_model,
+                        cli_permission_mode
+                            .unwrap_or(PermissionMode::SafeAuto)
+                            .as_str()
+                            .to_string(),
+                        format!("invalid JSON in --json-schema file: {err}"),
+                        Vec::new(),
+                        empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+
+    if must_exist {
+        let session_path = args
+            .data_dir
+            .join("sessions")
+            .join(format!("{session_id}.jsonl"));
+        if !session_path.is_file() {
+            return build_error_report(
+                EXIT_CONFIG_ERROR,
+                session_id.clone(),
+                fallback_model,
+                cli_permission_mode
+                    .unwrap_or(PermissionMode::SafeAuto)
+                    .as_str()
+                    .to_string(),
+                format!(
+                    "session '{session_id}' not found in '{}'",
+                    args.data_dir.display()
+                ),
+                Vec::new(),
+                empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
+            );
+        }
+    }
+
+    let mut prompt = match resolve_prompt_with_piped_stdin(&args, piped_stdin) {
         Ok(text) => text,
         Err(err) => {
             return build_error_report(
@@ -597,6 +948,65 @@ where
         fallback_provenance.map_or("none", provenance_label)
     };
 
+    let created_worktree = if let Some(ref raw_wt_name) = args.worktree {
+        let wt_name = match validate_worktree_name(raw_wt_name) {
+            Ok(n) => n,
+            Err(err) => {
+                return build_error_report(
+                    EXIT_CONFIG_ERROR,
+                    session_id,
+                    model_id,
+                    permission_mode_str,
+                    err,
+                    Vec::new(),
+                    empty_error_harness_tax(
+                        started.elapsed().as_millis() as u64,
+                        error_provenance_label,
+                    ),
+                );
+            }
+        };
+        let base_ws = args
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| args.data_dir.clone());
+        let safe_dir = wt_name.replace('/', "__");
+        let target_dir = args.data_dir.join("worktrees").join(safe_dir);
+        let branch_name = format!("soma-ci/{wt_name}");
+        match crate::create_isolated_git_worktree(&base_ws, &target_dir, &branch_name) {
+            Ok(wt) => Some((wt_name, wt)),
+            Err(err) => {
+                return build_error_report(
+                    EXIT_CONFIG_ERROR,
+                    session_id,
+                    model_id,
+                    permission_mode_str,
+                    err.to_string(),
+                    Vec::new(),
+                    empty_error_harness_tax(
+                        started.elapsed().as_millis() as u64,
+                        error_provenance_label,
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let effective_workspace = created_worktree
+        .as_ref()
+        .map(|(_, wt)| wt.worktree_path.clone())
+        .or_else(|| args.workspace.clone());
+
+    let budget_limits = BudgetLimits {
+        hard_cost_micros_limit: args
+            .max_budget_usd
+            .and_then(axon_budget::usd_to_micros_ceil),
+        ..BudgetLimits::default()
+    };
+
     let engine = if args.no_engine {
         None
     } else {
@@ -609,10 +1019,10 @@ where
 
     let bridge = match SessionBridge::open(BridgeConfig {
         data_dir: args.data_dir.clone(),
-        workspace_root: args.workspace.clone(),
+        workspace_root: effective_workspace,
         gateway: gateway_config.clone(),
         engine,
-        budget_limits: BudgetLimits::default(),
+        budget_limits,
     }) {
         Ok(bridge) => bridge,
         Err(err) => {
@@ -684,6 +1094,49 @@ where
     let effective_max_rounds = args.max_rounds.or(resolved.config.max_auto_tool_rounds);
     if let Some(rounds) = effective_max_rounds {
         bridge.set_max_auto_tool_rounds(rounds);
+    }
+
+    // Apply --allowed-tools / --disallowed-tools strictly through WorkspacePermissionRules.
+    let allowed_set: Vec<String> = args
+        .allowed_tools
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let disallowed_set: Vec<String> = args
+        .disallowed_tools
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !allowed_set.is_empty() || !disallowed_set.is_empty() {
+        let mut rules = bridge.permission_rules();
+        for t in &disallowed_set {
+            if !rules.deny_tools.iter().any(|d| d == t) {
+                rules.deny_tools.push(t.clone());
+            }
+        }
+        if !allowed_set.is_empty()
+            && let Ok(overview) = bridge.tools_overview()
+        {
+            for tool in overview.tools {
+                if !allowed_set.iter().any(|a| a == &tool.name)
+                    && !rules.deny_tools.iter().any(|d| d == &tool.name)
+                {
+                    rules.deny_tools.push(tool.name);
+                }
+            }
+        }
+        bridge.apply_runtime_permission_rules(rules);
+    }
+
+    if let Some(ref schema) = json_schema
+        && !dry_run
+    {
+        let schema_str = serde_json::to_string(schema).unwrap_or_default();
+        prompt.push_str(&format!(
+            "\n\nRespond with ONLY valid JSON matching this JSON Schema:\n{schema_str}"
+        ));
     }
 
     let create_res = bridge.create_session(CreateSessionRequest {
@@ -787,7 +1240,7 @@ where
 
     let turn_req = SubmitTurnRequest {
         content: prompt,
-        requested_tool_names: Vec::new(),
+        requested_tool_names: allowed_set.clone(),
         memory_query: None,
         dry_run,
         stream: false,
@@ -820,6 +1273,43 @@ where
         &[]
     };
     let wall_clock_ms = started.elapsed().as_millis() as u64;
+    let worktree_summary = created_worktree.as_ref().and_then(|(name, wt)| {
+        crate::inspect_worktree_diff(&wt.worktree_path, Some(wt.branch.clone()), &[])
+            .ok()
+            .map(|rev| HeadlessWorktreeSummary {
+                name: name.clone(),
+                branch: wt.branch.clone(),
+                path: rev.worktree_path,
+                clean: rev.clean,
+                changed_files: rev.changed_files,
+                diff_stat: rev.diff_stat,
+                diff_preview: rev.diff_preview,
+            })
+    });
+    let total_estimated_cost_usd: f64 = run_calls.iter().filter_map(|c| c.estimated_cost_usd).sum();
+    let estimated_cost_opt = (!run_calls.is_empty() && total_estimated_cost_usd > 0.0)
+        .then_some(total_estimated_cost_usd);
+    // For --max-budget-usd enforcement on simulated/mock CI runs where honest provenance omits
+    // real billed USD, compute a separate guard-only estimate without spoofing provenance or
+    // `estimated_cost_usd`.
+    let pricing_catalog = axon_budget::ModelPricingCatalog::builtin();
+    let budget_guard_cost_usd: f64 = run_calls
+        .iter()
+        .map(|c| {
+            c.estimated_cost_usd
+                .or_else(|| {
+                    pricing_catalog.lookup(&c.model_id).map(|entry| {
+                        let t = axon_budget::EffectiveBilledTokens::from_call_record(c);
+                        (t.uncached_input_tokens as f64 / 1_000_000.0) * entry.input_per_1m
+                            + (t.cached_input_tokens as f64 / 1_000_000.0)
+                                * entry.cached_input_per_1m
+                            + (t.cache_write_tokens as f64 / 1_000_000.0) * entry.cache_write_per_1m
+                            + (t.output_tokens as f64 / 1_000_000.0) * entry.output_per_1m
+                    })
+                })
+                .unwrap_or(0.0)
+        })
+        .sum();
 
     match turn_result {
         Err(_) => {
@@ -919,6 +1409,9 @@ where
                     output_text: outcome.output_text,
                     error: Some(err_msg),
                     harness_tax: Some(harness_tax),
+                    worktree: worktree_summary,
+                    schema_valid: None,
+                    estimated_cost_usd: estimated_cost_opt,
                     events,
                 };
             }
@@ -980,6 +1473,7 @@ where
                         "compacted": outcome.compacted,
                         "output_text": summary_text,
                         "harness_tax": harness_tax,
+                        "worktree": worktree_summary,
                     }),
                 ));
                 return HeadlessRunReport {
@@ -992,9 +1486,84 @@ where
                     output_text: Some(summary_text),
                     error: None,
                     harness_tax: Some(harness_tax),
+                    worktree: worktree_summary,
+                    schema_valid: None,
+                    estimated_cost_usd: estimated_cost_opt,
                     events,
                 };
             }
+
+            // Deterministic --max-budget-usd enforcement (exit code 3).
+            if let Some(max_usd) = args.max_budget_usd
+                && budget_guard_cost_usd > max_usd
+            {
+                let err_msg = format!(
+                    "budget exceeded: estimated cost ${budget_guard_cost_usd:.6} > --max-budget-usd ${max_usd:.6}"
+                );
+                let mut rep = build_error_report(
+                    EXIT_LIMIT_EXCEEDED,
+                    session_id,
+                    model_id,
+                    permission_mode_str,
+                    err_msg,
+                    events,
+                    harness_tax,
+                );
+                rep.output_text = outcome.output_text;
+                rep.worktree = worktree_summary;
+                rep.estimated_cost_usd = estimated_cost_opt;
+                return rep;
+            }
+
+            // Deterministic --json-schema validation on final output.
+            let schema_valid = if let Some(ref schema) = json_schema {
+                let text = outcome.output_text.as_deref().unwrap_or("");
+                match crate::json_schema::extract_json_value(text) {
+                    Ok(val) => {
+                        let errs = crate::json_schema::validate_json_schema(schema, &val);
+                        if errs.is_empty() {
+                            Some(true)
+                        } else {
+                            let err_msg = format!(
+                                "output failed --json-schema validation: {}",
+                                errs.join("; ")
+                            );
+                            let mut rep = build_error_report(
+                                EXIT_GATEWAY_ERROR,
+                                session_id,
+                                model_id,
+                                permission_mode_str,
+                                err_msg,
+                                events,
+                                harness_tax,
+                            );
+                            rep.output_text = outcome.output_text;
+                            rep.worktree = worktree_summary;
+                            rep.schema_valid = Some(false);
+                            rep.estimated_cost_usd = estimated_cost_opt;
+                            return rep;
+                        }
+                    }
+                    Err(err) => {
+                        let mut rep = build_error_report(
+                            EXIT_GATEWAY_ERROR,
+                            session_id,
+                            model_id,
+                            permission_mode_str,
+                            format!("output failed --json-schema extraction: {err}"),
+                            events,
+                            harness_tax,
+                        );
+                        rep.output_text = outcome.output_text;
+                        rep.worktree = worktree_summary;
+                        rep.schema_valid = Some(false);
+                        rep.estimated_cost_usd = estimated_cost_opt;
+                        return rep;
+                    }
+                }
+            } else {
+                None
+            };
 
             events.push(make_event(
                 &session_id,
@@ -1009,6 +1578,9 @@ where
                     "output_text": outcome.output_text,
                     "usage": outcome.usage,
                     "harness_tax": harness_tax,
+                    "worktree": worktree_summary,
+                    "schema_valid": schema_valid,
+                    "estimated_cost_usd": estimated_cost_opt,
                 }),
             ));
             HeadlessRunReport {
@@ -1021,6 +1593,9 @@ where
                 output_text: outcome.output_text,
                 error: None,
                 harness_tax: Some(harness_tax),
+                worktree: worktree_summary,
+                schema_valid,
+                estimated_cost_usd: estimated_cost_opt,
                 events,
             }
         }
@@ -1263,6 +1838,13 @@ mod tests {
             timeout_secs: Some(30),
             output_format: HeadlessOutputFormat::Json,
             no_engine: true,
+            continue_latest: false,
+            resume: None,
+            worktree: None,
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            max_budget_usd: None,
+            json_schema: None,
         }
     }
 

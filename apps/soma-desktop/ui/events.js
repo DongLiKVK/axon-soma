@@ -188,7 +188,7 @@
         UI.renderSessions();
         break;
       case "approval_resolved":
-        UI.markApprovalResolved(ev.approval_id, ev.approved, ev.reason);
+        UI.markApprovalResolved(ev.approval_id, ev.approved, ev.reason, ev.scope);
         if (ev.session_id) {
           const meta = UI.getSessionMeta(ev.session_id);
           meta.pendingApprovals =
@@ -198,6 +198,89 @@
         }
         UI.renderSessions();
         break;
+      case "model_tier_switched": {
+        if (ev.session_id === state.activeSessionId) {
+          state.modelTier = String(ev.tier || "executor");
+          const sel = $("composer-tier-select");
+          if (sel) {
+            sel.value = state.modelTier;
+            sel.title = `模型路由档位: ${state.modelTier}${ev.model_id ? ` · ${ev.model_id}` : ""}`;
+          }
+        }
+        UI.appendFeed(
+          "system",
+          "MODEL TIER SWITCHED",
+          `${ev.tier} (${ev.model_id || "default"})`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        showToast(`模型档位已切换：${ev.tier}`);
+        break;
+      }
+      case "plan_review_proposed":
+        UI.renderPlanReviewCard(ev.plan);
+        showToast("收到新的待审计划");
+        break;
+      case "plan_review_resolved": {
+        UI.markPlanReviewResolved(
+          ev.plan_id,
+          ev.approved,
+          ev.permission_mode,
+          ev.feedback
+        );
+        if (ev.session_id) {
+          UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
+        }
+        if (ev.session_id === state.activeSessionId && ev.permission_mode) {
+          const topPerm = $("topbar-permission-pill-label");
+          if (topPerm) topPerm.textContent = String(ev.permission_mode);
+          const geekPerm = $("geek-permission-pill-label");
+          if (geekPerm) geekPerm.textContent = String(ev.permission_mode);
+        }
+        UI.refreshActiveDetail();
+        break;
+      }
+      case "reflection_completed":
+        UI.appendFeed(
+          "memory",
+          "REFLECTION COMPLETED",
+          `候选教训总数: ${ev.candidate_count ?? 0}（新增 ${ev.new_candidates ?? 0}）`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        showToast(`反思完成：新增 ${ev.new_candidates ?? 0} 条候选记忆`);
+        if ($("pane-memory") && $("pane-memory").classList.contains("is-active")) {
+          UI.refreshEvolvedCandidates();
+        }
+        break;
+      case "memory_candidate_updated":
+        UI.appendFeed(
+          "memory",
+          "MEMORY CANDIDATE UPDATED",
+          `${ev.candidate_id} -> ${ev.status}`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        if ($("pane-memory") && $("pane-memory").classList.contains("is-active")) {
+          UI.refreshEvolvedCandidates();
+        }
+        break;
+      case "notification": {
+        const isErr = ev.kind === "error" || ev.kind === "warning";
+        showToast(String(ev.message || ev.kind || "通知"), isErr);
+        UI.appendFeed(
+          ev.kind === "error" ? "error" : "system",
+          `NOTIFICATION · ${ev.kind || "info"}`,
+          String(ev.message || ""),
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
+      }
       case "tool_call_finished": {
         if (state.toolOutputCard && state.toolOutputCard.callId === ev.call_id) {
           state.toolOutputCard = null;

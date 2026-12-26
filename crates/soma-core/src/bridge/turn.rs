@@ -1,12 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use axon_budget::{CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord};
+use axon_budget::{
+    CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord, usd_to_micros,
+};
 use axon_client_context::ContextAssemblyRequest;
-use axon_gateway::{CancelToken, GatewayError, OpenAiStreamDelta};
+use axon_gateway::{CancelToken, GatewayError, ModelTier, OpenAiStreamDelta};
 use axon_memory::{MemoryQuery, TrajectoryEventKind, TrajectoryOutcomeEvent};
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
 use axon_protocol::{
@@ -26,8 +28,8 @@ use super::{
     MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS, SessionBridge, tool_args_sha256,
 };
 use crate::{
-    BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, SomaError,
-    SubmitTurnRequest, TurnOutcome,
+    BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
+    PlanSessionState, SomaError, SubmitTurnRequest, TurnOutcome,
 };
 
 impl SessionBridge {
@@ -89,6 +91,24 @@ impl SessionBridge {
             .unwrap_or_else(|| self.max_auto_tool_rounds())
             .clamp(1, MAX_ALLOWED_AUTO_TOOL_ROUNDS);
 
+        if !req.dry_run {
+            let prompt_hook = self.run_session_hooks(
+                session_id,
+                HookEventV1::UserPromptSubmit,
+                None,
+                serde_json::json!({
+                    "event": "user_prompt_submit",
+                    "session_id": session_id,
+                    "content": req.content,
+                }),
+            );
+            if let crate::HookDecision::Deny { reason } = prompt_hook.decision {
+                return Err(SomaError::InvalidRequest(format!(
+                    "blocked by user_prompt_submit hook: {reason}"
+                )));
+            }
+        }
+
         let (outcome, tool_calls) = self
             .execute_llm_round(
                 session_id,
@@ -149,6 +169,8 @@ impl SessionBridge {
     ) -> Result<TurnOutcome, SomaError> {
         let mut round = 0usize;
         let mut doom_guard = DoomLoopGuard::default();
+        let mut consecutive_tool_failures = 0usize;
+        let mut reflected_this_streak = false;
 
         while !tool_calls.is_empty() && round < max_rounds {
             if cancel.is_cancelled() {
@@ -314,6 +336,35 @@ impl SessionBridge {
                 return Ok(outcome);
             }
 
+            if round_records.iter().any(|(_, _, ok)| !*ok) {
+                consecutive_tool_failures += 1;
+                if consecutive_tool_failures >= 2 && !reflected_this_streak {
+                    reflected_this_streak = true;
+                    let prev_count = self.evolver.read().candidates().len();
+                    if let Ok(report) = self.finalize_session_reflection(session_id, timestamp_ms) {
+                        let new_candidates = report.candidates.len().saturating_sub(prev_count);
+                        self.emit(BridgeEvent::ReflectionCompleted {
+                            session_id: session_id.to_string(),
+                            candidate_count: report.candidates.len(),
+                            new_candidates,
+                        });
+                        if !report.candidates.is_empty() {
+                            self.emit_notification(
+                                session_id,
+                                "reflection_completed",
+                                &format!(
+                                    "Auto-reflection distilled {} candidate lesson(s)",
+                                    report.candidates.len()
+                                ),
+                            );
+                        }
+                    }
+                }
+            } else if !round_records.is_empty() {
+                consecutive_tool_failures = 0;
+                reflected_this_streak = false;
+            }
+
             if let Some(doom_reason) = doom_guard.record_round(&round_records) {
                 if let Some(active) = self.sessions.write().get_mut(session_id) {
                     active.trajectory_events.push(TrajectoryOutcomeEvent {
@@ -340,6 +391,16 @@ impl SessionBridge {
                         tags: vec!["doom_loop".to_string(), "retry_exhausted".to_string()],
                     });
                 }
+                let prev_count = self.evolver.read().candidates().len();
+                if let Ok(report) = self.finalize_session_reflection(session_id, timestamp_ms) {
+                    let new_candidates = report.candidates.len().saturating_sub(prev_count);
+                    self.emit(BridgeEvent::ReflectionCompleted {
+                        session_id: session_id.to_string(),
+                        candidate_count: report.candidates.len(),
+                        new_candidates,
+                    });
+                }
+                self.emit_notification(session_id, "doom_loop", &doom_reason);
                 self.emit(BridgeEvent::TurnFailed {
                     session_id: session_id.to_string(),
                     turn_index: outcome.turn_index,
@@ -348,7 +409,14 @@ impl SessionBridge {
                 break;
             }
 
-            if any_pending_approval {
+            let pause_for_user = {
+                let sessions = self.sessions.read();
+                sessions.get(session_id).is_some_and(|active| {
+                    active.pending_question.is_some()
+                        || matches!(active.plan_state, PlanSessionState::AwaitingApproval { .. })
+                })
+            };
+            if any_pending_approval || pause_for_user {
                 break;
             }
 
@@ -391,17 +459,57 @@ impl SessionBridge {
         let active_gateway = if dry_run {
             None
         } else {
-            let guard = self.gateway.read().clone();
-            if guard.is_none() {
-                return Err(SomaError::InvalidRequest(
-                    "gateway is not configured; pass dry_run=true or configure /v1/gateway"
-                        .to_string(),
-                ));
-            }
-            guard
+            self.gateway.read().clone()
         };
+        let active_router = if dry_run {
+            None
+        } else {
+            self.tier_router.read().clone()
+        };
+        if !dry_run && active_gateway.is_none() && active_router.is_none() {
+            return Err(SomaError::InvalidRequest(
+                "gateway is not configured; pass dry_run=true or configure /v1/gateway".to_string(),
+            ));
+        }
 
         let (_, _) = self.ensure_loaded(session_id)?;
+        let (selected_tier, cost_limit_reached) = {
+            let sessions = self.sessions.read();
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            let is_planning = active.permission_mode == PermissionMode::PlanOnly
+                || matches!(active.plan_state, PlanSessionState::Drafting { .. });
+            let tier = if is_planning {
+                ModelTier::Planner
+            } else {
+                active.model_tier
+            };
+            (tier, active.budget.is_hard_cost_limit_reached())
+        };
+        let use_router = active_router.as_ref().is_some_and(|router| {
+            router.tier_config(selected_tier).is_some()
+                || router.tier_config(ModelTier::Fallback).is_some()
+        });
+        if !dry_run && !use_router && active_gateway.is_none() {
+            return Err(SomaError::InvalidRequest(
+                "no configured gateway or matching routing tier available".to_string(),
+            ));
+        }
+        if !dry_run && cost_limit_reached {
+            let msg = "hard cost USD limit reached; refusing further model calls".to_string();
+            let turn_idx = self
+                .sessions
+                .read()
+                .get(session_id)
+                .map_or(1, |a| a.turn_count().max(1));
+            self.emit(BridgeEvent::TurnFailed {
+                session_id: session_id.to_string(),
+                turn_index: turn_idx,
+                error: msg.clone(),
+            });
+            return Err(SomaError::Budget(msg));
+        }
         let ext_fragments = self.extensions.read().active_skill_fragments();
         let ws_root = self.ops.workspace_root();
         let global_dir = crate::config::default_user_config_path()
@@ -418,7 +526,17 @@ impl SessionBridge {
         let skills_catalog_prompt =
             crate::skills_discovery::render_skills_catalog_prompt(&discovered_skills);
         let user_inline_attachments = self.resolve_inline_image_attachments(&attachment_ids);
-        let (turn_index, assembly, gw_req_model, stage_fold_notice) = {
+        let has_explicit_memory_query = memory_query.is_some();
+        let (
+            turn_index,
+            mut assembly,
+            gw_req_model,
+            stage_fold_notice,
+            pending_hook_ctxs,
+            auto_recall_query,
+            session_model_tier,
+            session_perm_mode,
+        ) = {
             let mut sessions = self.sessions.write();
             let active = sessions
                 .get_mut(session_id)
@@ -429,7 +547,9 @@ impl SessionBridge {
                 .as_ref()
                 .map_or(0, |w| w.turn_index);
             let turn_index = active.turn_count().max(prev_wm_turn) + 1;
-            let model_for_gw = active_gateway
+            let tier = active.model_tier;
+            let perm_mode = active.permission_mode;
+            let base_model = active_gateway
                 .as_ref()
                 .map(|gw| {
                     if snap.model_id == "axon-default" || snap.model_id == "unconfigured" {
@@ -439,6 +559,25 @@ impl SessionBridge {
                     }
                 })
                 .unwrap_or_else(|| snap.model_id.clone());
+            let model_for_gw = self.resolve_effective_model_for_tier(selected_tier, &base_model);
+
+            // Build auto-recall query from user input + recent tool error signatures (no lock held later).
+            let auto_recall_query = if !has_explicit_memory_query {
+                let mut parts = Vec::new();
+                if let Some(ref uc) = user_content {
+                    parts.push(uc.trim().to_string());
+                }
+                for ev in active.trajectory_events.iter().rev().take(2) {
+                    if !ev.error_signature.trim().is_empty() {
+                        parts.push(ev.error_signature.trim().to_string());
+                    }
+                }
+                let joined = parts.join(" ");
+                (!joined.trim().is_empty()).then_some(joined)
+            } else {
+                None
+            };
+            let pending_hook_ctxs = std::mem::take(&mut active.pending_hook_contexts);
 
             let mut seen_ids = HashSet::new();
             let mut fragments = Vec::new();
@@ -509,15 +648,16 @@ impl SessionBridge {
             }
             let requested_tools = if !dry_run
                 && requested_tool_names.is_empty()
-                && active_gateway.as_ref().is_some_and(|gw| {
-                    matches!(
-                        gw.api_format,
-                        GatewayApiFormat::OpenaiCompat
-                            | GatewayApiFormat::AnthropicMessages
-                            | GatewayApiFormat::OpenaiResponses
-                            | GatewayApiFormat::GeminiNative
-                    )
-                }) {
+                && (use_router
+                    || active_gateway.as_ref().is_some_and(|gw| {
+                        matches!(
+                            gw.api_format,
+                            GatewayApiFormat::OpenaiCompat
+                                | GatewayApiFormat::AnthropicMessages
+                                | GatewayApiFormat::OpenaiResponses
+                                | GatewayApiFormat::GeminiNative
+                        )
+                    })) {
                 let mut names: Vec<String> =
                     self.ops.all_schemas().into_iter().map(|s| s.name).collect();
                 names.extend(self.mcp.all_schemas().into_iter().map(|s| s.name));
@@ -580,8 +720,63 @@ impl SessionBridge {
                 timestamp_ms,
             )?;
             active.last_plan_id = Some(outcome.plan.plan_id);
-            (turn_index, outcome, model_for_gw, stage_fold_notice)
+            (
+                turn_index,
+                outcome,
+                model_for_gw,
+                stage_fold_notice,
+                pending_hook_ctxs,
+                auto_recall_query,
+                tier,
+                perm_mode,
+            )
         };
+
+        // Append auto-recalled verified memories strictly to dynamic_suffix_segments with
+        // SegmentKind::MemoryRecall + TrustTier::Tool + cacheable=false so stable_prefix_segments
+        // and prefix_sha256 NEVER drift (zero KV-Cache jitter, zero TrustTier::User elevation).
+        if let Some(ref query_text) = auto_recall_query {
+            let hits = self.auto_recall_verified_memories(query_text);
+            for hit in hits {
+                let seg_id = format!("auto-mem-{}", hit.entry.entry_id);
+                if !assembly
+                    .plan
+                    .dynamic_suffix_segments
+                    .iter()
+                    .any(|s| s.segment_id == seg_id)
+                {
+                    assembly
+                        .plan
+                        .dynamic_suffix_segments
+                        .push(CanonicalSegment::new(
+                            seg_id,
+                            SegmentKind::MemoryRecall,
+                            TrustTier::Tool,
+                            false,
+                            hit.entry.content,
+                            Vec::new(),
+                        ));
+                }
+                if !assembly.recalled_memory_ids.contains(&hit.entry.entry_id) {
+                    assembly.recalled_memory_ids.push(hit.entry.entry_id);
+                }
+            }
+        }
+
+        // Inject hooks.v2 additional_context strictly into dynamic_suffix_segments as Tool tier.
+        for (idx, (ext_id, ctx)) in pending_hook_ctxs.into_iter().enumerate() {
+            assembly
+                .plan
+                .dynamic_suffix_segments
+                .push(CanonicalSegment::new(
+                    format!("hook-ctx-{ext_id}-t{turn_index}-{idx}"),
+                    SegmentKind::ToolOutput,
+                    TrustTier::Tool,
+                    false,
+                    ctx,
+                    Vec::new(),
+                ));
+        }
 
         self.emit(BridgeEvent::PromptPlanned {
             session_id: session_id.to_string(),
@@ -609,25 +804,35 @@ impl SessionBridge {
             ));
         }
 
-        let gw = active_gateway
-            .ok_or_else(|| SomaError::InvalidRequest("gateway not configured".to_string()))?;
         let mut gw_req = GatewayRequest {
             protocol_version: ProtocolVersion::CURRENT,
             request_id: Uuid::new_v4(),
             model: gw_req_model,
             plan: assembly.plan.clone(),
             stream: stream
-                || matches!(
-                    gw.api_format,
-                    GatewayApiFormat::OpenaiCompat
-                        | GatewayApiFormat::AnthropicMessages
-                        | GatewayApiFormat::OpenaiResponses
-                        | GatewayApiFormat::GeminiNative
-                ),
+                || use_router
+                || active_gateway.as_ref().is_some_and(|gw| {
+                    matches!(
+                        gw.api_format,
+                        GatewayApiFormat::OpenaiCompat
+                            | GatewayApiFormat::AnthropicMessages
+                            | GatewayApiFormat::OpenaiResponses
+                            | GatewayApiFormat::GeminiNative
+                    )
+                }),
             max_output_tokens: None,
             temperature: None,
-            reasoning_effort: gw.reasoning_effort.clone(),
-            thinking_budget_tokens: gw.thinking_budget_tokens,
+            reasoning_effort: active_gateway
+                .as_ref()
+                .and_then(|gw| gw.reasoning_effort.clone())
+                .or_else(|| match session_model_tier {
+                    axon_gateway::ModelTier::Planner => Some("high".to_string()),
+                    axon_gateway::ModelTier::Fast => Some("low".to_string()),
+                    _ => None,
+                }),
+            thinking_budget_tokens: active_gateway
+                .as_ref()
+                .and_then(|gw| gw.thinking_budget_tokens),
         };
         if let Some(notice) = stage_fold_notice {
             gw_req
@@ -672,42 +877,67 @@ impl SessionBridge {
             }
         };
         let gw_started = Instant::now();
-        let gw_res = match gw.api_format {
-            GatewayApiFormat::OpenaiCompat => {
-                gw.client
-                    .send_openai_chat_stream_cancellable(&gw_req, cancel, on_stream_delta)
-                    .await
+        let (gw_res, resolved_provider_id, api_format_str, route_receipt) = if use_router
+            && let Some(router) = active_router.as_ref()
+        {
+            match router
+                .send_routed_stream(selected_tier, &gw_req, cancel, on_stream_delta)
+                .await
+            {
+                Ok(routed) => {
+                    let prov = routed.receipt.provider_id.clone();
+                    let fmt_str = format!("{:?}", routed.receipt.protocol);
+                    (Ok(routed.response), prov, fmt_str, Some(routed.receipt))
+                }
+                Err(err) => (Err(err), "routed".to_string(), "routed".to_string(), None),
             }
-            GatewayApiFormat::AnthropicMessages => {
-                gw.client
-                    .send_anthropic_messages_stream_cancellable(&gw_req, cancel, on_stream_delta)
-                    .await
-            }
-            GatewayApiFormat::OpenaiResponses => {
-                gw.client
-                    .send_openai_responses_stream_cancellable(&gw_req, cancel, on_stream_delta)
-                    .await
-            }
-            GatewayApiFormat::GeminiNative => {
-                gw.client
-                    .send_gemini_stream_cancellable(&gw_req, cancel, on_stream_delta)
-                    .await
-            }
-            #[allow(deprecated)]
-            GatewayApiFormat::AxonProtocol if stream => {
-                gw.client
-                    .send_stream_with_callback(&gw_req, |chunk| {
-                        first_token_seen.store(true, Ordering::Release);
-                        let _ = delta_tx.send(BridgeEvent::TurnDelta {
-                            session_id: delta_session.clone(),
-                            turn_index,
-                            delta: chunk.to_string(),
-                        });
-                    })
-                    .await
-            }
-            #[allow(deprecated)]
-            GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
+        } else {
+            let gw = active_gateway
+                .ok_or_else(|| SomaError::InvalidRequest("gateway not configured".to_string()))?;
+            let prov = gw.client.config().provider_id.clone();
+            let fmt_str = format!("{:?}", gw.api_format);
+            let res = match gw.api_format {
+                GatewayApiFormat::OpenaiCompat => {
+                    gw.client
+                        .send_openai_chat_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                        .await
+                }
+                GatewayApiFormat::AnthropicMessages => {
+                    gw.client
+                        .send_anthropic_messages_stream_cancellable(
+                            &gw_req,
+                            cancel,
+                            on_stream_delta,
+                        )
+                        .await
+                }
+                GatewayApiFormat::OpenaiResponses => {
+                    gw.client
+                        .send_openai_responses_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                        .await
+                }
+                GatewayApiFormat::GeminiNative => {
+                    gw.client
+                        .send_gemini_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                        .await
+                }
+                #[allow(deprecated)]
+                GatewayApiFormat::AxonProtocol if stream => {
+                    gw.client
+                        .send_stream_with_callback(&gw_req, |chunk| {
+                            first_token_seen.store(true, Ordering::Release);
+                            let _ = delta_tx.send(BridgeEvent::TurnDelta {
+                                session_id: delta_session.clone(),
+                                turn_index,
+                                delta: chunk.to_string(),
+                            });
+                        })
+                        .await
+                }
+                #[allow(deprecated)]
+                GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
+            };
+            (res, prov, fmt_str, None)
         };
         let gw_latency_ms = gw_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         drop(hb_guard);
@@ -742,14 +972,13 @@ impl SessionBridge {
         } else {
             CallUsagePurpose::ToolRound
         };
-        let api_format_str = format!("{:?}", gw.api_format);
-        let call_usage = CallUsageRecord {
+        let mut call_usage = CallUsageRecord {
             call_id: resp.request_id.to_string(),
             session_id: session_id.to_string(),
             turn_index,
             round_index,
             purpose: call_purpose,
-            provider_id: gw.client.config().provider_id.clone(),
+            provider_id: resolved_provider_id.clone(),
             model_id: resp.model.clone(),
             api_format: api_format_str.clone(),
             input_tokens: resp.usage.total_input_tokens,
@@ -762,89 +991,144 @@ impl SessionBridge {
             estimated_cost_usd: None,
             timestamp_ms,
         };
-        {
+        let pricing_catalog = self.pricing_catalog.read().clone();
+        let budget_result = {
             let mut sessions = self.sessions.write();
             let active = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            active
+            match active
                 .budget
-                .record_receipt(&resp.usage, None)
-                .map_err(|err| SomaError::Budget(err.to_string()))?;
-            active.budget.record_call_usage(call_usage.clone());
-            active.cut_usage.observe_receipt(&resp.usage);
-            if !compacted {
-                let _ = active
-                    .calibrator
-                    .record_settled_input_usage(assembly.prefix_identity.clone(), &resp.usage);
+                .record_call_usage_priced(call_usage.clone(), &pricing_catalog)
+            {
+                Ok(priced) => {
+                    call_usage.estimated_cost_usd = priced.computed_cost_usd;
+                    let cost_micros = priced.computed_cost_usd.and_then(usd_to_micros);
+                    active
+                        .budget
+                        .record_receipt(&resp.usage, cost_micros)
+                        .map_err(|err| SomaError::Budget(err.to_string()))?;
+                    active.cut_usage.observe_receipt(&resp.usage);
+                    if !compacted {
+                        let _ = active.calibrator.record_settled_input_usage(
+                            assembly.prefix_identity.clone(),
+                            &resp.usage,
+                        );
+                    }
+                    if let Some(ref receipt) = route_receipt {
+                        let mut fields = BTreeMap::new();
+                        fields.insert(
+                            "requested_tier".to_string(),
+                            serde_json::Value::String(format!("{:?}", receipt.requested_tier)),
+                        );
+                        fields.insert(
+                            "resolved_tier".to_string(),
+                            serde_json::Value::String(format!("{:?}", receipt.resolved_tier)),
+                        );
+                        fields.insert(
+                            "route_id".to_string(),
+                            serde_json::Value::String(receipt.route_id.clone()),
+                        );
+                        fields.insert(
+                            "provider_id".to_string(),
+                            serde_json::Value::String(receipt.provider_id.clone()),
+                        );
+                        fields.insert(
+                            "model_id".to_string(),
+                            serde_json::Value::String(receipt.model_id.clone()),
+                        );
+                        fields.insert(
+                            "failover_count".to_string(),
+                            serde_json::Value::from(receipt.failover_attempts.len() as u64),
+                        );
+                        active.trace.emit(
+                            TraceLevel::Info,
+                            timestamp_ms,
+                            TraceEventKind::Custom {
+                                name: "routing.executed".to_string(),
+                                fields,
+                            },
+                        )?;
+                    }
+                    active.trace.emit(
+                        TraceLevel::Info,
+                        timestamp_ms,
+                        TraceEventKind::UsageObserved {
+                            provider_id: resolved_provider_id.clone(),
+                            model_id: resp.model.clone(),
+                            request_id: resp.request_id,
+                            receipt: resp.usage.clone(),
+                        },
+                    )?;
+                    active.trace.emit(
+                        TraceLevel::Info,
+                        timestamp_ms,
+                        TraceEventKind::CallUsageRecorded {
+                            call_id: call_usage.call_id.clone(),
+                            turn_index: call_usage.turn_index,
+                            round_index: call_usage.round_index,
+                            purpose: format!("{:?}", call_usage.purpose),
+                            provider_id: call_usage.provider_id.clone(),
+                            model_id: call_usage.model_id.clone(),
+                            api_format: api_format_str,
+                            input_tokens: call_usage.input_tokens,
+                            cached_input_tokens: call_usage.cached_input_tokens,
+                            cache_creation_tokens: call_usage.cache_creation_tokens,
+                            output_tokens: call_usage.output_tokens,
+                            reasoning_tokens: call_usage.reasoning_tokens,
+                            latency_ms: call_usage.latency_ms,
+                            provenance: call_usage.provenance,
+                            estimated_cost_usd: call_usage.estimated_cost_usd,
+                        },
+                    )?;
+                    if !resp.output_text.trim().is_empty() || !resp.tool_calls.is_empty() {
+                        let tool_call_metas: Vec<ToolCallMeta> = resp
+                            .tool_calls
+                            .iter()
+                            .map(ToolCallMeta::from_request)
+                            .collect();
+                        let assistant_seg = CanonicalSegment::new(
+                            format!("assistant-t{turn_index}"),
+                            SegmentKind::AssistantMessage,
+                            TrustTier::Agent,
+                            false,
+                            resp.output_text.clone(),
+                            Vec::new(),
+                        )
+                        .with_tool_calls(tool_call_metas);
+                        active.ledger.append_event(
+                            timestamp_ms,
+                            RolloutEvent::TurnAppended {
+                                turn_index,
+                                segments: vec![assistant_seg],
+                            },
+                        )?;
+                    }
+                    active.ledger.append_event(
+                        timestamp_ms,
+                        RolloutEvent::UsageRecorded {
+                            turn_index,
+                            receipt: resp.usage.clone(),
+                        },
+                    )?;
+                    active.ledger.append_event(
+                        timestamp_ms,
+                        RolloutEvent::WatermarkConfirmed {
+                            watermark: watermark.clone(),
+                        },
+                    )?;
+                    Ok(())
+                }
+                Err(err) => Err(SomaError::Budget(err.to_string())),
             }
-            active.trace.emit(
-                TraceLevel::Info,
-                timestamp_ms,
-                TraceEventKind::UsageObserved {
-                    provider_id: gw.client.config().provider_id.clone(),
-                    model_id: resp.model.clone(),
-                    request_id: resp.request_id,
-                    receipt: resp.usage.clone(),
-                },
-            )?;
-            active.trace.emit(
-                TraceLevel::Info,
-                timestamp_ms,
-                TraceEventKind::CallUsageRecorded {
-                    call_id: call_usage.call_id.clone(),
-                    turn_index: call_usage.turn_index,
-                    round_index: call_usage.round_index,
-                    purpose: format!("{:?}", call_usage.purpose),
-                    provider_id: call_usage.provider_id.clone(),
-                    model_id: call_usage.model_id.clone(),
-                    api_format: api_format_str,
-                    input_tokens: call_usage.input_tokens,
-                    cached_input_tokens: call_usage.cached_input_tokens,
-                    cache_creation_tokens: call_usage.cache_creation_tokens,
-                    output_tokens: call_usage.output_tokens,
-                    reasoning_tokens: call_usage.reasoning_tokens,
-                    latency_ms: call_usage.latency_ms,
-                    provenance: call_usage.provenance,
-                    estimated_cost_usd: call_usage.estimated_cost_usd,
-                },
-            )?;
-            if !resp.output_text.trim().is_empty() || !resp.tool_calls.is_empty() {
-                let tool_call_metas: Vec<ToolCallMeta> = resp
-                    .tool_calls
-                    .iter()
-                    .map(ToolCallMeta::from_request)
-                    .collect();
-                let assistant_seg = CanonicalSegment::new(
-                    format!("assistant-t{turn_index}"),
-                    SegmentKind::AssistantMessage,
-                    TrustTier::Agent,
-                    false,
-                    resp.output_text.clone(),
-                    Vec::new(),
-                )
-                .with_tool_calls(tool_call_metas);
-                active.ledger.append_event(
-                    timestamp_ms,
-                    RolloutEvent::TurnAppended {
-                        turn_index,
-                        segments: vec![assistant_seg],
-                    },
-                )?;
-            }
-            active.ledger.append_event(
-                timestamp_ms,
-                RolloutEvent::UsageRecorded {
-                    turn_index,
-                    receipt: resp.usage.clone(),
-                },
-            )?;
-            active.ledger.append_event(
-                timestamp_ms,
-                RolloutEvent::WatermarkConfirmed {
-                    watermark: watermark.clone(),
-                },
-            )?;
+        };
+        if let Err(err) = budget_result {
+            self.emit(BridgeEvent::TurnFailed {
+                session_id: session_id.to_string(),
+                turn_index,
+                error: err.to_string(),
+            });
+            return Err(err);
         }
 
         self.emit(BridgeEvent::CallUsageRecorded {
@@ -858,6 +1142,43 @@ impl SessionBridge {
             usage: resp.usage.clone(),
             confirmed_watermark: watermark.clone(),
         });
+
+        // Auto-surface a Plan Review item when a PlanOnly turn produces an actionable plan
+        // (skip when submit_plan already created a pending review item).
+        let already_has_pending_review = self
+            .sessions
+            .read()
+            .get(session_id)
+            .and_then(|a| a.pending_plan_review.as_ref())
+            .is_some_and(|p| p.status == crate::PlanReviewStatus::Pending);
+        if session_perm_mode == crate::PermissionMode::PlanOnly
+            && !already_has_pending_review
+            && !resp.output_text.trim().is_empty()
+            && resp.tool_calls.is_empty()
+        {
+            let steps: Vec<String> = resp
+                .output_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    line.starts_with("- ")
+                        || line.starts_with("* ")
+                        || line.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            && line.contains(". ")
+                })
+                .take(12)
+                .map(str::to_string)
+                .collect();
+            let _ = self.create_plan_review(
+                session_id,
+                crate::CreatePlanReviewRequest {
+                    title: format!("Plan from Turn #{turn_index}"),
+                    summary: resp.output_text.chars().take(600).collect(),
+                    steps,
+                    timestamp_ms,
+                },
+            );
+        }
 
         Ok((
             TurnOutcome {

@@ -282,6 +282,7 @@ async fn v4_tool_invocation_approval_gate_and_rejection_regression() {
             &reject_id,
             ResolveApprovalRequest {
                 approve: false,
+                scope: soma_core::ApprovalScope::Once,
                 reason: Some("rejected in integration test".to_string()),
                 continue_turn: Some(false),
                 timestamp_ms: 2_020,
@@ -318,6 +319,7 @@ async fn v4_tool_invocation_approval_gate_and_rejection_regression() {
             &approve_id,
             ResolveApprovalRequest {
                 approve: true,
+                scope: soma_core::ApprovalScope::Once,
                 reason: None,
                 continue_turn: Some(false),
                 timestamp_ms: 2_040,
@@ -631,7 +633,7 @@ async fn v4_memory_evolve_blocks_trust_tier_elevation_to_tool_and_user() {
         let promo = bridge
             .promote_evolved_candidate(PromoteCandidateRequest {
                 candidate_id: cid.clone(),
-                target_trust_tier: elevated,
+                target_trust_tier: Some(elevated),
                 regression_cases: Vec::new(),
                 timestamp_ms: 6_030,
             })
@@ -726,7 +728,7 @@ async fn v4_memory_evolve_deterministic_gate_promotes_and_rolls_back_cleanly() {
     let promo = bridge
         .promote_evolved_candidate(PromoteCandidateRequest {
             candidate_id: cid.clone(),
-            target_trust_tier: TrustTier::Agent,
+            target_trust_tier: Some(TrustTier::Agent),
             regression_cases: vec![passing_case],
             timestamp_ms: 7_030,
         })

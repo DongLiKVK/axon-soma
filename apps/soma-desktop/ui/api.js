@@ -138,6 +138,44 @@
 
     writeMemory: (payload) => requestJson("POST", "/v1/memory", payload),
     recallMemory: (payload) => requestJson("POST", "/v1/memory/recall", payload),
+    getLspStatus: () => requestJson("GET", "/v1/lsp/status"),
+    getPlanReview: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/plan-review`),
+    resolvePlanReview: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/plan-review/resolve`,
+        payload
+      ),
+    getModelTier: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/model-tier`),
+    setModelTier: (sessionId, tier) =>
+      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/model-tier`, { tier }),
+    reflectSession: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/reflect`,
+        payload || {}
+      ),
+    listEvolvedCandidates: () => requestJson("GET", "/v1/memory/candidates"),
+    gateEvolvedCandidate: (candidateId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/memory/candidates/${encodeURIComponent(candidateId)}/gate`,
+        payload || {}
+      ),
+    promoteEvolvedCandidate: (candidateId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/memory/candidates/${encodeURIComponent(candidateId)}/promote`,
+        payload || {}
+      ),
+    rollbackEvolvedCandidate: (candidateId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/memory/candidates/${encodeURIComponent(candidateId)}/rollback`,
+        payload || {}
+      ),
     exportAudit: (sessionId) =>
       requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/audit`),
 

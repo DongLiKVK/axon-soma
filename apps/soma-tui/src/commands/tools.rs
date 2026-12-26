@@ -1,4 +1,4 @@
-use soma_core::{InvokeToolRequest, ResolveApprovalRequest};
+use soma_core::{ApprovalScope, InvokeToolRequest, ResolveApprovalRequest};
 use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand};
 
 use crate::now_ms;
@@ -121,6 +121,7 @@ pub(super) async fn execute(
                         &id,
                         &ResolveApprovalRequest {
                             approve: true,
+                            scope: ApprovalScope::Once,
                             reason: None,
                             continue_turn: None,
                             timestamp_ms: now_ms(),
@@ -160,6 +161,7 @@ pub(super) async fn execute(
                         &id,
                         &ResolveApprovalRequest {
                             approve: false,
+                            scope: ApprovalScope::Once,
                             reason: Some("rejected in soma-tui".to_string()),
                             continue_turn: None,
                             timestamp_ms: now_ms(),

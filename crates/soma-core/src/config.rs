@@ -1,9 +1,12 @@
 //! Layered configuration persistence and environment key auto-detection for Harness v3.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use axon_gateway::{GatewayConfig, ProviderAuth};
+use axon_gateway::{
+    GatewayConfig, ModelTier, ModelTierRouter, ProviderAuth, RouteTarget, TierConfig, WireProtocol,
+};
 use axon_ops_adapter::PermissionMode;
 use axon_protocol::UsageProvenance;
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,12 @@ pub const DEFAULT_SANDBOX_PROFILE: &str = "workspace_standard";
 /// Default gateway request timeout in milliseconds.
 pub const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 60_000;
 
+/// Default maximum auto-recalled verified memory hits injected per turn.
+pub const DEFAULT_AUTO_MEMORY_MAX_HITS: usize = 4;
+
+/// Default maximum total bytes of auto-recalled verified memory injected per turn.
+pub const DEFAULT_AUTO_MEMORY_MAX_BYTES: usize = 2_048;
+
 fn default_config_version() -> u32 {
     SOMA_CONFIG_VERSION
 }
@@ -30,6 +39,149 @@ fn default_sandbox_profile() -> String {
 
 fn default_sandbox_fail_closed() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_auto_memory_recall() -> bool {
+    true
+}
+
+fn default_auto_memory_max_hits() -> usize {
+    DEFAULT_AUTO_MEMORY_MAX_HITS
+}
+
+fn default_auto_memory_max_bytes() -> usize {
+    DEFAULT_AUTO_MEMORY_MAX_BYTES
+}
+
+/// Finite, non-negative USD cost limit wrapper that preserves `Eq` via IEEE 754 bit equality.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UsdLimit(pub f64);
+
+impl PartialEq for UsdLimit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for UsdLimit {}
+
+impl UsdLimit {
+    /// Validates that the USD limit is finite and non-negative.
+    pub fn validate(&self) -> Result<(), SomaError> {
+        if !self.0.is_finite() || self.0 < 0.0 {
+            return Err(SomaError::InvalidRequest(format!(
+                "hard_cost_usd_limit must be finite and non-negative, got {}",
+                self.0
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the raw USD float value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// Persisted route target specification for one tier in [`RoutingTiersConfigV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierRouteSpecV1 {
+    pub provider_id: String,
+    pub endpoint_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_format: GatewayApiFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_provenance: Option<UsageProvenance>,
+}
+
+/// Multi-model tiered routing configuration mapping task roles to endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingTiersConfigV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<TierRouteSpecV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<TierRouteSpecV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<TierRouteSpecV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<TierRouteSpecV1>,
+}
+
+impl RoutingTiersConfigV1 {
+    /// Validates `api_key_env` on every configured tier to prevent raw secret persistence.
+    pub fn validate_env_names(&self) -> Result<(), SomaError> {
+        for spec in [&self.planner, &self.executor, &self.fast, &self.fallback]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ref env_name) = spec.api_key_env {
+                validate_api_key_env_name(env_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when no routing tiers are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.planner.is_none()
+            && self.executor.is_none()
+            && self.fast.is_none()
+            && self.fallback.is_none()
+    }
+}
+
+/// Per-language override for the zero-dependency stdio LSP bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspServerOverride {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Persistent configuration for the stdio LSP diagnostic bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspConfigV1 {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub servers: BTreeMap<String, LspServerOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub post_edit_diagnostics: bool,
+}
+
+impl Default for LspConfigV1 {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            servers: BTreeMap::new(),
+            request_timeout_ms: None,
+            post_edit_diagnostics: true,
+        }
+    }
 }
 
 /// Persisted LLM gateway configuration.
@@ -74,6 +226,20 @@ pub struct SomaConfigV1 {
     pub sandbox_container_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_auto_tool_rounds: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_tiers: Option<RoutingTiersConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsp: Option<LspConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_cost_usd_limit: Option<UsdLimit>,
+    #[serde(default = "default_auto_memory_recall")]
+    pub auto_memory_recall: bool,
+    #[serde(default = "default_auto_memory_max_hits")]
+    pub auto_memory_max_hits: usize,
+    #[serde(default = "default_auto_memory_max_bytes")]
+    pub auto_memory_max_bytes: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_tiers: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for SomaConfigV1 {
@@ -88,6 +254,13 @@ impl Default for SomaConfigV1 {
             sandbox_helper_path: None,
             sandbox_container_image: None,
             max_auto_tool_rounds: None,
+            routing_tiers: None,
+            lsp: None,
+            hard_cost_usd_limit: None,
+            auto_memory_recall: true,
+            auto_memory_max_hits: DEFAULT_AUTO_MEMORY_MAX_HITS,
+            auto_memory_max_bytes: DEFAULT_AUTO_MEMORY_MAX_BYTES,
+            model_tiers: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -131,6 +304,20 @@ struct PartialSomaConfigV1 {
     sandbox_container_image: Option<String>,
     #[serde(default)]
     max_auto_tool_rounds: Option<usize>,
+    #[serde(default)]
+    routing_tiers: Option<RoutingTiersConfigV1>,
+    #[serde(default)]
+    lsp: Option<LspConfigV1>,
+    #[serde(default)]
+    hard_cost_usd_limit: Option<UsdLimit>,
+    #[serde(default)]
+    auto_memory_recall: Option<bool>,
+    #[serde(default)]
+    auto_memory_max_hits: Option<usize>,
+    #[serde(default)]
+    auto_memory_max_bytes: Option<usize>,
+    #[serde(default)]
+    model_tiers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -313,6 +500,14 @@ pub fn save_config_to_path(path: &Path, config: &SomaConfigV1) -> Result<(), Som
         validate_api_key_env_name(env_name)?;
     }
 
+    if let Some(ref routing) = config.routing_tiers {
+        routing.validate_env_names()?;
+    }
+
+    if let Some(limit) = config.hard_cost_usd_limit {
+        limit.validate()?;
+    }
+
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|err| {
             SomaError::Io(format!(
@@ -394,6 +589,14 @@ where
         && let Some(ref env_name) = gateway.api_key_env
     {
         validate_api_key_env_name(env_name)?;
+    }
+
+    if let Some(ref routing) = config.routing_tiers {
+        routing.validate_env_names()?;
+    }
+
+    if let Some(limit) = config.hard_cost_usd_limit {
+        limit.validate()?;
     }
 
     if config.gateway.is_none() {
@@ -533,6 +736,42 @@ fn apply_file_layer(
 
     if let Some(rounds) = layer.max_auto_tool_rounds {
         config.max_auto_tool_rounds = Some(rounds);
+    }
+
+    if let Some(routing) = layer.routing_tiers {
+        routing.validate_env_names()?;
+        config.routing_tiers = Some(routing);
+    }
+
+    if let Some(lsp) = layer.lsp {
+        config.lsp = Some(lsp);
+    }
+
+    if let Some(limit) = layer.hard_cost_usd_limit {
+        limit.validate()?;
+        config.hard_cost_usd_limit = Some(limit);
+    }
+
+    if let Some(enabled) = layer.auto_memory_recall {
+        config.auto_memory_recall = enabled;
+    }
+
+    if let Some(hits) = layer.auto_memory_max_hits {
+        config.auto_memory_max_hits = hits.clamp(1, DEFAULT_AUTO_MEMORY_MAX_HITS);
+    }
+
+    if let Some(bytes) = layer.auto_memory_max_bytes {
+        config.auto_memory_max_bytes = bytes.clamp(128, DEFAULT_AUTO_MEMORY_MAX_BYTES);
+    }
+
+    if let Some(tiers) = layer.model_tiers {
+        for (tier, model) in tiers {
+            let k = tier.trim().to_ascii_lowercase();
+            let v = model.trim().to_string();
+            if !k.is_empty() && !v.is_empty() {
+                config.model_tiers.insert(k, v);
+            }
+        }
     }
 
     report.loaded_files.push(path.display().to_string());
@@ -694,6 +933,86 @@ where
     Ok(ProviderAuth::None)
 }
 
+/// Builds a [`ModelTierRouter`] from persisted [`RoutingTiersConfigV1`] using an injectable
+/// environment lookup for resolving `api_key_env` references.
+pub fn build_tier_router_from_config<F>(
+    routing: &RoutingTiersConfigV1,
+    env_lookup: F,
+) -> Result<Option<ModelTierRouter>, SomaError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    routing.validate_env_names()?;
+    let entries = [
+        (ModelTier::Planner, "planner", &routing.planner),
+        (ModelTier::Executor, "executor", &routing.executor),
+        (ModelTier::Fast, "fast", &routing.fast),
+        (ModelTier::Fallback, "fallback", &routing.fallback),
+    ];
+
+    let mut tier_configs = Vec::new();
+    for (tier, route_id, maybe_spec) in entries {
+        let Some(spec) = maybe_spec else {
+            continue;
+        };
+        let protocol = match spec.api_format {
+            GatewayApiFormat::OpenaiCompat => WireProtocol::OpenAiChat,
+            GatewayApiFormat::OpenaiResponses => WireProtocol::OpenAiResponses,
+            GatewayApiFormat::AnthropicMessages => WireProtocol::AnthropicMessages,
+            GatewayApiFormat::GeminiNative => WireProtocol::GeminiNative,
+            GatewayApiFormat::AxonProtocol => {
+                return Err(SomaError::InvalidRequest(format!(
+                    "routing tier '{route_id}' does not support legacy axon_protocol format"
+                )));
+            }
+        };
+        let auth = if let Some(ref env_var) = spec.api_key_env {
+            validate_api_key_env_name(env_var)?;
+            match lookup_non_empty(&env_lookup, env_var) {
+                Some(secret) => ProviderAuth::Bearer(secret),
+                None => ProviderAuth::None,
+            }
+        } else {
+            let mut found = ProviderAuth::None;
+            for auto in AUTO_DETECT_PROVIDERS {
+                if spec.provider_id.eq_ignore_ascii_case(auto.provider_id)
+                    && let Some(secret) = lookup_non_empty(&env_lookup, auto.env_var)
+                {
+                    found = ProviderAuth::Bearer(secret);
+                    break;
+                }
+            }
+            found
+        };
+
+        let gw_cfg = GatewayConfig {
+            provider_id: spec.provider_id.clone(),
+            endpoint_url: spec.endpoint_url.clone(),
+            default_model: spec.model.clone(),
+            auth,
+            timeout_ms: spec.timeout_ms.unwrap_or(DEFAULT_GATEWAY_TIMEOUT_MS),
+            expected_provenance: spec
+                .expected_provenance
+                .unwrap_or(UsageProvenance::RealProviderReceipt),
+        };
+
+        let mut target =
+            RouteTarget::new(route_id, gw_cfg, protocol).with_model(spec.model.clone());
+        if let Some(ref effort) = spec.reasoning_effort {
+            target = target.with_reasoning_effort(effort.clone());
+        }
+        if let Some(budget) = spec.thinking_budget_tokens {
+            target = target.with_thinking_budget_tokens(budget);
+        }
+        tier_configs.push(TierConfig::new(tier, vec![target]));
+    }
+
+    if tier_configs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ModelTierRouter::new(tier_configs)?))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -755,6 +1074,7 @@ mod tests {
             sandbox_helper_path: None,
             sandbox_container_image: None,
             max_auto_tool_rounds: Some(15),
+            ..SomaConfigV1::default()
         };
         save_config_to_path(&user_path, &user_cfg).unwrap();
 
@@ -1022,6 +1342,7 @@ mod tests {
             sandbox_helper_path: None,
             sandbox_container_image: None,
             max_auto_tool_rounds: Some(20),
+            ..SomaConfigV1::default()
         };
 
         let saved_path = save_workspace_config(tmp.path(), &original).unwrap();

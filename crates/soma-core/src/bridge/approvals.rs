@@ -1,24 +1,345 @@
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 use axon_gateway::CancelToken;
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
+use axon_ops_adapter::is_safe_auto_command;
 use axon_protocol::{ExecDecision, ToolCallRequest, ToolCallResult};
 use axon_session::RolloutEvent;
 use uuid::Uuid;
 
 use super::SessionBridge;
 use super::session_ops::validate_session_id;
+use crate::text_match::glob_matches;
 use crate::{
-    ApplyWorktreeRequest, BridgeEvent, ExtensionRecordView, ExtensionsOverview, GitCommitRequest,
-    HookBatchReport, HookDecision, HookEventV1, InstallExtensionRequest, InvokeToolResponse,
-    MAX_ALLOWED_AUTO_TOOL_ROUNDS, PendingToolApproval, PermissionMode, PrDraftRequest,
-    PrDraftResponse, ResolveApprovalRequest, SomaError, ToggleExtensionRequest,
-    WorkspaceActionResponse, WorkspaceGitStatus, WorkspacePermissionRules, run_hooks,
+    ApplyWorktreeRequest, ApprovalScope, BridgeEvent, ExtensionRecordView, ExtensionsOverview,
+    GitCommitRequest, HookBatchReport, HookDecision, HookEventV1, InstallExtensionRequest,
+    InvokeToolResponse, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PendingToolApproval, PermissionMode,
+    PrDraftRequest, PrDraftResponse, ResolveApprovalRequest, SandboxProfile, SomaError,
+    ToggleExtensionRequest, WorkspaceActionResponse, WorkspaceGitStatus, WorkspacePermissionRules,
+    resolve_safe_path, run_hooks, sandbox,
 };
 
 pub(super) enum PreparedToolCall {
     Pending(Box<InvokeToolResponse>),
     Execute(ToolCallRequest),
+}
+
+/// In-memory session-scoped approval grant derived from a user's `ApprovalScope::Session` approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionApprovalGrant {
+    CommandPrefix { tool_name: String, prefix: String },
+    WritePathGlob { tool_name: String, glob: String },
+    ExactTool { tool_name: String },
+}
+
+impl SessionApprovalGrant {
+    pub(super) fn matches(&self, call: &ToolCallRequest) -> bool {
+        match self {
+            Self::CommandPrefix { tool_name, prefix } => {
+                if call.tool_name != *tool_name {
+                    return false;
+                }
+                call.arguments
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|cmd| is_safe_auto_command(cmd, std::slice::from_ref(prefix)))
+            }
+            Self::WritePathGlob { tool_name, glob } => {
+                if call.tool_name != *tool_name {
+                    return false;
+                }
+                let paths = extract_call_write_paths(&call.arguments);
+                !paths.is_empty() && paths.iter().all(|p| glob_matches(glob, p))
+            }
+            Self::ExactTool { tool_name } => call.tool_name == *tool_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LearnedRule {
+    CommandPrefix { tool_name: String, prefix: String },
+    WritePathGlob { tool_name: String, glob: String },
+    ExactTool { tool_name: String },
+}
+
+impl LearnedRule {
+    fn to_session_grant(&self) -> SessionApprovalGrant {
+        match self {
+            Self::CommandPrefix { tool_name, prefix } => SessionApprovalGrant::CommandPrefix {
+                tool_name: tool_name.clone(),
+                prefix: prefix.clone(),
+            },
+            Self::WritePathGlob { tool_name, glob } => SessionApprovalGrant::WritePathGlob {
+                tool_name: tool_name.clone(),
+                glob: glob.clone(),
+            },
+            Self::ExactTool { tool_name } => SessionApprovalGrant::ExactTool {
+                tool_name: tool_name.clone(),
+            },
+        }
+    }
+
+    fn apply_to_workspace_rules(&self, rules: &mut WorkspacePermissionRules) {
+        match self {
+            Self::CommandPrefix { prefix, .. } => {
+                if !rules
+                    .allow_command_prefixes
+                    .iter()
+                    .any(|existing| existing == prefix)
+                {
+                    rules.allow_command_prefixes.push(prefix.clone());
+                }
+            }
+            Self::WritePathGlob { glob, .. } => {
+                if !rules
+                    .allow_write_globs
+                    .iter()
+                    .any(|existing| existing == glob)
+                {
+                    rules.allow_write_globs.push(glob.clone());
+                }
+            }
+            Self::ExactTool { tool_name } => {
+                if !rules
+                    .allow_tools
+                    .iter()
+                    .any(|existing| existing == tool_name)
+                {
+                    rules.allow_tools.push(tool_name.clone());
+                }
+            }
+        }
+    }
+}
+
+const DANGEROUS_RULE_EXECUTABLES: &[&str] = &[
+    "rm",
+    "del",
+    "erase",
+    "rmdir",
+    "rd",
+    "sudo",
+    "su",
+    "doas",
+    "chmod",
+    "chown",
+    "mkfs",
+    "dd",
+    "fdisk",
+    "parted",
+    "format",
+    "shutdown",
+    "reboot",
+    "curl",
+    "wget",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "ssh",
+    "scp",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "cmd",
+    "cmd.exe",
+    "pwsh",
+    "pwsh.exe",
+    "powershell",
+    "powershell.exe",
+    "eval",
+    "exec",
+    "python",
+    "python3",
+    "node",
+    "perl",
+    "ruby",
+];
+
+fn extract_call_write_paths(args: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push(p.replace('\\', "/"));
+    }
+    if let Some(files) = args.get("files").and_then(serde_json::Value::as_array) {
+        for item in files {
+            if let Some(p) = item
+                .get("path")
+                .or_else(|| item.get("file_path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(p.replace('\\', "/"));
+            }
+        }
+    }
+    out
+}
+
+fn is_broad_wildcard(pattern: &str) -> bool {
+    let norm = pattern.trim().replace('\\', "/");
+    norm.is_empty()
+        || matches!(norm.as_str(), "*" | "**" | "**/*" | "." | "./*" | "./**")
+        || norm.starts_with('*')
+}
+
+fn derive_safe_rule(
+    workspace_root: &Path,
+    call: &ToolCallRequest,
+    existing_rules: &WorkspacePermissionRules,
+) -> Result<LearnedRule, SomaError> {
+    match call.tool_name.as_str() {
+        "run_command" | "start_background_command" => {
+            let cmd = call
+                .arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if cmd.is_empty() {
+                return Err(SomaError::InvalidRequest(
+                    "cannot derive approval rule from empty command".to_string(),
+                ));
+            }
+            if cmd.contains(['|', '&', ';', '>', '<', '`', '$', '\n', '\r', '\0']) {
+                return Err(SomaError::InvalidRequest(
+                    "refusing to persist approval rule for chained or shell-interpolated command"
+                        .to_string(),
+                ));
+            }
+            sandbox::validate_command_policy(
+                workspace_root,
+                cmd,
+                SandboxProfile::WorkspaceStandard,
+            )
+            .map_err(|err| {
+                SomaError::InvalidRequest(format!(
+                    "refusing to persist approval rule for unsafe command: {err}"
+                ))
+            })?;
+
+            let tokens: Vec<&str> = cmd.split_whitespace().collect();
+            let first = tokens.first().copied().unwrap_or("");
+            let first_lower = first.to_ascii_lowercase();
+            if first.is_empty()
+                || first.contains('*')
+                || DANGEROUS_RULE_EXECUTABLES.contains(&first_lower.as_str())
+            {
+                return Err(SomaError::InvalidRequest(format!(
+                    "refusing to persist broad or dangerous command rule for '{first}'"
+                )));
+            }
+            if first_lower == "git"
+                && let Some(sub) = tokens.get(1).map(|s| s.to_ascii_lowercase())
+                && matches!(sub.as_str(), "push" | "reset" | "clean" | "rebase")
+            {
+                return Err(SomaError::InvalidRequest(format!(
+                    "refusing to persist approval rule for mutating git subcommand 'git {sub}'"
+                )));
+            }
+
+            let prefix = if let Some(second) = tokens.get(1)
+                && !second.starts_with('-')
+                && !second.contains('*')
+                && !second.contains('/')
+                && !second.contains('\\')
+            {
+                format!("{first} {second}")
+            } else {
+                first.to_string()
+            };
+            if is_broad_wildcard(&prefix) {
+                return Err(SomaError::InvalidRequest(
+                    "refusing to persist wildcard command rule".to_string(),
+                ));
+            }
+            if existing_rules.deny_command_prefixes.iter().any(|deny| {
+                prefix
+                    .to_ascii_lowercase()
+                    .starts_with(&deny.to_ascii_lowercase())
+            }) {
+                return Err(SomaError::InvalidRequest(format!(
+                    "refusing to allow command prefix '{prefix}' that overlaps a deny rule"
+                )));
+            }
+            Ok(LearnedRule::CommandPrefix {
+                tool_name: call.tool_name.clone(),
+                prefix,
+            })
+        }
+        "edit_file" | "write_file" | "multi_replace" => {
+            let paths = extract_call_write_paths(&call.arguments);
+            let Some(first_rel) = paths.first() else {
+                return Err(SomaError::InvalidRequest(
+                    "cannot derive write approval rule without target path".to_string(),
+                ));
+            };
+            for rel in &paths {
+                let _ = resolve_safe_path(workspace_root, rel, true)?;
+                if existing_rules
+                    .deny_write_globs
+                    .iter()
+                    .any(|g| glob_matches(g, rel))
+                {
+                    return Err(SomaError::InvalidRequest(format!(
+                        "refusing to allow write path '{rel}' matching deny_write_globs"
+                    )));
+                }
+            }
+            let glob = match first_rel.rsplit_once('/') {
+                Some((dir, _)) if !dir.trim().is_empty() && dir != "." => {
+                    format!("{dir}/*")
+                }
+                _ => first_rel.clone(),
+            };
+            if is_broad_wildcard(&glob) {
+                return Err(SomaError::InvalidRequest(format!(
+                    "refusing to persist overly broad write glob '{glob}'"
+                )));
+            }
+            Ok(LearnedRule::WritePathGlob {
+                tool_name: call.tool_name.clone(),
+                glob,
+            })
+        }
+        other => {
+            if is_broad_wildcard(other) {
+                return Err(SomaError::InvalidRequest(
+                    "refusing to persist wildcard tool rule".to_string(),
+                ));
+            }
+            Ok(LearnedRule::ExactTool {
+                tool_name: other.to_string(),
+            })
+        }
+    }
+}
+
+fn scope_as_str(scope: ApprovalScope) -> &'static str {
+    match scope {
+        ApprovalScope::Once => "once",
+        ApprovalScope::Session => "session",
+        ApprovalScope::AlwaysRule => "always_rule",
+    }
+}
+
+fn rule_source_for_scope(scope: ApprovalScope) -> &'static str {
+    match scope {
+        ApprovalScope::Once => "once",
+        ApprovalScope::Session => "session_grant",
+        ApprovalScope::AlwaysRule => "workspace_rule",
+    }
 }
 
 impl SessionBridge {
@@ -46,6 +367,35 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
+
+        // Peek first so a rejected AlwaysRule/Session grant leaves the approval pending cleanly.
+        let pending_copy = {
+            let sessions = self.sessions.read();
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active
+                .pending_approvals
+                .get(approval_id)
+                .cloned()
+                .ok_or_else(|| {
+                    SomaError::SessionNotFound(format!("approval not found: {approval_id}"))
+                })?
+        };
+
+        let learned_rule = if req.approve && req.scope != ApprovalScope::Once {
+            let existing = self.ops.workspace_rules();
+            let rule = derive_safe_rule(&self.ops.workspace_root(), &pending_copy.call, &existing)?;
+            if req.scope == ApprovalScope::AlwaysRule {
+                let mut updated = existing;
+                rule.apply_to_workspace_rules(&mut updated);
+                let _ = self.save_permission_rules(updated)?;
+            }
+            Some(rule)
+        } else {
+            None
+        };
+
         let (approval, turn_index, has_remaining_approvals) = {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -57,6 +407,40 @@ impl SessionBridge {
                 .ok_or_else(|| {
                     SomaError::SessionNotFound(format!("approval not found: {approval_id}"))
                 })?;
+            if let Some(ref rule) = learned_rule
+                && req.scope == ApprovalScope::Session
+            {
+                let grant = rule.to_session_grant();
+                if !active.session_grants.contains(&grant) {
+                    active.session_grants.push(grant);
+                }
+            }
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "approval_id".to_string(),
+                serde_json::Value::String(approval_id.to_string()),
+            );
+            fields.insert(
+                "tool_name".to_string(),
+                serde_json::Value::String(found.call.tool_name.clone()),
+            );
+            fields.insert("approved".to_string(), serde_json::Value::Bool(req.approve));
+            fields.insert(
+                "scope".to_string(),
+                serde_json::Value::String(scope_as_str(req.scope).to_string()),
+            );
+            fields.insert(
+                "rule_source".to_string(),
+                serde_json::Value::String(rule_source_for_scope(req.scope).to_string()),
+            );
+            active.trace.emit(
+                TraceLevel::Info,
+                req.timestamp_ms,
+                TraceEventKind::Custom {
+                    name: "approval.resolved".to_string(),
+                    fields,
+                },
+            )?;
             let turn_idx = active.turn_count();
             let remaining = !active.pending_approvals.is_empty();
             (found, turn_idx, remaining)
@@ -66,6 +450,7 @@ impl SessionBridge {
             session_id: session_id.to_string(),
             approval_id: approval_id.to_string(),
             approved: req.approve,
+            scope: req.scope,
             reason: req.reason.clone(),
         });
 
@@ -125,7 +510,7 @@ impl SessionBridge {
         };
 
         let want_continue = req.continue_turn.unwrap_or(approval.origin_from_llm);
-        if want_continue && !has_remaining_approvals && self.gateway.read().is_some() {
+        if want_continue && !has_remaining_approvals && self.has_any_model_route() {
             if cancel.is_cancelled() {
                 self.emit(BridgeEvent::TurnCancelled {
                     session_id: session_id.to_string(),
@@ -181,12 +566,37 @@ impl SessionBridge {
         timestamp_ms: u64,
     ) -> Result<PreparedToolCall, SomaError> {
         call.access_mode = self.lookup_tool_access_mode(&call.tool_name)?;
-        let permission_mode = self
-            .sessions
-            .read()
-            .get(session_id)
-            .map_or(PermissionMode::SafeAuto, |active| active.permission_mode);
+        let (stored_mode, plan_restricts, session_grants) = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).map_or(
+                (PermissionMode::SafeAuto, false, Vec::new()),
+                |active| {
+                    (
+                        active.permission_mode,
+                        active.plan_state.restricts_mutations(),
+                        active.session_grants.clone(),
+                    )
+                },
+            )
+        };
+        let permission_mode = if plan_restricts {
+            PermissionMode::PlanOnly
+        } else {
+            stored_mode
+        };
         let mut decision = self.ops.evaluate_with_mode(&call, permission_mode);
+        // Hard owned_files boundary enforcement for local writer subagents:
+        // cannot be bypassed even under PermissionMode::AutoEdit or session approvals.
+        if !matches!(decision, ExecDecision::Deny { .. })
+            && let Some(ref allowed_paths) = *self.owned_files_allowlist.read()
+            && let Some(violated) = check_owned_files_violation(&call, allowed_paths)
+        {
+            decision = ExecDecision::Deny {
+                reason: format!(
+                    "subagent write to '{violated}' forbidden outside owned_files boundary"
+                ),
+            };
+        }
         if matches!(
             decision,
             ExecDecision::Allow { .. } | ExecDecision::PromptUser { .. }
@@ -206,7 +616,55 @@ impl SessionBridge {
             );
             if let HookDecision::Deny { reason } = report.decision {
                 decision = ExecDecision::Deny { reason };
+            } else if let Some(updated_args) = report.updated_arguments {
+                call.arguments = updated_args;
+                // Mandatory security re-validation after PreToolUse argument rewrite:
+                // hooks may NEVER bypass permission policy, deny rules, path containment,
+                // owned_files boundary, or OS sandbox Fail-Closed requirements via updated_arguments.
+                decision = self.ops.evaluate_with_mode(&call, permission_mode);
+                if !matches!(decision, ExecDecision::Deny { .. })
+                    && let Some(ref allowed_paths) = *self.owned_files_allowlist.read()
+                    && let Some(violated) = check_owned_files_violation(&call, allowed_paths)
+                {
+                    decision = ExecDecision::Deny {
+                        reason: format!(
+                            "hook-rewritten write to '{violated}' forbidden outside owned_files boundary"
+                        ),
+                    };
+                }
+                if !matches!(decision, ExecDecision::Deny { .. })
+                    && let Err(precheck_err) = self.ops.precheck_tool_arguments(&call)
+                {
+                    decision = ExecDecision::Deny {
+                        reason: format!(
+                            "hook-rewritten arguments rejected by safety precheck: {precheck_err}"
+                        ),
+                    };
+                }
             }
+        }
+        // Apply session grants ONLY after PreToolUse re-validation and ONLY when policy
+        // returned PromptUser (never overrides explicit Deny or PlanOnly restrictions).
+        let mut rule_source: Option<&'static str> = None;
+        match &mut decision {
+            ExecDecision::PromptUser { .. } if !plan_restricts => {
+                if session_grants.iter().any(|grant| grant.matches(&call)) {
+                    decision = ExecDecision::Allow {
+                        reason: "auto-approved by session grant [rule_source=session_grant]"
+                            .to_string(),
+                    };
+                    rule_source = Some("session_grant");
+                }
+            }
+            ExecDecision::Allow { reason }
+                if reason.contains("workspace") || reason.contains("explicitly allowed") =>
+            {
+                if !reason.contains("rule_source=") {
+                    reason.push_str(" [rule_source=workspace_rule]");
+                }
+                rule_source = Some("workspace_rule");
+            }
+            _ => {}
         }
         let args_preview = serde_json::to_string(&call.arguments).unwrap_or_default();
         let args_preview_short = args_preview.chars().take(180).collect::<String>();
@@ -224,6 +682,25 @@ impl SessionBridge {
                     decision: decision.clone(),
                 },
             )?;
+            if let Some(src) = rule_source {
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "tool_name".to_string(),
+                    serde_json::Value::String(call.tool_name.clone()),
+                );
+                fields.insert(
+                    "rule_source".to_string(),
+                    serde_json::Value::String(src.to_string()),
+                );
+                active.trace.emit(
+                    TraceLevel::Info,
+                    timestamp_ms,
+                    TraceEventKind::Custom {
+                        name: "approval.auto_allowed".to_string(),
+                        fields,
+                    },
+                )?;
+            }
             active.ledger.append_event(
                 timestamp_ms,
                 RolloutEvent::ToolCallRecorded {
@@ -281,6 +758,11 @@ impl SessionBridge {
                     session_id: session_id.to_string(),
                     approval: approval.clone(),
                 });
+                self.emit_notification(
+                    session_id,
+                    "approval_requested",
+                    &format!("Approval required for tool '{}'", approval.call.tool_name),
+                );
                 Ok(PreparedToolCall::Pending(Box::new(InvokeToolResponse {
                     status: "approval_required".to_string(),
                     result: None,
@@ -324,6 +806,19 @@ impl SessionBridge {
                 status: format!("degraded: {diag}"),
             });
         }
+        if !report.additional_contexts.is_empty() {
+            let mut sessions = self.sessions.write();
+            if let Some(active) = sessions.get_mut(session_id) {
+                for (ext_id, ctx) in &report.additional_contexts {
+                    if active.pending_hook_contexts.len() >= super::MAX_PENDING_HOOK_CONTEXTS {
+                        active.pending_hook_contexts.remove(0);
+                    }
+                    active
+                        .pending_hook_contexts
+                        .push((ext_id.clone(), ctx.clone()));
+                }
+            }
+        }
         for outcome in &report.outcomes {
             self.emit(BridgeEvent::HookExecuted {
                 session_id: session_id.to_string(),
@@ -337,6 +832,26 @@ impl SessionBridge {
             });
         }
         report
+    }
+
+    /// Fires a `hooks.v2` `Notification` event and broadcasts a `BridgeEvent::Notification`.
+    pub fn emit_notification(&self, session_id: &str, kind: &str, message: &str) {
+        self.emit(BridgeEvent::Notification {
+            session_id: session_id.to_string(),
+            kind: kind.to_string(),
+            message: message.to_string(),
+        });
+        let _ = self.run_session_hooks(
+            session_id,
+            HookEventV1::Notification,
+            None,
+            serde_json::json!({
+                "event": "notification",
+                "session_id": session_id,
+                "kind": kind,
+                "message": message,
+            }),
+        );
     }
 
     /// Returns the contract version, supported capabilities, and all loaded extensions.
@@ -501,6 +1016,11 @@ impl SessionBridge {
         self.ops.workspace_rules()
     }
 
+    /// Hot-applies permission rules in memory ONLY (does not write `.soma/permissions.json`).
+    pub fn apply_runtime_permission_rules(&self, rules: WorkspacePermissionRules) {
+        self.ops.apply_workspace_rules(rules);
+    }
+
     /// Validates, persists (`<workspace>/.soma/permissions.json`), and hot-applies permission rules.
     pub fn save_permission_rules(
         &self,
@@ -510,11 +1030,14 @@ impl SessionBridge {
         let soma_dir = ws.join(".soma");
         fs::create_dir_all(&soma_dir).map_err(|err| SomaError::Io(err.to_string()))?;
         let target = soma_dir.join("permissions.json");
-        let tmp = soma_dir.join("permissions.json.tmp");
+        let tmp = soma_dir.join(format!(".permissions.json.tmp.{}", Uuid::new_v4().simple()));
         let data = serde_json::to_vec_pretty(&rules)
             .map_err(|err| SomaError::Serialization(err.to_string()))?;
         fs::write(&tmp, data).map_err(|err| SomaError::Io(err.to_string()))?;
-        fs::rename(&tmp, &target).map_err(|err| SomaError::Io(err.to_string()))?;
+        if let Err(err) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(SomaError::Io(err.to_string()));
+        }
         self.ops.apply_workspace_rules(rules.clone());
         Ok(rules)
     }
@@ -544,4 +1067,53 @@ impl SessionBridge {
     pub fn workspace_pr_draft(&self, req: &PrDraftRequest) -> Result<PrDraftResponse, SomaError> {
         self.ops.build_pr_draft(req)
     }
+}
+
+fn check_owned_files_violation(call: &ToolCallRequest, allowed: &[String]) -> Option<String> {
+    if !matches!(
+        call.tool_name.as_str(),
+        "write_file" | "edit_file" | "multi_replace"
+    ) {
+        return None;
+    }
+    let mut paths = Vec::new();
+    if let Some(p) = call
+        .arguments
+        .get("path")
+        .or_else(|| call.arguments.get("file_path"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        paths.push(p.replace('\\', "/"));
+    }
+    if call.tool_name == "multi_replace"
+        && let Some(files) = call
+            .arguments
+            .get("files")
+            .and_then(serde_json::Value::as_array)
+    {
+        for item in files {
+            if let Some(p) = item
+                .get("path")
+                .or_else(|| item.get("file_path"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(p.replace('\\', "/"));
+            }
+        }
+    }
+    for path in paths {
+        let rel = path.trim_start_matches("./");
+        let ok = allowed.iter().any(|pat| {
+            let np = pat.trim_start_matches("./");
+            np == rel || crate::text_match::glob_matches(np, rel)
+        });
+        if !ok {
+            return Some(path);
+        }
+    }
+    None
 }

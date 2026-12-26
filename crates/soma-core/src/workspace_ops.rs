@@ -198,6 +198,76 @@ impl LocalWorkspaceOps {
         self.policy.read().workspace_rules().clone()
     }
 
+    /// Re-validates tool arguments against workspace path containment and sandbox Fail-Closed
+    /// requirements (used after `PreToolUse` hooks rewrite arguments via `updated_arguments`).
+    pub fn precheck_tool_arguments(&self, call: &ToolCallRequest) -> Result<(), SomaError> {
+        let root = self.workspace_root();
+        match call.tool_name.as_str() {
+            "read_file" | "list_symbols" | "edit_file" | "write_file" => {
+                if let Some(rel) = call
+                    .arguments
+                    .get("path")
+                    .or_else(|| call.arguments.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let allow_missing = matches!(call.tool_name.as_str(), "write_file");
+                    resolve_safe_path(&root, rel, allow_missing)?;
+                }
+            }
+            "multi_replace" => {
+                for rel in extract_multi_replace_paths(&call.arguments) {
+                    resolve_safe_path(&root, &rel, false)?;
+                }
+            }
+            "list_files" | "search_text" => {
+                if let Some(rel) = call
+                    .arguments
+                    .get("path")
+                    .or_else(|| call.arguments.get("dir"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    resolve_safe_path(&root, rel, false)?;
+                }
+            }
+            "run_command" | "start_background_command" => {
+                let cmd = call
+                    .arguments
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if cmd.is_empty() {
+                    return Err(SomaError::InvalidRequest(
+                        "command argument must not be empty after hook rewrite".to_string(),
+                    ));
+                }
+                if self.sandbox_fail_closed() {
+                    let profile = self.sandbox_profile();
+                    let managed = self.managed_sandbox_config();
+                    let (probe, _) = crate::sandbox::probe_sandbox_with_config(profile, &managed);
+                    if profile != crate::sandbox::SandboxProfile::Off && !probe.is_kernel_enforced()
+                    {
+                        return Err(SomaError::SandboxKernelRequired {
+                            backend: probe.backend,
+                            reason: probe.degraded_reason.unwrap_or_else(|| {
+                                "OS kernel sandbox unavailable under fail_closed policy".to_string()
+                            }),
+                            remediation:
+                                "configure managed :4771 sandbox route or set sandbox_fail_closed=false"
+                                    .to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Returns the canonical active workspace root path.
     #[must_use]
     pub fn workspace_root(&self) -> PathBuf {
@@ -428,6 +498,18 @@ impl LocalWorkspaceOps {
                 Ok(text) => (true, text, None, None, None),
                 Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
+            "glob_files" => match exec_glob_files(&root, &call.arguments) {
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
+            },
+            "git_status" => match self.exec_git_status() {
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
+            },
+            "git_diff" => match self.exec_git_diff(&call.arguments) {
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
+            },
             "list_symbols" => match exec_list_symbols(&root, &call.arguments) {
                 Ok(text) => (true, text, None, None, None),
                 Err(err) => (false, String::new(), None, Some(err.to_string()), None),
@@ -465,11 +547,20 @@ impl LocalWorkspaceOps {
             }
             name @ ("delegate_subagent"
             | "subagent_status"
+            | "wait_subagent"
+            | "review_subagent_diff"
             | "load_skill"
             | "web_fetch"
             | "start_background_command"
             | "background_command_status"
-            | "stop_background_command") => (
+            | "stop_background_command"
+            | "todo_write"
+            | "ask_user"
+            | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "enter_plan_mode"
+            | "submit_plan") => (
                 false,
                 String::new(),
                 None,
@@ -744,6 +835,69 @@ impl LocalWorkspaceOps {
             push_executed: false,
             notice: "Draft generated locally; no git push was executed.".into(),
         })
+    }
+
+    fn exec_git_status(&self) -> Result<String, SomaError> {
+        let status = self.git_review_diff()?;
+        let mut out = format!(
+            "branch: {}\nhead: {}\nclean: {}",
+            status.branch,
+            if status.head_sha.is_empty() {
+                "(unborn)"
+            } else {
+                &status.head_sha
+            },
+            status.clean
+        );
+        if !status.changed_files.is_empty() {
+            out.push_str("\nchanged_files:\n");
+            for file in &status.changed_files {
+                out.push_str(&format!("- {file}\n"));
+            }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    fn exec_git_diff(&self, args: &Value) -> Result<String, SomaError> {
+        let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
+        let max_bytes = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map_or(32 * 1024, |n| (n as usize).clamp(256, 128 * 1024));
+        let path_filter = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let diff_text = if !staged && path_filter.is_none() {
+            self.git_review_diff()?.diff_text
+        } else {
+            let root = self.workspace_root();
+            let mut git_args = vec!["diff"];
+            if staged {
+                git_args.push("--cached");
+            }
+            if let Some(rel) = path_filter {
+                let _ = resolve_safe_path(&root, rel, true)?;
+                git_args.push("--");
+                git_args.push(rel);
+            }
+            workspace_git(&root, &git_args)?
+        };
+
+        if diff_text.trim().is_empty() {
+            return Ok("(no diff)".to_string());
+        }
+        if diff_text.len() > max_bytes {
+            let end = floor_char_boundary(&diff_text, max_bytes);
+            Ok(format!(
+                "{}\n... [diff truncated at {max_bytes} bytes]",
+                &diff_text[..end]
+            ))
+        } else {
+            Ok(diff_text.trim_end().to_string())
+        }
     }
 }
 
@@ -1302,7 +1456,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "subagent_status".to_string(),
-                description: "Query the current status, output summary, and worktree metadata of a delegated axon-rs subagent job by job_id.".to_string(),
+                description: "Query the current status, output summary, and worktree metadata of a delegated axon-rs or local subagent job by job_id.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1321,6 +1475,248 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 "subagent".to_string(),
                 "status".to_string(),
                 "axon".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "glob_files".to_string(),
+                description: "Match workspace files using a glob pattern (respects .gitignore, sorted by path or mtime desc).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": { "type": "string" },
+                        "path": { "type": "string" },
+                        "respect_gitignore": { "type": "boolean" },
+                        "sort_by": { "type": "string", "enum": ["path", "mtime"] },
+                        "max_results": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["fs".to_string(), "search".to_string(), "glob".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "git_status".to_string(),
+                description: "Show workspace git branch, HEAD SHA, and changed files (read-only, no shell approval).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({ "type": "object", "properties": {} }),
+                idempotent: true,
+            },
+            vec!["git".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "git_diff".to_string(),
+                description: "Show workspace git diff (read-only, optional path and staged flag, no shell approval).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "staged": { "type": "boolean" },
+                        "max_bytes": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["git".to_string(), "read".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "todo_write".to_string(),
+                description: "Replace the session structured task checklist (statuses: pending, in_progress, completed).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["todos"],
+                    "properties": {
+                        "todos": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["id", "content", "status"],
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                                }
+                            }
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["session".to_string(), "todo".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "ask_user".to_string(),
+                description: "Ask the user a structured clarifying question and pause until answered.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["question"],
+                    "properties": {
+                        "question": { "type": "string" },
+                        "options": { "type": "array", "items": { "type": "string" } },
+                        "context": { "type": "string" },
+                        "allow_freeform": { "type": "boolean" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["session".to_string(), "clarify".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "lsp_diagnostics".to_string(),
+                description: "Get real-time LSP compiler/type diagnostics for a file or the workspace (gracefully degrades if server absent).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "max_items": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["lsp".to_string(), "diagnostics".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "lsp_definition".to_string(),
+                description: "Jump to symbol definition via LSP (1-based line and character).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["path", "line", "character"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "line": { "type": "integer" },
+                        "character": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["lsp".to_string(), "navigation".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "lsp_references".to_string(),
+                description: "Find symbol references across the workspace via LSP (1-based line and character).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["path", "line", "character"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "line": { "type": "integer" },
+                        "character": { "type": "integer" },
+                        "include_declaration": { "type": "boolean" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["lsp".to_string(), "navigation".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "enter_plan_mode".to_string(),
+                description: "Switch session into read-only Plan mode to investigate and draft an implementation plan before editing.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string" },
+                        "target_permission_mode": { "type": "string", "enum": ["plan_only", "safe_auto", "auto_edit", "ask_all"] }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["plan".to_string(), "session".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "submit_plan".to_string(),
+                description: "Persist the drafted plan to .soma/plans/<session>-<turn>.md and pause for user review/approval.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["summary", "markdown"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "markdown": { "type": "string" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["plan".to_string(), "session".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "wait_subagent".to_string(),
+                description: "Wait without busy-polling until any or all delegated subagent job_ids reach a terminal state (completed/failed) or timeout_ms elapses.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["job_ids"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_ids": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "description": "One or more job IDs returned by delegate_subagent."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["any", "all"],
+                            "description": "Wait mode: 'any' returns when the first job finishes; 'all' waits for every job (default 'any')."
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 50,
+                            "maximum": 300000,
+                            "description": "Maximum wait duration in milliseconds (default 30000)."
+                        }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "subagent".to_string(),
+                "wait".to_string(),
+                "axon".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "review_subagent_diff".to_string(),
+                description: "Inspect git status, diff summary, unified diff, and owned_files boundary compliance of a completed writer subagent's isolated git worktree before deciding to apply or reject.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["job_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_id": {
+                            "type": "string",
+                            "description": "Job ID of a writer subagent whose worktree diff should be reviewed."
+                        }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "subagent".to_string(),
+                "diff".to_string(),
+                "review".to_string(),
             ],
         ),
     ];
@@ -1385,6 +1781,71 @@ fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, SomaErro
         )));
     };
     Ok(Some(n as usize))
+}
+
+fn exec_glob_files(root: &Path, args: &Value) -> Result<String, SomaError> {
+    let pattern = require_string_arg(args, "pattern")?;
+    let trimmed_pattern = pattern.trim();
+    if trimmed_pattern.is_empty() {
+        return Err(SomaError::InvalidRequest(
+            "glob pattern must not be empty".to_string(),
+        ));
+    }
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let respect_gitignore = args
+        .get("respect_gitignore")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let sort_by = args
+        .get("sort_by")
+        .and_then(Value::as_str)
+        .unwrap_or("path")
+        .trim()
+        .to_ascii_lowercase();
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_MAX_LIST_ENTRIES, |v| (v as usize).clamp(1, 500));
+
+    let dir = resolve_safe_path(root, rel, false)?;
+    let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
+    let mut matches = gather_target_files(
+        &canon_root,
+        &dir,
+        respect_gitignore,
+        Some(trimmed_pattern),
+        None,
+    );
+
+    if sort_by == "mtime" {
+        let mut keyed: Vec<(std::time::SystemTime, String)> = matches
+            .into_iter()
+            .map(|p| {
+                let mtime = fs::metadata(canon_root.join(&p))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (mtime, p)
+            })
+            .collect();
+        keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        matches = keyed.into_iter().map(|(_, p)| p).collect();
+    } else {
+        matches.sort();
+    }
+
+    if matches.is_empty() {
+        return Ok("(no matches)".to_string());
+    }
+    let total = matches.len();
+    let truncated = total > max_results;
+    matches.truncate(max_results);
+    let mut out = matches.join("\n");
+    if truncated {
+        out.push_str(&format!(
+            "\n... [truncated: showing {max_results} of {total} matches]"
+        ));
+    }
+    Ok(out)
 }
 
 fn exec_list_files(root: &Path, args: &Value) -> Result<String, SomaError> {

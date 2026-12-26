@@ -41,7 +41,8 @@ pub struct SessionReflectionReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromoteCandidateRequest {
     pub candidate_id: String,
-    pub target_trust_tier: TrustTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_trust_tier: Option<TrustTier>,
     #[serde(default)]
     pub regression_cases: Vec<RegressionGateCase>,
     #[serde(default)]
@@ -225,13 +226,30 @@ impl SessionBridge {
     ) -> Result<PromotionReport, SomaError> {
         let mut evolver = self.evolver.write();
         let mut memory = self.memory.write();
-        Ok(evolver.promote_candidate(
+        let target_tier = match req.target_trust_tier {
+            Some(tier) => tier,
+            None => {
+                let cand = evolver.get_candidate(&req.candidate_id).ok_or_else(|| {
+                    SomaError::SessionNotFound(format!("candidate not found: {}", req.candidate_id))
+                })?;
+                cand.source_trust_tier.min(cand.max_allowed_trust_tier)
+            }
+        };
+        let report = evolver.promote_candidate(
             &req.candidate_id,
             &mut *memory,
-            req.target_trust_tier,
+            target_tier,
             &req.regression_cases,
             req.timestamp_ms,
-        )?)
+        )?;
+        drop(memory);
+        drop(evolver);
+        self.emit(crate::BridgeEvent::MemoryCandidateUpdated {
+            session_id: "*".to_string(),
+            candidate_id: req.candidate_id,
+            status: "promoted".to_string(),
+        });
+        Ok(report)
     }
 
     /// Rolls back a previously promoted evolved lesson via `supersede_entry`.
@@ -241,12 +259,95 @@ impl SessionBridge {
     ) -> Result<RollbackReport, SomaError> {
         let mut evolver = self.evolver.write();
         let mut memory = self.memory.write();
-        Ok(evolver.rollback_promoted(
+        let report = evolver.rollback_promoted(
             &req.candidate_id,
             &mut *memory,
             &req.reason,
             req.timestamp_ms,
-        )?)
+        )?;
+        drop(memory);
+        drop(evolver);
+        self.emit(crate::BridgeEvent::MemoryCandidateUpdated {
+            session_id: "*".to_string(),
+            candidate_id: req.candidate_id,
+            status: "rolled_back".to_string(),
+        });
+        Ok(report)
+    }
+
+    /// Returns the active auto-memory recall configuration.
+    #[must_use]
+    pub fn auto_memory_recall_config(&self) -> crate::AutoMemoryRecallConfig {
+        self.auto_memory_recall.read().clone()
+    }
+
+    /// Updates auto-memory recall settings (clamped to `max_hits <= 4`, `max_bytes <= 2048`).
+    pub fn set_auto_memory_recall_config(&self, cfg: crate::AutoMemoryRecallConfig) {
+        *self.auto_memory_recall.write() = crate::AutoMemoryRecallConfig {
+            enabled: cfg.enabled,
+            max_hits: cfg
+                .max_hits
+                .clamp(1, crate::config::DEFAULT_AUTO_MEMORY_MAX_HITS),
+            max_bytes: cfg
+                .max_bytes
+                .clamp(128, crate::config::DEFAULT_AUTO_MEMORY_MAX_BYTES),
+        };
+    }
+
+    /// Recalls verified, non-superseded memory entries strictly bounded by `max_hits` and `max_bytes`.
+    pub(super) fn auto_recall_verified_memories(&self, query_text: &str) -> Vec<MemoryRecallHit> {
+        let cfg = self.auto_memory_recall.read().clone();
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        let trimmed = query_text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let max_hits = cfg
+            .max_hits
+            .clamp(1, crate::config::DEFAULT_AUTO_MEMORY_MAX_HITS);
+        let max_bytes = cfg
+            .max_bytes
+            .clamp(128, crate::config::DEFAULT_AUTO_MEMORY_MAX_BYTES);
+        let query = MemoryQuery {
+            query: trimmed.chars().take(256).collect(),
+            scope: None,
+            tags: Vec::new(),
+            min_trust: None,
+            include_superseded: false,
+            limit: max_hits.saturating_mul(4).max(8),
+            max_total_bytes: None,
+        };
+        let Ok(hits) = self.memory.read().recall(&query) else {
+            return Vec::new();
+        };
+        let mut selected = Vec::new();
+        let mut used_bytes = 0usize;
+        for hit in hits {
+            if selected.len() >= max_hits {
+                break;
+            }
+            if !hit.entry.provenance.verified || hit.entry.superseded_by.is_some() {
+                continue;
+            }
+            let entry_len = hit.entry.content.len();
+            if used_bytes.saturating_add(entry_len) > max_bytes {
+                if selected.is_empty() && max_bytes >= 32 {
+                    let mut end = max_bytes;
+                    while end > 0 && !hit.entry.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let mut truncated = hit;
+                    truncated.entry.content.truncate(end);
+                    selected.push(truncated);
+                }
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_len);
+            selected.push(hit);
+        }
+        selected
     }
 }
 

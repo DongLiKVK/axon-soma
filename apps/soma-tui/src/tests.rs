@@ -6,9 +6,10 @@ use axon_protocol::{ConfirmedWatermark, SessionMode, TrustTier};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use soma_core::{
-    AttachClientRequest, AxonEngineStatus, BridgeConfig, BridgeEvent, BridgeServerConfig,
-    CreateSessionRequest, SessionBridge, SessionSummary, SubmitTurnRequest, ViewMode,
-    WriteMemoryRequest, start_bridge_server,
+    ApprovalScope, AttachClientRequest, AxonEngineStatus, BridgeConfig, BridgeEvent,
+    BridgeServerConfig, CreateSessionRequest, ModelTier, PlanReviewItem, PlanReviewStatus,
+    SessionBridge, SessionSummary, SubmitTurnRequest, ViewMode, WriteMemoryRequest,
+    start_bridge_server,
 };
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -92,6 +93,7 @@ fn app_state_applies_live_bridge_events_and_cycles_view_mode() {
         mode: SessionMode::ColdStart,
         view_mode: ViewMode::NativeTui,
         permission_mode: soma_core::PermissionMode::SafeAuto,
+        model_tier: ModelTier::Executor,
         last_seq: 1,
         turn_count: 0,
         confirmed_watermark: None,
@@ -144,6 +146,7 @@ fn ui_renders_header_sidebar_feed_and_compact_layout_without_panic() {
         mode: SessionMode::WarmSession,
         view_mode: ViewMode::NativeTui,
         permission_mode: soma_core::PermissionMode::SafeAuto,
+        model_tier: ModelTier::Executor,
         last_seq: 4,
         turn_count: 2,
         confirmed_watermark: Some(ConfirmedWatermark {
@@ -448,6 +451,7 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         session_id: "s1".to_string(),
         approval_id: "appr_99".to_string(),
         approved: true,
+        scope: ApprovalScope::Once,
         reason: None,
     });
     assert!(state.pending_approvals.is_empty());
@@ -1707,7 +1711,33 @@ fn route_approval_key_handles_single_keys_and_respects_guards() {
             KeyCode::Char('y'),
             KeyModifiers::NONE
         ),
-        Some(crate::ApprovalKeyAction::Approve("appr_1".to_string()))
+        Some(crate::ApprovalKeyAction::ApproveOnce("appr_1".to_string()))
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::ApproveSession(
+            "appr_1".to_string()
+        ))
+    );
+    assert_eq!(
+        crate::route_approval_key(
+            &pending,
+            &focus,
+            true,
+            false,
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::ApprovalKeyAction::ApproveAlways(
+            "appr_1".to_string()
+        ))
     );
     assert_eq!(
         crate::route_approval_key(
@@ -1766,7 +1796,7 @@ fn route_approval_key_handles_single_keys_and_respects_guards() {
             KeyCode::Char('y'),
             KeyModifiers::NONE
         ),
-        Some(crate::ApprovalKeyAction::Approve("appr_2".to_string()))
+        Some(crate::ApprovalKeyAction::ApproveOnce("appr_2".to_string()))
     );
 
     // Blocked when input non-empty, overlay open, or reject-reason mode active.
@@ -1816,9 +1846,12 @@ fn inline_approval_bar_and_diff_modal_render_at_wide_and_narrow() {
     )];
 
     let wide = sample_buffer_text(120, 36, &state);
+    let wide_compact: String = wide.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(wide.contains("APPROVAL [1/1]"));
-    assert!(wide.contains("[y] Approve"));
-    assert!(wide.contains("[e] Reject+Reason"));
+    assert!(wide_compact.contains("[y]一次"));
+    assert!(wide_compact.contains("[s]本会话"));
+    assert!(wide_compact.contains("[a]永久规则"));
+    assert!(wide_compact.contains("[e]拒绝并反馈"));
 
     let narrow = sample_buffer_text(80, 24, &state);
     assert!(narrow.contains("APPROVAL [1/1]"));
@@ -2014,4 +2047,202 @@ fn palette_overlay_renders_cleanly_above_composer() {
     assert!(rendered.contains("Commands (/d)"));
     assert!(rendered.contains("/doctor"));
     assert!(rendered.contains("/diff"));
+}
+
+#[test]
+fn parses_reflect_tier_and_plan_review_slash_commands() {
+    assert_eq!(SlashCommand::parse("/reflect"), Some(SlashCommand::Reflect));
+    assert_eq!(
+        SlashCommand::parse("/reflect promote cand_1"),
+        Some(SlashCommand::ReflectPromote("cand_1".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/reflect rollback cand_2"),
+        Some(SlashCommand::ReflectRollback("cand_2".to_string()))
+    );
+    assert_eq!(
+        SlashCommand::parse("/reflect bogus"),
+        Some(SlashCommand::Help)
+    );
+
+    assert_eq!(
+        SlashCommand::parse("/tier"),
+        Some(SlashCommand::ModelTier(None))
+    );
+    assert_eq!(
+        SlashCommand::parse("/tier planner"),
+        Some(SlashCommand::ModelTier(Some(ModelTier::Planner)))
+    );
+    assert_eq!(
+        SlashCommand::parse("/tier executor"),
+        Some(SlashCommand::ModelTier(Some(ModelTier::Executor)))
+    );
+    assert_eq!(
+        SlashCommand::parse("/tier fast"),
+        Some(SlashCommand::ModelTier(Some(ModelTier::Fast)))
+    );
+    assert_eq!(
+        SlashCommand::parse("/tier fallback"),
+        Some(SlashCommand::ModelTier(Some(ModelTier::Fallback)))
+    );
+    assert_eq!(
+        SlashCommand::parse("/tier invalid"),
+        Some(SlashCommand::Help)
+    );
+
+    assert_eq!(
+        SlashCommand::parse("/plan-approve"),
+        Some(SlashCommand::PlanApprove)
+    );
+    assert_eq!(
+        SlashCommand::parse("/plan-reject"),
+        Some(SlashCommand::PlanReject(None))
+    );
+    assert_eq!(
+        SlashCommand::parse("/plan-reject split step 2"),
+        Some(SlashCommand::PlanReject(Some("split step 2".to_string())))
+    );
+}
+
+#[test]
+fn plan_review_sse_key_routing_and_banner_render() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-plan");
+    let plan = PlanReviewItem {
+        plan_id: "plan_1".to_string(),
+        session_id: "s1".to_string(),
+        title: "Refactor router".to_string(),
+        summary: "Extract helper and add tests.".to_string(),
+        steps: vec!["Step 1".to_string(), "Step 2".to_string()],
+        status: PlanReviewStatus::Pending,
+        created_at_ms: 100,
+        feedback: None,
+    };
+
+    state.apply_bridge_event(BridgeEvent::PlanReviewProposed {
+        session_id: "s1".to_string(),
+        plan,
+    });
+    assert_eq!(
+        state.pending_plan_review.as_ref().map(|p| p.status),
+        Some(PlanReviewStatus::Pending)
+    );
+
+    let rendered = sample_buffer_text(120, 36, &state);
+    let rendered_compact: String = rendered.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(rendered.contains("PLAN REVIEW"));
+    assert!(rendered.contains("Refactor router (2 steps)"));
+    assert!(rendered_compact.contains("[p]批准执行"));
+    assert!(rendered_compact.contains("[r]驳回计划"));
+
+    assert_eq!(
+        crate::route_plan_review_key(
+            state.pending_plan_review.as_ref(),
+            true,
+            true,
+            false,
+            KeyCode::Char('p'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::PlanReviewKeyAction::Approve("plan_1".to_string()))
+    );
+    assert_eq!(
+        crate::route_plan_review_key(
+            state.pending_plan_review.as_ref(),
+            true,
+            true,
+            false,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE
+        ),
+        Some(crate::PlanReviewKeyAction::Reject("plan_1".to_string()))
+    );
+    // Blocked when approvals pending or composer non-empty or overlay open.
+    assert_eq!(
+        crate::route_plan_review_key(
+            state.pending_plan_review.as_ref(),
+            false,
+            true,
+            false,
+            KeyCode::Char('p'),
+            KeyModifiers::NONE
+        ),
+        None
+    );
+
+    state.apply_bridge_event(BridgeEvent::PlanReviewResolved {
+        session_id: "s1".to_string(),
+        plan_id: "plan_1".to_string(),
+        approved: true,
+        permission_mode: soma_core::PermissionMode::AutoEdit,
+        feedback: Some("looks good".to_string()),
+    });
+    assert_eq!(
+        state.pending_plan_review.as_ref().map(|p| p.status),
+        Some(PlanReviewStatus::Approved)
+    );
+    assert_eq!(
+        crate::route_plan_review_key(
+            state.pending_plan_review.as_ref(),
+            true,
+            true,
+            false,
+            KeyCode::Char('p'),
+            KeyModifiers::NONE
+        ),
+        None
+    );
+    let after = sample_buffer_text(120, 36, &state);
+    let after_compact: String = after.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(!after.contains("PLAN REVIEW · plan_1"));
+    assert!(!after_compact.contains("p:批准执行"));
+}
+
+#[test]
+fn doctor_autonomy_lines_and_new_bridge_events() {
+    let mut report = String::from("Bridge:   OK");
+    let lsp = soma_core::LspStatusOverview {
+        workspace_root: ".".to_string(),
+        detected_languages: vec!["rust".to_string()],
+        servers: Vec::new(),
+        total_errors: 2,
+        total_warnings: 5,
+        diagnostics: Vec::new(),
+    };
+    let tier = soma_core::ModelTierView {
+        session_id: "s1".to_string(),
+        tier: ModelTier::Planner,
+        effective_model: "claude-opus".to_string(),
+        configured_tiers: std::collections::BTreeMap::new(),
+    };
+    crate::append_autonomy_doctor_lines(&mut report, Ok(&lsp), Ok(&tier), Ok(&[]));
+    assert!(report.contains("LSP:      none (errors=2, warnings=5)"));
+    assert!(report.contains("Tier:     planner (claude-opus)"));
+    assert!(report.contains("Evolve:   0 candidate(s) (run /reflect to review/promote)"));
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-ev");
+    state.apply_bridge_event(BridgeEvent::ModelTierSwitched {
+        session_id: "s1".to_string(),
+        tier: ModelTier::Fast,
+        model_id: "fast-model".to_string(),
+    });
+    state.apply_bridge_event(BridgeEvent::ReflectionCompleted {
+        session_id: "s1".to_string(),
+        candidate_count: 3,
+        new_candidates: 1,
+    });
+    state.apply_bridge_event(BridgeEvent::MemoryCandidateUpdated {
+        session_id: "s1".to_string(),
+        candidate_id: "c1".to_string(),
+        status: "promoted".to_string(),
+    });
+    state.apply_bridge_event(BridgeEvent::Notification {
+        session_id: "s1".to_string(),
+        kind: "info".to_string(),
+        message: "autonomy ok".to_string(),
+    });
+    assert!(state.feed.iter().any(|e| e.body.contains("fast-model")));
+    assert!(state.feed.iter().any(|e| e.body.contains("3 candidate(s)")));
+    assert!(state.feed.iter().any(|e| e.body.contains("c1 -> promoted")));
+    assert!(state.feed.iter().any(|e| e.body.contains("autonomy ok")));
 }

@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
-use soma_core::{PendingToolApproval, PermissionMode, WorkspaceCheckpoint};
+use soma_core::{
+    PendingToolApproval, PermissionMode, PlanReviewItem, PlanReviewStatus, WorkspaceCheckpoint,
+};
 
 /// Double-`Esc` window (ms) for opening the quick checkpoint rewind picker.
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 500;
@@ -93,7 +95,9 @@ pub struct ApprovalFocusState {
 /// Single-key action emitted by the inline approval bar router.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalKeyAction {
-    Approve(String),
+    ApproveOnce(String),
+    ApproveSession(String),
+    ApproveAlways(String),
     Reject(String),
     EnterRejectReason(String),
     ToggleDiffView,
@@ -123,7 +127,13 @@ pub fn route_approval_key(
 
     match (modifiers, code) {
         (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('y' | 'Y')) => {
-            Some(ApprovalKeyAction::Approve(selected_id))
+            Some(ApprovalKeyAction::ApproveOnce(selected_id))
+        }
+        (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('s' | 'S')) => {
+            Some(ApprovalKeyAction::ApproveSession(selected_id))
+        }
+        (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('a' | 'A')) => {
+            Some(ApprovalKeyAction::ApproveAlways(selected_id))
         }
         (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('n' | 'N')) => {
             Some(ApprovalKeyAction::Reject(selected_id))
@@ -136,6 +146,42 @@ pub fn route_approval_key(
         }
         (KeyModifiers::NONE, KeyCode::Tab) => Some(ApprovalKeyAction::CycleNext),
         (_, KeyCode::BackTab) => Some(ApprovalKeyAction::CyclePrev),
+        _ => None,
+    }
+}
+
+/// Single-key action emitted by the inline Plan Review banner router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanReviewKeyAction {
+    Approve(String),
+    Reject(String),
+}
+
+/// Routes `[p]`/`[r]` through the inline Plan Review banner when no approvals or overlays block.
+#[must_use]
+pub fn route_plan_review_key(
+    plan: Option<&PlanReviewItem>,
+    pending_approvals_empty: bool,
+    input_empty: bool,
+    has_blocking_overlay: bool,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Option<PlanReviewKeyAction> {
+    let plan = plan?;
+    if plan.status != PlanReviewStatus::Pending
+        || !pending_approvals_empty
+        || !input_empty
+        || has_blocking_overlay
+    {
+        return None;
+    }
+    match (modifiers, code) {
+        (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('p' | 'P')) => {
+            Some(PlanReviewKeyAction::Approve(plan.plan_id.clone()))
+        }
+        (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('r' | 'R')) => {
+            Some(PlanReviewKeyAction::Reject(plan.plan_id.clone()))
+        }
         _ => None,
     }
 }

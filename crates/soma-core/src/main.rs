@@ -45,7 +45,7 @@ enum Command {
         engine_url: String,
     },
     /// Execute a single non-interactive headless turn for benchmarks or CI.
-    Run(HeadlessRunArgs),
+    Run(Box<HeadlessRunArgs>),
     /// Print build, protocol, and license identity as JSON.
     Version,
 }
@@ -66,7 +66,7 @@ async fn run_cli() -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Command::Run(args) => {
             let format = args.output_format;
-            let report = execute_headless_run(args).await;
+            let report = execute_headless_run(*args).await;
             let formatted = format_report(&report, format);
             println!("{formatted}");
             if !report.ok

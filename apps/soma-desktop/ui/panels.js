@@ -37,6 +37,7 @@
     if (view === "tokens") refreshUsageCalls();
     if (view === "checkpoints") refreshCheckpoints();
     if (view === "harness") refreshHarnessPanel();
+    if (view === "memory") refreshEvolvedCandidates();
   }
 
   function setInspectorOpen(open, tabName) {
@@ -1022,10 +1023,205 @@
     );
   }
 
+  async function refreshLspStatus() {
+    const pill = $("lsp-status-pill");
+    const label = $("lsp-status-label");
+    const dot = $("lsp-status-dot");
+    if (!pill || !label) return;
+    try {
+      const ov = await API.getLspStatus();
+      state.lspStatus = ov || null;
+      const servers = Array.isArray(ov && ov.servers) ? ov.servers : [];
+      const errors = Number((ov && ov.total_errors) || 0);
+      const warnings = Number((ov && ov.total_warnings) || 0);
+      const activeNames = servers
+        .filter((s) => s && (s.status === "available" || s.status === "ready" || s.status === "running" || s.resolved_path))
+        .map((s) => s.server_name || s.binary || s.language);
+      const summaryNames = activeNames.length
+        ? activeNames.slice(0, 2).join("+") + (activeNames.length > 2 ? `+${activeNames.length - 2}` : "")
+        : servers.length
+          ? `${servers.length} 未就绪`
+          : "无";
+      label.textContent = `LSP: ${summaryNames} · ${errors}/${warnings}`;
+      if (dot) {
+        dot.className = `lsp-dot ${
+          errors > 0 ? "is-err" : warnings > 0 ? "is-warn" : activeNames.length ? "is-ok" : ""
+        }`;
+      }
+      const details = servers.length
+        ? servers.map((s) => `${s.language}:${s.server_name} (${s.status})`).join("\n")
+        : "未检测到已配置的语言服务器";
+      pill.title = `工作区 LSP 诊断 (${errors} err / ${warnings} warn)\n${details}`;
+    } catch (err) {
+      label.textContent = "LSP · 离线";
+      if (dot) dot.className = "lsp-dot";
+      pill.title = `无法读取 LSP 状态: ${err.message}`;
+    }
+  }
+
+  async function refreshModelTier() {
+    const sel = $("composer-tier-select");
+    if (!sel || !state.activeSessionId) return;
+    try {
+      const view = await API.getModelTier(state.activeSessionId);
+      const tier = view && view.tier ? String(view.tier) : "executor";
+      state.modelTier = tier;
+      sel.value = tier;
+      const eff = view && view.effective_model ? ` · ${view.effective_model}` : "";
+      sel.title = `模型路由档位: ${tier}${eff}`;
+    } catch {
+      // keep previous selection on transient error
+    }
+  }
+
+  function candidateStatusBadge(status) {
+    const raw = String(status || "candidate").toLowerCase();
+    if (raw === "promoted") return { text: "已晋升", cls: "badge-emerald" };
+    if (raw === "rolled_back" || raw === "rolledback") return { text: "已回滚", cls: "badge-amber" };
+    if (raw === "rejected") return { text: "已拒绝", cls: "badge-rose" };
+    if (raw === "evicted_duplicate" || raw === "evictedduplicate") {
+      return { text: "重复淘汰", cls: "badge-subtle" };
+    }
+    return { text: "候选", cls: "badge-cyan" };
+  }
+
+  async function refreshEvolvedCandidates() {
+    const box = $("evolve-candidates-list");
+    if (!box) return;
+    try {
+      const items = await API.listEvolvedCandidates();
+      const list = Array.isArray(items) ? items : [];
+      state.evolvedCandidates = list;
+      box.replaceChildren();
+      if (!list.length) {
+        box.appendChild(el("div", { className: "empty-hint", text: "暂无待审核的自进化候选记忆。" }));
+        return;
+      }
+      for (const c of list) {
+        const badge = candidateStatusBadge(c.status);
+        const pct = (Number(c.confidence_bps || 0) / 100).toFixed(1);
+        const evCount = Array.isArray(c.evidence) ? c.evidence.length : 0;
+        const lesson = String(c.lesson_content || "");
+        const preview = lesson.length > 220 ? `${lesson.slice(0, 220)}…` : lesson;
+
+        const gateBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs",
+          text: "回归门禁",
+        });
+        const promoteBtn = el("button", {
+          type: "button",
+          className: "btn btn-primary btn-xs",
+          text: "晋升",
+        });
+        const rollbackBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "回滚",
+        });
+        const diagNode = el("div", { className: "ext-diag is-hidden" });
+
+        gateBtn.addEventListener("click", async () => {
+          gateBtn.disabled = true;
+          try {
+            const verdict = await API.gateEvolvedCandidate(c.candidate_id, {});
+            if (verdict && verdict.passed) {
+              diagNode.classList.add("is-hidden");
+              diagNode.textContent = "";
+              showToast(`门禁通过：${c.topic}`);
+            } else {
+              const failures = Array.isArray(verdict && verdict.failures) ? verdict.failures : [];
+              diagNode.textContent = `门禁未通过（${failures.length} 项）: ${failures
+                .map((f) => (typeof f === "string" ? f : JSON.stringify(f)))
+                .join("; ")}`;
+              diagNode.classList.remove("is-hidden");
+              showToast(`门禁未通过：${failures.length} 项失败`, true);
+            }
+          } catch (err) {
+            showToast(`门禁执行失败: ${err.message}`, true);
+          } finally {
+            gateBtn.disabled = false;
+          }
+        });
+
+        promoteBtn.addEventListener("click", async () => {
+          promoteBtn.disabled = true;
+          try {
+            await API.promoteEvolvedCandidate(c.candidate_id, {});
+            showToast(`已晋升候选记忆：${c.topic}`);
+            await refreshEvolvedCandidates();
+          } catch (err) {
+            showToast(`晋升失败: ${err.message}`, true);
+            promoteBtn.disabled = false;
+          }
+        });
+
+        rollbackBtn.addEventListener("click", async () => {
+          rollbackBtn.disabled = true;
+          try {
+            await API.rollbackEvolvedCandidate(c.candidate_id, {
+              reason: "rolled back from desktop UI",
+            });
+            showToast(`已回滚候选记忆：${c.topic}`);
+            await refreshEvolvedCandidates();
+          } catch (err) {
+            showToast(`回滚失败: ${err.message}`, true);
+            rollbackBtn.disabled = false;
+          }
+        });
+
+        box.appendChild(
+          el("article", { className: "evolve-candidate-card" }, [
+            el("div", { className: "card-head-inline" }, [
+              el("strong", { className: "truncate", text: c.topic || c.candidate_id }),
+              el("span", { className: `badge ${badge.cls}`, text: badge.text }),
+            ]),
+            el("div", { className: "evolve-candidate-lesson", text: preview }),
+            el("div", { className: "evolve-candidate-meta mono" }, [
+              el("span", { text: `置信度 ${pct}%` }),
+              el("span", { text: `证据 ${evCount}` }),
+              el("span", { text: `id=${shortHash(c.candidate_id)}` }),
+            ]),
+            diagNode,
+            el("div", { className: "evolve-candidate-actions" }, [
+              gateBtn,
+              promoteBtn,
+              rollbackBtn,
+            ]),
+          ])
+        );
+      }
+    } catch (err) {
+      box.replaceChildren(
+        el("div", { className: "empty-hint", text: `加载候选记忆失败: ${err.message}` })
+      );
+    }
+  }
+
+  async function runSessionReflection() {
+    if (!state.activeSessionId) return;
+    const btn = $("btn-run-reflect");
+    if (btn) btn.disabled = true;
+    try {
+      const report = await API.reflectSession(state.activeSessionId, {});
+      const count = Array.isArray(report && report.candidates) ? report.candidates.length : 0;
+      showToast(`反思完成：提取 ${count} 条候选教训`);
+      await refreshEvolvedCandidates();
+    } catch (err) {
+      showToast(`运行反思失败: ${err.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   Object.assign(UI, {
     setDrawerView,
     setInspectorOpen,
     refreshEngine,
+    refreshLspStatus,
+    refreshModelTier,
+    refreshEvolvedCandidates,
+    runSessionReflection,
     refreshAnnotations,
     renderAnnotations,
     refreshSwarmProjection,

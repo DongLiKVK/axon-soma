@@ -184,6 +184,26 @@ pub const fn builtin_slash_catalog() -> &'static [BuiltinSlashSpec] {
             needs_arg: true,
         },
         BuiltinSlashSpec {
+            command: "/tier",
+            description: "Show or set model tier <planner|executor|fast|fallback>",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
+            command: "/plan-approve",
+            description: "Approve pending plan review and execute",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
+            command: "/plan-reject",
+            description: "Reject pending plan review [reason]",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
+            command: "/reflect",
+            description: "Reflect trajectory or promote/rollback <id>",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
             command: "/usage",
             description: "Show token & cost receipt breakdown",
             needs_arg: false,

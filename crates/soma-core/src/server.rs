@@ -257,6 +257,40 @@ pub async fn route_bridge_request(
                 Err(err) => error_response(err),
             }
         }
+        (Method::GET, ["v1", "sessions", id, "plan"]) => match bridge.plan_state(id) {
+            Ok(state) => json_response(StatusCode::OK, &state),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "plan", "decision"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::PlanDecisionRequest>(req).await {
+                Ok(body) => match bridge.decide_plan(&id, body).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "todos"]) => match bridge.list_todos(id) {
+            Ok(todos) => json_response(StatusCode::OK, &todos),
+            Err(err) => error_response(err),
+        },
+        (Method::GET, ["v1", "sessions", id, "ask-user"]) => {
+            match bridge.pending_user_question(id) {
+                Ok(question) => json_response(StatusCode::OK, &question),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "ask-user", "answer"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::AnswerUserQuestionRequest>(req).await {
+                Ok(body) => match bridge.answer_user_question(&id, body).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::POST, ["v1", "sessions", id, "turns"]) => {
             let id = (*id).to_string();
             match read_json::<SubmitTurnRequest>(req).await {
@@ -533,6 +567,209 @@ pub async fn route_bridge_request(
             },
             Err(err) => error_response(err),
         },
+        (Method::POST, ["v1", "sessions", id, "reflect"]) => {
+            let id = (*id).to_string();
+            let bytes = req
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|err| SomaError::InvalidRequest(format!("failed reading body: {err}")));
+            let parsed_req = match bytes {
+                Ok(b) if b.is_empty() => Ok(crate::SessionReflectionRequest {
+                    additional_events: Vec::new(),
+                    timestamp_ms: now_ms(),
+                }),
+                Ok(b) => serde_json::from_slice::<crate::SessionReflectionRequest>(&b)
+                    .map_err(|err| SomaError::InvalidRequest(format!("invalid JSON body: {err}"))),
+                Err(err) => Err(err),
+            };
+            match parsed_req {
+                Ok(mut body) => {
+                    if body.timestamp_ms == 0 {
+                        body.timestamp_ms = now_ms();
+                    }
+                    match bridge.reflect_session_trajectory(&id, body) {
+                        Ok(report) => json_response(StatusCode::OK, &report),
+                        Err(err) => error_response(err),
+                    }
+                }
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "memory", "candidates"]) => {
+            json_response(StatusCode::OK, &bridge.list_evolved_candidates())
+        }
+        (Method::POST, ["v1", "memory", "candidates", cid, "gate"]) => {
+            let cid = (*cid).to_string();
+            match read_json::<serde_json::Value>(req).await {
+                Ok(body) => {
+                    let target = body
+                        .get("target_trust_tier")
+                        .and_then(|v| {
+                            serde_json::from_value::<axon_protocol::TrustTier>(v.clone()).ok()
+                        })
+                        .or_else(|| {
+                            bridge
+                                .get_evolved_candidate(&cid)
+                                .map(|c| c.source_trust_tier.min(c.max_allowed_trust_tier))
+                        });
+                    let cases: Vec<axon_memory::RegressionGateCase> = body
+                        .get("regression_cases")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let Some(target_tier) = target else {
+                        return error_response(SomaError::SessionNotFound(format!(
+                            "candidate not found: {cid}"
+                        )));
+                    };
+                    match bridge.evaluate_evolved_candidate_gate(&cid, target_tier, &cases) {
+                        Ok(verdict) => json_response(StatusCode::OK, &verdict),
+                        Err(err) => error_response(err),
+                    }
+                }
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "memory", "candidates", cid, "promote"]) => {
+            let cid = (*cid).to_string();
+            let bytes = req
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|err| SomaError::InvalidRequest(format!("failed reading body: {err}")));
+            let parsed = match bytes {
+                Ok(b) if b.is_empty() => Ok(crate::PromoteCandidateRequest {
+                    candidate_id: cid,
+                    target_trust_tier: None,
+                    regression_cases: Vec::new(),
+                    timestamp_ms: now_ms(),
+                }),
+                Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                    .map_err(|err| SomaError::InvalidRequest(format!("invalid JSON body: {err}")))
+                    .map(|v| crate::PromoteCandidateRequest {
+                        candidate_id: cid,
+                        target_trust_tier: v
+                            .get("target_trust_tier")
+                            .and_then(|t| serde_json::from_value(t.clone()).ok()),
+                        regression_cases: v
+                            .get("regression_cases")
+                            .and_then(|c| serde_json::from_value(c.clone()).ok())
+                            .unwrap_or_default(),
+                        timestamp_ms: v
+                            .get("timestamp_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .filter(|ts| *ts > 0)
+                            .unwrap_or_else(now_ms),
+                    }),
+                Err(err) => Err(err),
+            };
+            match parsed {
+                Ok(body) => match bridge.promote_evolved_candidate(body) {
+                    Ok(report) => json_response(StatusCode::OK, &report),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "memory", "candidates", cid, "rollback"]) => {
+            let cid = (*cid).to_string();
+            let bytes = req
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|err| SomaError::InvalidRequest(format!("failed reading body: {err}")));
+            let parsed = match bytes {
+                Ok(b) if b.is_empty() => Ok(crate::RollbackCandidateRequest {
+                    candidate_id: cid,
+                    reason: "rolled back via API".to_string(),
+                    timestamp_ms: now_ms(),
+                }),
+                Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
+                    .map_err(|err| SomaError::InvalidRequest(format!("invalid JSON body: {err}")))
+                    .map(|v| crate::RollbackCandidateRequest {
+                        candidate_id: cid,
+                        reason: v
+                            .get("reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("rolled back via API")
+                            .to_string(),
+                        timestamp_ms: v
+                            .get("timestamp_ms")
+                            .and_then(serde_json::Value::as_u64)
+                            .filter(|ts| *ts > 0)
+                            .unwrap_or_else(now_ms),
+                    }),
+                Err(err) => Err(err),
+            };
+            match parsed {
+                Ok(body) => match bridge.rollback_evolved_candidate(body) {
+                    Ok(report) => json_response(StatusCode::OK, &report),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "subagents"]) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "jobs": bridge.list_subagent_jobs(),
+                "budget_guard": bridge.subagent_budget_snapshot(),
+            }),
+        ),
+        (Method::GET, ["v1", "lsp", "status"]) => {
+            json_response(StatusCode::OK, &bridge.lsp_status())
+        }
+        (Method::GET, ["v1", "sessions", id, "plan-review"]) => match bridge.get_plan_review(id) {
+            Ok(plan) => json_response(StatusCode::OK, &plan),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "plan-review"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::CreatePlanReviewRequest>(req).await {
+                Ok(mut body) => {
+                    if body.timestamp_ms == 0 {
+                        body.timestamp_ms = now_ms();
+                    }
+                    match bridge.create_plan_review(&id, body) {
+                        Ok(plan) => json_response(StatusCode::CREATED, &plan),
+                        Err(err) => error_response(err),
+                    }
+                }
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "plan-review", "resolve"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::ResolvePlanReviewRequest>(req).await {
+                Ok(mut body) => {
+                    if body.timestamp_ms == 0 {
+                        body.timestamp_ms = now_ms();
+                    }
+                    match bridge.resolve_plan_review(&id, body) {
+                        Ok(plan) => json_response(StatusCode::OK, &plan),
+                        Err(err) => error_response(err),
+                    }
+                }
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "model-tier"]) => match bridge.get_model_tier(id) {
+            Ok(view) => json_response(StatusCode::OK, &view),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "model-tier"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::SetModelTierRequest>(req).await {
+                Ok(body) => match bridge.set_model_tier(&id, body.tier) {
+                    Ok(view) => json_response(StatusCode::OK, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "engine", "health"]) => match bridge.engine_health().await {
             Ok(health) => json_response(StatusCode::OK, &health),
             Err(err) => error_response(err),

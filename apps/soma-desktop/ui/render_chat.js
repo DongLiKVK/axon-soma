@@ -446,9 +446,16 @@
     if (!targetId) return false;
     const rec = state.approvalCards.get(targetId);
     if (!rec || typeof rec.resolve !== "function") return false;
-    rec.resolve(Boolean(approved));
+    rec.resolve(Boolean(approved), "once");
     return true;
   }
+
+  const APPROVAL_SCOPE_LABELS = {
+    once: "允许一次",
+    session: "本会话允许",
+    always: "永久规则",
+    always_rule: "永久规则",
+  };
 
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
@@ -509,40 +516,53 @@
       renderPreview();
     }
 
-    const approveBtn = el("button", {
+    const approveOnceBtn = el("button", {
       type: "button",
       className: "btn btn-sm btn-approve",
-      text: "确认并应用 (Alt+Y)",
+      text: "允许一次 (Alt+Y)",
+    });
+    const approveSessionBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-approve-scope",
+      text: "本会话允许",
+    });
+    const approveAlwaysBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-approve-scope",
+      text: "永久规则",
     });
     const rejectBtn = el("button", {
       type: "button",
       className: "btn btn-sm btn-reject",
-      text: "取消 (Alt+N)",
+      text: "拒绝 (Alt+N)",
     });
-    const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
+    const allButtons = [approveOnceBtn, approveSessionBtn, approveAlwaysBtn, rejectBtn];
+    const actions = el("div", { className: "approval-actions" }, allButtons);
 
-    const doResolve = async (approved) => {
-      if (approveBtn.disabled || rejectBtn.disabled) return;
-      approveBtn.disabled = true;
-      rejectBtn.disabled = true;
+    const doResolve = async (approved, scope) => {
+      if (allButtons.some((b) => b.disabled)) return;
+      const chosenScope = scope === "session" || scope === "always" ? scope : "once";
+      for (const b of allButtons) b.disabled = true;
       try {
         const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
           approve: Boolean(approved),
-          reason: approved ? undefined : "已取消",
+          scope: chosenScope,
+          reason: approved ? undefined : "已拒绝",
           timestamp_ms: Date.now(),
         });
         if (res && res.continuation) {
-          showToast(approved ? "已确认执行并完成后续回复" : "已取消操作并同步后续回复");
+          showToast(approved ? "已确认执行并完成后续回复" : "已拒绝操作并同步后续回复");
         }
       } catch (err) {
-        showToast(`${approved ? "确认" : "取消"}失败: ${err.message}`, true);
-        approveBtn.disabled = false;
-        rejectBtn.disabled = false;
+        showToast(`${approved ? "确认" : "拒绝"}失败: ${err.message}`, true);
+        for (const b of allButtons) b.disabled = false;
       }
     };
 
-    approveBtn.addEventListener("click", () => doResolve(true));
-    rejectBtn.addEventListener("click", () => doResolve(false));
+    approveOnceBtn.addEventListener("click", () => doResolve(true, "once"));
+    approveSessionBtn.addEventListener("click", () => doResolve(true, "session"));
+    approveAlwaysBtn.addEventListener("click", () => doResolve(true, "always"));
+    rejectBtn.addEventListener("click", () => doResolve(false, "once"));
 
     const card = el("article", { className: "feed-card kind-approval" }, [
       el("div", { className: "feed-head approval-head" }, [
@@ -570,7 +590,7 @@
     UI.updateDomCap();
   }
 
-  function markApprovalResolved(approvalId, approved, reason) {
+  function markApprovalResolved(approvalId, approved, reason, scope) {
     state.pendingApprovals.delete(approvalId);
     updateApprovalsBadge();
     const rec = state.approvalCards.get(approvalId);
@@ -579,10 +599,133 @@
       return;
     }
     rec.card.classList.remove("is-hotkey-target");
-    rec.statusBadge.textContent = approved ? "已应用" : `已取消${reason ? `（${reason}）` : ""}`;
+    const scopeLabel = scope && APPROVAL_SCOPE_LABELS[scope] ? `（${APPROVAL_SCOPE_LABELS[scope]}）` : "";
+    rec.statusBadge.textContent = approved
+      ? `已允许${scopeLabel}`
+      : `已拒绝${reason ? `（${reason}）` : ""}`;
     rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
     rec.actions.remove();
     syncApprovalHotkeyTarget();
+  }
+
+  function renderPlanReviewCard(plan) {
+    if (!plan || !plan.plan_id || state.planReviewCards.has(plan.plan_id)) return;
+    state.hasConversation = true;
+    UI.syncWelcomeVisibility();
+
+    const stream = $("event-stream");
+    const isPending = !plan.status || plan.status === "pending";
+    const statusBadge = el("span", {
+      className: isPending
+        ? "badge badge-amber"
+        : plan.status === "approved"
+          ? "badge badge-emerald"
+          : "badge badge-subtle",
+      text: isPending ? "待审计划" : plan.status === "approved" ? "已批准" : "已驳回",
+    });
+
+    const body = el("div", { className: "feed-body" });
+    if (plan.summary) {
+      body.appendChild(el("p", { className: "rich-p", text: plan.summary }));
+    }
+    const steps = Array.isArray(plan.steps) ? plan.steps : [];
+    if (steps.length) {
+      body.appendChild(
+        el(
+          "ol",
+          { className: "plan-review-steps" },
+          steps.map((step) => el("li", { text: String(step) }))
+        )
+      );
+    }
+    const feedbackNode = el("div", {
+      className: plan.feedback ? "plan-review-feedback" : "plan-review-feedback is-hidden",
+      text: plan.feedback ? `反馈：${plan.feedback}` : "",
+    });
+    body.appendChild(feedbackNode);
+
+    const approveBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-approve",
+      text: "批准并执行",
+    });
+    const rejectBtn = el("button", {
+      type: "button",
+      className: "btn btn-sm btn-reject",
+      text: "驳回计划",
+    });
+    const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
+
+    const doResolvePlan = async (approve) => {
+      if (approveBtn.disabled || rejectBtn.disabled) return;
+      approveBtn.disabled = true;
+      rejectBtn.disabled = true;
+      try {
+        const res = await API.resolvePlanReview(state.activeSessionId, {
+          approve: Boolean(approve),
+          switch_to_mode: approve ? "safe_auto" : undefined,
+          timestamp_ms: Date.now(),
+        });
+        showToast(approve ? "已批准计划并切换至执行模式" : "已驳回计划");
+        markPlanReviewResolved(
+          plan.plan_id,
+          Boolean(approve),
+          approve ? "safe_auto" : undefined,
+          res && res.feedback
+        );
+      } catch (err) {
+        showToast(`${approve ? "批准" : "驳回"}计划失败: ${err.message}`, true);
+        approveBtn.disabled = false;
+        rejectBtn.disabled = false;
+      }
+    };
+
+    approveBtn.addEventListener("click", () => doResolvePlan(true));
+    rejectBtn.addEventListener("click", () => doResolvePlan(false));
+
+    const card = el("article", { className: "feed-card kind-plan-review" }, [
+      el("div", { className: "feed-head approval-head" }, [
+        el("span", { className: "feed-title", text: `计划评审：${plan.title || plan.plan_id}` }),
+        statusBadge,
+      ]),
+      body,
+      isPending ? actions : null,
+      el("details", { className: "tech-details" }, [
+        el("summary", { text: "查看技术详情" }),
+        el("div", { className: "tech-details-body" }, [
+          el("span", { text: `plan_id=${plan.plan_id}` }),
+          el("span", { text: `steps=${steps.length}` }),
+        ]),
+      ]),
+    ]);
+    state.planReviewCards.set(plan.plan_id, {
+      card,
+      statusBadge,
+      actions: isPending ? actions : null,
+      feedbackNode,
+    });
+    stream.appendChild(card);
+    while (stream.children.length > MAX_DOM_CARDS) {
+      stream.removeChild(stream.firstElementChild);
+    }
+    stream.scrollTop = stream.scrollHeight;
+    UI.updateDomCap();
+  }
+
+  function markPlanReviewResolved(planId, approved, permissionMode, feedback) {
+    const rec = state.planReviewCards.get(planId);
+    if (!rec) return;
+    const modeNote = approved && permissionMode ? ` · ${permissionMode}` : "";
+    rec.statusBadge.textContent = approved ? `已批准${modeNote}` : "已驳回";
+    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
+    if (rec.actions) {
+      rec.actions.remove();
+      rec.actions = null;
+    }
+    if (feedback && rec.feedbackNode) {
+      rec.feedbackNode.textContent = `反馈：${feedback}`;
+      rec.feedbackNode.classList.remove("is-hidden");
+    }
   }
 
   function clearStagedAttachments() {
@@ -694,6 +837,8 @@
     friendlyApprovalTitle,
     renderApprovalCard,
     markApprovalResolved,
+    renderPlanReviewCard,
+    markPlanReviewResolved,
     resolveActiveApprovalByHotkey,
     clearStagedAttachments,
     renderStagedAttachments,

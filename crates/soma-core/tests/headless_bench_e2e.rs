@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use http::header::CONTENT_TYPE;
 use http::{Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -159,16 +159,19 @@ async fn spawn_mock_openai(
             let s = Arc::clone(&script);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
-                let svc = service_fn(move |_req: Request<Incoming>| {
-                    let idx = c.fetch_add(1, Ordering::SeqCst);
-                    let reply = if idx < s.len() {
-                        s[idx].clone()
-                    } else if repeat_last && !s.is_empty() {
-                        s[s.len() - 1].clone()
-                    } else {
-                        MockSseReply::text("unexpected extra call", 10, 0, 1)
-                    };
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let c = Arc::clone(&c);
+                    let s = Arc::clone(&s);
                     async move {
+                        let _ = req.into_body().collect().await;
+                        let idx = c.fetch_add(1, Ordering::SeqCst);
+                        let reply = if idx < s.len() {
+                            s[idx].clone()
+                        } else if repeat_last && !s.is_empty() {
+                            s[s.len() - 1].clone()
+                        } else {
+                            MockSseReply::text("unexpected extra call", 10, 0, 1)
+                        };
                         if !reply.delay.is_zero() {
                             tokio::time::sleep(reply.delay).await;
                         }
@@ -203,6 +206,13 @@ fn base_args(workspace: PathBuf, data_dir: PathBuf) -> HeadlessRunArgs {
         timeout_secs: Some(30),
         output_format: HeadlessOutputFormat::Jsonl,
         no_engine: true,
+        continue_latest: false,
+        resume: None,
+        worktree: None,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        max_budget_usd: None,
+        json_schema: None,
     }
 }
 

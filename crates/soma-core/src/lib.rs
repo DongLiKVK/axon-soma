@@ -8,8 +8,12 @@ mod engine;
 mod extensions;
 pub mod headless;
 mod hooks_runtime;
+pub mod json_schema;
+pub mod lsp;
+pub mod lsp_client;
 pub mod mcp_http;
 mod mcp_runtime;
+pub mod plan_mode;
 pub mod process_manager;
 pub mod sandbox;
 mod server;
@@ -31,12 +35,18 @@ pub use axon_session::{
     WorkspaceCheckpointStore,
 };
 pub use bridge::*;
-pub use config::{ConfigSourceReport, PersistedGatewayConfig, ResolvedConfig, SomaConfigV1};
+pub use config::{
+    ConfigSourceReport, LspConfigV1, LspServerOverride, PersistedGatewayConfig, ResolvedConfig,
+    RoutingTiersConfigV1, SomaConfigV1, TierRouteSpecV1, UsdLimit, build_tier_router_from_config,
+};
 pub use engine::*;
 pub use extensions::*;
 pub use hooks_runtime::*;
+pub use lsp::{LspDiagnosticItem, LspServerProbe, LspStatusOverview};
+pub use lsp_client::*;
 pub use mcp_http::McpHttpConfig;
 pub use mcp_runtime::*;
+pub use plan_mode::*;
 pub use process_manager::{BackgroundProcessInfo, BackgroundProcessStatus};
 pub use sandbox::{SandboxProbeReport, SandboxProfile};
 pub use server::*;
@@ -47,7 +57,7 @@ pub use text_match::*;
 pub use web_fetch::WebFetchResult;
 pub use workspace_ops::*;
 
-pub use axon_gateway::{ConnectivityProbeResult, GatewayError};
+pub use axon_gateway::{ConnectivityProbeResult, GatewayError, ModelTier};
 use axon_memory::{MemoryError, MemoryQuery, MemoryScope};
 use axon_observability::ObservabilityError;
 use axon_ops_adapter::{ResultHandle, ToolDirectoryEntry};
@@ -144,6 +154,10 @@ pub struct AttachedClient {
     pub attached_at_ms: u64,
 }
 
+fn default_model_tier() -> ModelTier {
+    ModelTier::Executor
+}
+
 /// Compact summary of a session used in listings and hot-handoff events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
@@ -154,12 +168,106 @@ pub struct SessionSummary {
     pub view_mode: ViewMode,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    #[serde(default = "default_model_tier")]
+    pub model_tier: ModelTier,
     pub last_seq: u64,
     pub turn_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed_watermark: Option<ConfirmedWatermark>,
     #[serde(default)]
     pub attached_clients: Vec<AttachedClient>,
+}
+
+/// Approval persistence scope selected when approving a pending tool call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalScope {
+    #[default]
+    Once,
+    Session,
+    #[serde(alias = "always")]
+    AlwaysRule,
+}
+
+/// Lifecycle state of an interactive Plan Review item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+/// Structured implementation plan awaiting user review before mutating execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanReviewItem {
+    pub plan_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    pub status: PlanReviewStatus,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/plan-review`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePlanReviewRequest {
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/plan-review/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePlanReviewRequest {
+    pub approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_to_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/model-tier`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetModelTierRequest {
+    pub tier: ModelTier,
+}
+
+/// Active multi-model routing tier view for a session (`GET /v1/sessions/{id}/model-tier`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTierView {
+    pub session_id: String,
+    pub tier: ModelTier,
+    pub effective_model: String,
+    #[serde(default)]
+    pub configured_tiers: std::collections::BTreeMap<String, String>,
+}
+
+/// Auto-recall configuration for verified long-term memory injected into the dynamic suffix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoMemoryRecallConfig {
+    pub enabled: bool,
+    pub max_hits: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for AutoMemoryRecallConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hits: crate::config::DEFAULT_AUTO_MEMORY_MAX_HITS,
+            max_bytes: crate::config::DEFAULT_AUTO_MEMORY_MAX_BYTES,
+        }
+    }
 }
 
 /// Full session state returned on resume or client attach.
@@ -196,6 +304,38 @@ pub enum BridgeEvent {
     PermissionModeSwitched {
         session_id: String,
         permission_mode: PermissionMode,
+    },
+    ModelTierSwitched {
+        session_id: String,
+        tier: ModelTier,
+        model_id: String,
+    },
+    PlanReviewProposed {
+        session_id: String,
+        plan: PlanReviewItem,
+    },
+    PlanReviewResolved {
+        session_id: String,
+        plan_id: String,
+        approved: bool,
+        permission_mode: PermissionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+    ReflectionCompleted {
+        session_id: String,
+        candidate_count: usize,
+        new_candidates: usize,
+    },
+    MemoryCandidateUpdated {
+        session_id: String,
+        candidate_id: String,
+        status: String,
+    },
+    Notification {
+        session_id: String,
+        kind: String,
+        message: String,
     },
     SubagentStatusUpdated {
         session_id: String,
@@ -276,6 +416,8 @@ pub enum BridgeEvent {
         session_id: String,
         approval_id: String,
         approved: bool,
+        #[serde(default)]
+        scope: ApprovalScope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -346,6 +488,26 @@ pub enum BridgeEvent {
         proc_id: String,
         status: String,
     },
+    TodoUpdated {
+        session_id: String,
+        todos: Vec<TodoItem>,
+    },
+    AskUserRequested {
+        session_id: String,
+        question: PendingUserQuestion,
+    },
+    PlanReadyForReview {
+        session_id: String,
+        plan_id: String,
+        path: String,
+        summary: String,
+    },
+    PlanDecisionApplied {
+        session_id: String,
+        plan_id: String,
+        action: PlanDecisionAction,
+        plan_state: PlanSessionState,
+    },
 }
 
 impl BridgeEvent {
@@ -360,6 +522,12 @@ impl BridgeEvent {
             | Self::ClientDetached { session_id, .. }
             | Self::ViewModeSwitched { session_id, .. }
             | Self::PermissionModeSwitched { session_id, .. }
+            | Self::ModelTierSwitched { session_id, .. }
+            | Self::PlanReviewProposed { session_id, .. }
+            | Self::PlanReviewResolved { session_id, .. }
+            | Self::ReflectionCompleted { session_id, .. }
+            | Self::MemoryCandidateUpdated { session_id, .. }
+            | Self::Notification { session_id, .. }
             | Self::SubagentStatusUpdated { session_id, .. }
             | Self::HookExecuted { session_id, .. }
             | Self::PromptPlanned { session_id, .. }
@@ -383,7 +551,11 @@ impl BridgeEvent {
             | Self::CallUsageRecorded { session_id, .. }
             | Self::CheckpointCreated { session_id, .. }
             | Self::SessionRewound { session_id, .. }
-            | Self::BackgroundProcessUpdated { session_id, .. } => session_id,
+            | Self::BackgroundProcessUpdated { session_id, .. }
+            | Self::TodoUpdated { session_id, .. }
+            | Self::AskUserRequested { session_id, .. }
+            | Self::PlanReadyForReview { session_id, .. }
+            | Self::PlanDecisionApplied { session_id, .. } => session_id,
         }
     }
 }
@@ -693,10 +865,63 @@ pub struct InvokeToolResponse {
     pub continuation: Option<TurnOutcome>,
 }
 
+/// Execution status of a structured session task item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// Structured session task entry managed by the `todo_write` built-in tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub status: TodoStatus,
+}
+
+/// Pending structured clarification prompt emitted by the `ask_user` built-in tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingUserQuestion {
+    pub question_id: String,
+    pub session_id: String,
+    pub call_id: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub allow_freeform: bool,
+    pub created_at_ms: u64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Request payload for `POST /v1/sessions/{id}/ask-user/answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerUserQuestionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    pub answer: String,
+    #[serde(default)]
+    pub continue_turn: bool,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
 /// Request payload for `POST /v1/sessions/{id}/approvals/{approval_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveApprovalRequest {
     pub approve: bool,
+    #[serde(default)]
+    pub scope: ApprovalScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -74,9 +74,17 @@ On `x86_64-pc-windows-gnu` (MinGW-w64 without MSVC `cl.exe`), `soma-desktop` use
    - **Headless Bench CLI & Stage-2 Seam**: `soma-core run` (`-p`, `--prompt-file`, `--output-format text|json|jsonl`, exit codes `0/2/3/4/5`, documented in `docs/headless-bench-adapter.md`) and strongly typed Stage-2 `AxonMissionRequest` / `AxonPoolRaceHints` DTOs in `crates/soma-core/src/engine.rs`.
    - **Dual Surfaces**: `soma-tui` (`/rewind`, `/fork`, `/usage`, `/skills`, `/rules`, `/bg`, `/attach`, `/model`, Usage Calls panel, expanded `/doctor`) and `soma-desktop` (zero-`innerHTML` pure DOM Token Calls, Checkpoints/Rewind/Fork, Skills/Rules/BG Processes panels, and image picker/paste).
 
+7. **W2-B Autonomy Closing Loop (Done)**:
+   - **`hooks.v2` Full Lifecycle**: Adds `session_start`, `user_prompt_submit`, `pre_compact`, `subagent_stop`, and `notification` (100% additive over `hooks.v1`), bounded `additional_context` (`<= 4 KiB`, `TrustTier::Tool` dynamic suffix), and `pre_tool_use` `updated_arguments` with mandatory policy + path containment + sandbox Fail-Closed re-validation.
+   - **Self-Evolving Memory Auto-Loop**: Config-gated `auto_memory_recall` (default on, `max_hits <= 4`, `max_bytes <= 2048`) strictly injects verified entries into `dynamic_suffix_segments` with `SegmentKind::MemoryRecall` + `TrustTier::Tool` + `cacheable = false` (zero KV-Cache prefix drift), plus automatic `finalize_session_reflection` on consecutive tool failures / doom-loops and HTTP/CLI/UI `gate` / `promote` / `rollback`.
+   - **Dual-Mode Autonomous Subagents**: Built-in `delegate_subagent`, `wait_subagent` (zero busy-polling `any`/`all`), `review_subagent_diff`, and `subagent_status` seamlessly prefer `:4771` `free_pool` when available and fall back to isolated in-process subagents (isolated git worktree + hard `owned_files` boundary for `writer`, `max_depth = 1` anti-recursion, `SubagentBudgetGuard`, inherited deny rules & sandbox).
+   - **Full Headless CI / Pipe Runner (`soma-core run`)**: `stdin` pipe + `-p`, `--continue` / `--resume <id>`, `--worktree <name>`, in-memory `--allowed-tools` / `--disallowed-tools`, `--max-budget-usd` (deterministic exit `3`), and zero-dep `--json-schema` validation.
+   - **Dual-End Autonomy UX**: 3-level approvals (`once`/`session`/`always`), Plan Review workflow, per-session `ModelTier` routing, pure-Rust LSP diagnostics probing (`/v1/lsp/status`), upgraded `soma-tui` (`[y]/[s]/[a]/[n]`, `[p]/[r]`, `/reflect`, `/tier`, expanded `/doctor`), and pure-DOM `soma-desktop` (zero `innerHTML`, zero CDN).
+
 ## Headless Runner Quick Start
 
 ```bash
 cargo run --locked --offline -p soma-core -- run -p "dry check" --output-format json --permission-mode plan_only
+git diff | cargo run --locked --offline -p soma-core -- run -p "Review high-risk changes" --output-format json --permission-mode plan_only
 cargo test --test harness_v3_e2e --locked --offline
 ```

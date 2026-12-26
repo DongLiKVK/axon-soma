@@ -181,6 +181,10 @@
             <button type="button" class="topbar-perm-pill" id="topbar-permission-pill" title="当前权限模式（点击切换）">
               <span class="mono" id="topbar-permission-pill-label">safe_auto</span>
             </button>
+            <button type="button" class="topbar-lsp-pill" id="lsp-status-pill" title="工作区 LSP 诊断状态（点击刷新）" aria-label="LSP 诊断状态">
+              <span class="lsp-dot" id="lsp-status-dot" aria-hidden="true"></span>
+              <span class="mono" id="lsp-status-label">LSP · 0/0</span>
+            </button>
           </div>
           <div class="stage-topbar-right">
             <button type="button" class="pill-btn pill-btn-xs topbar-review-btn" id="btn-topbar-review" title="打开交互式 Split/Unified Diff 代码评审台">
@@ -257,6 +261,12 @@
                   </button>
                 </div>
                 <div class="composer-bar-right">
+                  <select id="composer-tier-select" class="composer-tier-select mono" aria-label="Model Tier" title="切换模型路由档位 (planner / executor / fast / fallback)">
+                    <option value="planner">planner</option>
+                    <option value="executor" selected>executor</option>
+                    <option value="fast">fast</option>
+                    <option value="fallback">fallback</option>
+                  </select>
                   <button type="button" class="composer-model-btn" id="btn-composer-model" title="配置或切换模型">
                     <span id="composer-model-label">连接模型</span>
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -680,6 +690,20 @@
               <div class="empty-hint">按相关性检索已保存的记忆。</div>
             </div>
           </form>
+
+          <div class="inspector-card" id="memory-evolve-card">
+            <div class="card-head-inline">
+              <h3>自进化记忆审核</h3>
+              <div class="ext-badges">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-run-reflect">运行反思</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-candidates">刷新</button>
+              </div>
+            </div>
+            <div class="honesty-note">反思仅产出候选教训，须通过确定性回归门禁后才可晋升至长期记忆。</div>
+            <div class="evolve-candidates-list" id="evolve-candidates-list">
+              <div class="empty-hint">暂无待审核的自进化候选记忆。</div>
+            </div>
+          </div>
         </div>
 
         <!-- Token Calls Tab (Harness v3) -->

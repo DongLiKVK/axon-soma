@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use soma_core::{ExtensionHealth, McpRuntimeStatus};
+use soma_core::{ExtensionHealth, McpRuntimeStatus, PlanReviewStatus};
 
 use crate::{
     AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaletteMode, SidebarPanel,
@@ -25,10 +25,22 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         && state.session_picker.is_none()
         && state.rewind_picker.is_none()
         && !state.approval_focus.diff_modal_open;
-    let approval_h = if show_approval_bar { 3 } else { 0 };
+    let show_plan_banner = !show_approval_bar
+        && state
+            .pending_plan_review
+            .as_ref()
+            .is_some_and(|p| p.status == PlanReviewStatus::Pending)
+        && state.session_picker.is_none()
+        && state.rewind_picker.is_none()
+        && !state.approval_focus.diff_modal_open;
+    let banner_h = if show_approval_bar || show_plan_banner {
+        3
+    } else {
+        0
+    };
     let input_visible_lines = state.composer.line_count().clamp(1, 6) as u16;
     let input_box_h = input_visible_lines + 2;
-    let footer_h = approval_h + input_box_h + 1;
+    let footer_h = banner_h + input_box_h + 1;
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -48,6 +60,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         outer[3],
         state,
         show_approval_bar,
+        show_plan_banner,
         input_visible_lines,
     );
 
@@ -947,10 +960,11 @@ fn render_footer(
     area: Rect,
     state: &AppState,
     show_approval_bar: bool,
+    show_plan_banner: bool,
     input_visible_lines: u16,
 ) {
     let input_box_h = input_visible_lines + 2;
-    let (approval_area, input_area, hints_area) = if show_approval_bar {
+    let (banner_area, input_area, hints_area) = if show_approval_bar || show_plan_banner {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -968,8 +982,12 @@ fn render_footer(
         (None, chunks[0], chunks[1])
     };
 
-    if let Some(bar_area) = approval_area {
-        render_inline_approval_bar(frame, bar_area, state);
+    if let Some(bar_area) = banner_area {
+        if show_approval_bar {
+            render_inline_approval_bar(frame, bar_area, state);
+        } else if show_plan_banner {
+            render_plan_review_banner(frame, bar_area, state);
+        }
     }
 
     let is_reject_mode = state.approval_focus.reject_reason_for.is_some();
@@ -1038,7 +1056,9 @@ fn render_footer(
     let hint_text = if is_reject_mode {
         " Enter:Send rejection reason to model | Esc:Cancel feedback"
     } else if !state.pending_approvals.is_empty() && state.composer.is_empty() {
-        " y:Approve | n:Reject | e:Reason | v:Diff | Tab:Next | /:Cmd | @file | Ctrl+O:Tools | Esc:Cancel | Ctrl+D:Quit"
+        " y:一次 | s:本会话 | a:永久规则 | n:拒绝 | e:拒绝并反馈 | v:Diff | Tab:下一个 | Esc:取消"
+    } else if show_plan_banner && state.composer.is_empty() {
+        " p:批准执行 | r:驳回计划 | /:Cmd | @file | Ctrl+O:Tools | Esc:Cancel | Ctrl+D:Quit"
     } else {
         " Enter:Send | Shift+Enter:Newline | /:Cmd | @file | Ctrl+O:Tools | Esc:Cancel/Clear | 2xEsc:Rewind | Ctrl+D:Quit"
     };
@@ -1058,9 +1078,9 @@ fn render_inline_approval_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     let short_id = appr.approval_id.get(..12).unwrap_or(&appr.approval_id);
     let summary_first = appr.summary.lines().next().unwrap_or("");
     let action_hint = if state.composer.is_empty() {
-        "[y] Approve  [n] Reject  [e] Reject+Reason  [v] Diff  [Tab] Next"
+        "[y] 一次  [s] 本会话  [a] 永久规则  [n] 拒绝  [e] 拒绝并反馈  [v] Diff  [Tab] 下一个"
     } else {
-        "(clear input to use single-key y/n/e/v)"
+        "(清空输入以启用单键 y/s/a/n/e/v)"
     };
     let bar = Paragraph::new(vec![Line::from(vec![
         Span::styled(
@@ -1079,6 +1099,36 @@ fn render_inline_approval_bar(frame: &mut Frame, area: Rect, state: &AppState) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(WARN)),
+    );
+    frame.render_widget(bar, area);
+}
+
+fn render_plan_review_banner(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(plan) = &state.pending_plan_review else {
+        return;
+    };
+    let step_count = plan.steps.len();
+    let action_hint = if state.composer.is_empty() {
+        "[p] 批准执行  [r] 驳回计划"
+    } else {
+        "(清空输入以启用 [p]/[r] 或用 /plan-approve /plan-reject)"
+    };
+    let bar = Paragraph::new(vec![Line::from(vec![
+        Span::styled(
+            format!(" {} ({step_count} steps) ", plan.title),
+            Style::default().fg(FG).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("· {action_hint}"),
+            Style::default().fg(Color::Magenta),
+        ),
+    ])])
+    .block(
+        Block::default()
+            .title(format!(" PLAN REVIEW · {} ", plan.plan_id))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Magenta)),
     );
     frame.render_widget(bar, area);
 }
@@ -1196,7 +1246,7 @@ fn render_approval_diff_modal(frame: &mut Frame, root: Rect, state: &AppState) {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        "[y] Approve  [n] Reject  [e] Reject+Reason  [v/Esc] Close  [↑/↓/PgUp/PgDn] Scroll",
+        "[y] 一次  [s] 本会话  [a] 永久规则  [n] 拒绝  [e] 拒绝并反馈  [v] Diff  [Tab] 下一个  [Esc] 关闭  [↑/↓/PgUp/PgDn] 滚动",
         Style::default().fg(ACCENT),
     ));
 

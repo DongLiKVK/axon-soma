@@ -17,6 +17,17 @@
 | `--timeout-secs <SECS>` | `120` | Wall-clock timeout in seconds for the turn. |
 | `--output-format <FMT>` | `text` | Output format: `text`, `json`, or `jsonl`. |
 | `--no-engine` | `false` | Disable connecting to the local `axon-rs` compute engine. |
+| `--continue` | `false` | Resume the most recently modified session stored in `--data-dir`. Mutually exclusive with `--resume` and `--session`. |
+| `--resume <ID>` | _none_ | Resume an existing persisted session by ID (fails with exit `5` if not found). |
+| `--worktree <NAME>` | _none_ | Run inside an isolated git worktree on branch `soma-ci/<NAME>`, emitting `worktree` diff summary in the report. |
+| `--allowed-tools <LIST>` | _all_ | Comma-separated allowlist of permitted tool names (applied in-memory without modifying `.soma/permissions.json`). |
+| `--disallowed-tools <LIST>` | _none_ | Comma-separated denylist of blocked tool names (applied in-memory without modifying `.soma/permissions.json`). |
+| `--max-budget-usd <F64>` | _none_ | Hard spending cap in USD for this run (priced via `axon_budget::ModelPricingCatalog::builtin()`; returns exit `3` when exceeded). |
+| `--json-schema <PATH>` | _none_ | Validate final assistant output (raw JSON or fenced `` ```json `` block) against a Draft-7 subset JSON Schema file. |
+
+## Piped `stdin` + `-p` Combination
+
+When non-TTY `stdin` is piped alongside `-p` / `--prompt` (e.g. `git diff | soma-core run -p "审查高危变更"`), `soma-core run` reads up to `128 KiB` of UTF-8-safe input and wraps it ahead of the prompt inside a `<piped_stdin_context bytes="..." truncated="...">...</piped_stdin_context>` block. When neither `-p` nor `--prompt-file` is passed and piped `stdin` is non-empty, `stdin` is used directly as the prompt.
 
 ## Deterministic Exit Codes
 

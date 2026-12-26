@@ -143,6 +143,12 @@ pub(crate) async fn execute_command(
         | SlashCommand::RecallMemory(_)
         | SlashCommand::Skills
         | SlashCommand::Rules
+        | SlashCommand::ModelTier(_)
+        | SlashCommand::PlanApprove
+        | SlashCommand::PlanReject(_)
+        | SlashCommand::Reflect
+        | SlashCommand::ReflectPromote(_)
+        | SlashCommand::ReflectRollback(_)
         | SlashCommand::BgList
         | SlashCommand::BgStop(_)) => {
             harness::execute(client, state, &session_id, cmd).await;

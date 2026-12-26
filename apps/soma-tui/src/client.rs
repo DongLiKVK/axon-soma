@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use axon_memory::{MemoryEntry, MemoryQuery, MemoryRecallHit};
+use axon_memory::{
+    CandidateLesson, MemoryEntry, MemoryQuery, MemoryRecallHit, PromotionReport, RollbackReport,
+};
 use axon_observability::RolloutAuditExport;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::{Method, Request, StatusCode};
@@ -16,13 +18,14 @@ use soma_core::{
     ConfigResponseView, ConfigureGatewayRequest, CreateSessionRequest, CustomCommandEntry,
     DiffAnnotation, ExtensionRecordView, ExtensionsOverview, FeedAnnotationsRequest,
     FeedAnnotationsResponse, ForkSessionRequest, GatewayStatusView, GitCommitRequest,
-    InvokeToolRequest, InvokeToolResponse, PendingToolApproval, PermissionMode, PrDraftRequest,
-    PrDraftResponse, ResolveApprovalRequest, RewindSessionRequest, RewindSessionResponse,
-    RolloutPage, SessionDetail, SessionSummary, SkillIndexEntry, SomaConfigV1, SubmitTurnRequest,
-    SwarmProjection, SwitchPermissionModeRequest, SwitchViewModeRequest, ToggleExtensionRequest,
-    ToolsOverview, TurnOutcome, UploadAttachmentRequest, UsageCallsResponse, ViewMode,
-    WorkspaceActionResponse, WorkspaceCheckpoint, WorkspaceGitStatus, WorkspacePermissionRules,
-    WriteMemoryRequest,
+    InvokeToolRequest, InvokeToolResponse, LspStatusOverview, ModelTierView, PendingToolApproval,
+    PermissionMode, PlanReviewItem, PrDraftRequest, PrDraftResponse, ResolveApprovalRequest,
+    ResolvePlanReviewRequest, RewindSessionRequest, RewindSessionResponse, RolloutPage,
+    SessionDetail, SessionReflectionReport, SessionSummary, SetModelTierRequest, SkillIndexEntry,
+    SomaConfigV1, SubmitTurnRequest, SwarmProjection, SwitchPermissionModeRequest,
+    SwitchViewModeRequest, ToggleExtensionRequest, ToolsOverview, TurnOutcome,
+    UploadAttachmentRequest, UsageCallsResponse, ViewMode, WorkspaceActionResponse,
+    WorkspaceCheckpoint, WorkspaceGitStatus, WorkspacePermissionRules, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -416,6 +419,75 @@ impl BridgeHttpClient {
 
     pub async fn swarm_projection(&self) -> Result<SwarmProjection, TuiError> {
         self.get_json("/v1/engine/swarm").await
+    }
+
+    pub async fn lsp_status(&self) -> Result<LspStatusOverview, TuiError> {
+        self.get_json("/v1/lsp/status").await
+    }
+
+    pub async fn get_plan_review(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PlanReviewItem>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/plan-review"))
+            .await
+    }
+
+    pub async fn resolve_plan_review(
+        &self,
+        session_id: &str,
+        req: &ResolvePlanReviewRequest,
+    ) -> Result<PlanReviewItem, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/plan-review/resolve"),
+            req,
+        )
+        .await
+    }
+
+    pub async fn get_model_tier(&self, session_id: &str) -> Result<ModelTierView, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/model-tier"))
+            .await
+    }
+
+    pub async fn set_model_tier(
+        &self,
+        session_id: &str,
+        req: &SetModelTierRequest,
+    ) -> Result<ModelTierView, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/model-tier"), req)
+            .await
+    }
+
+    pub async fn reflect_session(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionReflectionReport, TuiError> {
+        self.post_json(
+            &format!("/v1/sessions/{session_id}/reflect"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn list_evolved_candidates(&self) -> Result<Vec<CandidateLesson>, TuiError> {
+        self.get_json("/v1/memory/candidates").await
+    }
+
+    pub async fn promote_candidate(&self, candidate_id: &str) -> Result<PromotionReport, TuiError> {
+        self.post_json(
+            &format!("/v1/memory/candidates/{candidate_id}/promote"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn rollback_candidate(&self, candidate_id: &str) -> Result<RollbackReport, TuiError> {
+        self.post_json(
+            &format!("/v1/memory/candidates/{candidate_id}/rollback"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
     /// Subscribes to `GET /v1/sessions/{id}/events` and forwards decoded [`BridgeEvent`] records.

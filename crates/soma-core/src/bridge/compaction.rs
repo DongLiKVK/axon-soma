@@ -81,6 +81,28 @@ impl SessionBridge {
             .title
             .clone()
             .unwrap_or_else(|| "manual_compact".to_string());
+        let pre_compact_report = self.run_session_hooks(
+            session_id,
+            crate::HookEventV1::PreCompact,
+            None,
+            serde_json::json!({
+                "event": "pre_compact",
+                "session_id": session_id,
+                "turn_index": turn_index,
+                "trigger_reason": trigger_reason,
+                "segment_count": history_segs.len(),
+            }),
+        );
+        if let crate::HookDecision::Deny { reason } = pre_compact_report.decision {
+            return Ok(CompactSessionResponse {
+                ok: true,
+                folded: false,
+                fold_id: None,
+                shadow_ref: None,
+                replaced_count: 0,
+                summary_preview: format!("blocked by pre_compact hook: {reason}"),
+            });
+        }
         {
             let mut sessions = self.sessions.write();
             sessions
@@ -363,7 +385,12 @@ impl SessionBridge {
         let (_, _) = self.ensure_loaded(session_id)?;
         let has_explicit = req.summary.as_deref().is_some_and(|s| !s.trim().is_empty());
         let active_gw = self.gateway.read().clone();
-        if !has_explicit && let Some(gw) = active_gw {
+        let active_router = self.tier_router.read().clone();
+        let router_has_fast = active_router.as_ref().is_some_and(|r| {
+            r.tier_config(axon_gateway::ModelTier::Fast).is_some()
+                || r.tier_config(axon_gateway::ModelTier::Fallback).is_some()
+        });
+        if !has_explicit && (router_has_fast || active_gw.is_some()) {
             let (turn_index, history_segs) = {
                 let sessions = self.sessions.read();
                 let active = sessions
@@ -380,14 +407,6 @@ impl SessionBridge {
             };
             let foldable = select_foldable_segments(&history_segs);
             if !foldable.is_empty() {
-                let model_id = gw.client.config().default_model.clone();
-                let provider_id = gw.client.config().provider_id.clone();
-                let api_format = gw.api_format;
-                let summarizer = crate::summarizer::GatewayFoldSummarizer::new(
-                    gw.client,
-                    api_format,
-                    model_id.clone(),
-                );
                 let fold_req = axon_live_cut::FoldSummaryRequest {
                     session_id: session_id.to_string(),
                     turn_index,
@@ -396,14 +415,57 @@ impl SessionBridge {
                     max_summary_bytes: LiveCutPolicy::default().max_summary_bytes,
                 };
                 let started = Instant::now();
-                let (result, usage_opt, used_fallback) =
-                    summarizer.summarize_with_fallback(&fold_req, None).await;
+                let (result, meta_opt, used_fallback) = if router_has_fast
+                    && let Some(router) = active_router.as_ref()
+                {
+                    let (res, usage_and_route, fb) = crate::summarizer::summarize_fold_with_router(
+                        router,
+                        axon_gateway::ModelTier::Fast,
+                        &fold_req,
+                        None,
+                        crate::summarizer::DEFAULT_SUMMARY_TIMEOUT_MS,
+                    )
+                    .await;
+                    let meta = usage_and_route.map(|(usage, route)| {
+                        (
+                            usage,
+                            route.provider_id,
+                            route.model_id,
+                            format!("{:?}", route.protocol),
+                        )
+                    });
+                    (res, meta, fb)
+                } else if let Some(gw) = active_gw {
+                    let model_id = gw.client.config().default_model.clone();
+                    let provider_id = gw.client.config().provider_id.clone();
+                    let api_format = gw.api_format;
+                    let summarizer = crate::summarizer::GatewayFoldSummarizer::new(
+                        gw.client,
+                        api_format,
+                        model_id.clone(),
+                    );
+                    let (res, usage_opt, fb) =
+                        summarizer.summarize_with_fallback(&fold_req, None).await;
+                    let meta = usage_opt
+                        .map(|usage| (usage, provider_id, model_id, format!("{api_format:?}")));
+                    (res, meta, fb)
+                } else {
+                    (
+                        axon_live_cut::FoldSummaryResult {
+                            title: "stage-fold".to_string(),
+                            summary: String::new(),
+                            key_points: Vec::new(),
+                        },
+                        None,
+                        true,
+                    )
+                };
                 let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 if !used_fallback {
                     req.summary = Some(result.summary);
                 }
-                if let Some(usage) = usage_opt {
-                    let rec = CallUsageRecord {
+                if let Some((usage, provider_id, model_id, api_format_str)) = meta_opt {
+                    let mut rec = CallUsageRecord {
                         call_id: format!("cmp-{}", Uuid::new_v4().simple()),
                         session_id: session_id.to_string(),
                         turn_index,
@@ -411,7 +473,7 @@ impl SessionBridge {
                         purpose: CallUsagePurpose::CompactionSummary,
                         provider_id,
                         model_id,
-                        api_format: format!("{api_format:?}"),
+                        api_format: api_format_str,
                         input_tokens: usage.total_input_tokens,
                         cached_input_tokens: usage.cached_input_tokens,
                         cache_creation_tokens: usage.cache_creation_input_tokens,
@@ -422,8 +484,16 @@ impl SessionBridge {
                         estimated_cost_usd: None,
                         timestamp_ms: req.timestamp_ms,
                     };
+                    let catalog = self.pricing_catalog.read().clone();
                     if let Some(active) = self.sessions.write().get_mut(session_id) {
-                        active.budget.record_call_usage(rec.clone());
+                        if let Ok(priced) = active
+                            .budget
+                            .record_call_usage_priced(rec.clone(), &catalog)
+                        {
+                            rec.estimated_cost_usd = priced.computed_cost_usd;
+                        } else {
+                            active.budget.record_call_usage(rec.clone());
+                        }
                         let _ = active.trace.emit(
                             TraceLevel::Info,
                             req.timestamp_ms,

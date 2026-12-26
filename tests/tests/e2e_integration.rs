@@ -1572,3 +1572,171 @@ fn e2e_window_budget_semantics_and_prefill_heartbeat_label() {
     };
     assert_eq!(hb.status_label(), "Thinking... 11s · ~8200 tokens");
 }
+
+#[test]
+fn e2e_w2b_memory_dynamic_suffix_zero_prefix_drift_evolver_and_pricing_honesty() {
+    use axon_budget::ModelPricingCatalog;
+    use axon_memory::{
+        EvolutionPolicy, GateFailureReason, TrajectoryEventKind, TrajectoryEvolver,
+        TrajectoryOutcomeEvent,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let mut store =
+        JsonlMemoryStore::open_or_create(dir.path().join("w2b_mem.jsonl")).expect("open memory");
+    let attachments = InMemoryAttachmentStore::new();
+    let ops = MockOpsProvider::new("mock-ops-w2b");
+    let orchestrator = ContextOrchestrator::default();
+
+    let sys = make_fragment(
+        "sys-w2b",
+        SegmentKind::System,
+        TrustTier::User,
+        "You are Axon Soma.",
+    );
+    let dev = make_fragment(
+        "dev-w2b",
+        SegmentKind::Developer,
+        TrustTier::User,
+        "Keep stable prefixes immutable.",
+    );
+    let user = make_fragment(
+        "user-w2b",
+        SegmentKind::UserMessage,
+        TrustTier::User,
+        "Run cargo test safely.",
+    );
+
+    let base_req = ContextAssemblyRequest {
+        session_id: "sess-w2b-e2e".to_string(),
+        session_mode: SessionMode::ColdStart,
+        model_id: "gpt-4o".to_string(),
+        provider_id: "mock".to_string(),
+        turn_index: 1,
+        fragments: vec![sys, dev, user],
+        attachments: Vec::new(),
+        requested_tool_names: Vec::new(),
+        result_handles: Vec::new(),
+        memory_query: None,
+        confirmed_watermark: None,
+        capabilities: None,
+        previous_plan_id: None,
+        prefix_calibration: None,
+        calibration_generation: 0,
+        window_budget: None,
+        shared_peer_tokens: 0,
+        checkpoint_dehydrate: false,
+    };
+    let out_no_mem = orchestrator
+        .assemble(&base_req, &attachments, &ops, Some(&store), None)
+        .expect("assemble without memory");
+
+    // Distill candidate lesson -> block TrustTier::User elevation -> promote -> recall -> rollback.
+    let mut evolver = TrajectoryEvolver::new(EvolutionPolicy::default()).expect("evolver");
+    let events = vec![
+        TrajectoryOutcomeEvent {
+            event_id: "w2b-e1".to_string(),
+            session_id: "sess-w2b-e2e".to_string(),
+            turn_index: 1,
+            timestamp_ms: 10,
+            kind: TrajectoryEventKind::ToolFailure,
+            tool_name: Some("run_command".to_string()),
+            error_code: "timeout".to_string(),
+            error_signature: "cargo test timed out under lock".to_string(),
+            resolution_hint: Some("serialize cargo test runs with --locked --offline".to_string()),
+            source_trust_tier: TrustTier::Tool,
+            evidence_ref: "session:w2b/1".to_string(),
+            tags: vec!["cargo".to_string()],
+        },
+        TrajectoryOutcomeEvent {
+            event_id: "w2b-e2".to_string(),
+            session_id: "sess-w2b-e2e".to_string(),
+            turn_index: 2,
+            timestamp_ms: 20,
+            kind: TrajectoryEventKind::ToolFailure,
+            tool_name: Some("run_command".to_string()),
+            error_code: "timeout".to_string(),
+            error_signature: "cargo test timed out under lock".to_string(),
+            resolution_hint: Some("serialize cargo test runs with --locked --offline".to_string()),
+            source_trust_tier: TrustTier::Tool,
+            evidence_ref: "session:w2b/2".to_string(),
+            tags: vec!["cargo".to_string()],
+        },
+    ];
+    let extracted = evolver.ingest_events(&events, 30).expect("ingest");
+    assert_eq!(extracted.candidate_ids.len(), 1);
+    let cid = extracted.candidate_ids[0].clone();
+
+    let blocked_user = evolver
+        .evaluate_regression_gate(&cid, &store, TrustTier::User, &[])
+        .expect("gate user");
+    assert!(!blocked_user.passed);
+    assert!(
+        blocked_user
+            .failures
+            .contains(&GateFailureReason::TrustTierElevationBlocked)
+    );
+
+    let promoted = evolver
+        .promote_candidate(&cid, &mut store, TrustTier::Agent, &[], 40)
+        .expect("promote");
+    assert!(promoted.promoted);
+    let entry_id = promoted.entry_id.expect("promoted entry id");
+
+    let mut req_with_mem = base_req;
+    req_with_mem.memory_query = Some(MemoryQuery {
+        query: "cargo test".to_string(),
+        scope: None,
+        tags: Vec::new(),
+        min_trust: None,
+        include_superseded: false,
+        limit: 4,
+        max_total_bytes: Some(2048),
+    });
+    let out_with_mem = orchestrator
+        .assemble(&req_with_mem, &attachments, &ops, Some(&store), None)
+        .expect("assemble with memory");
+    assert_eq!(
+        out_with_mem.plan.prefix_sha256,
+        out_no_mem.plan.prefix_sha256
+    );
+    assert!(out_with_mem.recalled_memory_ids.contains(&entry_id));
+    let recall_seg = out_with_mem
+        .plan
+        .dynamic_suffix_segments
+        .iter()
+        .find(|s| s.kind == SegmentKind::MemoryRecall)
+        .expect("memory recall segment in dynamic suffix");
+    assert!(recall_seg.trust_tier <= TrustTier::Tool);
+
+    let rb = evolver
+        .rollback_promoted(&cid, &mut store, "w2b rollback test", 50)
+        .expect("rollback");
+    assert_eq!(rb.rolled_back_entry_id, entry_id);
+
+    // Pricing honesty: SimulatedMockServer must never produce billed USD; RealProviderReceipt does.
+    let catalog = ModelPricingCatalog::builtin();
+    let mock_receipt = ProviderUsageReceipt {
+        total_input_tokens: Some(1_000),
+        cached_input_tokens: Some(200),
+        uncached_input_tokens: Some(800),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(500),
+        provenance: UsageProvenance::SimulatedMockServer,
+        raw_source: None,
+    };
+    assert!(
+        catalog
+            .estimate_receipt_cost_usd("gpt-4o", &mock_receipt)
+            .is_none()
+    );
+
+    let real_receipt = ProviderUsageReceipt {
+        provenance: UsageProvenance::RealProviderReceipt,
+        ..mock_receipt
+    };
+    let usd = catalog
+        .estimate_receipt_cost_usd("gpt-4o", &real_receipt)
+        .expect("real receipt cost");
+    assert!(usd > 0.0);
+}

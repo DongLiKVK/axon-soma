@@ -457,6 +457,7 @@ async fn e2e_v3_edit_file_rewind_and_fork() {
             &approval_id,
             ResolveApprovalRequest {
                 approve: true,
+                scope: soma_core::ApprovalScope::Once,
                 reason: None,
                 continue_turn: Some(false),
                 timestamp_ms: 3,
@@ -792,6 +793,13 @@ async fn e2e_v3_headless_cli_jsonl_and_exit_codes() {
         timeout_secs: Some(30),
         output_format: HeadlessOutputFormat::Jsonl,
         no_engine: true,
+        continue_latest: false,
+        resume: None,
+        worktree: None,
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        max_budget_usd: None,
+        json_schema: None,
     };
 
     let missing = execute_headless_run_with_env(base(), None, |_| None).await;
