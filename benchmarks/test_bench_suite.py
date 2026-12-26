@@ -935,8 +935,10 @@ class IsolateEnvToolchainTests(unittest.TestCase):
 
             # On Windows, isolated env disables host rustc wrappers by default when unset,
             # while respecting explicit SCCACHE_DIR and extra_env overrides.
+            host_path_cls = type(root)
             with (
                 mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.object(harbor_soma_adapter, "Path", host_path_cls),
                 mock.patch.dict(os.environ, fake_environ, clear=True),
             ):
                 built_nt = harbor_soma_adapter._build_env(
@@ -949,6 +951,7 @@ class IsolateEnvToolchainTests(unittest.TestCase):
 
             with (
                 mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.object(harbor_soma_adapter, "Path", host_path_cls),
                 mock.patch.dict(os.environ, fake_environ, clear=True),
             ):
                 built_nt_override = harbor_soma_adapter._build_env(
@@ -963,6 +966,7 @@ class IsolateEnvToolchainTests(unittest.TestCase):
             sccache_environ["SCCACHE_DIR"] = str(root / "sccache_cache")
             with (
                 mock.patch.object(harbor_soma_adapter.os, "name", "nt"),
+                mock.patch.object(harbor_soma_adapter, "Path", host_path_cls),
                 mock.patch.dict(os.environ, sccache_environ, clear=True),
             ):
                 built_nt_sccache = harbor_soma_adapter._build_env(
