@@ -29,12 +29,13 @@ use super::session_ops::{require_non_empty, validate_session_id};
 use super::tools::{BridgeOpsView, execute_tool_call_blocking_with_hooks, is_session_builtin_tool};
 use super::{
     ActiveCancelGuard, DoomLoopGuard, MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS,
-    SessionBridge, build_harness_system_prompt_for_mode, scan_small_workspace_snapshot,
+    SessionBridge, build_denied_tool_exec, build_harness_system_prompt_for_mode,
+    exec_output_error_sig, invoke_result_error_sig, scan_small_workspace_snapshot,
     tool_args_sha256,
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
-    PlanSessionState, SomaError, SubmitTurnRequest, ToolExecutionOutput, TurnOutcome,
+    PlanSessionState, SomaError, SubmitTurnRequest, TurnOutcome,
 };
 
 fn is_malformed_tool_args_error(err: &GatewayError) -> bool {
@@ -257,7 +258,7 @@ impl SessionBridge {
                 None
             };
 
-            let mut round_records: Vec<(String, String, bool)> = Vec::new();
+            let mut round_records: Vec<(String, String, bool, Option<String>)> = Vec::new();
             let mut idx = 0usize;
             while idx < round_items.len() {
                 if cancel.is_cancelled() {
@@ -311,7 +312,12 @@ impl SessionBridge {
                             .await
                         {
                             let ok = res.result.as_ref().is_some_and(|r| r.ok);
-                            round_records.push((call.tool_name.clone(), args_hash, ok));
+                            round_records.push((
+                                call.tool_name.clone(),
+                                args_hash,
+                                ok,
+                                invoke_result_error_sig(&res),
+                            ));
                         }
                     } else {
                         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
@@ -369,6 +375,7 @@ impl SessionBridge {
                                     self.handle_mcp_degraded(&ext_id, diag);
                                 }
                                 let ok = exec.ok;
+                                let sig = exec_output_error_sig(&exec);
                                 let args_hash = tool_args_sha256(&call.arguments);
                                 let is_last_in_round = start + offset + 1 == round_items.len();
                                 let hint = is_last_in_round
@@ -383,7 +390,7 @@ impl SessionBridge {
                                     timestamp_ms,
                                     hint,
                                 )?;
-                                round_records.push((call.tool_name.clone(), args_hash, ok));
+                                round_records.push((call.tool_name.clone(), args_hash, ok, sig));
                             }
                         }
                     }
@@ -412,7 +419,12 @@ impl SessionBridge {
                                 .await
                             {
                                 let ok = res.result.as_ref().is_some_and(|r| r.ok);
-                                round_records.push((call.tool_name.clone(), args_hash, ok));
+                                round_records.push((
+                                    call.tool_name.clone(),
+                                    args_hash,
+                                    ok,
+                                    invoke_result_error_sig(&res),
+                                ));
                             }
                         }
                         PreparedRoundItem::Denied { call, reason } => {
@@ -424,22 +436,10 @@ impl SessionBridge {
                             let hint = is_last_in_round
                                 .then_some(round_budget_hint.as_deref())
                                 .flatten();
-                            let error_msg = if reason.contains("rm -rf") {
-                                format!(
-                                    "{reason} (use 'rm -f <file>' for files, 'rmdir' for empty dirs, or load_tools 'remove_file')"
-                                )
-                            } else {
-                                reason
-                            };
-                            let exec = ToolExecutionOutput {
-                                ok: false,
-                                output_preview: String::new(),
-                                offloaded_handle: None,
-                                unified_diff: None,
-                                error: Some(error_msg),
-                                duration_ms: 0,
-                                sandbox_probe: None,
-                            };
+                            let eff_mode = self
+                                .effective_tool_loading_mode_for_session(session_id)
+                                .unwrap_or(crate::ToolLoadingMode::Progressive);
+                            let (exec, sig) = build_denied_tool_exec(reason, eff_mode);
                             let _ = self.record_tool_execution_with_wrapper(
                                 session_id,
                                 outcome.turn_index,
@@ -449,7 +449,7 @@ impl SessionBridge {
                                 timestamp_ms,
                                 hint,
                             )?;
-                            round_records.push((call.tool_name.clone(), args_hash, false));
+                            round_records.push((call.tool_name.clone(), args_hash, false, sig));
                         }
                     }
                 }
@@ -464,7 +464,7 @@ impl SessionBridge {
                 return Ok(outcome);
             }
 
-            if round_records.iter().any(|(_, _, ok)| !*ok) {
+            if round_records.iter().any(|(_, _, ok, _)| !*ok) {
                 consecutive_tool_failures += 1;
                 if consecutive_tool_failures >= 2 && !reflected_this_streak {
                     reflected_this_streak = true;
@@ -504,7 +504,7 @@ impl SessionBridge {
                         turn_index: outcome.turn_index,
                         timestamp_ms,
                         kind: TrajectoryEventKind::RetryExhausted,
-                        tool_name: round_records.last().map(|(name, _, _)| name.clone()),
+                        tool_name: round_records.last().map(|(name, _, _, _)| name.clone()),
                         error_code: "doom_loop".to_string(),
                         error_signature: doom_reason.clone(),
                         resolution_hint: Some(

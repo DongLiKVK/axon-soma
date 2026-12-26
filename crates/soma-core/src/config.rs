@@ -218,8 +218,8 @@ pub enum ToolLoadingMode {
     Minimal,
     /// Load the 4 minimal tools plus `invoke_tool` and `load_tools` (4+2 dynamic discovery).
     SlimProgressive,
-    /// Session-frozen deterministic router: `Minimal` for small self-contained workspaces without
-    /// MCP or `PlanOnly`, otherwise `SlimProgressive`.
+    /// Session-frozen deterministic router: `Minimal` for standard coding sessions without
+    /// MCP or `PlanOnly` (both small and large repos), otherwise `SlimProgressive`.
     Auto,
 }
 

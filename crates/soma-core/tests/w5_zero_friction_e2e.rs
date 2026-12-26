@@ -516,7 +516,7 @@ async fn p1_1_default_cmd_timeout_is_30s_and_repeat_failure_injects_recovery_hin
         .map(Value::to_string)
         .unwrap_or_default();
     assert!(
-        r3_last_msg.contains("[Hint]") && r3_last_msg.contains("write_file"),
+        r3_last_msg.contains("[Hint]") && r3_last_msg.contains("workspace-relative paths"),
         "second consecutive failure must append actionable hint: {r3_last_msg}"
     );
 

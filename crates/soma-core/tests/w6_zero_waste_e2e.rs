@@ -695,8 +695,8 @@ async fn p0_3_budget_convergence_hints_and_relative_path_recovery() {
             .unwrap_or_default();
         assert!(
             last.contains("[Hint]")
-                && last.contains("workspace-relative path")
-                && last.contains("not ../ or %TEMP%"),
+                && last.contains("workspace-relative paths")
+                && last.contains("never /tmp or $PWD"),
             "missing relative-path guidance in hint: {last}"
         );
     }

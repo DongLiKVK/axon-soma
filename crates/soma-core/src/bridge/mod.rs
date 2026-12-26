@@ -1,5 +1,6 @@
 mod approvals;
 mod compaction;
+mod doom_loop;
 mod local_subagent;
 mod memory_evolve;
 mod session_ops;
@@ -8,6 +9,10 @@ mod tool_routing;
 mod tools;
 mod turn;
 
+use doom_loop::{
+    DoomLoopGuard, build_denied_tool_exec, exec_output_error_sig, invoke_result_error_sig,
+    repeat_failure_recovery_hint, round_budget_convergence_hint, tool_args_sha256,
+};
 pub use local_subagent::{
     CreatedWorktree, SubagentExecutionMode, TrackedSubagentJob, WorktreeDiffReview,
     create_isolated_git_worktree, inspect_worktree_diff,
@@ -48,7 +53,6 @@ use axon_observability::{
 };
 use axon_protocol::{
     AttachmentRef, SegmentKind, TrustTier, UsageProvenance, base64_decode, base64_encode,
-    sha256_hex,
 };
 use axon_session::{RolloutEvent, SessionLedger};
 use parking_lot::RwLock;
@@ -1073,110 +1077,6 @@ impl Drop for ActiveCancelGuard<'_> {
     fn drop(&mut self) {
         self.bridge.active_cancels.write().remove(&self.session_id);
     }
-}
-
-#[derive(Debug, Default)]
-pub(super) struct DoomLoopGuard {
-    last_key: Option<(String, String)>,
-    consecutive_same: usize,
-    consecutive_same_fail: usize,
-    consecutive_all_fail_rounds: usize,
-}
-
-impl DoomLoopGuard {
-    pub(super) fn record_round(&mut self, calls: &[(String, String, bool)]) -> Option<String> {
-        if calls.is_empty() {
-            return None;
-        }
-        let all_failed = calls.iter().all(|(_, _, ok)| !*ok);
-        if all_failed {
-            self.consecutive_all_fail_rounds += 1;
-        } else {
-            self.consecutive_all_fail_rounds = 0;
-        }
-
-        for (tool_name, args_hash, ok) in calls {
-            let key = (tool_name.clone(), args_hash.clone());
-            if self.last_key.as_ref() == Some(&key) {
-                self.consecutive_same += 1;
-                if !*ok {
-                    self.consecutive_same_fail += 1;
-                } else {
-                    self.consecutive_same_fail = 0;
-                }
-            } else {
-                self.last_key = Some(key);
-                self.consecutive_same = 1;
-                self.consecutive_same_fail = usize::from(!*ok);
-            }
-
-            if self.consecutive_same_fail >= 3 {
-                return Some(format!(
-                    "doom-loop detected: tool '{tool_name}' failed {} times consecutively with identical arguments",
-                    self.consecutive_same_fail
-                ));
-            }
-            if self.consecutive_same >= 4 {
-                return Some(format!(
-                    "doom-loop detected: tool '{tool_name}' repeated {} times consecutively with identical arguments",
-                    self.consecutive_same
-                ));
-            }
-        }
-
-        if self.consecutive_all_fail_rounds >= 6 {
-            return Some(format!(
-                "doom-loop detected: {} consecutive tool rounds failed completely",
-                self.consecutive_all_fail_rounds
-            ));
-        }
-
-        None
-    }
-}
-
-pub(super) fn round_budget_convergence_hint(
-    max_rounds: usize,
-    remaining_rounds: usize,
-) -> Option<String> {
-    if max_rounds < 4 {
-        return None;
-    }
-    match remaining_rounds {
-        1 | 2 => Some(format!(
-            "[Budget] {remaining_rounds} tool round(s) remaining before turn limit; finalize edits, remove any temporary files, and conclude."
-        )),
-        0 => Some(
-            "[Budget] 0 tool round(s) remaining before turn limit; do not call more tools, summarize changes and conclude now."
-                .to_string(),
-        ),
-        _ => None,
-    }
-}
-
-pub(super) fn repeat_failure_recovery_hint(
-    tool_name: &str,
-    consecutive_failures: usize,
-) -> Option<&'static str> {
-    if consecutive_failures < 2 {
-        return None;
-    }
-    match tool_name {
-        "run_command" => Some(
-            "[Hint] run_command failed repeatedly; check syntax/env, or write a temporary verification script using a workspace-relative path (not ../ or %TEMP%) with write_file, run it, and delete it before concluding.",
-        ),
-        "edit_file" | "multi_replace" => Some(
-            "[Hint] edit failed repeatedly; re-read target lines with read_file to verify exact text/indentation, or use write_file if rewriting.",
-        ),
-        _ => Some(
-            "[Hint] tool failed repeatedly; inspect the error above and change arguments or switch strategy instead of retrying the same call.",
-        ),
-    }
-}
-
-pub(super) fn tool_args_sha256(args: &serde_json::Value) -> String {
-    let serialized = serde_json::to_string(args).unwrap_or_default();
-    sha256_hex(serialized.as_bytes())
 }
 
 pub(super) struct PrefillHeartbeatGuard(tokio::task::JoinHandle<()>);

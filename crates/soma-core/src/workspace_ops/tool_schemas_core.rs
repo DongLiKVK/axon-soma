@@ -82,7 +82,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "edit_file".to_string(),
-                description: "Exact-match edit in existing file.".to_string(),
+                description: "Edit existing file (preferred).".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -155,7 +155,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "write_file".to_string(),
-                description: "Write UTF-8 file.".to_string(),
+                description: "Create or overwrite UTF-8 file.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
