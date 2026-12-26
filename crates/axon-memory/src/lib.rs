@@ -4,11 +4,13 @@ use axon_protocol::{AttributedFragment, SegmentKind, TrustTier, sha256_hex};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod evolver;
 mod snapshot;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub use evolver::*;
 pub use snapshot::*;
 pub use store::*;
 
