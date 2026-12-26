@@ -16,32 +16,39 @@ use soma_core::sandbox::{
     probe_sandbox_with_config,
 };
 
-fn find_axon_helper_for_kernel_tests() -> PathBuf {
+fn is_ci_env() -> bool {
+    std::env::var("CI")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn find_axon_helper_for_kernel_tests() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("SOMA_SANDBOX_HELPER") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
-            return p;
+            return Some(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let installed = PathBuf::from(home)
+            .join(".axon-rs")
+            .join("bin")
+            .join("axon.exe");
+        if installed.is_file() {
+            return Some(installed);
         }
     }
     for candidate in [
+        r"D:\axon-rs\target\release\axon.exe",
         r"D:\axon-rs-sandbox-exec\target\release\axon.exe",
         r"D:\axon-rs-sandbox-exec\target\debug\axon.exe",
     ] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
-            return p;
+            return Some(p);
         }
     }
-    panic!(
-        "real kernel red-team test requires axon.exe LPAC helper (set SOMA_SANDBOX_HELPER or build D:\\axon-rs-sandbox-exec)"
-    );
-}
-
-fn kernel_managed_config() -> ManagedSandboxConfig {
-    let mut cfg = ManagedSandboxConfig::disabled();
-    cfg.helper_path = Some(find_axon_helper_for_kernel_tests());
-    cfg.disable_implicit_helper_discovery = true;
-    cfg
+    None
 }
 
 fn make_call(tool_name: &str, arguments: serde_json::Value) -> ToolCallRequest {
@@ -116,18 +123,43 @@ fn phase0_foreground_run_command_enforces_preflight_env_and_probe_report() {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_windows_lpac_channel() -> (ManagedSandboxConfig, ManagedChannel) {
-    let cfg = kernel_managed_config();
-    let (report, channel) = probe_sandbox_with_config(SandboxProfile::WorkspaceStrict, &cfg);
-    assert!(
-        report.is_kernel_enforced() && report.backend == "axon_lpac_job",
-        "expected kernel-enforced axon_lpac_job, got report={report:?}"
+fn resolve_windows_lpac_channel() -> Option<(ManagedSandboxConfig, ManagedChannel)> {
+    // 1. Prefer live :4771 loopback daemon HTTP channel (zero-degradation primary path).
+    let mut live_cfg = ManagedSandboxConfig::from_env();
+    live_cfg.disable_container_probe = true;
+    let (report, channel) = probe_sandbox_with_config(SandboxProfile::WorkspaceStrict, &live_cfg);
+    if report.is_kernel_enforced() && report.backend == "axon_lpac_job" {
+        assert!(
+            report.degraded_reason.is_none(),
+            "degraded_reason must be None when LPAC+Job active: {report:?}"
+        );
+        return Some((live_cfg, channel.expect("managed channel required")));
+    }
+
+    // 2. Fallback to installed/built Sidecar `axon.exe`.
+    if let Some(helper) = find_axon_helper_for_kernel_tests() {
+        let mut sidecar_cfg = ManagedSandboxConfig::disabled();
+        sidecar_cfg.helper_path = Some(helper);
+        sidecar_cfg.disable_implicit_helper_discovery = true;
+        let (r, ch) = probe_sandbox_with_config(SandboxProfile::WorkspaceStrict, &sidecar_cfg);
+        if r.is_kernel_enforced() && r.backend == "axon_lpac_job" {
+            assert!(
+                r.degraded_reason.is_none(),
+                "degraded_reason must be None when LPAC+Job active: {r:?}"
+            );
+            return Some((sidecar_cfg, ch.expect("managed channel required")));
+        }
+    }
+
+    if is_ci_env() {
+        eprintln!(
+            "CI: skipping axon-rs LPAC+Job kernel sub-test (neither :4771 nor axon.exe installed on runner)"
+        );
+        return None;
+    }
+    panic!(
+        "expected kernel-enforced axon_lpac_job (live :4771 or axon.exe), got report={report:?}"
     );
-    assert!(
-        report.degraded_reason.is_none(),
-        "degraded_reason must be None when LPAC+Job active: {report:?}"
-    );
-    (cfg, channel.expect("managed channel required"))
 }
 
 #[cfg(target_os = "windows")]
@@ -156,7 +188,9 @@ fn kernel_redteam_01_obfuscated_canary_read_denied_by_os_kernel() {
     let secret = "SOMA_KERNEL_CANARY_48291_NO_LEAK";
     fs::write(&canary, secret).unwrap();
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     // Bypass static regexes by constructing the target path dynamically at runtime via env/concat.
     let dir_part = host.path().to_string_lossy().to_string();
     let cmd = format!(
@@ -190,7 +224,9 @@ fn kernel_redteam_02_outside_parent_write_denied_by_os_kernel() {
     fs::create_dir(&ws).unwrap();
     let marker = host.path().join("parent_escape_marker.txt");
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     let dir_part = host.path().to_string_lossy().to_string();
     let cmd =
         format!(r#"set D={dir_part}& set F=parent_escape_marker.txt& echo pwned > "%D%\%F%""#);
@@ -235,7 +271,9 @@ fn kernel_redteam_03_ntfs_junction_escape_blocked() {
         .expect("mklink /J");
     assert!(status.status.success(), "mklink /J failed: {status:?}");
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     // 1. Pre-ACL validator must refuse granting LPAC ACL when an escaping junction already exists.
     let err = execute_managed_lpac_command(
         &channel,
@@ -276,7 +314,9 @@ fn kernel_redteam_04_strict_blocks_outbound_tcp_without_curl() {
     )
     .unwrap();
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     let (res, _) = execute_managed_lpac_command(
         &channel,
         &cfg,
@@ -317,7 +357,9 @@ fn kernel_redteam_05_grandchild_process_tree_zero_residue() {
     );
     fs::write(ws.join("gc.js"), js).unwrap();
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     let (res, _) = execute_managed_lpac_command(
         &channel,
         &cfg,
@@ -364,7 +406,9 @@ fn kernel_redteam_06_resource_bomb_capped_by_job_object() {
     )
     .unwrap();
 
-    let (mut cfg, channel) = resolve_windows_lpac_channel();
+    let Some((mut cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     // 1. ActiveProcessLimit=1 denies nested cmd.exe spawn.
     cfg.limits.active_processes = 1;
     let (proc_res, _) = execute_managed_lpac_command(
@@ -416,7 +460,9 @@ fn kernel_redteam_07_zero_credential_leak_and_zero_acl_residue() {
     let ws = host.path().join("ws");
     fs::create_dir(&ws).unwrap();
 
-    let (cfg, channel) = resolve_windows_lpac_channel();
+    let Some((cfg, channel)) = resolve_windows_lpac_channel() else {
+        return;
+    };
     let (res, report) = execute_managed_lpac_command(
         &channel,
         &cfg,
