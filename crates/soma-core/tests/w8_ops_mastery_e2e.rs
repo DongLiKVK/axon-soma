@@ -1412,3 +1412,90 @@ async fn w8_09_doom_loop_allows_distinct_debugging_progress() {
     );
     srv_loop.abort();
 }
+
+// ============================================================================
+// 10. Malformed tool-call JSON arguments auto-retry once cleanly
+// ============================================================================
+
+fn malformed_tool_call_sse(call_id: &str, name: &str, raw_args: &str) -> String {
+    let escaped = serde_json::to_string(raw_args).expect("escape raw args");
+    format!(
+        "data: {{\"id\":\"bad\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{escaped}}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"bad\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+#[tokio::test]
+async fn w8_10_malformed_tool_call_json_auto_recovers_once() {
+    let ws = tempdir().expect("ws");
+    let data_a = tempdir().expect("data a");
+    let bad_args = r#"{"path":"a.py","edits":["#;
+
+    // Case A: First response truncated JSON, retry recovers cleanly.
+    let (url_a, cap_a, srv_a) = spawn_mock_openai(vec![
+        malformed_tool_call_sse("bad1", "multi_replace", bad_args),
+        stop_sse("recovered cleanly"),
+    ])
+    .await;
+    let bridge_a = open_bridge(data_a.path(), ws.path(), &url_a);
+    create_sess(&bridge_a, "w87-recover");
+    let out_a = bridge_a
+        .submit_turn(
+            "w87-recover",
+            SubmitTurnRequest {
+                content: "edit".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("should auto-recover once");
+    assert_eq!(out_a.output_text.as_deref(), Some("recovered cleanly"));
+    {
+        let reqs = cap_a.lock();
+        assert_eq!(reqs.len(), 2, "must retry exactly once");
+        let retry_body = serde_json::to_string(&reqs[1].1).expect("ser");
+        assert!(
+            retry_body.contains("[Retry]"),
+            "retry request must include recovery hint: {retry_body}"
+        );
+    }
+    srv_a.abort();
+
+    // Case B: Persistent malformed JSON stops after exactly 1 retry (2 total requests).
+    let data_b = tempdir().expect("data b");
+    let (url_b, cap_b, srv_b) = spawn_mock_openai(vec![
+        malformed_tool_call_sse("bad2", "multi_replace", bad_args),
+        malformed_tool_call_sse("bad3", "multi_replace", bad_args),
+        stop_sse("should not reach request 3"),
+    ])
+    .await;
+    let bridge_b = open_bridge(data_b.path(), ws.path(), &url_b);
+    create_sess(&bridge_b, "w87-bounded");
+    let err_b = bridge_b
+        .submit_turn(
+            "w87-bounded",
+            SubmitTurnRequest {
+                content: "edit".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect_err("persistent malformed JSON must fail after 1 retry");
+    assert!(
+        err_b.to_string().contains("malformed tool call arguments"),
+        "unexpected error: {err_b}"
+    );
+    assert_eq!(cap_b.lock().len(), 2, "must cap at 1 retry");
+    srv_b.abort();
+}
