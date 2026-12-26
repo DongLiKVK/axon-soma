@@ -33,7 +33,7 @@ use soma_core::{
     BridgeConfig, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest, GatewayApiFormat,
     InvokeToolRequest, LocalWorkspaceOps, PROGRESSIVE_CORE_TOOLS, READ_FILE_INLINE_BUDGET,
     SessionBridge, SubmitTurnRequest, WorkspaceCheckpointStore, WorkspacePermissionRules,
-    build_harness_system_prompt_for_shell,
+    build_harness_system_prompt_for_shell, scan_small_workspace_snapshot,
 };
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -1031,7 +1031,7 @@ async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
         }),
     );
     assert!(niu_prompt.contains("bash (niubash on Windows)"));
-    assert!(niu_prompt.contains("Inspect minimally"));
+    assert!(niu_prompt.contains("Read target files and callers upfront"));
     assert!(niu_prompt.contains("Verify proportionally"));
     assert!(niu_prompt.contains("paths[]"));
     assert!(
@@ -1244,5 +1244,90 @@ async fn w8_07_policy_denied_tool_call_returns_error_result_to_llm() {
         "denied tool call must not be silently swallowed"
     );
 
+    srv.abort();
+}
+
+// ============================================================================
+// 8. Frozen small-workspace file snapshot & zero KV-cache drift
+// ============================================================================
+
+#[tokio::test]
+async fn w8_08_small_workspace_snapshot_and_kv_freeze() {
+    // Empty workspace -> None
+    let empty_ws = tempdir().expect("empty ws");
+    assert_eq!(scan_small_workspace_snapshot(empty_ws.path()), None);
+
+    // Small workspace with skipped dirs -> sorted compact snapshot
+    let small_ws = tempdir().expect("small ws");
+    std::fs::create_dir_all(small_ws.path().join("src")).expect("src");
+    std::fs::create_dir_all(small_ws.path().join(".git")).expect(".git");
+    std::fs::create_dir_all(small_ws.path().join(".soma")).expect(".soma");
+    std::fs::create_dir_all(small_ws.path().join("node_modules/x")).expect("nm");
+    std::fs::create_dir_all(small_ws.path().join("__pycache__")).expect("pyc");
+    std::fs::write(small_ws.path().join("README.md"), "# hi").expect("readme");
+    std::fs::write(small_ws.path().join("src/b.py"), "b = 1").expect("b");
+    std::fs::write(small_ws.path().join("src/a.py"), "a = 1").expect("a");
+    std::fs::write(small_ws.path().join(".git/HEAD"), "ref: refs/heads/main").expect("head");
+    std::fs::write(small_ws.path().join(".soma/state.json"), "{}").expect("state");
+    std::fs::write(small_ws.path().join("node_modules/x/index.js"), "").expect("nm file");
+    std::fs::write(small_ws.path().join("__pycache__/a.pyc"), "").expect("pyc file");
+    assert_eq!(
+        scan_small_workspace_snapshot(small_ws.path()).as_deref(),
+        Some("(3) README.md, src/a.py, src/b.py")
+    );
+
+    // Large workspace (> 25 files) -> None
+    let large_ws = tempdir().expect("large ws");
+    for i in 0..26 {
+        std::fs::write(large_ws.path().join(format!("f_{i:02}.txt")), "x").expect("write");
+    }
+    assert_eq!(scan_small_workspace_snapshot(large_ws.path()), None);
+
+    // Multi-round SessionBridge: snapshot injected on R1 & frozen across mid-session write_file
+    let live_ws = tempdir().expect("live ws");
+    std::fs::write(live_ws.path().join("alpha.py"), "x = 1\n").expect("alpha");
+    std::fs::write(live_ws.path().join("beta.py"), "y = 2\n").expect("beta");
+    let (url, cap, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "w1",
+            "write_file",
+            json!({ "path": "created_mid_session.txt", "content": "new" }),
+        )]),
+        stop_sse("done"),
+    ])
+    .await;
+    let data_dir = tempdir().expect("data");
+    let bridge = open_bridge(data_dir.path(), live_ws.path(), &url);
+    create_sess(&bridge, "w83-snap");
+    bridge
+        .set_permission_mode("w83-snap", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let _ = bridge
+        .submit_turn(
+            "w83-snap",
+            SubmitTurnRequest {
+                content: "add file".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(3),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("turn");
+    assert!(live_ws.path().join("created_mid_session.txt").exists());
+    let reqs = cap.lock();
+    assert_eq!(reqs.len(), 2);
+    let sys0 = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+    let sys1 = reqs[1].1["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        sys0.contains("- Workspace files (initial snapshot): (2) alpha.py, beta.py"),
+        "missing snapshot in sys0: {sys0}"
+    );
+    assert_eq!(sys0, sys1, "snapshot must stay frozen across rounds");
+    assert!(!sys1.contains("created_mid_session.txt"));
     srv.abort();
 }

@@ -29,7 +29,7 @@ use super::session_ops::{require_non_empty, validate_session_id};
 use super::tools::{BridgeOpsView, execute_tool_call_blocking_with_hooks, is_session_builtin_tool};
 use super::{
     ActiveCancelGuard, DoomLoopGuard, MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS,
-    SessionBridge, build_harness_system_prompt, tool_args_sha256,
+    SessionBridge, build_harness_system_prompt, scan_small_workspace_snapshot, tool_args_sha256,
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
@@ -696,6 +696,10 @@ impl SessionBridge {
                 active.consecutive_tool_failures_by_name.clear();
             }
 
+            let ws_snapshot = active
+                .initial_workspace_files_snapshot
+                .get_or_insert_with(|| scan_small_workspace_snapshot(&ws_root))
+                .clone();
             let mut seen_ids = HashSet::new();
             let mut fragments = Vec::new();
             let mut push_unique = |frag: AttributedFragment| {
@@ -708,7 +712,7 @@ impl SessionBridge {
                 kind: SegmentKind::System,
                 trust_tier: TrustTier::User,
                 source: "builtin:harness".to_string(),
-                content: build_harness_system_prompt(&ws_root),
+                content: build_harness_system_prompt(&ws_root, ws_snapshot.as_deref()),
                 token_estimate: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
