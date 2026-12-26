@@ -1036,6 +1036,8 @@ async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
     assert!(niu_prompt.contains("paths[]"));
     assert!(niu_prompt.contains("no blind rewrites"));
     assert!(niu_prompt.contains("rm -f"));
+    assert!(niu_prompt.contains("avoid temp scripts"));
+    assert!(niu_prompt.contains("unless an error requires them"));
     assert!(
         niu_prompt.len() <= 1_400,
         "system prompt bloated: {} B",
