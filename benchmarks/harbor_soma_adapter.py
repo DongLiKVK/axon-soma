@@ -201,11 +201,47 @@ def _build_env(
     return env
 
 
+def inject_hidden_verify(hidden_verify_dir: Path, workspace: Path) -> list[str]:
+    """Copy hidden verification files into workspace after the agent exits."""
+    src_root = hidden_verify_dir.resolve()
+    dst_root = workspace.resolve()
+    injected: list[str] = []
+    if not src_root.is_dir():
+        return injected
+    for src in sorted(src_root.rglob("*")):
+        if src.is_dir():
+            continue
+        rel = src.relative_to(src_root)
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        injected.append(rel.as_posix())
+    return injected
+
+
+def _format_python_exe() -> str:
+    exe = sys.executable
+    if any(ch.isspace() for ch in exe) or '"' in exe:
+        escaped = exe.replace('"', '\\"')
+        return f'"{escaped}"'
+    return exe
+
+
+def _resolve_verify_command(verify_cmd: str) -> str:
+    resolved = verify_cmd
+    if "{python}" in resolved:
+        resolved = resolved.replace("{python}", _format_python_exe())
+    elif resolved.startswith("python ") and shutil.which("python") is None:
+        resolved = _format_python_exe() + resolved[len("python"):]
+    return resolved
+
+
 def _run_verify_command(verify_cmd: str, workspace: Path, timeout_secs: int) -> dict[str, Any]:
     started = time.monotonic()
+    effective_cmd = _resolve_verify_command(verify_cmd)
     try:
         proc = subprocess.run(
-            verify_cmd,
+            effective_cmd,
             cwd=str(workspace),
             shell=True,
             capture_output=True,
@@ -216,6 +252,7 @@ def _run_verify_command(verify_cmd: str, workspace: Path, timeout_secs: int) -> 
         )
         return {
             "command": verify_cmd,
+            "effective_command": effective_cmd,
             "exit_code": proc.returncode,
             "passed": proc.returncode == 0,
             "stdout": proc.stdout[-4000:],
@@ -225,6 +262,7 @@ def _run_verify_command(verify_cmd: str, workspace: Path, timeout_secs: int) -> 
     except subprocess.TimeoutExpired:
         return {
             "command": verify_cmd,
+            "effective_command": effective_cmd,
             "exit_code": -1,
             "passed": False,
             "stdout": "",
@@ -245,6 +283,7 @@ def run_harbor_task(
     max_rounds: int = 30,
     timeout_secs: int = 300,
     verify_cmd: str | None = None,
+    hidden_verify_dir: Path | None = None,
     expected_exit_code: int = 0,
     extra_env: dict[str, str] | None = None,
     isolate_env: bool = False,
@@ -341,13 +380,25 @@ def run_harbor_task(
     turn_start_payload: dict[str, Any] = {}
     final_payload: dict[str, Any] = {}
     tools_used: list[str] = []
+    offloaded_tool_calls = 0
+    tool_error_previews: list[dict[str, str]] = []
     for ev in events:
         if ev.get("event") == "turn_start" and not turn_start_payload:
             turn_start_payload = ev.get("payload") or {}
         elif ev.get("event") == "tool_result":
-            tname = (ev.get("payload") or {}).get("tool_name")
+            payload = ev.get("payload") or {}
+            tname = payload.get("tool_name")
             if isinstance(tname, str):
                 tools_used.append(tname)
+            if payload.get("offloaded_handle"):
+                offloaded_tool_calls += 1
+            if payload.get("ok") is False:
+                tool_error_previews.append(
+                    {
+                        "tool_name": str(tname or ""),
+                        "preview": str(payload.get("output_preview") or "")[:400],
+                    }
+                )
         elif ev.get("event") == "final":
             final_payload = ev.get("payload") or {}
 
@@ -364,8 +415,11 @@ def run_harbor_task(
     execution_tier = _derive_execution_tier(usage_provenance, dry_run)
     status = EXIT_STATUS_MAP.get(exit_code, "unknown_error")
 
+    injected_files: list[str] = []
     verify_result: dict[str, Any] | None = None
     if verify_cmd and exit_code == expected_exit_code:
+        if hidden_verify_dir is not None and hidden_verify_dir.is_dir():
+            injected_files = inject_hidden_verify(hidden_verify_dir, workspace)
         verify_result = _run_verify_command(verify_cmd, workspace, timeout_secs)
 
     passed = exit_code == expected_exit_code and (verify_result is None or bool(verify_result["passed"]))
@@ -384,6 +438,9 @@ def run_harbor_task(
         "usage_provenance": usage_provenance,
         "execution_tier": execution_tier,
         "tools_used": tools_used,
+        "offloaded_tool_calls": offloaded_tool_calls,
+        "tool_error_previews": tool_error_previews,
+        "hidden_verify_injected": injected_files,
         "harness_tax": harness_tax,
         "adapter_wall_clock_ms": adapter_wall_clock_ms,
         "verify": verify_result,
@@ -427,6 +484,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-rounds", type=int, default=30, help="Maximum automatic tool rounds.")
     parser.add_argument("--timeout-secs", type=int, default=300, help="Per-task timeout in seconds.")
     parser.add_argument("--verify-cmd", help="Optional shell command to grade the workspace after completion.")
+    parser.add_argument("--hidden-verify-dir", help="Optional directory copied into workspace after agent exit, before --verify-cmd.")
     parser.add_argument("--expected-exit-code", type=int, default=0, help="Expected exit code for pass grading.")
     parser.add_argument("--env", action="append", default=[], help="Extra environment variable KEY=VALUE (repeatable).")
     parser.add_argument("--isolate-env", action="store_true", help="Strip host provider API keys and user config path.")
@@ -461,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rounds=args.max_rounds,
             timeout_secs=args.timeout_secs,
             verify_cmd=args.verify_cmd,
+            hidden_verify_dir=Path(args.hidden_verify_dir) if args.hidden_verify_dir else None,
             expected_exit_code=args.expected_exit_code,
             extra_env=extra_env,
             isolate_env=args.isolate_env,

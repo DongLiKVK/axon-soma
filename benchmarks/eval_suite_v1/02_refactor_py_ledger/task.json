@@ -1,0 +1,157 @@
+{
+  "id": "02_refactor_py_ledger",
+  "split": "dev",
+  "dimension": "atomic_refactor",
+  "language": "python",
+  "description": "Rename post_entry to record_transaction with keyword-only currency='USD' across Python package.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 60,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "list_symbols",
+    "multi_replace",
+    "run_command"
+  ],
+  "expected_output_contains": [
+    "record_transaction"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "list_symbols",
+          "arguments": {
+            "path": ".",
+            "include_glob": "*.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1360,
+      "cached_tokens": 0,
+      "completion_tokens": 22
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "multi_replace",
+          "arguments": {
+            "files": [
+              {
+                "path": "ledger/__init__.py",
+                "edits": [
+                  {
+                    "old_str": "from .engine import post_entry",
+                    "new_str": "from .engine import record_transaction"
+                  }
+                ]
+              },
+              {
+                "path": "ledger/models.py",
+                "edits": [
+                  {
+                    "old_str": "    amount: float",
+                    "new_str": "    amount: float\n    currency: str = \"USD\""
+                  }
+                ]
+              },
+              {
+                "path": "ledger/engine.py",
+                "edits": [
+                  {
+                    "old_str": "def post_entry(book: list[Entry], account: str, amount: float) -> Entry:\n    entry = Entry(account=account, amount=amount)",
+                    "new_str": "def record_transaction(book: list[Entry], account: str, amount: float, *, currency: str = \"USD\") -> Entry:\n    entry = Entry(account=account, amount=amount, currency=currency)"
+                  }
+                ]
+              },
+              {
+                "path": "ledger/report.py",
+                "edits": [
+                  {
+                    "old_str": "return [f\"{e.account}: {e.amount:.2f}\" for e in book]",
+                    "new_str": "return [f\"{e.account}: {e.amount:.2f} [{e.currency}]\" for e in book]"
+                  }
+                ]
+              },
+              {
+                "path": "tests/test_ledger.py",
+                "edits": [
+                  {
+                    "old_str": "from ledger import post_entry, render_entries\n\n\nclass LedgerTest(unittest.TestCase):\n    def test_post_and_render(self):\n        book = []\n        post_entry(book, \"cash\", 10.5)\n        self.assertEqual(render_entries(book), [\"cash: 10.50\"])",
+                    "new_str": "from ledger import record_transaction, render_entries\n\n\nclass LedgerTest(unittest.TestCase):\n    def test_post_and_render(self):\n        book = []\n        record_transaction(book, \"cash\", 10.5)\n        self.assertEqual(render_entries(book), [\"cash: 10.50 [USD]\"])"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "prompt_tokens": 1700,
+      "cached_tokens": 1320,
+      "completion_tokens": 130
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c3",
+          "name": "run_command",
+          "arguments": {
+            "command": "python -m unittest discover -s tests"
+          }
+        }
+      ],
+      "prompt_tokens": 1860,
+      "cached_tokens": 1650,
+      "completion_tokens": 24
+    },
+    {
+      "content": "Renamed post_entry to record_transaction with keyword-only currency='USD' and updated tests; unittest passed.",
+      "prompt_tokens": 1980,
+      "cached_tokens": 1800,
+      "completion_tokens": 26
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "edit",
+      "path": "ledger/__init__.py",
+      "old_str": "from .engine import post_entry",
+      "new_str": "from .engine import record_transaction"
+    },
+    {
+      "action": "edit",
+      "path": "ledger/models.py",
+      "old_str": "    amount: float",
+      "new_str": "    amount: float\n    currency: str = \"USD\""
+    },
+    {
+      "action": "edit",
+      "path": "ledger/engine.py",
+      "old_str": "def post_entry(book: list[Entry], account: str, amount: float) -> Entry:\n    entry = Entry(account=account, amount=amount)",
+      "new_str": "def record_transaction(book: list[Entry], account: str, amount: float, *, currency: str = \"USD\") -> Entry:\n    entry = Entry(account=account, amount=amount, currency=currency)"
+    },
+    {
+      "action": "edit",
+      "path": "ledger/report.py",
+      "old_str": "return [f\"{e.account}: {e.amount:.2f}\" for e in book]",
+      "new_str": "return [f\"{e.account}: {e.amount:.2f} [{e.currency}]\" for e in book]"
+    },
+    {
+      "action": "edit",
+      "path": "tests/test_ledger.py",
+      "old_str": "from ledger import post_entry, render_entries\n\n\nclass LedgerTest(unittest.TestCase):\n    def test_post_and_render(self):\n        book = []\n        post_entry(book, \"cash\", 10.5)\n        self.assertEqual(render_entries(book), [\"cash: 10.50\"])",
+      "new_str": "from ledger import record_transaction, render_entries\n\n\nclass LedgerTest(unittest.TestCase):\n    def test_post_and_render(self):\n        book = []\n        record_transaction(book, \"cash\", 10.5)\n        self.assertEqual(render_entries(book), [\"cash: 10.50 [USD]\"])"
+    },
+    {
+      "action": "run",
+      "command": "python -m unittest discover -s tests"
+    }
+  ],
+  "mock_claude_output": "Refactored to record_transaction with currency='USD' and tests passed."
+}

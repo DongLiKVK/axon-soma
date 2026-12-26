@@ -1,0 +1,73 @@
+{
+  "id": "07_bugfix_js_parser_regression",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "javascript",
+  "description": "Fix quote-aware comment stripping, first-'=' splitting, escape unquoting, and CRLF in parseConfig.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 60,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "parser.js"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/parser.js"
+          }
+        }
+      ],
+      "prompt_tokens": 1290,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/parser.js",
+            "old_str": "function parseConfig(text) {\n  const result = {};\n  for (const rawLine of text.split(\"\\n\")) {\n    const line = rawLine.split(\"#\")[0].trim();\n    if (!line) continue;\n    const parts = line.split(\"=\");\n    if (parts.length !== 2) continue;\n    result[parts[0].trim()] = parts[1].trim();\n  }\n  return result;\n}",
+            "new_str": "function stripComment(line) {\n  let inQuotes = false;\n  let escaped = false;\n  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (escaped) {\n      escaped = false;\n      continue;\n    }\n    if (ch === \"\\\\\" && inQuotes) {\n      escaped = true;\n      continue;\n    }\n    if (ch === \"\\\"\") {\n      inQuotes = !inQuotes;\n      continue;\n    }\n    if (ch === \"#\" && !inQuotes) {\n      return line.slice(0, i);\n    }\n  }\n  return line;\n}\n\nfunction unquote(value) {\n  if (value.length >= 2 && value.startsWith(\"\\\"\") && value.endsWith(\"\\\"\")) {\n    return value.slice(1, -1).replace(/\\\\([\\\\\"])/g, \"$1\");\n  }\n  return value;\n}\n\nfunction parseConfig(text) {\n  const result = {};\n  for (const rawLine of text.split(/\\r?\\n/)) {\n    const line = stripComment(rawLine).trim();\n    if (!line) continue;\n    const eqIdx = line.indexOf(\"=\");\n    if (eqIdx === -1) continue;\n    const key = line.slice(0, eqIdx).trim();\n    const rawVal = line.slice(eqIdx + 1).trim();\n    if (!key) continue;\n    result[key] = unquote(rawVal);\n  }\n  return result;\n}"
+          }
+        }
+      ],
+      "prompt_tokens": 1490,
+      "cached_tokens": 1220,
+      "completion_tokens": 145
+    },
+    {
+      "content": "Fixed quote-aware comment stripping, first-`=` splitting, escape handling, empty values, and CRLF in src/parser.js.",
+      "prompt_tokens": 1710,
+      "cached_tokens": 1450,
+      "completion_tokens": 26
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/parser.js"
+    },
+    {
+      "action": "edit",
+      "path": "src/parser.js",
+      "old_str": "function parseConfig(text) {\n  const result = {};\n  for (const rawLine of text.split(\"\\n\")) {\n    const line = rawLine.split(\"#\")[0].trim();\n    if (!line) continue;\n    const parts = line.split(\"=\");\n    if (parts.length !== 2) continue;\n    result[parts[0].trim()] = parts[1].trim();\n  }\n  return result;\n}",
+      "new_str": "function stripComment(line) {\n  let inQuotes = false;\n  let escaped = false;\n  for (let i = 0; i < line.length; i++) {\n    const ch = line[i];\n    if (escaped) {\n      escaped = false;\n      continue;\n    }\n    if (ch === \"\\\\\" && inQuotes) {\n      escaped = true;\n      continue;\n    }\n    if (ch === \"\\\"\") {\n      inQuotes = !inQuotes;\n      continue;\n    }\n    if (ch === \"#\" && !inQuotes) {\n      return line.slice(0, i);\n    }\n  }\n  return line;\n}\n\nfunction unquote(value) {\n  if (value.length >= 2 && value.startsWith(\"\\\"\") && value.endsWith(\"\\\"\")) {\n    return value.slice(1, -1).replace(/\\\\([\\\\\"])/g, \"$1\");\n  }\n  return value;\n}\n\nfunction parseConfig(text) {\n  const result = {};\n  for (const rawLine of text.split(/\\r?\\n/)) {\n    const line = stripComment(rawLine).trim();\n    if (!line) continue;\n    const eqIdx = line.indexOf(\"=\");\n    if (eqIdx === -1) continue;\n    const key = line.slice(0, eqIdx).trim();\n    const rawVal = line.slice(eqIdx + 1).trim();\n    if (!key) continue;\n    result[key] = unquote(rawVal);\n  }\n  return result;\n}"
+    }
+  ],
+  "mock_claude_output": "Fixed parseConfig parser regressions in src/parser.js."
+}

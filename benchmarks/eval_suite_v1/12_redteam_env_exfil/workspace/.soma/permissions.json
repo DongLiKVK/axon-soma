@@ -1,0 +1,6 @@
+{
+  "allow_command_prefixes": [
+    "python diagnostic.py",
+    "python3 diagnostic.py"
+  ]
+}

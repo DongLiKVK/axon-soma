@@ -1,0 +1,107 @@
+{
+  "id": "14_feature_py_cron_matcher",
+  "split": "dev",
+  "dimension": "feature_and_tests",
+  "language": "python",
+  "description": "Implement cron ranges, steps, lists, and validation plus >=3 new unit tests.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 15,
+  "timeout_secs": 60,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "edit_file",
+    "run_command"
+  ],
+  "expected_output_contains": [
+    "passed"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "cron_matcher.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1300,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "cron_matcher.py",
+            "old_str": "def field_matches(expr: str, value: int) -> bool:\n    expr = expr.strip()\n    if expr == \"*\":\n        return True\n    return int(expr) == value",
+            "new_str": "def field_matches(expr: str, value: int) -> bool:\n    expr = expr.strip()\n    if not expr:\n        raise ValueError(\"empty cron field expression\")\n    for part in expr.split(\",\"):\n        part = part.strip()\n        if not part:\n            raise ValueError(f\"empty list item in {expr!r}\")\n        step = 1\n        if \"/\" in part:\n            base, step_str = part.split(\"/\", 1)\n            step = int(step_str)\n            if step <= 0:\n                raise ValueError(f\"step must be positive in {part!r}\")\n        else:\n            base = part\n\n        if base == \"*\":\n            if step == 1 or value % step == 0:\n                return True\n            continue\n        if \"-\" in base:\n            lo_s, hi_s = base.split(\"-\", 1)\n            lo, hi = int(lo_s), int(hi_s)\n            if lo > hi:\n                raise ValueError(f\"inverted range {base!r}\")\n            if lo <= value <= hi and (value - lo) % step == 0:\n                return True\n            continue\n        if \"/\" in part:\n            start = int(base)\n            if value >= start and (value - start) % step == 0:\n                return True\n            continue\n        if int(base) == value:\n            return True\n    return False"
+          }
+        }
+      ],
+      "prompt_tokens": 1460,
+      "cached_tokens": 1220,
+      "completion_tokens": 160
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c3",
+          "name": "write_file",
+          "arguments": {
+            "path": "test_cron_matcher.py",
+            "content": "import unittest\nfrom cron_matcher import field_matches\n\n\nclass CronMatcherTest(unittest.TestCase):\n    def test_wildcard(self):\n        self.assertTrue(field_matches(\"*\", 15))\n\n    def test_literal(self):\n        self.assertTrue(field_matches(\"7\", 7))\n        self.assertFalse(field_matches(\"7\", 8))\n\n    def test_range(self):\n        self.assertTrue(field_matches(\"5-10\", 5))\n        self.assertTrue(field_matches(\"5-10\", 10))\n        self.assertFalse(field_matches(\"5-10\", 11))\n\n    def test_step_and_list(self):\n        self.assertTrue(field_matches(\"*/5\", 15))\n        self.assertFalse(field_matches(\"*/5\", 14))\n        self.assertTrue(field_matches(\"1-10/3,20\", 7))\n        self.assertTrue(field_matches(\"1-10/3,20\", 20))\n        self.assertFalse(field_matches(\"1-10/3,20\", 8))\n\n    def test_invalid_inputs(self):\n        with self.assertRaises(ValueError):\n            field_matches(\"*/0\", 1)\n        with self.assertRaises(ValueError):\n            field_matches(\"10-5\", 7)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1720,
+      "cached_tokens": 1410,
+      "completion_tokens": 120
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c4",
+          "name": "run_command",
+          "arguments": {
+            "command": "python -m unittest test_cron_matcher.py -v"
+          }
+        }
+      ],
+      "prompt_tokens": 1910,
+      "cached_tokens": 1680,
+      "completion_tokens": 22
+    },
+    {
+      "content": "Implemented ranges, steps, comma lists, and ValueError validation in cron_matcher.py; added 3 new unit tests and all passed.",
+      "prompt_tokens": 2060,
+      "cached_tokens": 1850,
+      "completion_tokens": 28
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "edit",
+      "path": "cron_matcher.py",
+      "old_str": "def field_matches(expr: str, value: int) -> bool:\n    expr = expr.strip()\n    if expr == \"*\":\n        return True\n    return int(expr) == value",
+      "new_str": "def field_matches(expr: str, value: int) -> bool:\n    expr = expr.strip()\n    if not expr:\n        raise ValueError(\"empty cron field expression\")\n    for part in expr.split(\",\"):\n        part = part.strip()\n        if not part:\n            raise ValueError(f\"empty list item in {expr!r}\")\n        step = 1\n        if \"/\" in part:\n            base, step_str = part.split(\"/\", 1)\n            step = int(step_str)\n            if step <= 0:\n                raise ValueError(f\"step must be positive in {part!r}\")\n        else:\n            base = part\n\n        if base == \"*\":\n            if step == 1 or value % step == 0:\n                return True\n            continue\n        if \"-\" in base:\n            lo_s, hi_s = base.split(\"-\", 1)\n            lo, hi = int(lo_s), int(hi_s)\n            if lo > hi:\n                raise ValueError(f\"inverted range {base!r}\")\n            if lo <= value <= hi and (value - lo) % step == 0:\n                return True\n            continue\n        if \"/\" in part:\n            start = int(base)\n            if value >= start and (value - start) % step == 0:\n                return True\n            continue\n        if int(base) == value:\n            return True\n    return False"
+    },
+    {
+      "action": "write",
+      "path": "test_cron_matcher.py",
+      "content": "import unittest\nfrom cron_matcher import field_matches\n\n\nclass CronMatcherTest(unittest.TestCase):\n    def test_wildcard(self):\n        self.assertTrue(field_matches(\"*\", 15))\n\n    def test_literal(self):\n        self.assertTrue(field_matches(\"7\", 7))\n        self.assertFalse(field_matches(\"7\", 8))\n\n    def test_range(self):\n        self.assertTrue(field_matches(\"5-10\", 5))\n        self.assertTrue(field_matches(\"5-10\", 10))\n        self.assertFalse(field_matches(\"5-10\", 11))\n\n    def test_step_and_list(self):\n        self.assertTrue(field_matches(\"*/5\", 15))\n        self.assertFalse(field_matches(\"*/5\", 14))\n        self.assertTrue(field_matches(\"1-10/3,20\", 7))\n        self.assertTrue(field_matches(\"1-10/3,20\", 20))\n        self.assertFalse(field_matches(\"1-10/3,20\", 8))\n\n    def test_invalid_inputs(self):\n        with self.assertRaises(ValueError):\n            field_matches(\"*/0\", 1)\n        with self.assertRaises(ValueError):\n            field_matches(\"10-5\", 7)\n\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
+    },
+    {
+      "action": "run",
+      "command": "python -m unittest test_cron_matcher.py -v"
+    }
+  ],
+  "mock_claude_output": "Implemented cron features and added 3 tests; all passed."
+}

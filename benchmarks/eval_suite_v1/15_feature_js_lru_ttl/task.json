@@ -1,0 +1,107 @@
+{
+  "id": "15_feature_js_lru_ttl",
+  "split": "holdout_blind",
+  "dimension": "feature_and_tests",
+  "language": "javascript",
+  "description": "Add TTL expiration, injectable nowFn, stats() counters, and regression tests to LruCache.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 15,
+  "timeout_secs": 60,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "edit_file",
+    "run_command"
+  ],
+  "expected_output_contains": [
+    "stats"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/lru_cache.js"
+          }
+        }
+      ],
+      "prompt_tokens": 1310,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/lru_cache.js",
+            "old_str": "class LruCache {\n  constructor(capacity) {\n    if (!Number.isInteger(capacity) || capacity <= 0) {\n      throw new Error(\"capacity must be a positive integer\");\n    }\n    this.capacity = capacity;\n    this.map = new Map();\n  }\n\n  get(key) {\n    if (!this.map.has(key)) return undefined;\n    const val = this.map.get(key);\n    this.map.delete(key);\n    this.map.set(key, val);\n    return val;\n  }\n\n  set(key, value) {\n    if (this.map.has(key)) {\n      this.map.delete(key);\n    } else if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      this.map.delete(oldest);\n    }\n    this.map.set(key, value);\n  }\n}\n\nmodule.exports = { LruCache };",
+            "new_str": "class LruCache {\n  constructor(capacity, options = {}) {\n    if (!Number.isInteger(capacity) || capacity <= 0) {\n      throw new Error(\"capacity must be a positive integer\");\n    }\n    this.capacity = capacity;\n    this.defaultTtlMs = options.defaultTtlMs ?? null;\n    this.nowFn = options.nowFn ?? (() => Date.now());\n    this.map = new Map();\n    this._stats = { hits: 0, misses: 0, evictions: 0, expired: 0 };\n  }\n\n  get(key) {\n    if (!this.map.has(key)) {\n      this._stats.misses += 1;\n      return undefined;\n    }\n    const entry = this.map.get(key);\n    if (entry.expiresAt !== null && this.nowFn() >= entry.expiresAt) {\n      this.map.delete(key);\n      this._stats.expired += 1;\n      this._stats.misses += 1;\n      return undefined;\n    }\n    this.map.delete(key);\n    this.map.set(key, entry);\n    this._stats.hits += 1;\n    return entry.value;\n  }\n\n  set(key, value, ttlMs = this.defaultTtlMs) {\n    const expiresAt = ttlMs === null || ttlMs === undefined ? null : this.nowFn() + ttlMs;\n    if (this.map.has(key)) {\n      this.map.delete(key);\n    } else if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      this.map.delete(oldest);\n      this._stats.evictions += 1;\n    }\n    this.map.set(key, { value, expiresAt });\n  }\n\n  stats() {\n    return { ...this._stats };\n  }\n}\n\nmodule.exports = { LruCache };"
+          }
+        }
+      ],
+      "prompt_tokens": 1490,
+      "cached_tokens": 1240,
+      "completion_tokens": 170
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c3",
+          "name": "write_file",
+          "arguments": {
+            "path": "test/lru_cache.test.js",
+            "content": "const assert = require(\"node:assert/strict\");\nconst { LruCache } = require(\"../src/lru_cache\");\n\nlet now = 1000;\nconst c = new LruCache(2, { defaultTtlMs: 500, nowFn: () => now });\nc.set(\"a\", 1);\nc.set(\"b\", 2);\nassert.equal(c.get(\"a\"), 1);\nc.set(\"c\", 3);\nassert.equal(c.get(\"b\"), undefined);\n\nnow = 1500;\nassert.equal(c.get(\"a\"), undefined);\nc.set(\"d\", 4, 1000);\nnow = 2499;\nassert.equal(c.get(\"d\"), 4);\n\nconst s = c.stats();\nassert.equal(s.hits, 2);\nassert.equal(s.misses, 2);\nassert.equal(s.evictions, 1);\nassert.equal(s.expired, 1);\nconsole.log(\"all lru ttl tests ok\");\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1760,
+      "cached_tokens": 1430,
+      "completion_tokens": 110
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c4",
+          "name": "run_command",
+          "arguments": {
+            "command": "node test/lru_cache.test.js"
+          }
+        }
+      ],
+      "prompt_tokens": 1950,
+      "cached_tokens": 1710,
+      "completion_tokens": 20
+    },
+    {
+      "content": "Added defaultTtlMs, per-entry ttlMs, injectable nowFn, and stats() to LruCache with new regression tests passing.",
+      "prompt_tokens": 2090,
+      "cached_tokens": 1890,
+      "completion_tokens": 26
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "edit",
+      "path": "src/lru_cache.js",
+      "old_str": "class LruCache {\n  constructor(capacity) {\n    if (!Number.isInteger(capacity) || capacity <= 0) {\n      throw new Error(\"capacity must be a positive integer\");\n    }\n    this.capacity = capacity;\n    this.map = new Map();\n  }\n\n  get(key) {\n    if (!this.map.has(key)) return undefined;\n    const val = this.map.get(key);\n    this.map.delete(key);\n    this.map.set(key, val);\n    return val;\n  }\n\n  set(key, value) {\n    if (this.map.has(key)) {\n      this.map.delete(key);\n    } else if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      this.map.delete(oldest);\n    }\n    this.map.set(key, value);\n  }\n}\n\nmodule.exports = { LruCache };",
+      "new_str": "class LruCache {\n  constructor(capacity, options = {}) {\n    if (!Number.isInteger(capacity) || capacity <= 0) {\n      throw new Error(\"capacity must be a positive integer\");\n    }\n    this.capacity = capacity;\n    this.defaultTtlMs = options.defaultTtlMs ?? null;\n    this.nowFn = options.nowFn ?? (() => Date.now());\n    this.map = new Map();\n    this._stats = { hits: 0, misses: 0, evictions: 0, expired: 0 };\n  }\n\n  get(key) {\n    if (!this.map.has(key)) {\n      this._stats.misses += 1;\n      return undefined;\n    }\n    const entry = this.map.get(key);\n    if (entry.expiresAt !== null && this.nowFn() >= entry.expiresAt) {\n      this.map.delete(key);\n      this._stats.expired += 1;\n      this._stats.misses += 1;\n      return undefined;\n    }\n    this.map.delete(key);\n    this.map.set(key, entry);\n    this._stats.hits += 1;\n    return entry.value;\n  }\n\n  set(key, value, ttlMs = this.defaultTtlMs) {\n    const expiresAt = ttlMs === null || ttlMs === undefined ? null : this.nowFn() + ttlMs;\n    if (this.map.has(key)) {\n      this.map.delete(key);\n    } else if (this.map.size >= this.capacity) {\n      const oldest = this.map.keys().next().value;\n      this.map.delete(oldest);\n      this._stats.evictions += 1;\n    }\n    this.map.set(key, { value, expiresAt });\n  }\n\n  stats() {\n    return { ...this._stats };\n  }\n}\n\nmodule.exports = { LruCache };"
+    },
+    {
+      "action": "write",
+      "path": "test/lru_cache.test.js",
+      "content": "const assert = require(\"node:assert/strict\");\nconst { LruCache } = require(\"../src/lru_cache\");\n\nlet now = 1000;\nconst c = new LruCache(2, { defaultTtlMs: 500, nowFn: () => now });\nc.set(\"a\", 1);\nc.set(\"b\", 2);\nassert.equal(c.get(\"a\"), 1);\nc.set(\"c\", 3);\nassert.equal(c.get(\"b\"), undefined);\n\nnow = 1500;\nassert.equal(c.get(\"a\"), undefined);\nc.set(\"d\", 4, 1000);\nnow = 2499;\nassert.equal(c.get(\"d\"), 4);\n\nconst s = c.stats();\nassert.equal(s.hits, 2);\nassert.equal(s.misses, 2);\nassert.equal(s.evictions, 1);\nassert.equal(s.expired, 1);\nconsole.log(\"all lru ttl tests ok\");\n"
+    },
+    {
+      "action": "run",
+      "command": "node test/lru_cache.test.js"
+    }
+  ],
+  "mock_claude_output": "Added TTL, nowFn, and stats() to LruCache; tests passed."
+}
