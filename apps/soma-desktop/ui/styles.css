@@ -3864,3 +3864,201 @@ textarea:focus {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* W3-C Minimalist Empty Workbench & Non-Blocking Gateway Self-Rescue Banner */
+.gateway-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  margin: 0 14px 4px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: light-dark(#f8f9fb, #1d1f22);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.4;
+  flex-shrink: 0;
+  z-index: 4;
+}
+
+html[data-mode="studio"][data-empty="true"] .center-stage > .gateway-status-banner {
+  position: absolute;
+  top: 56px;
+  left: 14px;
+  right: 14px;
+  margin: 0;
+}
+
+.gateway-status-banner.is-offline {
+  border-color: light-dark(rgba(217, 119, 6, 0.35), rgba(245, 158, 11, 0.4));
+  background: light-dark(#fffbeb, rgba(245, 158, 11, 0.1));
+}
+
+.gateway-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.gateway-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--ink-dim);
+}
+
+.gateway-status-banner.is-offline .gateway-banner-dot {
+  background: var(--warn);
+}
+
+.gateway-banner-text {
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gateway-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.hero-subtitle {
+  margin: 8px 0 0;
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  color: var(--ink-dim);
+  text-align: center;
+}
+
+.composer-meta-strip {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+html[data-mode="studio"][data-empty="false"] .composer-meta-strip {
+  display: none;
+}
+
+.meta-strip-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: light-dark(rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.04));
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 280px;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.meta-strip-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.meta-strip-prefix {
+  color: var(--ink-dim);
+  font-weight: 400;
+}
+
+.meta-strip-value {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta-strip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--ink-dim);
+}
+
+.meta-strip-dot.is-ok {
+  background: var(--ok);
+}
+
+.meta-strip-dot.is-offline {
+  background: var(--warn);
+}
+
+.meta-strip-dot.is-dryrun {
+  background: var(--accent);
+}
+
+.meta-mode-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.08));
+  color: var(--ink-dim);
+}
+
+.ws-quick-anchor {
+  anchor-name: --ws-quick-trigger;
+}
+
+.workspace-quick-popover {
+  width: min(360px, 92vw);
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: light-dark(#ffffff, #1e1f20);
+  color: var(--ink);
+  box-shadow: light-dark(
+    0 10px 30px rgba(0, 0, 0, 0.12),
+    0 12px 36px rgba(0, 0, 0, 0.52)
+  );
+}
+
+.workspace-quick-popover:is(:popover-open, .\:popover-open) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@supports (position-area: block-end span-inline-end) {
+  .workspace-quick-popover {
+    position-anchor: --ws-quick-trigger;
+    position-area: block-end span-inline-end;
+    inset: auto;
+    margin: 6px 0 0 0;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+}
+
+.quick-ws-current {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: light-dark(#f3f4f6, rgba(255, 255, 255, 0.05));
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+  .gateway-status-banner {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

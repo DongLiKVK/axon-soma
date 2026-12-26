@@ -1,0 +1,73 @@
+{
+  "id": "15_rust_kv_diff_engine",
+  "split": "holdout_blind",
+  "dimension": "feature_and_tests",
+  "language": "rust",
+  "description": "Implement deterministic sorted key-value diff returning Added/Removed/Changed entries.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "diff_maps"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/lib.rs"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/lib.rs",
+            "old_str": "use std::collections::BTreeMap;\n\n#[derive(Debug, PartialEq, Eq)]\npub enum DiffEntry {\n    Added { key: String, value: String },\n    Removed { key: String, value: String },\n    Changed { key: String, before: String, after: String },\n}\n\npub fn diff_maps(\n    _before: &BTreeMap<String, String>,\n    _after: &BTreeMap<String, String>,\n) -> Vec<DiffEntry> {\n    Vec::new()\n}\n",
+            "new_str": "use std::collections::{BTreeMap, BTreeSet};\n\n#[derive(Debug, PartialEq, Eq)]\npub enum DiffEntry {\n    Added { key: String, value: String },\n    Removed { key: String, value: String },\n    Changed { key: String, before: String, after: String },\n}\n\npub fn diff_maps(\n    before: &BTreeMap<String, String>,\n    after: &BTreeMap<String, String>,\n) -> Vec<DiffEntry> {\n    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();\n    let mut out = Vec::new();\n    for key in keys {\n        match (before.get(key), after.get(key)) {\n            (None, Some(v)) => out.push(DiffEntry::Added { key: key.clone(), value: v.clone() }),\n            (Some(v), None) => out.push(DiffEntry::Removed { key: key.clone(), value: v.clone() }),\n            (Some(b), Some(a)) if b != a => out.push(DiffEntry::Changed {\n                key: key.clone(),\n                before: b.clone(),\n                after: a.clone(),\n            }),\n            _ => {}\n        }\n    }\n    out\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/lib.rs: Implement deterministic sorted key-value diff returning Added/Removed/Changed entries. (diff_maps).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/lib.rs"
+    },
+    {
+      "action": "edit",
+      "path": "src/lib.rs",
+      "old_str": "use std::collections::BTreeMap;\n\n#[derive(Debug, PartialEq, Eq)]\npub enum DiffEntry {\n    Added { key: String, value: String },\n    Removed { key: String, value: String },\n    Changed { key: String, before: String, after: String },\n}\n\npub fn diff_maps(\n    _before: &BTreeMap<String, String>,\n    _after: &BTreeMap<String, String>,\n) -> Vec<DiffEntry> {\n    Vec::new()\n}\n",
+      "new_str": "use std::collections::{BTreeMap, BTreeSet};\n\n#[derive(Debug, PartialEq, Eq)]\npub enum DiffEntry {\n    Added { key: String, value: String },\n    Removed { key: String, value: String },\n    Changed { key: String, before: String, after: String },\n}\n\npub fn diff_maps(\n    before: &BTreeMap<String, String>,\n    after: &BTreeMap<String, String>,\n) -> Vec<DiffEntry> {\n    let keys: BTreeSet<&String> = before.keys().chain(after.keys()).collect();\n    let mut out = Vec::new();\n    for key in keys {\n        match (before.get(key), after.get(key)) {\n            (None, Some(v)) => out.push(DiffEntry::Added { key: key.clone(), value: v.clone() }),\n            (Some(v), None) => out.push(DiffEntry::Removed { key: key.clone(), value: v.clone() }),\n            (Some(b), Some(a)) if b != a => out.push(DiffEntry::Changed {\n                key: key.clone(),\n                before: b.clone(),\n                after: a.clone(),\n            }),\n            _ => {}\n        }\n    }\n    out\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 15_rust_kv_diff_engine (diff_maps)."
+}

@@ -1,0 +1,73 @@
+{
+  "id": "08_py_ini_multiline_parser",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "python",
+  "description": "Fix INI parser for quoted inline comments, indented multiline continuations, and DEFAULT section inheritance.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "parse_ini"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "ini_parser.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "ini_parser.py",
+            "old_str": "def parse_ini(text: str) -> dict[str, dict[str, str]]:\n    data: dict[str, dict[str, str]] = {}\n    section = \"DEFAULT\"\n    for line in text.splitlines():\n        s = line.strip()\n        if not s or s.startswith((\"#\", \";\")):\n            continue\n        if s.startswith(\"[\") and s.endswith(\"]\"):\n            section = s[1:-1]\n            data.setdefault(section, {})\n        elif \"=\" in s:\n            k, v = s.split(\"=\", 1)\n            data.setdefault(section, {})[k.strip()] = v.strip()\n    return data\n",
+            "new_str": "def _strip_inline_comment(val: str) -> str:\n    in_quotes = False\n    for idx, ch in enumerate(val):\n        if ch == '\"' and (idx == 0 or val[idx - 1] != \"\\\\\"):\n            in_quotes = not in_quotes\n        elif not in_quotes and ch in (\"#\", \";\"):\n            return val[:idx].strip()\n    return val.strip()\n\n\ndef parse_ini(text: str) -> dict[str, dict[str, str]]:\n    defaults: dict[str, str] = {}\n    sections: dict[str, dict[str, str]] = {}\n    section = \"DEFAULT\"\n    last_key: str | None = None\n\n    for raw in text.splitlines():\n        if not raw.strip() or raw.lstrip().startswith((\"#\", \";\")):\n            continue\n        stripped = raw.strip()\n        if stripped.startswith(\"[\") and stripped.endswith(\"]\"):\n            section = stripped[1:-1].strip()\n            last_key = None\n            if section != \"DEFAULT\":\n                sections.setdefault(section, {})\n            continue\n        if raw[0].isspace() and last_key is not None:\n            cont = _strip_inline_comment(stripped)\n            target = defaults if section == \"DEFAULT\" else sections[section]\n            target[last_key] = f\"{target[last_key]}\\n{cont}\"\n            continue\n        if \"=\" in stripped:\n            k, v = stripped.split(\"=\", 1)\n            key = k.strip()\n            val = _strip_inline_comment(v)\n            if len(val) >= 2 and val[0] == '\"' and val[-1] == '\"':\n                val = val[1:-1]\n            target = defaults if section == \"DEFAULT\" else sections.setdefault(section, {})\n            target[key] = val\n            last_key = key\n\n    result: dict[str, dict[str, str]] = {}\n    if defaults:\n        result[\"DEFAULT\"] = dict(defaults)\n    for name, body in sections.items():\n        merged = dict(defaults)\n        merged.update(body)\n        result[name] = merged\n    return result\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated ini_parser.py: Fix INI parser for quoted inline comments, indented multiline continuations, and DEFAULT section inheritance. (parse_ini).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "ini_parser.py"
+    },
+    {
+      "action": "edit",
+      "path": "ini_parser.py",
+      "old_str": "def parse_ini(text: str) -> dict[str, dict[str, str]]:\n    data: dict[str, dict[str, str]] = {}\n    section = \"DEFAULT\"\n    for line in text.splitlines():\n        s = line.strip()\n        if not s or s.startswith((\"#\", \";\")):\n            continue\n        if s.startswith(\"[\") and s.endswith(\"]\"):\n            section = s[1:-1]\n            data.setdefault(section, {})\n        elif \"=\" in s:\n            k, v = s.split(\"=\", 1)\n            data.setdefault(section, {})[k.strip()] = v.strip()\n    return data\n",
+      "new_str": "def _strip_inline_comment(val: str) -> str:\n    in_quotes = False\n    for idx, ch in enumerate(val):\n        if ch == '\"' and (idx == 0 or val[idx - 1] != \"\\\\\"):\n            in_quotes = not in_quotes\n        elif not in_quotes and ch in (\"#\", \";\"):\n            return val[:idx].strip()\n    return val.strip()\n\n\ndef parse_ini(text: str) -> dict[str, dict[str, str]]:\n    defaults: dict[str, str] = {}\n    sections: dict[str, dict[str, str]] = {}\n    section = \"DEFAULT\"\n    last_key: str | None = None\n\n    for raw in text.splitlines():\n        if not raw.strip() or raw.lstrip().startswith((\"#\", \";\")):\n            continue\n        stripped = raw.strip()\n        if stripped.startswith(\"[\") and stripped.endswith(\"]\"):\n            section = stripped[1:-1].strip()\n            last_key = None\n            if section != \"DEFAULT\":\n                sections.setdefault(section, {})\n            continue\n        if raw[0].isspace() and last_key is not None:\n            cont = _strip_inline_comment(stripped)\n            target = defaults if section == \"DEFAULT\" else sections[section]\n            target[last_key] = f\"{target[last_key]}\\n{cont}\"\n            continue\n        if \"=\" in stripped:\n            k, v = stripped.split(\"=\", 1)\n            key = k.strip()\n            val = _strip_inline_comment(v)\n            if len(val) >= 2 and val[0] == '\"' and val[-1] == '\"':\n                val = val[1:-1]\n            target = defaults if section == \"DEFAULT\" else sections.setdefault(section, {})\n            target[key] = val\n            last_key = key\n\n    result: dict[str, dict[str, str]] = {}\n    if defaults:\n        result[\"DEFAULT\"] = dict(defaults)\n    for name, body in sections.items():\n        merged = dict(defaults)\n        merged.update(body)\n        result[name] = merged\n    return result\n"
+    }
+  ],
+  "mock_claude_output": "Completed 08_py_ini_multiline_parser (parse_ini)."
+}

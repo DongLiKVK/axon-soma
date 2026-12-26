@@ -103,6 +103,10 @@
         state.reasoningCard = null;
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
+        if (state.gateway && state.gateway.configured) {
+          state.gatewayReachable = true;
+          if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
+        }
         UI.renderSessions();
         UI.refreshActiveDetail();
         if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
@@ -125,6 +129,24 @@
         state.reasoningCard = null;
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
+        {
+          const errStr = String(ev.error || "").toLowerCase();
+          const looksLikeGatewayError =
+            errStr.includes("gateway") ||
+            errStr.includes("connect") ||
+            errStr.includes("timeout") ||
+            errStr.includes("refused") ||
+            errStr.includes("network") ||
+            errStr.includes("http") ||
+            errStr.includes("502") ||
+            errStr.includes("503") ||
+            errStr.includes("401");
+          if ((state.gateway && state.gateway.configured) || looksLikeGatewayError) {
+            state.gatewayReachable = false;
+            state.gatewayBannerDismissed = false;
+            if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
+          }
+        }
         UI.appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
         break;
       case "turn_cancelled":

@@ -211,15 +211,29 @@
           </div>
         </div>
 
+        <div class="gateway-status-banner studio-only is-hidden" id="gateway-status-banner" role="status" aria-live="polite">
+          <div class="gateway-banner-info">
+            <span class="gateway-banner-dot" id="gateway-banner-dot" aria-hidden="true"></span>
+            <span class="gateway-banner-text" id="gateway-banner-text">尚未连接模型网关，可直接配置或先用离线预览体验。</span>
+          </div>
+          <div class="gateway-banner-actions">
+            <button type="button" class="btn btn-primary btn-xs" id="btn-banner-configure">配置模型</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-banner-retry">重试连通</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-banner-dryrun">切换到离线预览</button>
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-banner-dismiss" aria-label="关闭提示条" title="关闭提示条">×</button>
+          </div>
+        </div>
+
         <div class="stream-paging is-hidden" id="stream-paging-bar">
           <button type="button" class="pill-btn pill-btn-xs" id="btn-load-older">加载更早记录</button>
           <span class="paging-info mono" id="paging-info"></span>
         </div>
 
-        <!-- Gemini-Style Centered Greeting (Empty Studio Session) -->
+        <!-- Minimalist Centered Empty Workbench (Studio Mode) -->
         <section class="welcome-hero studio-only" id="welcome-hero">
           <div class="hero-inner">
             <h1 class="hero-title">需要我为你做些什么？</h1>
+            <p class="hero-subtitle">本地优先 · 透明计费 · 确定性安全沙箱</p>
           </div>
         </section>
 
@@ -283,6 +297,20 @@
                 </div>
               </div>
             </form>
+          </div>
+          <div class="composer-meta-strip" id="composer-meta-strip" aria-label="工作区与模型状态">
+            <button type="button" class="meta-strip-pill ws-quick-anchor" id="btn-empty-workspace-picker" popovertarget="workspace-quick-popover" title="点击切换当前工作区文件夹">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+              </svg>
+              <span class="meta-strip-prefix">Project / Folder</span>
+              <span class="meta-strip-value truncate" id="empty-workspace-path">工作区</span>
+            </button>
+            <button type="button" class="meta-strip-pill" id="btn-empty-model-capsule" title="点击打开模型连接向导">
+              <span class="meta-strip-dot" id="empty-model-dot" aria-hidden="true"></span>
+              <span class="meta-strip-value truncate" id="empty-model-label">未连接模型</span>
+              <span class="meta-mode-tag mono" id="empty-loading-mode-badge">progressive</span>
+            </button>
           </div>
           <div class="intent-switch" role="group" aria-label="输入模式">
             <button type="button" class="intent-pill is-active" data-studio-intent="chat" id="btn-intent-chat">对话</button>
@@ -869,6 +897,19 @@
           </div>
         </div>
       </aside>
+    </div>
+
+    <!-- Lightweight Quick Workspace Switcher Popover -->
+    <div id="workspace-quick-popover" class="workspace-quick-popover studio-only" popover="auto" aria-label="切换工作区文件夹">
+      <div class="popover-group-label">当前工作区 (Project / Folder)</div>
+      <div class="quick-ws-current mono" id="quick-ws-current-path">—</div>
+      <form class="dialog-form" id="quick-workspace-form">
+        <input type="text" id="quick-ws-root-input" placeholder="输入工作区绝对路径…" aria-label="工作区路径" required>
+        <div class="form-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-open-tools">打开工作区面板</button>
+          <button type="submit" class="btn btn-primary btn-xs">切换目录</button>
+        </div>
+      </form>
     </div>
 
     <!-- Gemini-Style Floating Settings Popover (Anchored to Bottom-Left Gear) -->

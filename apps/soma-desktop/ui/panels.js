@@ -287,10 +287,21 @@
   async function refreshToolsOverview() {
     try {
       const ov = await API.getTools();
+      state.workspaceRoot = ov.workspace_root || "";
       const input = $("ws-root-input");
       if (input && ov.workspace_root) input.value = ov.workspace_root;
+      const base = UI.workspaceBasename(ov.workspace_root);
       const wsLabel = $("composer-workspace-label");
-      if (wsLabel) wsLabel.textContent = UI.workspaceBasename(ov.workspace_root);
+      if (wsLabel) wsLabel.textContent = base;
+      const emptyWsLabel = $("empty-workspace-path");
+      if (emptyWsLabel) {
+        emptyWsLabel.textContent = base;
+        if (ov.workspace_root) emptyWsLabel.title = ov.workspace_root;
+      }
+      const quickCur = $("quick-ws-current-path");
+      if (quickCur) quickCur.textContent = ov.workspace_root || "—";
+      const quickInput = $("quick-ws-root-input");
+      if (quickInput && ov.workspace_root) quickInput.value = ov.workspace_root;
     } catch {
       // ignore
     }
@@ -769,6 +780,13 @@
       cfgView && cfgView.config && typeof cfgView.config.sandbox_fail_closed === "boolean"
         ? cfgView.config.sandbox_fail_closed
         : true;
+    const loadingMode =
+      cfgView && cfgView.config && typeof cfgView.config.tool_loading_mode === "string"
+        ? cfgView.config.tool_loading_mode
+        : "progressive";
+    state.toolLoadingMode = loadingMode;
+    const loadingBadge = $("empty-loading-mode-badge");
+    if (loadingBadge) loadingBadge.textContent = loadingMode;
     UI.renderSandboxPill(cfgView && cfgView.sandbox_probe, failClosed);
 
     const srcBox = $("config-source-report");

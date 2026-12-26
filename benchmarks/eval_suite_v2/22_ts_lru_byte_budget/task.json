@@ -1,0 +1,73 @@
+{
+  "id": "22_ts_lru_byte_budget",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "typescript",
+  "description": "Fix byte-budgeted LRU cache eviction and overwrite weight accounting.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "ByteLRU"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/byte_lru.ts"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/byte_lru.ts",
+            "old_str": "export class ByteLRU {\n  private maxBytes: number;\n  private map: Map<string, string> = new Map();\n  public totalBytes = 0;\n\n  constructor(maxBytes: number) {\n    this.maxBytes = maxBytes;\n  }\n\n  get(key: string): string | undefined {\n    return this.map.get(key);\n  }\n\n  set(key: string, value: string): void {\n    this.map.set(key, value);\n    this.totalBytes += value.length;\n  }\n}\n",
+            "new_str": "export class ByteLRU {\n  private maxBytes: number;\n  private map: Map<string, { value: string; bytes: number }> = new Map();\n  public totalBytes = 0;\n\n  constructor(maxBytes: number) {\n    this.maxBytes = maxBytes;\n  }\n\n  get(key: string): string | undefined {\n    const entry = this.map.get(key);\n    if (!entry) return undefined;\n    this.map.delete(key);\n    this.map.set(key, entry);\n    return entry.value;\n  }\n\n  set(key: string, value: string): void {\n    const bytes = new TextEncoder().encode(value).byteLength;\n    const prev = this.map.get(key);\n    if (prev) {\n      this.totalBytes -= prev.bytes;\n      this.map.delete(key);\n    }\n    if (bytes > this.maxBytes) {\n      return;\n    }\n    this.map.set(key, { value, bytes });\n    this.totalBytes += bytes;\n    while (this.totalBytes > this.maxBytes) {\n      const oldest = this.map.keys().next();\n      if (oldest.done) break;\n      const oldEntry = this.map.get(oldest.value)!;\n      this.totalBytes -= oldEntry.bytes;\n      this.map.delete(oldest.value);\n    }\n  }\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/byte_lru.ts: Fix byte-budgeted LRU cache eviction and overwrite weight accounting. (ByteLRU).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/byte_lru.ts"
+    },
+    {
+      "action": "edit",
+      "path": "src/byte_lru.ts",
+      "old_str": "export class ByteLRU {\n  private maxBytes: number;\n  private map: Map<string, string> = new Map();\n  public totalBytes = 0;\n\n  constructor(maxBytes: number) {\n    this.maxBytes = maxBytes;\n  }\n\n  get(key: string): string | undefined {\n    return this.map.get(key);\n  }\n\n  set(key: string, value: string): void {\n    this.map.set(key, value);\n    this.totalBytes += value.length;\n  }\n}\n",
+      "new_str": "export class ByteLRU {\n  private maxBytes: number;\n  private map: Map<string, { value: string; bytes: number }> = new Map();\n  public totalBytes = 0;\n\n  constructor(maxBytes: number) {\n    this.maxBytes = maxBytes;\n  }\n\n  get(key: string): string | undefined {\n    const entry = this.map.get(key);\n    if (!entry) return undefined;\n    this.map.delete(key);\n    this.map.set(key, entry);\n    return entry.value;\n  }\n\n  set(key: string, value: string): void {\n    const bytes = new TextEncoder().encode(value).byteLength;\n    const prev = this.map.get(key);\n    if (prev) {\n      this.totalBytes -= prev.bytes;\n      this.map.delete(key);\n    }\n    if (bytes > this.maxBytes) {\n      return;\n    }\n    this.map.set(key, { value, bytes });\n    this.totalBytes += bytes;\n    while (this.totalBytes > this.maxBytes) {\n      const oldest = this.map.keys().next();\n      if (oldest.done) break;\n      const oldEntry = this.map.get(oldest.value)!;\n      this.totalBytes -= oldEntry.bytes;\n      this.map.delete(oldest.value);\n    }\n  }\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 22_ts_lru_byte_budget (ByteLRU)."
+}

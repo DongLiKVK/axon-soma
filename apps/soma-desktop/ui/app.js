@@ -476,18 +476,64 @@
       });
     }
 
+    function applyWorkspaceUiSync(rootPath) {
+      state.workspaceRoot = rootPath || "";
+      const base = UI.workspaceBasename(rootPath);
+      if ($("ws-root-input") && rootPath) $("ws-root-input").value = rootPath;
+      const wsLabel = $("composer-workspace-label");
+      if (wsLabel) wsLabel.textContent = base;
+      const emptyWsLabel = $("empty-workspace-path");
+      if (emptyWsLabel) {
+        emptyWsLabel.textContent = base;
+        if (rootPath) emptyWsLabel.title = rootPath;
+      }
+      const quickCur = $("quick-ws-current-path");
+      if (quickCur) quickCur.textContent = rootPath || "—";
+      const quickInput = $("quick-ws-root-input");
+      if (quickInput && rootPath) quickInput.value = rootPath;
+    }
+
     $("workspace-root-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const res = await API.setWorkspace($("ws-root-input").value.trim());
-        $("ws-root-input").value = res.workspace_root;
-        const wsLabel = $("composer-workspace-label");
-        if (wsLabel) wsLabel.textContent = UI.workspaceBasename(res.workspace_root);
+        applyWorkspaceUiSync(res.workspace_root);
         showToast("已切换工作区沙箱");
       } catch (err) {
         showToast(`切换工作区失败: ${err.message}`, true);
       }
     });
+
+    const quickWsForm = $("quick-workspace-form");
+    if (quickWsForm) {
+      quickWsForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const target = $("quick-ws-root-input").value.trim();
+        if (!target) return;
+        try {
+          const res = await API.setWorkspace(target);
+          applyWorkspaceUiSync(res.workspace_root);
+          const pop = $("workspace-quick-popover");
+          if (pop && typeof pop.hidePopover === "function" && pop.matches(":popover-open")) {
+            pop.hidePopover();
+          }
+          showToast(`已切换工作区：${UI.workspaceBasename(res.workspace_root)}`);
+        } catch (err) {
+          showToast(`切换工作区失败: ${err.message}`, true);
+        }
+      });
+    }
+
+    const quickOpenTools = $("btn-quick-open-tools");
+    if (quickOpenTools) {
+      quickOpenTools.addEventListener("click", () => {
+        const pop = $("workspace-quick-popover");
+        if (pop && typeof pop.hidePopover === "function" && pop.matches(":popover-open")) {
+          pop.hidePopover();
+        }
+        UI.setInspectorOpen(true, "tools");
+      });
+    }
 
     $("tool-invoke-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -929,7 +975,10 @@
           return;
         }
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        switchViewModeRemote(state.viewMode === "geek_tui" ? "studio" : "geek_tui");
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         const dlg = $("command-palette-dialog");
         if (dlg && dlg.open) dlg.close();
@@ -986,7 +1035,7 @@
           state.viewMode === "geek_tui"
             ? "切换视图：Geek TUI → Studio"
             : "切换视图：Studio → Geek TUI",
-        hint: nextViewMode,
+        hint: "Ctrl+Shift+T",
         keywords: "view mode studio geek tui 视图",
         run: () => switchViewModeRemote(nextViewMode),
       },
@@ -1238,6 +1287,7 @@
     }
 
     await UI.refreshGatewayStatus();
+    if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
     await UI.refreshToolsOverview();
     await UI.refreshLspStatus();
     await UI.refreshExtensions();

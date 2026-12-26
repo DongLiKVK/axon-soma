@@ -1776,3 +1776,169 @@ async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read styles.css");
+
+    let node_available = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    let mut combined_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let file = ui_dir.join(path.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&file).expect("read js asset");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(
+                !content.contains(cdn),
+                "{path} must not reference CDN {cdn}"
+            );
+        }
+        if node_available {
+            let check = std::process::Command::new("node")
+                .arg("--check")
+                .arg(&file)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check failed for {path}: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+    }
+
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+    ] {
+        assert!(!html.contains(forbidden), "index.html contains {forbidden}");
+    }
+    for cdn in [
+        "unpkg.com",
+        "jsdelivr.net",
+        "cdnjs.",
+        "fonts.googleapis.com",
+    ] {
+        assert!(!html.contains(cdn), "index.html references CDN {cdn}");
+        assert!(!css.contains(cdn), "styles.css references CDN {cdn}");
+    }
+
+    // Minimalist centered empty workbench + workspace/model strip + dismissible offline banner.
+    for marker in [
+        "id=\"gateway-status-banner\"",
+        "id=\"btn-banner-configure\"",
+        "id=\"btn-banner-retry\"",
+        "id=\"btn-banner-dryrun\"",
+        "id=\"btn-banner-dismiss\"",
+        "id=\"composer-meta-strip\"",
+        "id=\"btn-empty-workspace-picker\"",
+        "Project / Folder",
+        "id=\"empty-workspace-path\"",
+        "id=\"btn-empty-model-capsule\"",
+        "id=\"empty-model-label\"",
+        "id=\"empty-loading-mode-badge\"",
+        "id=\"workspace-quick-popover\"",
+        "id=\"quick-workspace-form\"",
+        "id=\"btn-quick-open-tools\"",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing W3-C marker: {marker}"
+        );
+    }
+
+    for marker in [
+        "syncGatewayBanner",
+        "retryGatewayConnection",
+        "gatewayBannerDismissed",
+        "gatewayReachable",
+        "tool_loading_mode",
+        "quick-workspace-form",
+        "e.shiftKey && e.key.toLowerCase() === \"t\"",
+        "Ctrl+Shift+T",
+    ] {
+        assert!(
+            combined_js.contains(marker),
+            "split JS missing W3-C marker: {marker}"
+        );
+    }
+
+    for marker in [
+        ".gateway-status-banner",
+        ".gateway-status-banner.is-offline",
+        ".composer-meta-strip",
+        ".meta-strip-pill",
+        ".workspace-quick-popover",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing W3-C class: {marker}"
+        );
+    }
+
+    // Embedded server smoke check for landing page, gateway status, config loading mode, and workspace switch.
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let (st, _, root_html) = send_http(addr, Method::GET, "/", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&root_html).contains("gateway-status-banner"));
+
+    let (st, _, gw_bytes) = send_http(addr, Method::GET, "/v1/gateway", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&gw_bytes).contains("\"configured\":false"));
+
+    let (st, _, cfg_bytes) = send_http(addr, Method::GET, "/v1/config", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_bytes).expect("parse config");
+    assert!(cfg_json["config"]["tool_loading_mode"].is_string());
+
+    let alt_ws = tmp.path().join("alt-project");
+    std::fs::create_dir_all(&alt_ws).expect("create alt workspace");
+    let (st, _, ws_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/workspace",
+        Some(serde_json::json!({ "workspace_root": alt_ws.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&ws_bytes).contains("alt-project"));
+
+    handle.shutdown();
+}

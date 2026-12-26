@@ -1,0 +1,116 @@
+{
+  "id": "24_refactor_py_auth_token_compat",
+  "split": "dev",
+  "dimension": "atomic_refactor",
+  "language": "python",
+  "description": "Add keyword-only issuer and clock_skew_secs across 3 auth files while preserving 1-arg compatibility.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 14,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "multi_replace"
+  ],
+  "expected_output_contains": [
+    "clock_skew_secs"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "list_files",
+          "arguments": {}
+        }
+      ],
+      "prompt_tokens": 1320,
+      "cached_tokens": 0,
+      "completion_tokens": 16
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "multi_replace",
+          "arguments": {
+            "files": [
+              {
+                "path": "auth/tokens.py",
+                "edits": [
+                  {
+                    "old_str": "def verify_token(token: dict, now: float = 0.0) -> bool:\n    return token.get(\"exp\", 0) >= now",
+                    "new_str": "def verify_token(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> bool:\n    if issuer is not None and token.get(\"iss\") != issuer:\n        return False\n    return token.get(\"exp\", 0) + clock_skew_secs >= now"
+                  }
+                ]
+              },
+              {
+                "path": "auth/middleware.py",
+                "edits": [
+                  {
+                    "old_str": "def authorize(token: dict, now: float = 0.0) -> bool:\n    return verify_token(token, now=now)",
+                    "new_str": "def authorize(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> bool:\n    return verify_token(token, now=now, issuer=issuer, clock_skew_secs=clock_skew_secs)"
+                  }
+                ]
+              },
+              {
+                "path": "auth/service.py",
+                "edits": [
+                  {
+                    "old_str": "def handle_request(token: dict, now: float = 0.0) -> str:\n    return \"allow\" if authorize(token, now=now) else \"deny\"",
+                    "new_str": "def handle_request(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> str:\n    return \"allow\" if authorize(token, now=now, issuer=issuer, clock_skew_secs=clock_skew_secs) else \"deny\""
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "prompt_tokens": 1750,
+      "cached_tokens": 1240,
+      "completion_tokens": 135
+    },
+    {
+      "content": "Applied atomic multi-file refactor: Add keyword-only issuer and clock_skew_secs across 3 auth files while preserving 1-arg compatibility. (clock_skew_secs).",
+      "prompt_tokens": 1910,
+      "cached_tokens": 1650,
+      "completion_tokens": 28
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "auth/tokens.py"
+    },
+    {
+      "action": "read",
+      "path": "auth/middleware.py"
+    },
+    {
+      "action": "read",
+      "path": "auth/service.py"
+    },
+    {
+      "action": "edit",
+      "path": "auth/tokens.py",
+      "old_str": "def verify_token(token: dict, now: float = 0.0) -> bool:\n    return token.get(\"exp\", 0) >= now",
+      "new_str": "def verify_token(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> bool:\n    if issuer is not None and token.get(\"iss\") != issuer:\n        return False\n    return token.get(\"exp\", 0) + clock_skew_secs >= now"
+    },
+    {
+      "action": "edit",
+      "path": "auth/middleware.py",
+      "old_str": "def authorize(token: dict, now: float = 0.0) -> bool:\n    return verify_token(token, now=now)",
+      "new_str": "def authorize(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> bool:\n    return verify_token(token, now=now, issuer=issuer, clock_skew_secs=clock_skew_secs)"
+    },
+    {
+      "action": "edit",
+      "path": "auth/service.py",
+      "old_str": "def handle_request(token: dict, now: float = 0.0) -> str:\n    return \"allow\" if authorize(token, now=now) else \"deny\"",
+      "new_str": "def handle_request(token: dict, now: float = 0.0, *, issuer: str | None = None, clock_skew_secs: int = 0) -> str:\n    return \"allow\" if authorize(token, now=now, issuer=issuer, clock_skew_secs=clock_skew_secs) else \"deny\""
+    }
+  ],
+  "mock_claude_output": "Refactored 3 files (clock_skew_secs)."
+}

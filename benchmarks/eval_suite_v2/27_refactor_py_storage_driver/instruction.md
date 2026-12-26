@@ -1,0 +1,1 @@
+Rename `put_blob` to `store_object(key, data, *, content_type='application/octet-stream')` across `storage/backend.py`, `storage/cache.py`, `storage/api.py`, and `storage/__init__.py`. Keep `put_blob` as a backward-compatible alias in `storage/backend.py` and `storage/__init__.py`.

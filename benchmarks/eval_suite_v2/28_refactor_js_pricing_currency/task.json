@@ -1,0 +1,116 @@
+{
+  "id": "28_refactor_js_pricing_currency",
+  "split": "holdout_blind",
+  "dimension": "atomic_refactor",
+  "language": "javascript",
+  "description": "Upgrade calculateTotal(items, options) across 3 JS files keeping numeric taxRate arg compatible.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 14,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "multi_replace"
+  ],
+  "expected_output_contains": [
+    "discountCents"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "list_files",
+          "arguments": {}
+        }
+      ],
+      "prompt_tokens": 1320,
+      "cached_tokens": 0,
+      "completion_tokens": 16
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "multi_replace",
+          "arguments": {
+            "files": [
+              {
+                "path": "src/tax.mjs",
+                "edits": [
+                  {
+                    "old_str": "export function applyTax(subtotal, taxRate) {\n  return Math.round(subtotal * (1 + taxRate));\n}",
+                    "new_str": "export function applyTax(subtotal, taxRate, discountCents = 0) {\n  const discounted = Math.max(0, subtotal - discountCents);\n  return Math.round(discounted * (1 + taxRate));\n}"
+                  }
+                ]
+              },
+              {
+                "path": "src/cart.mjs",
+                "edits": [
+                  {
+                    "old_str": "export function calculateTotal(items, taxRate = 0) {\n  const subtotal = items.reduce((acc, x) => acc + x, 0);\n  return applyTax(subtotal, taxRate);\n}",
+                    "new_str": "export function calculateTotal(items, options = 0) {\n  const opts = typeof options === \"number\" ? { taxRate: options, discountCents: 0 } : (options || {});\n  const subtotal = items.reduce((acc, x) => acc + x, 0);\n  return applyTax(subtotal, opts.taxRate || 0, opts.discountCents || 0);\n}"
+                  }
+                ]
+              },
+              {
+                "path": "src/checkout.mjs",
+                "edits": [
+                  {
+                    "old_str": "export function checkout(items, taxRate = 0) {\n  return { total: calculateTotal(items, taxRate) };\n}",
+                    "new_str": "export function checkout(items, options = 0) {\n  return { total: calculateTotal(items, options) };\n}"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "prompt_tokens": 1750,
+      "cached_tokens": 1240,
+      "completion_tokens": 135
+    },
+    {
+      "content": "Applied atomic multi-file refactor: Upgrade calculateTotal(items, options) across 3 JS files keeping numeric taxRate arg compatible. (discountCents).",
+      "prompt_tokens": 1910,
+      "cached_tokens": 1650,
+      "completion_tokens": 28
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/tax.mjs"
+    },
+    {
+      "action": "read",
+      "path": "src/cart.mjs"
+    },
+    {
+      "action": "read",
+      "path": "src/checkout.mjs"
+    },
+    {
+      "action": "edit",
+      "path": "src/tax.mjs",
+      "old_str": "export function applyTax(subtotal, taxRate) {\n  return Math.round(subtotal * (1 + taxRate));\n}",
+      "new_str": "export function applyTax(subtotal, taxRate, discountCents = 0) {\n  const discounted = Math.max(0, subtotal - discountCents);\n  return Math.round(discounted * (1 + taxRate));\n}"
+    },
+    {
+      "action": "edit",
+      "path": "src/cart.mjs",
+      "old_str": "export function calculateTotal(items, taxRate = 0) {\n  const subtotal = items.reduce((acc, x) => acc + x, 0);\n  return applyTax(subtotal, taxRate);\n}",
+      "new_str": "export function calculateTotal(items, options = 0) {\n  const opts = typeof options === \"number\" ? { taxRate: options, discountCents: 0 } : (options || {});\n  const subtotal = items.reduce((acc, x) => acc + x, 0);\n  return applyTax(subtotal, opts.taxRate || 0, opts.discountCents || 0);\n}"
+    },
+    {
+      "action": "edit",
+      "path": "src/checkout.mjs",
+      "old_str": "export function checkout(items, taxRate = 0) {\n  return { total: calculateTotal(items, taxRate) };\n}",
+      "new_str": "export function checkout(items, options = 0) {\n  return { total: calculateTotal(items, options) };\n}"
+    }
+  ],
+  "mock_claude_output": "Refactored 3 files (discountCents)."
+}

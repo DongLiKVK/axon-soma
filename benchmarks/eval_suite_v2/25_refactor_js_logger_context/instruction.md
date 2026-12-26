@@ -1,0 +1,1 @@
+Upgrade `formatLog(level, message, meta)` across `src/logger.mjs`, `src/http_handler.mjs`, and `src/worker.mjs` to append sorted `key=value` pairs when `meta` is passed, keeping 2-arg calls backward compatible.

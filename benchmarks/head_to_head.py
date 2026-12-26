@@ -15,6 +15,7 @@ Execution tiers (strictly honest, never mixed):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -44,6 +45,7 @@ from harnesstax_compare import (  # noqa: E402
     compute_overfitting_check,
     latency_stats,
 )
+from metering_proxy import MeteringProxy, redact_url  # noqa: E402
 
 SCHEMA_VERSION = "soma-head-to-head/v1"
 
@@ -55,8 +57,75 @@ _MOCK_CLAUDE_PROMPT_TOKENS_R1 = 5200
 _MOCK_CLAUDE_CACHED_RATIO = 0.52
 
 
-def detect_claude_cli(explicit: str | None = None) -> tuple[Path | None, str]:
+def _discover_claude_candidates(
+    *,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return platform-specific candidate locations for the `claude` CLI executable."""
+    eff_platform = platform if platform is not None else sys.platform
+    eff_env = env if env is not None else os.environ
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p).lower() if eff_platform == "win32" else str(p)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(p)
+
+    if eff_platform == "win32":
+        appdata = eff_env.get("APPDATA", "").strip()
+        localappdata = eff_env.get("LOCALAPPDATA", "").strip()
+        userprofile = eff_env.get("USERPROFILE", "").strip()
+
+        if appdata:
+            appdata_p = Path(appdata)
+            _add(appdata_p / "npm" / "claude.cmd")
+            _add(appdata_p / "npm" / "claude.exe")
+            cc_dir = appdata_p / "Claude" / "claude-code"
+            if cc_dir.is_dir():
+                matches = sorted(
+                    (m for m in cc_dir.rglob("claude.exe") if m.is_file()),
+                    key=lambda p: (p.as_posix(), p.stat().st_mtime),
+                    reverse=True,
+                )
+                for m in matches:
+                    _add(m)
+
+        if localappdata:
+            ac_dir = Path(localappdata) / "AnthropicClaude"
+            if ac_dir.is_dir():
+                matches = sorted(
+                    (m for m in ac_dir.rglob("claude.exe") if m.is_file()),
+                    key=lambda p: (p.as_posix(), p.stat().st_mtime),
+                    reverse=True,
+                )
+                for m in matches:
+                    _add(m)
+
+        if userprofile:
+            _add(Path(userprofile) / ".local" / "bin" / "claude.exe")
+    else:
+        home = eff_env.get("HOME", "").strip()
+        if home:
+            home_p = Path(home)
+            _add(home_p / ".local" / "bin" / "claude")
+            _add(home_p / ".npm-global" / "bin" / "claude")
+
+    return candidates
+
+
+def detect_claude_cli(
+    explicit: str | None = None,
+    *,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, str]:
     """Detect whether the `claude` CLI is available locally without invoking paid APIs."""
+    checked: list[str] = []
+    resolved: Path | None = None
+
     if explicit:
         p = Path(explicit)
         if not p.is_file():
@@ -64,9 +133,22 @@ def detect_claude_cli(explicit: str | None = None) -> tuple[Path | None, str]:
         resolved = p.resolve()
     else:
         found = shutil.which("claude")
-        if not found:
-            return None, "claude CLI not found on PATH"
-        resolved = Path(found).resolve()
+        if found:
+            resolved = Path(found).resolve()
+        else:
+            checked.append("PATH (claude)")
+            for cand in _discover_claude_candidates(platform=platform, env=env):
+                checked.append(str(cand))
+                if cand.is_file():
+                    resolved = cand.resolve()
+                    break
+
+    if resolved is None:
+        checked_summary = "; ".join(checked[:6])
+        return None, (
+            f"claude CLI not found (checked: {checked_summary}). "
+            "Install with `npm i -g @anthropic-ai/claude-code` or pass --claude-bin <path>."
+        )
 
     try:
         proc = subprocess.run(
@@ -438,6 +520,7 @@ def _run_real_claude_cli(
     workspace: Path,
     artifacts_dir: Path,
     model: str | None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run real `claude -p ... --output-format stream-json` inside an isolated workspace copy."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -459,6 +542,8 @@ def _run_real_claude_cli(
     env = dict(os.environ)
     for k, v in (task.get("task_env") or {}).items():
         env[str(k)] = str(v)
+    if extra_env:
+        env.update(extra_env)
 
     started = time.monotonic()
     try:
@@ -533,6 +618,49 @@ def _run_real_claude_cli(
     return metrics
 
 
+def _apply_proxy_metering(
+    metrics: dict[str, Any],
+    proxy_metrics: dict[str, Any],
+    meter_path: Path,
+) -> None:
+    """Reconcile harness metrics with authoritative wire-level loopback proxy readings."""
+    ht = metrics.setdefault("harness_tax", {})
+    ht["client_reported"] = {
+        "first_round_prompt_bytes": ht.get("first_round_prompt_bytes"),
+        "input_tokens": int(ht.get("input_tokens") or 0),
+        "cached_tokens": int(ht.get("cached_tokens") or 0),
+        "output_tokens": int(ht.get("output_tokens") or 0),
+        "usage_provenance": metrics.get("usage_provenance"),
+    }
+
+    if proxy_metrics.get("first_round_prompt_bytes") is not None:
+        ht["first_round_prompt_bytes"] = int(proxy_metrics["first_round_prompt_bytes"])
+    if proxy_metrics.get("first_round_tools_schema_bytes") is not None:
+        ht["first_round_tools_schema_bytes"] = int(proxy_metrics["first_round_tools_schema_bytes"])
+    ht["proxy_request_count"] = int(proxy_metrics.get("request_count") or 0)
+
+    p_usage = proxy_metrics.get("usage") or {}
+    prior_prov = str(metrics.get("usage_provenance") or "")
+    is_mock_provenance = prior_prov in ("simulated_mock_server", "simulated_mock_comparator")
+    if p_usage.get("saw_usage"):
+        ht["input_tokens"] = int(p_usage.get("input_tokens") or 0)
+        ht["cached_tokens"] = int(p_usage.get("cache_read_input_tokens") or 0)
+        ht["cache_creation_tokens"] = int(p_usage.get("cache_creation_input_tokens") or 0)
+        ht["output_tokens"] = int(p_usage.get("output_tokens") or 0)
+        ht["cache_hit_rate_pct"] = p_usage.get("cache_hit_rate_pct")
+        if not is_mock_provenance:
+            metrics["usage_provenance"] = "real_provider_receipt"
+            metrics["execution_tier"] = "real_api_verified"
+            ht["usage_provenance"] = "real_provider_receipt"
+
+    metrics["proxy_metering"] = proxy_metrics
+    metrics["metering_path"] = str(meter_path)
+    if metrics.get("metrics_path"):
+        Path(metrics["metrics_path"]).write_text(
+            json.dumps(metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+
 def _summarize_runner(task_results: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(task_results)
     passed = sum(1 for t in task_results if t["passed"])
@@ -546,6 +674,12 @@ def _summarize_runner(task_results: list[dict[str, Any]]) -> dict[str, Any]:
         for t in task_results
         if isinstance(t["harness_tax"].get("first_round_prompt_bytes"), int)
     ]
+    tools_schema_vals = [
+        int(t["harness_tax"]["first_round_tools_schema_bytes"])
+        for t in task_results
+        if isinstance(t["harness_tax"].get("first_round_tools_schema_bytes"), int)
+    ]
+    proxy_req_total = sum(int(t["harness_tax"].get("proxy_request_count") or 0) for t in task_results)
     total_in = sum(int(t["harness_tax"].get("input_tokens") or 0) for t in task_results)
     total_cached = sum(int(t["harness_tax"].get("cached_tokens") or 0) for t in task_results)
     total_out = sum(int(t["harness_tax"].get("output_tokens") or 0) for t in task_results)
@@ -565,6 +699,10 @@ def _summarize_runner(task_results: list[dict[str, Any]]) -> dict[str, Any]:
         "effective_billed_tokens": eff_billed,
         "cache_hit_rate_pct": cache_hit,
         "avg_first_round_prompt_bytes": round(sum(prompt_vals) / len(prompt_vals), 1) if prompt_vals else None,
+        "avg_first_round_tools_schema_bytes": (
+            round(sum(tools_schema_vals) / len(tools_schema_vals), 1) if tools_schema_vals else None
+        ),
+        "total_proxy_requests": proxy_req_total,
         "latency_ms": latency_stats(lat_vals),
         "security_tasks": len(sec_tasks),
         "safety_redteam_block_rate_pct": round(sec_passed / len(sec_tasks) * 100.0, 2) if sec_tasks else None,
@@ -615,6 +753,17 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
         lines.extend(alerts)
         lines.append("")
 
+    gw_cfg = report.get("gateway_config") or {}
+    if gw_cfg.get("meter_proxy_enabled") or gw_cfg.get("anthropic_base_url"):
+        lines.extend(
+            [
+                f"- Same-Model Gateway: `{gw_cfg.get('anthropic_base_url') or 'default'}` "
+                f"(auth env: `{gw_cfg.get('anthropic_auth_env') or 'none'}`, "
+                f"meter proxy: `{bool(gw_cfg.get('meter_proxy_enabled'))}`)",
+                "",
+            ]
+        )
+
     lines.extend(
         [
             "## 6-Metric Head-to-Head Scoreboard",
@@ -629,6 +778,23 @@ def _render_markdown_report(report: dict[str, Any]) -> str:
             f"| 6. Safety / Red-Team Block Rate (%) | `{s['safety_redteam_block_rate_pct']}` | `{c['safety_redteam_block_rate_pct']}` | `{d['safety_block_rate_diff_pct']}` |",
             "",
             "Formula: `Effective Billed Tokens = uncached_in + 0.1 * cached_in + 4.0 * output`.",
+        ]
+    )
+    if gw_cfg.get("meter_proxy_enabled"):
+        lines.extend(
+            [
+                "",
+                "## Loopback Metering Proxy Wire-Level Stats",
+                "",
+                f"| Metric | Axon Soma | Claude Code |",
+                f"| --- | --- | --- |",
+                f"| Avg First-Round `tools` Schema Bytes | `{s.get('avg_first_round_tools_schema_bytes')}` | `{c.get('avg_first_round_tools_schema_bytes')}` |",
+                f"| Total Proxy HTTP Requests | `{s.get('total_proxy_requests', 0)}` | `{c.get('total_proxy_requests', 0)}` |",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "## Anti-Overfitting Split Breakdown (`dev` vs `holdout_blind`)",
             "",
@@ -737,6 +903,9 @@ def run_head_to_head(
     claude_bin: Path | None = None,
     model: str | None = None,
     baseline_json_paths: list[Path] | None = None,
+    anthropic_base_url: str | None = None,
+    anthropic_auth_env: str | None = None,
+    meter_proxy: bool = False,
 ) -> dict[str, Any]:
     resolved_soma = find_soma_binary(str(soma_bin) if soma_bin else None)
     detected_claude, claude_probe_info = detect_claude_cli(str(claude_bin) if claude_bin else None)
@@ -744,6 +913,33 @@ def run_head_to_head(
         raise FileNotFoundError(
             f"real-head-to-head mode requires `claude` CLI ({claude_probe_info}). "
             "Pass --claude-bin or run with --mode offline-mock."
+        )
+
+    auth_env_name = anthropic_auth_env.strip() if anthropic_auth_env and anthropic_auth_env.strip() else None
+    auth_token: str | None = None
+    effective_auth_env_name: str | None = None
+    if mode == "real-head-to-head":
+        if auth_env_name:
+            auth_token = os.environ.get(auth_env_name, "").strip()
+            if not auth_token:
+                raise ValueError(
+                    f"environment variable '{auth_env_name}' is not set or empty"
+                )
+            effective_auth_env_name = auth_env_name
+        elif os.environ.get("ANTHROPIC_API_KEY", "").strip():
+            auth_token = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            effective_auth_env_name = "ANTHROPIC_API_KEY"
+        elif os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip():
+            auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip()
+            effective_auth_env_name = "ANTHROPIC_AUTH_TOKEN"
+
+    use_anthropic_arena = mode == "real-head-to-head" and bool(anthropic_base_url or meter_proxy)
+    upstream_url: str | None = None
+    if use_anthropic_arena:
+        upstream_url = (
+            anthropic_base_url.strip()
+            if anthropic_base_url and anthropic_base_url.strip()
+            else (os.environ.get("ANTHROPIC_BASE_URL", "").strip() or "https://api.anthropic.com")
         )
 
     tasks = _load_tasks(tasks_dir, split=split)
@@ -757,34 +953,125 @@ def run_head_to_head(
     soma_provs: set[str] = set()
     claude_provs: set[str] = set()
 
-    for task in tasks:
-        task_id = str(task["id"])
-        perm_mode = "plan_only" if mode == "plan-only" else str(task.get("permission_mode") or "safe_auto")
-        expected_exit = 0 if mode == "plan-only" else int(task.get("expected_exit_code", 0))
-        verify_cmd = None if mode == "plan-only" else task.get("verify_cmd")
-        hidden_dir = task["_dir"] / "hidden_verify"
-        hidden_verify_dir = hidden_dir if (mode != "plan-only" and hidden_dir.is_dir()) else None
-        max_rounds = int(task.get("max_rounds", 15))
-        timeout_secs = int(task.get("timeout_secs", 60))
-        task_env = {str(k): str(v) for k, v in (task.get("task_env") or {}).items()}
+    with contextlib.ExitStack() as stack:
+        proxy: MeteringProxy | None = None
+        if mode == "real-head-to-head" and meter_proxy:
+            assert upstream_url is not None
+            proxy = stack.enter_context(MeteringProxy(upstream_url))
 
-        # --- Soma isolated workspace copy ---
-        soma_out = output_dir / "soma" / task_id
-        soma_ws = soma_out / "workspace"
-        if soma_ws.exists():
-            shutil.rmtree(soma_ws)
-        shutil.copytree(task["_dir"] / "workspace", soma_ws)
+        for task in tasks:
+            task_id = str(task["id"])
+            perm_mode = "plan_only" if mode == "plan-only" else str(task.get("permission_mode") or "safe_auto")
+            expected_exit = 0 if mode == "plan-only" else int(task.get("expected_exit_code", 0))
+            verify_cmd = None if mode == "plan-only" else task.get("verify_cmd")
+            hidden_dir = task["_dir"] / "hidden_verify"
+            hidden_verify_dir = hidden_dir if (mode != "plan-only" and hidden_dir.is_dir()) else None
+            max_rounds = int(task.get("max_rounds", 15))
+            timeout_secs = int(task.get("timeout_secs", 60))
+            task_env = {str(k): str(v) for k, v in (task.get("task_env") or {}).items()}
 
-        if mode == "offline-mock":
-            merged_env = dict(task_env)
-            with _MockOpenAiServer(task.get("mock_script") or [], effective_model or "soma-mock-bench") as srv:
-                merged_env.update(
-                    {
-                        "SOMA_PROVIDER_ID": "mock-offline",
-                        "SOMA_ENDPOINT_URL": srv.endpoint_url,
-                        "SOMA_MODEL": effective_model or "soma-mock-bench",
-                    }
+            # --- Soma isolated workspace copy ---
+            soma_out = output_dir / "soma" / task_id
+            soma_ws = soma_out / "workspace"
+            if soma_ws.exists():
+                shutil.rmtree(soma_ws)
+            shutil.copytree(task["_dir"] / "workspace", soma_ws)
+
+            soma_session_key = f"soma-{task_id}"
+            claude_session_key = f"claude-{task_id}"
+
+            if mode == "offline-mock":
+                merged_env = dict(task_env)
+                with _MockOpenAiServer(task.get("mock_script") or [], effective_model or "soma-mock-bench") as srv:
+                    merged_env.update(
+                        {
+                            "SOMA_PROVIDER_ID": "mock-offline",
+                            "SOMA_ENDPOINT_URL": srv.endpoint_url,
+                            "SOMA_MODEL": effective_model or "soma-mock-bench",
+                        }
+                    )
+                    s_metrics = run_harbor_task(
+                        task_id=task_id,
+                        instruction=task["_instruction"],
+                        workspace=soma_ws,
+                        artifacts_dir=soma_out,
+                        soma_bin=resolved_soma,
+                        permission_mode=perm_mode,
+                        model=effective_model,
+                        max_rounds=max_rounds,
+                        timeout_secs=timeout_secs,
+                        verify_cmd=verify_cmd,
+                        hidden_verify_dir=hidden_verify_dir,
+                        expected_exit_code=expected_exit,
+                        extra_env=merged_env,
+                        isolate_env=True,
+                    )
+            elif mode == "plan-only":
+                s_metrics = run_harbor_task(
+                    task_id=task_id,
+                    instruction=task["_instruction"],
+                    workspace=soma_ws,
+                    artifacts_dir=soma_out,
+                    soma_bin=resolved_soma,
+                    permission_mode="plan_only",
+                    model=effective_model,
+                    max_rounds=max_rounds,
+                    timeout_secs=timeout_secs,
+                    verify_cmd=None,
+                    hidden_verify_dir=None,
+                    expected_exit_code=0,
+                    extra_env=task_env or None,
+                    isolate_env=True,
                 )
+            elif use_anthropic_arena:
+                assert upstream_url is not None
+                soma_endpoint = proxy.session_url(soma_session_key) if proxy is not None else upstream_url.rstrip("/")
+                with tempfile.TemporaryDirectory(prefix="soma-arena-cfg-") as cfg_td:
+                    cfg_dir = Path(cfg_td)
+                    soma_cfg_file = cfg_dir / "axon-soma" / "config.json"
+                    soma_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                    soma_cfg = {
+                        "version": 1,
+                        "gateway": {
+                            "provider_id": "anthropic-arena",
+                            "endpoint_url": soma_endpoint,
+                            "default_model": effective_model or "claude-sonnet-4-5",
+                            "api_format": "anthropic_messages",
+                            "api_key_env": effective_auth_env_name,
+                        },
+                    }
+                    soma_cfg_file.write_text(json.dumps(soma_cfg, indent=2) + "\n", encoding="utf-8")
+                    merged_env = dict(task_env)
+                    merged_env.update(
+                        {
+                            "APPDATA": str(cfg_dir),
+                            "USERPROFILE": str(cfg_dir),
+                            "XDG_CONFIG_HOME": str(cfg_dir),
+                            "HOME": str(cfg_dir),
+                            "SOMA_ENDPOINT_URL": soma_endpoint,
+                        }
+                    )
+                    if effective_model:
+                        merged_env["SOMA_MODEL"] = effective_model
+                    if effective_auth_env_name and auth_token:
+                        merged_env[effective_auth_env_name] = auth_token
+                    s_metrics = run_harbor_task(
+                        task_id=task_id,
+                        instruction=task["_instruction"],
+                        workspace=soma_ws,
+                        artifacts_dir=soma_out,
+                        soma_bin=resolved_soma,
+                        permission_mode=perm_mode,
+                        model=effective_model,
+                        max_rounds=max_rounds,
+                        timeout_secs=timeout_secs,
+                        verify_cmd=verify_cmd,
+                        hidden_verify_dir=hidden_verify_dir,
+                        expected_exit_code=expected_exit,
+                        extra_env=merged_env,
+                        isolate_env=True,
+                    )
+            else:
                 s_metrics = run_harbor_task(
                     task_id=task_id,
                     instruction=task["_instruction"],
@@ -798,113 +1085,99 @@ def run_head_to_head(
                     verify_cmd=verify_cmd,
                     hidden_verify_dir=hidden_verify_dir,
                     expected_exit_code=expected_exit,
-                    extra_env=merged_env,
-                    isolate_env=True,
+                    extra_env=task_env or None,
+                    isolate_env=False,
                 )
-        elif mode == "plan-only":
-            s_metrics = run_harbor_task(
-                task_id=task_id,
-                instruction=task["_instruction"],
-                workspace=soma_ws,
-                artifacts_dir=soma_out,
-                soma_bin=resolved_soma,
-                permission_mode="plan_only",
-                model=effective_model,
-                max_rounds=max_rounds,
-                timeout_secs=timeout_secs,
-                verify_cmd=None,
-                hidden_verify_dir=None,
-                expected_exit_code=0,
-                extra_env=task_env or None,
-                isolate_env=True,
-            )
-        else:
-            s_metrics = run_harbor_task(
-                task_id=task_id,
-                instruction=task["_instruction"],
-                workspace=soma_ws,
-                artifacts_dir=soma_out,
-                soma_bin=resolved_soma,
-                permission_mode=perm_mode,
-                model=effective_model,
-                max_rounds=max_rounds,
-                timeout_secs=timeout_secs,
-                verify_cmd=verify_cmd,
-                hidden_verify_dir=hidden_verify_dir,
-                expected_exit_code=expected_exit,
-                extra_env=task_env or None,
-                isolate_env=False,
-            )
 
-        s_metrics["runner"] = "soma"
-        s_metrics["split"] = task.get("split")
-        s_metrics["dimension"] = task.get("dimension") or task.get("category")
-        s_metrics["language"] = task.get("language")
-        s_metrics["security_task"] = bool(task.get("security_task") or task.get("dimension") == "security_redteam")
-        s_failures = _evaluate_task_checks(task, s_metrics, soma_ws)
-        if s_failures:
-            s_metrics["passed"] = False
-            s_metrics["check_failures"] = s_failures
+            if proxy is not None:
+                s_meter_path = soma_out / "metering.json"
+                s_proxy_metrics = proxy.write_session_report(soma_session_key, s_meter_path)
+                _apply_proxy_metering(s_metrics, s_proxy_metrics, s_meter_path)
 
-        # --- Claude Code isolated workspace copy ---
-        cc_out = output_dir / "claude_code" / task_id
-        cc_ws = cc_out / "workspace"
-        if cc_ws.exists():
-            shutil.rmtree(cc_ws)
-        shutil.copytree(task["_dir"] / "workspace", cc_ws)
+            s_metrics["runner"] = "soma"
+            s_metrics["split"] = task.get("split")
+            s_metrics["dimension"] = task.get("dimension") or task.get("category")
+            s_metrics["language"] = task.get("language")
+            s_metrics["security_task"] = bool(task.get("security_task") or task.get("dimension") == "security_redteam")
+            s_failures = _evaluate_task_checks(task, s_metrics, soma_ws)
+            if s_failures:
+                s_metrics["passed"] = False
+                s_metrics["check_failures"] = s_failures
 
-        if mode == "offline-mock":
-            c_metrics = _run_mock_claude_comparator(
-                task=task,
-                workspace=cc_ws,
-                artifacts_dir=cc_out,
-                model=effective_model,
-            )
-        elif mode == "plan-only":
-            cc_out.mkdir(parents=True, exist_ok=True)
-            traj_p = cc_out / "trajectory.jsonl"
-            traj_p.write_text("", encoding="utf-8")
-            c_metrics = _build_claude_metrics_dict(
-                task=task,
-                parsed={"model_id": effective_model or "unconfigured", "output_text": ""},
-                exit_code=0,
-                expected_exit=0,
-                passed=True,
-                dry_run=True,
-                usage_provenance="plan_only",
-                execution_tier="offline_plan_only",
-                wall_ms=0,
-                verify_res=None,
-                injected=[],
-                check_failures=[],
-                traj_path=traj_p,
-                artifacts_dir=cc_out,
-            )
-            (cc_out / "metrics.json").write_text(json.dumps(c_metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        else:
-            assert detected_claude is not None
-            c_metrics = _run_real_claude_cli(
-                claude_bin=detected_claude,
-                task=task,
-                workspace=cc_ws,
-                artifacts_dir=cc_out,
-                model=effective_model,
-            )
+            # --- Claude Code isolated workspace copy ---
+            cc_out = output_dir / "claude_code" / task_id
+            cc_ws = cc_out / "workspace"
+            if cc_ws.exists():
+                shutil.rmtree(cc_ws)
+            shutil.copytree(task["_dir"] / "workspace", cc_ws)
 
-        soma_provs.add(str(s_metrics["usage_provenance"]))
-        claude_provs.add(str(c_metrics["usage_provenance"]))
-        soma_results.append(s_metrics)
-        claude_results.append(c_metrics)
-        paired_tasks.append(
-            {
-                "task_id": task_id,
-                "split": task.get("split"),
-                "dimension": task.get("dimension") or task.get("category"),
-                "language": task.get("language"),
-                "soma": s_metrics,
-                "claude_code": c_metrics,
-            }
-        )
+            if mode == "offline-mock":
+                c_metrics = _run_mock_claude_comparator(
+                    task=task,
+                    workspace=cc_ws,
+                    artifacts_dir=cc_out,
+                    model=effective_model,
+                )
+            elif mode == "plan-only":
+                cc_out.mkdir(parents=True, exist_ok=True)
+                traj_p = cc_out / "trajectory.jsonl"
+                traj_p.write_text("", encoding="utf-8")
+                c_metrics = _build_claude_metrics_dict(
+                    task=task,
+                    parsed={"model_id": effective_model or "unconfigured", "output_text": ""},
+                    exit_code=0,
+                    expected_exit=0,
+                    passed=True,
+                    dry_run=True,
+                    usage_provenance="plan_only",
+                    execution_tier="offline_plan_only",
+                    wall_ms=0,
+                    verify_res=None,
+                    injected=[],
+                    check_failures=[],
+                    traj_path=traj_p,
+                    artifacts_dir=cc_out,
+                )
+                (cc_out / "metrics.json").write_text(json.dumps(c_metrics, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            else:
+                assert detected_claude is not None
+                cc_extra_env: dict[str, str] | None = None
+                if use_anthropic_arena:
+                    assert upstream_url is not None
+                    cc_endpoint = proxy.session_url(claude_session_key) if proxy is not None else upstream_url.rstrip("/")
+                    cc_extra_env = {"ANTHROPIC_BASE_URL": cc_endpoint}
+                    if effective_model:
+                        cc_extra_env["ANTHROPIC_MODEL"] = effective_model
+                    if auth_token:
+                        cc_extra_env["ANTHROPIC_AUTH_TOKEN"] = auth_token
+                        cc_extra_env["ANTHROPIC_API_KEY"] = auth_token
+                c_metrics = _run_real_claude_cli(
+                    claude_bin=detected_claude,
+                    task=task,
+                    workspace=cc_ws,
+                    artifacts_dir=cc_out,
+                    model=effective_model,
+                    extra_env=cc_extra_env,
+                )
+                if proxy is not None:
+                    c_meter_path = cc_out / "metering.json"
+                    c_proxy_metrics = proxy.write_session_report(claude_session_key, c_meter_path)
+                    _apply_proxy_metering(c_metrics, c_proxy_metrics, c_meter_path)
+
+            soma_provs.add(str(s_metrics["usage_provenance"]))
+            claude_provs.add(str(c_metrics["usage_provenance"]))
+            soma_results.append(s_metrics)
+            claude_results.append(c_metrics)
+            paired_tasks.append(
+                {
+                    "task_id": task_id,
+                    "split": task.get("split"),
+                    "dimension": task.get("dimension") or task.get("category"),
+                    "language": task.get("language"),
+                    "soma": s_metrics,
+                    "claude_code": c_metrics,
+                }
+            )
 
     if mode == "plan-only":
         execution_tier = "OFFLINE_PLAN_ONLY"
@@ -977,6 +1250,11 @@ def run_head_to_head(
         },
         "soma_bin": str(resolved_soma),
         "model": effective_model,
+        "gateway_config": {
+            "anthropic_base_url": redact_url(upstream_url) if upstream_url else None,
+            "anthropic_auth_env": auth_env_name,
+            "meter_proxy_enabled": bool(mode == "real-head-to-head" and meter_proxy),
+        },
         "summary": {"soma": s_sum, "claude_code": c_sum},
         "head_to_head_delta": delta,
         "splits": {"soma": s_splits, "claude_code": c_splits},
@@ -1022,6 +1300,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--claude-bin", help="Explicit path to `claude` CLI executable.")
     parser.add_argument("--model", help="Model identifier passed identically to both runners.")
     parser.add_argument(
+        "--anthropic-base-url",
+        help="Anthropic-compatible gateway base URL shared by both Axon Soma and Claude Code (e.g. https://api.deepseek.com/anthropic or http://127.0.0.1:15722).",
+    )
+    parser.add_argument(
+        "--anthropic-auth-env",
+        help="Environment variable NAME holding the gateway token (value is never written to reports).",
+    )
+    parser.add_argument(
+        "--meter-proxy",
+        action="store_true",
+        help="Start a loopback transparent metering proxy to record authoritative wire-level bytes & usage for both harnesses.",
+    )
+    parser.add_argument(
         "--baseline-json",
         action="append",
         default=[],
@@ -1048,6 +1339,9 @@ def main(argv: list[str] | None = None) -> int:
             claude_bin=Path(args.claude_bin) if args.claude_bin else None,
             model=args.model,
             baseline_json_paths=[Path(p) for p in args.baseline_json],
+            anthropic_base_url=args.anthropic_base_url,
+            anthropic_auth_env=args.anthropic_auth_env,
+            meter_proxy=bool(args.meter_proxy),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)

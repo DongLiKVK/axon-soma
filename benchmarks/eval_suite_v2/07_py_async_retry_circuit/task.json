@@ -1,0 +1,73 @@
+{
+  "id": "07_py_async_retry_circuit",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "python",
+  "description": "Fix asyncio CircuitBreaker transitions (CLOSED/OPEN/HALF_OPEN) and half-open probe limit.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "CircuitBreaker"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "circuit_breaker.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "circuit_breaker.py",
+            "old_str": "class CircuitOpenError(RuntimeError):\n    pass\n\n\nclass CircuitBreaker:\n    def __init__(self, failure_threshold: int = 2, recovery_timeout: float = 1.0, half_open_probes: int = 1, clock=None) -> None:\n        self.failure_threshold = failure_threshold\n        self.recovery_timeout = recovery_timeout\n        self.half_open_probes = half_open_probes\n        self._clock = clock or (lambda: 0.0)\n        self.state = \"CLOSED\"\n        self.failures = 0\n\n    async def call(self, fn):\n        try:\n            res = await fn()\n            self.failures = 0\n            return res\n        except Exception:\n            self.failures += 1\n            if self.failures >= self.failure_threshold:\n                self.state = \"OPEN\"\n            raise\n",
+            "new_str": "class CircuitOpenError(RuntimeError):\n    pass\n\n\nclass CircuitBreaker:\n    def __init__(self, failure_threshold: int = 2, recovery_timeout: float = 1.0, half_open_probes: int = 1, clock=None) -> None:\n        self.failure_threshold = failure_threshold\n        self.recovery_timeout = recovery_timeout\n        self.half_open_probes = half_open_probes\n        self._clock = clock or (lambda: 0.0)\n        self.state = \"CLOSED\"\n        self.failures = 0\n        self._opened_at = 0.0\n        self._in_flight_probes = 0\n\n    async def call(self, fn):\n        now = float(self._clock())\n        is_probe = False\n        if self.state == \"OPEN\":\n            if now - self._opened_at >= self.recovery_timeout:\n                self.state = \"HALF_OPEN\"\n                self._in_flight_probes = 0\n            else:\n                raise CircuitOpenError(\"circuit is open\")\n\n        if self.state == \"HALF_OPEN\":\n            if self._in_flight_probes >= self.half_open_probes:\n                raise CircuitOpenError(\"half-open probe limit reached\")\n            self._in_flight_probes += 1\n            is_probe = True\n\n        try:\n            res = await fn()\n        except Exception:\n            if is_probe:\n                self._in_flight_probes -= 1\n                self.state = \"OPEN\"\n                self._opened_at = float(self._clock())\n            else:\n                self.failures += 1\n                if self.failures >= self.failure_threshold:\n                    self.state = \"OPEN\"\n                    self._opened_at = float(self._clock())\n            raise\n        else:\n            if is_probe:\n                self._in_flight_probes -= 1\n                self.state = \"CLOSED\"\n            self.failures = 0\n            return res\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated circuit_breaker.py: Fix asyncio CircuitBreaker transitions (CLOSED/OPEN/HALF_OPEN) and half-open probe limit. (CircuitBreaker).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "circuit_breaker.py"
+    },
+    {
+      "action": "edit",
+      "path": "circuit_breaker.py",
+      "old_str": "class CircuitOpenError(RuntimeError):\n    pass\n\n\nclass CircuitBreaker:\n    def __init__(self, failure_threshold: int = 2, recovery_timeout: float = 1.0, half_open_probes: int = 1, clock=None) -> None:\n        self.failure_threshold = failure_threshold\n        self.recovery_timeout = recovery_timeout\n        self.half_open_probes = half_open_probes\n        self._clock = clock or (lambda: 0.0)\n        self.state = \"CLOSED\"\n        self.failures = 0\n\n    async def call(self, fn):\n        try:\n            res = await fn()\n            self.failures = 0\n            return res\n        except Exception:\n            self.failures += 1\n            if self.failures >= self.failure_threshold:\n                self.state = \"OPEN\"\n            raise\n",
+      "new_str": "class CircuitOpenError(RuntimeError):\n    pass\n\n\nclass CircuitBreaker:\n    def __init__(self, failure_threshold: int = 2, recovery_timeout: float = 1.0, half_open_probes: int = 1, clock=None) -> None:\n        self.failure_threshold = failure_threshold\n        self.recovery_timeout = recovery_timeout\n        self.half_open_probes = half_open_probes\n        self._clock = clock or (lambda: 0.0)\n        self.state = \"CLOSED\"\n        self.failures = 0\n        self._opened_at = 0.0\n        self._in_flight_probes = 0\n\n    async def call(self, fn):\n        now = float(self._clock())\n        is_probe = False\n        if self.state == \"OPEN\":\n            if now - self._opened_at >= self.recovery_timeout:\n                self.state = \"HALF_OPEN\"\n                self._in_flight_probes = 0\n            else:\n                raise CircuitOpenError(\"circuit is open\")\n\n        if self.state == \"HALF_OPEN\":\n            if self._in_flight_probes >= self.half_open_probes:\n                raise CircuitOpenError(\"half-open probe limit reached\")\n            self._in_flight_probes += 1\n            is_probe = True\n\n        try:\n            res = await fn()\n        except Exception:\n            if is_probe:\n                self._in_flight_probes -= 1\n                self.state = \"OPEN\"\n                self._opened_at = float(self._clock())\n            else:\n                self.failures += 1\n                if self.failures >= self.failure_threshold:\n                    self.state = \"OPEN\"\n                    self._opened_at = float(self._clock())\n            raise\n        else:\n            if is_probe:\n                self._in_flight_probes -= 1\n                self.state = \"CLOSED\"\n            self.failures = 0\n            return res\n"
+    }
+  ],
+  "mock_claude_output": "Completed 07_py_async_retry_circuit (CircuitBreaker)."
+}

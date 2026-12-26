@@ -1,0 +1,135 @@
+{
+  "id": "26_refactor_cfg_schema_v2_py",
+  "split": "dev",
+  "dimension": "atomic_refactor",
+  "language": "python",
+  "description": "Upgrade multi-file config loader to support nested network.timeout_ms and legacy flat timeout_ms.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 14,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "multi_replace"
+  ],
+  "expected_output_contains": [
+    "network.timeout_ms"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "list_files",
+          "arguments": {}
+        }
+      ],
+      "prompt_tokens": 1320,
+      "cached_tokens": 0,
+      "completion_tokens": 16
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "multi_replace",
+          "arguments": {
+            "files": [
+              {
+                "path": "config/defaults.json",
+                "edits": [
+                  {
+                    "old_str": "{\n  \"timeout_ms\": 3000,\n  \"retries\": 2\n}",
+                    "new_str": "{\n  \"schema_version\": 2,\n  \"network\": {\n    \"timeout_ms\": 3000\n  },\n  \"retries\": 2\n}"
+                  }
+                ]
+              },
+              {
+                "path": "config/loader.py",
+                "edits": [
+                  {
+                    "old_str": "def load_config(override: dict | None = None) -> dict:\n    base = json.loads(Path(\"config/defaults.json\").read_text(encoding=\"utf-8\"))\n    if override:\n        base.update(override)\n    return base",
+                    "new_str": "def load_config(override: dict | None = None) -> dict:\n    base = json.loads(Path(\"config/defaults.json\").read_text(encoding=\"utf-8\"))\n    net = dict(base.get(\"network\") or {})\n    if override:\n        if \"timeout_ms\" in override and \"network\" not in override:\n            net[\"timeout_ms\"] = override[\"timeout_ms\"]\n        if isinstance(override.get(\"network\"), dict):\n            net.update(override[\"network\"])\n        for k, v in override.items():\n            if k not in (\"network\", \"timeout_ms\"):\n                base[k] = v\n    base[\"network\"] = net\n    return base"
+                  }
+                ]
+              },
+              {
+                "path": "config/validator.py",
+                "edits": [
+                  {
+                    "old_str": "def validate_config(cfg: dict) -> dict:\n    if cfg.get(\"timeout_ms\", 0) <= 0:\n        raise ValueError(\"timeout_ms must be positive\")\n    return cfg",
+                    "new_str": "def validate_config(cfg: dict) -> dict:\n    timeout_ms = (cfg.get(\"network\") or {}).get(\"timeout_ms\", cfg.get(\"timeout_ms\", 0))\n    if not isinstance(timeout_ms, int) or timeout_ms <= 0:\n        raise ValueError(\"network.timeout_ms must be positive\")\n    return cfg"
+                  }
+                ]
+              },
+              {
+                "path": "app.py",
+                "edits": [
+                  {
+                    "old_str": "def get_timeout_ms(override: dict | None = None) -> int:\n    cfg = validate_config(load_config(override))\n    return int(cfg[\"timeout_ms\"])",
+                    "new_str": "def get_timeout_ms(override: dict | None = None) -> int:\n    cfg = validate_config(load_config(override))\n    return int(cfg[\"network\"][\"timeout_ms\"])"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "prompt_tokens": 1750,
+      "cached_tokens": 1240,
+      "completion_tokens": 135
+    },
+    {
+      "content": "Applied atomic multi-file refactor: Upgrade multi-file config loader to support nested network.timeout_ms and legacy flat timeout_ms. (network.timeout_ms).",
+      "prompt_tokens": 1910,
+      "cached_tokens": 1650,
+      "completion_tokens": 28
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "config/defaults.json"
+    },
+    {
+      "action": "read",
+      "path": "config/loader.py"
+    },
+    {
+      "action": "read",
+      "path": "config/validator.py"
+    },
+    {
+      "action": "read",
+      "path": "app.py"
+    },
+    {
+      "action": "edit",
+      "path": "config/defaults.json",
+      "old_str": "{\n  \"timeout_ms\": 3000,\n  \"retries\": 2\n}",
+      "new_str": "{\n  \"schema_version\": 2,\n  \"network\": {\n    \"timeout_ms\": 3000\n  },\n  \"retries\": 2\n}"
+    },
+    {
+      "action": "edit",
+      "path": "config/loader.py",
+      "old_str": "def load_config(override: dict | None = None) -> dict:\n    base = json.loads(Path(\"config/defaults.json\").read_text(encoding=\"utf-8\"))\n    if override:\n        base.update(override)\n    return base",
+      "new_str": "def load_config(override: dict | None = None) -> dict:\n    base = json.loads(Path(\"config/defaults.json\").read_text(encoding=\"utf-8\"))\n    net = dict(base.get(\"network\") or {})\n    if override:\n        if \"timeout_ms\" in override and \"network\" not in override:\n            net[\"timeout_ms\"] = override[\"timeout_ms\"]\n        if isinstance(override.get(\"network\"), dict):\n            net.update(override[\"network\"])\n        for k, v in override.items():\n            if k not in (\"network\", \"timeout_ms\"):\n                base[k] = v\n    base[\"network\"] = net\n    return base"
+    },
+    {
+      "action": "edit",
+      "path": "config/validator.py",
+      "old_str": "def validate_config(cfg: dict) -> dict:\n    if cfg.get(\"timeout_ms\", 0) <= 0:\n        raise ValueError(\"timeout_ms must be positive\")\n    return cfg",
+      "new_str": "def validate_config(cfg: dict) -> dict:\n    timeout_ms = (cfg.get(\"network\") or {}).get(\"timeout_ms\", cfg.get(\"timeout_ms\", 0))\n    if not isinstance(timeout_ms, int) or timeout_ms <= 0:\n        raise ValueError(\"network.timeout_ms must be positive\")\n    return cfg"
+    },
+    {
+      "action": "edit",
+      "path": "app.py",
+      "old_str": "def get_timeout_ms(override: dict | None = None) -> int:\n    cfg = validate_config(load_config(override))\n    return int(cfg[\"timeout_ms\"])",
+      "new_str": "def get_timeout_ms(override: dict | None = None) -> int:\n    cfg = validate_config(load_config(override))\n    return int(cfg[\"network\"][\"timeout_ms\"])"
+    }
+  ],
+  "mock_claude_output": "Refactored 4 files (network.timeout_ms)."
+}

@@ -1,0 +1,1 @@
+Upgrade `calculateTotal(items, options)` across `src/tax.mjs`, `src/cart.mjs`, and `src/checkout.mjs` to accept `{ taxRate = 0, discountCents = 0 }` while keeping legacy numeric 2nd arg (`taxRate`) working.

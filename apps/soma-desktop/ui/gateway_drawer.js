@@ -178,10 +178,115 @@
     }
   }
 
+  function syncGatewayBanner() {
+    const banner = $("gateway-status-banner");
+    const bannerText = $("gateway-banner-text");
+    const retryBtn = $("btn-banner-retry");
+    const dryrunBtn = $("btn-banner-dryrun");
+    const modelDot = $("empty-model-dot");
+    const modelLabel = $("empty-model-label");
+    const modeBadge = $("empty-loading-mode-badge");
+
+    if (modeBadge) {
+      modeBadge.textContent = state.toolLoadingMode || "progressive";
+    }
+
+    const gw = state.gateway;
+    const configured = Boolean(gw && gw.configured);
+    const offline = configured && state.gatewayReachable === false;
+    const dryrun = !configured && Boolean(state.allowDryRunWithoutGateway);
+
+    if (modelDot) {
+      modelDot.classList.remove("is-ok", "is-offline", "is-dryrun");
+      if (offline) modelDot.classList.add("is-offline");
+      else if (configured) modelDot.classList.add("is-ok");
+      else if (dryrun) modelDot.classList.add("is-dryrun");
+    }
+
+    if (modelLabel) {
+      if (offline) {
+        modelLabel.textContent = `${gw.default_model || gw.provider_id || "模型"} · 离线`;
+      } else if (configured) {
+        modelLabel.textContent = gw.default_model || gw.provider_id || "已连接";
+      } else if (dryrun) {
+        modelLabel.textContent = "离线预览 (Dry-Run)";
+      } else {
+        modelLabel.textContent = "未连接模型";
+      }
+    }
+
+    if (!banner) return;
+    banner.classList.remove("is-offline");
+    if (offline && !state.gatewayBannerDismissed) {
+      banner.classList.add("is-offline");
+      banner.classList.remove("is-hidden");
+      if (bannerText) {
+        bannerText.textContent = `主网关不可达（${gw.provider_id || "gateway"} · ${gw.default_model || "未命名"}），可重试连通、调整配置或切换到离线预览。`;
+      }
+      if (retryBtn) retryBtn.classList.remove("is-hidden");
+      if (dryrunBtn) dryrunBtn.classList.remove("is-hidden");
+    } else if (!configured && !dryrun && !state.gatewayBannerDismissed) {
+      banner.classList.remove("is-hidden");
+      if (bannerText) {
+        bannerText.textContent = "尚未配置模型网关。你可以随时点击配置模型，或先切换到离线预览体验完整工作台。";
+      }
+      if (retryBtn) retryBtn.classList.remove("is-hidden");
+      if (dryrunBtn) dryrunBtn.classList.remove("is-hidden");
+    } else {
+      banner.classList.add("is-hidden");
+    }
+  }
+
+  async function retryGatewayConnection() {
+    const retryBtn = $("btn-banner-retry");
+    if (retryBtn) retryBtn.disabled = true;
+    try {
+      const gw = await API.getGateway();
+      state.gateway = gw;
+      if (!gw || !gw.configured) {
+        state.gatewayReachable = null;
+        state.gatewayBannerDismissed = false;
+        syncGatewayBanner();
+        showToast("尚未配置模型网关，请先点击「配置模型」或切换到离线预览。");
+        return;
+      }
+      const res = await API.testGateway({
+        api_format: gw.api_format || "openai_compat",
+        provider_id: gw.provider_id || "custom",
+        endpoint_url: gw.endpoint_url || "",
+        default_model: gw.default_model || "default",
+        api_key: null,
+        api_key_env: gw.api_key_env || null,
+      });
+      if (res && res.ok) {
+        state.gatewayReachable = true;
+        state.gatewayBannerDismissed = false;
+        showToast("模型网关已恢复连通");
+      } else {
+        state.gatewayReachable = false;
+        state.gatewayBannerDismissed = false;
+        showToast((res && res.message) || "网关仍不可达，请检查端点或密钥", true);
+      }
+      syncGatewayBanner();
+    } catch (err) {
+      state.gatewayReachable = false;
+      state.gatewayBannerDismissed = false;
+      syncGatewayBanner();
+      showToast(`重试连通失败：${err.message}`, true);
+    } finally {
+      if (retryBtn) retryBtn.disabled = false;
+    }
+  }
+
   async function refreshGatewayStatus() {
     try {
       const gw = await API.getGateway();
       state.gateway = gw;
+      if (gw && gw.configured && state.gatewayReachable === null) {
+        state.gatewayReachable = true;
+      } else if (!gw || !gw.configured) {
+        state.gatewayReachable = null;
+      }
       const badge = $("gw-status-badge");
       const modelLabel = $("composer-model-label");
       const menuHint = $("menu-model-hint");
@@ -201,8 +306,12 @@
         if (modelLabel) modelLabel.textContent = "连接模型";
         if (menuHint) menuHint.textContent = "未配置";
       }
+      syncGatewayBanner();
     } catch {
-      // ignore transient error
+      if (state.gateway && state.gateway.configured) {
+        state.gatewayReachable = false;
+      }
+      syncGatewayBanner();
     }
   }
 
@@ -400,6 +509,8 @@
             toggleBtn.textContent = "显示";
           }
 
+          state.gatewayReachable = true;
+          state.gatewayBannerDismissed = false;
           await refreshGatewayStatus();
           const dlg = $("gateway-dialog");
           if (dlg && dlg.open) dlg.close();
@@ -429,6 +540,8 @@
         try {
           await API.configureGateway({ clear: true });
           setGatewayTestStatus("", "");
+          state.gatewayReachable = null;
+          state.gatewayBannerDismissed = false;
           await refreshGatewayStatus();
           showToast("已清空网关配置");
         } catch (err) {
@@ -447,14 +560,39 @@
 
     const composerModel = $("btn-composer-model");
     if (composerModel) composerModel.addEventListener("click", () => openGatewayDialog());
+    const emptyModelCapsule = $("btn-empty-model-capsule");
+    if (emptyModelCapsule) emptyModelCapsule.addEventListener("click", () => openGatewayDialog());
     const menuGw = $("menu-open-gateway");
     if (menuGw) menuGw.addEventListener("click", () => openGatewayDialog());
+
+    const bannerCfgBtn = $("btn-banner-configure");
+    if (bannerCfgBtn) bannerCfgBtn.addEventListener("click", () => openGatewayDialog());
+    const bannerRetryBtn = $("btn-banner-retry");
+    if (bannerRetryBtn) bannerRetryBtn.addEventListener("click", () => retryGatewayConnection());
+    const bannerDryrunBtn = $("btn-banner-dryrun");
+    if (bannerDryrunBtn) {
+      bannerDryrunBtn.addEventListener("click", () => {
+        state.allowDryRunWithoutGateway = true;
+        state.gatewayBannerDismissed = true;
+        syncGatewayBanner();
+        showToast("已切换到离线预览模式（Dry-Run）");
+      });
+    }
+    const bannerDismissBtn = $("btn-banner-dismiss");
+    if (bannerDismissBtn) {
+      bannerDismissBtn.addEventListener("click", () => {
+        state.gatewayBannerDismissed = true;
+        syncGatewayBanner();
+      });
+    }
   }
 
   Object.assign(UI, {
     GATEWAY_PRESETS,
     setGatewayTestStatus,
     syncGatewayStorageUi,
+    syncGatewayBanner,
+    retryGatewayConnection,
     openGatewayDialog,
     copyDiagnosticsReport,
     refreshGatewayStatus,

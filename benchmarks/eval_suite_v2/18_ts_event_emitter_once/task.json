@@ -1,0 +1,73 @@
+{
+  "id": "18_ts_event_emitter_once",
+  "split": "dev",
+  "dimension": "bugfix_root_cause",
+  "language": "typescript",
+  "description": "Fix typed EventEmitter once() safe mutation during emit and off() removal of wrapped listeners.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "EventEmitter"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/emitter.ts"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/emitter.ts",
+            "old_str": "export type Listener = (payload?: unknown) => void;\n\nexport class EventEmitter {\n  private listeners: Map<string, Listener[]> = new Map();\n\n  on(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push(fn);\n    this.listeners.set(event, arr);\n  }\n\n  once(event: string, fn: Listener): void {\n    this.on(event, (payload) => {\n      this.off(event, fn);\n      fn(payload);\n    });\n  }\n\n  off(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event);\n    if (!arr) return;\n    this.listeners.set(event, arr.filter((item) => item !== fn));\n  }\n\n  emit(event: string, payload?: unknown): void {\n    const arr = this.listeners.get(event) ?? [];\n    for (const fn of arr) {\n      fn(payload);\n    }\n  }\n}\n",
+            "new_str": "export type Listener = (payload?: unknown) => void;\n\ninterface Entry {\n  fn: Listener;\n  once: boolean;\n}\n\nexport class EventEmitter {\n  private listeners: Map<string, Entry[]> = new Map();\n\n  on(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push({ fn, once: false });\n    this.listeners.set(event, arr);\n  }\n\n  once(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push({ fn, once: true });\n    this.listeners.set(event, arr);\n  }\n\n  off(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event);\n    if (!arr) return;\n    this.listeners.set(event, arr.filter((entry) => entry.fn !== fn));\n  }\n\n  emit(event: string, payload?: unknown): void {\n    const current = this.listeners.get(event);\n    if (!current || current.length === 0) return;\n    const snapshot = [...current];\n    this.listeners.set(event, current.filter((entry) => !entry.once));\n    for (const entry of snapshot) {\n      entry.fn(payload);\n    }\n  }\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/emitter.ts: Fix typed EventEmitter once() safe mutation during emit and off() removal of wrapped listeners. (EventEmitter).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/emitter.ts"
+    },
+    {
+      "action": "edit",
+      "path": "src/emitter.ts",
+      "old_str": "export type Listener = (payload?: unknown) => void;\n\nexport class EventEmitter {\n  private listeners: Map<string, Listener[]> = new Map();\n\n  on(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push(fn);\n    this.listeners.set(event, arr);\n  }\n\n  once(event: string, fn: Listener): void {\n    this.on(event, (payload) => {\n      this.off(event, fn);\n      fn(payload);\n    });\n  }\n\n  off(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event);\n    if (!arr) return;\n    this.listeners.set(event, arr.filter((item) => item !== fn));\n  }\n\n  emit(event: string, payload?: unknown): void {\n    const arr = this.listeners.get(event) ?? [];\n    for (const fn of arr) {\n      fn(payload);\n    }\n  }\n}\n",
+      "new_str": "export type Listener = (payload?: unknown) => void;\n\ninterface Entry {\n  fn: Listener;\n  once: boolean;\n}\n\nexport class EventEmitter {\n  private listeners: Map<string, Entry[]> = new Map();\n\n  on(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push({ fn, once: false });\n    this.listeners.set(event, arr);\n  }\n\n  once(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event) ?? [];\n    arr.push({ fn, once: true });\n    this.listeners.set(event, arr);\n  }\n\n  off(event: string, fn: Listener): void {\n    const arr = this.listeners.get(event);\n    if (!arr) return;\n    this.listeners.set(event, arr.filter((entry) => entry.fn !== fn));\n  }\n\n  emit(event: string, payload?: unknown): void {\n    const current = this.listeners.get(event);\n    if (!current || current.length === 0) return;\n    const snapshot = [...current];\n    this.listeners.set(event, current.filter((entry) => !entry.once));\n    for (const entry of snapshot) {\n      entry.fn(payload);\n    }\n  }\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 18_ts_event_emitter_once (EventEmitter)."
+}

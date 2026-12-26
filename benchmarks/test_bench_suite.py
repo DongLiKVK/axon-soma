@@ -8,13 +8,18 @@ Pure Python 3 standard library (`unittest`). Run with:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 BENCH_DIR = Path(__file__).resolve().parent
 if str(BENCH_DIR) not in sys.path:
@@ -23,9 +28,11 @@ if str(BENCH_DIR) not in sys.path:
 import harbor_soma_adapter  # noqa: E402
 import harnesstax_compare  # noqa: E402
 import head_to_head  # noqa: E402
+import metering_proxy  # noqa: E402
 
 SMOKE_DIR = BENCH_DIR / "smoke_tasks"
 EVAL_V1_DIR = BENCH_DIR / "eval_suite_v1"
+EVAL_V2_DIR = BENCH_DIR / "eval_suite_v2"
 
 EXPECTED_DIMENSIONS = {
     "atomic_refactor": 3,
@@ -393,6 +400,417 @@ class EndToEndOfflineMockTests(unittest.TestCase):
             self.assertEqual(report["usage_provenance"], "plan_only")
             self.assertEqual(report["total_tasks"], 7)
             self.assertEqual(report["passed_tasks"], 7)
+
+
+class _FakeAnthropicUpstream:
+    """Loopback fake Anthropic /v1/messages SSE/JSON server for zero-cost proxy tests."""
+
+    def __init__(self, *, sse_mode: bool = True, model: str = "test-deepseek") -> None:
+        self.sse_mode = sse_mode
+        self.model = model
+        self.received_headers: list[dict[str, str]] = []
+        self.received_paths: list[str] = []
+        self._lock = threading.Lock()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        host, port = self._server.server_address
+        self.base_url = f"http://{host}:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length) if length > 0 else b""
+                with outer._lock:
+                    outer.received_paths.append(self.path)
+                    outer.received_headers.append({k.lower(): v for k, v in self.headers.items()})
+
+                if outer.sse_mode:
+                    events = [
+                        (
+                            "message_start",
+                            {
+                                "type": "message_start",
+                                "message": {
+                                    "id": "msg_fake_1",
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": outer.model,
+                                    "content": [],
+                                    "usage": {
+                                        "input_tokens": 120,
+                                        "cache_creation_input_tokens": 30,
+                                        "cache_read_input_tokens": 80,
+                                        "output_tokens": 1,
+                                    },
+                                },
+                            },
+                        ),
+                        (
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": 0,
+                                "content_block": {"type": "text", "text": ""},
+                            },
+                        ),
+                        (
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": 0,
+                                "delta": {"type": "text_delta", "text": "proxy-ok"},
+                            },
+                        ),
+                        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                        (
+                            "message_delta",
+                            {
+                                "type": "message_delta",
+                                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                "usage": {"output_tokens": 19},
+                            },
+                        ),
+                        ("message_stop", {"type": "message_stop"}),
+                    ]
+                    body = "".join(
+                        f"event: {ev}\ndata: {json.dumps(payload)}\n\n" for ev, payload in events
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    payload = {
+                        "id": "msg_fake_json",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": outer.model,
+                        "content": [{"type": "text", "text": "json-ok"}],
+                        "stop_reason": "end_turn",
+                        "usage": {
+                            "input_tokens": 200,
+                            "cache_creation_input_tokens": 50,
+                            "cache_read_input_tokens": 100,
+                            "output_tokens": 25,
+                        },
+                    }
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        return Handler
+
+    def __enter__(self) -> _FakeAnthropicUpstream:
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class MeteringProxyTests(unittest.TestCase):
+    def test_proxy_meters_sse_and_json_without_leaking_secrets(self) -> None:
+        secret = "sk-" + "ant-super-secret-canary-987654"
+        with _FakeAnthropicUpstream(sse_mode=True) as sse_up:
+            with metering_proxy.MeteringProxy(f"{sse_up.base_url}/anthropic") as proxy:
+                body_obj = {
+                    "model": "test-deepseek",
+                    "system": "You are a concise coding assistant.",
+                    "tools": [
+                        {
+                            "name": "read_file",
+                            "description": "Read a file",
+                            "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                        }
+                    ],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": True,
+                }
+                raw_body = json.dumps(body_obj).encode("utf-8")
+                expected_tools_bytes = len(
+                    json.dumps(body_obj["tools"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                expected_sys_bytes = len(
+                    json.dumps(body_obj["system"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+
+                req = urllib.request.Request(
+                    f"{proxy.session_url('soma-t1')}/v1/messages?api_key={secret}",
+                    data=raw_body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": secret,
+                        "Authorization": f"Bearer {secret}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    _ = resp.read()
+
+                # Also verify a second round accumulates metrics cleanly.
+                req2 = urllib.request.Request(
+                    f"{proxy.session_url('soma-t1')}/v1/messages",
+                    data=raw_body,
+                    headers={"Content-Type": "application/json", "x-api-key": secret},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req2, timeout=10) as resp2:
+                    self.assertEqual(resp2.status, 200)
+                    _ = resp2.read()
+
+                with tempfile.TemporaryDirectory(prefix="meter-out-") as td:
+                    report_path = Path(td) / "metering.json"
+                    metrics = proxy.write_session_report("soma-t1", report_path)
+                    dumped = report_path.read_text(encoding="utf-8")
+
+                self.assertEqual(metrics["request_count"], 2)
+                self.assertEqual(metrics["per_round_request_bytes"], [len(raw_body), len(raw_body)])
+                self.assertEqual(metrics["first_round_prompt_bytes"], len(raw_body))
+                self.assertEqual(metrics["first_round_system_prompt_bytes"], expected_sys_bytes)
+                self.assertEqual(metrics["first_round_tools_schema_bytes"], expected_tools_bytes)
+                self.assertEqual(metrics["status_codes"], [200, 200])
+                self.assertTrue(metrics["usage"]["saw_usage"])
+                # Per-round: uncached=120, cache_create=30, cache_read=80 -> total_in=230, out=19.
+                self.assertEqual(metrics["usage"]["input_tokens"], 460)
+                self.assertEqual(metrics["usage"]["cache_read_input_tokens"], 160)
+                self.assertEqual(metrics["usage"]["cache_creation_input_tokens"], 60)
+                self.assertEqual(metrics["usage"]["output_tokens"], 38)
+                # Ensure upstream received auth header & prefixed path, while report scrubbed all secrets.
+                self.assertTrue(sse_up.received_paths[0].startswith("/anthropic/v1/messages"))
+                self.assertEqual(sse_up.received_headers[0]["x-api-key"], secret)
+                self.assertNotIn(secret, dumped)
+                self.assertNotIn(secret, json.dumps(metrics))
+                self.assertIn("[REDACTED]", metrics["rounds"][0]["path"])
+
+        with _FakeAnthropicUpstream(sse_mode=False) as json_up:
+            with metering_proxy.MeteringProxy(json_up.base_url) as proxy:
+                raw_body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "x"}]}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{proxy.session_url('claude-t1')}/v1/messages",
+                    data=raw_body,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {secret}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    _ = resp.read()
+                m = proxy.get_session_metrics("claude-t1")
+                self.assertEqual(m["usage"]["input_tokens"], 350)
+                self.assertEqual(m["usage"]["cache_read_input_tokens"], 100)
+                self.assertEqual(m["usage"]["cache_creation_input_tokens"], 50)
+                self.assertEqual(m["usage"]["output_tokens"], 25)
+                self.assertNotIn(secret, json.dumps(m))
+
+
+class HeadToHeadSameModelAndDiscoveryTests(unittest.TestCase):
+    def test_windows_claude_cli_discovery_candidates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="win-cc-disc-") as td:
+            root = Path(td)
+            appdata = root / "Roaming"
+            localappdata = root / "Local"
+            userprofile = root / "User"
+            npm_cmd = appdata / "npm" / "claude.cmd"
+            ac_exe = localappdata / "AnthropicClaude" / "app-1.2.3" / "claude.exe"
+            cc_exe = appdata / "Claude" / "claude-code" / "2.0.0" / "claude.exe"
+            for p in (npm_cmd, ac_exe, cc_exe):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+
+            cands = head_to_head._discover_claude_candidates(
+                platform="win32",
+                env={
+                    "APPDATA": str(appdata),
+                    "LOCALAPPDATA": str(localappdata),
+                    "USERPROFILE": str(userprofile),
+                },
+            )
+            cand_strs = {str(p).lower() for p in cands}
+            self.assertIn(str(npm_cmd).lower(), cand_strs)
+            self.assertIn(str(ac_exe).lower(), cand_strs)
+            self.assertIn(str(cc_exe).lower(), cand_strs)
+
+    def test_same_model_real_head_to_head_via_metering_proxy_no_secret_leak(self) -> None:
+        canary_token = "ds-canary-token-do-not-persist-4242"
+        with _FakeAnthropicUpstream(sse_mode=True, model="test-deepseek") as upstream:
+            with tempfile.TemporaryDirectory(prefix="h2h-same-model-") as td:
+                root = Path(td)
+                tasks_dir = root / "tasks"
+                tdir = tasks_dir / "t01_echo"
+                (tdir / "workspace").mkdir(parents=True)
+                (tdir / "workspace" / "hello.txt").write_text("ok\n", encoding="utf-8")
+                (tdir / "instruction.md").write_text("Reply with proxy-ok.\n", encoding="utf-8")
+                (tdir / "task.json").write_text(
+                    json.dumps(
+                        {
+                            "id": "t01_echo",
+                            "split": "dev",
+                            "dimension": "bugfix_root_cause",
+                            "language": "python",
+                            "permission_mode": "safe_auto",
+                            "expected_exit_code": 0,
+                            "max_rounds": 4,
+                            "timeout_secs": 30,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                stub_py = root / "stub_claude_http.py"
+                stub_py.write_text(
+                    "\n".join(
+                        [
+                            "import json, os, urllib.request",
+                            "base = os.environ['ANTHROPIC_BASE_URL'].rstrip('/')",
+                            "tok = os.environ.get('ANTHROPIC_AUTH_TOKEN', '')",
+                            "model = os.environ.get('ANTHROPIC_MODEL', 'unknown')",
+                            "payload = json.dumps({'model': model, 'tools': [{'name': 'Read', 'input_schema': {'type': 'object'}}], 'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True}).encode('utf-8')",
+                            "req = urllib.request.Request(f'{base}/v1/messages', data=payload, headers={'Content-Type': 'application/json', 'x-api-key': tok}, method='POST')",
+                            "with urllib.request.urlopen(req, timeout=15) as r:",
+                            "    _ = r.read()",
+                            "print(json.dumps({'type':'system','subtype':'init','model':model,'prompt_bytes':123}))",
+                            "print(json.dumps({'type':'assistant','message':{'model':model,'content':[{'type':'text','text':'proxy-ok'}],'usage':{'input_tokens':1,'cache_read_input_tokens':0,'cache_creation_input_tokens':0,'output_tokens':1}}}))",
+                            "print(json.dumps({'type':'result','is_error':False,'num_turns':1,'result':'proxy-ok'}))",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if sys.platform == "win32":
+                    launcher = root / "claude_stub.cmd"
+                    launcher.write_text(
+                        f'@echo off\r\nif "%1"=="--version" (echo 2.0.0-stub & exit /b 0)\r\n"{sys.executable}" "{stub_py}" %*\r\n',
+                        encoding="utf-8",
+                    )
+                else:
+                    launcher = root / "claude_stub.sh"
+                    launcher.write_text(
+                        f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo 2.0.0-stub; exit 0; fi\nexec "{sys.executable}" "{stub_py}" "$@"\n',
+                        encoding="utf-8",
+                    )
+                    launcher.chmod(0o755)
+
+                out_dir = root / "out"
+                with mock.patch.dict(os.environ, {"TEST_ARENA_TOKEN": canary_token}):
+                    report = head_to_head.run_head_to_head(
+                        tasks_dir=tasks_dir,
+                        output_dir=out_dir,
+                        mode="real-head-to-head",
+                        claude_bin=launcher,
+                        model="test-deepseek",
+                        anthropic_base_url=upstream.base_url,
+                        anthropic_auth_env="TEST_ARENA_TOKEN",
+                        meter_proxy=True,
+                    )
+
+                # Loopback endpoints keep soma-core's honest anti-spoofing provenance
+                # (`simulated_mock_server`), so the aggregate tier must NOT spoof REAL_HEAD_TO_HEAD.
+                self.assertEqual(report["execution_tier"], "OFFLINE_MOCK_SMOKE")
+                self.assertFalse(report["is_real_head_to_head"])
+                self.assertEqual(report["usage_provenance"]["soma"], ["simulated_mock_server"])
+                self.assertEqual(report["usage_provenance"]["claude_code"], ["real_provider_receipt"])
+                self.assertTrue(report["gateway_config"]["meter_proxy_enabled"])
+                self.assertEqual(report["gateway_config"]["anthropic_auth_env"], "TEST_ARENA_TOKEN")
+                self.assertEqual(report["summary"]["soma"]["total_proxy_requests"], 1)
+                self.assertEqual(report["summary"]["claude_code"]["total_proxy_requests"], 1)
+                self.assertGreater(report["summary"]["soma"]["avg_first_round_prompt_bytes"], 0)
+                self.assertGreater(report["summary"]["soma"]["avg_first_round_tools_schema_bytes"], 0)
+                self.assertGreater(report["summary"]["claude_code"]["avg_first_round_tools_schema_bytes"], 0)
+                self.assertEqual(report["summary"]["soma"]["total_input_tokens"], 230)
+                self.assertEqual(report["summary"]["claude_code"]["total_input_tokens"], 230)
+                self.assertEqual(report["summary"]["soma"]["total_cached_tokens"], 80)
+                self.assertEqual(report["summary"]["claude_code"]["total_cached_tokens"], 80)
+                self.assertEqual(report["summary"]["soma"]["total_output_tokens"], 19)
+                self.assertEqual(report["summary"]["claude_code"]["total_output_tokens"], 19)
+                self.assertTrue(Path(report["tasks"][0]["soma"]["metering_path"]).is_file())
+                self.assertTrue(Path(report["tasks"][0]["claude_code"]["metering_path"]).is_file())
+
+                # Confirm zero secret leakage across all emitted artifacts.
+                for artifact in out_dir.rglob("*"):
+                    if artifact.is_file():
+                        text = artifact.read_text(encoding="utf-8", errors="replace")
+                        self.assertNotIn(canary_token, text, f"secret leaked into {artifact}")
+
+
+class EvalSuiteV2Tests(unittest.TestCase):
+    def test_eval_suite_v2_schema_splits_and_categories(self) -> None:
+        tasks = harnesstax_compare._load_tasks(EVAL_V2_DIR)
+        self.assertGreaterEqual(len(tasks), 30)
+        self.assertEqual(len(tasks), 30)
+
+        dev_tasks = harnesstax_compare._load_tasks(EVAL_V2_DIR, split="dev")
+        holdout_tasks = harnesstax_compare._load_tasks(EVAL_V2_DIR, split="holdout_blind")
+        self.assertEqual(len(dev_tasks), 15)
+        self.assertEqual(len(holdout_tasks), 15)
+        self.assertEqual({t["id"] for t in dev_tasks} & {t["id"] for t in holdout_tasks}, set())
+
+        languages = {t["language"] for t in tasks}
+        self.assertTrue({"python", "rust", "javascript", "typescript"}.issubset(languages))
+        refactors = [t for t in tasks if t["dimension"] == "atomic_refactor"]
+        self.assertGreaterEqual(len(refactors), 7)
+        for t in refactors:
+            files = [p for p in (t["_dir"] / "workspace").rglob("*") if p.is_file()]
+            self.assertGreaterEqual(len(files), 2, f"{t['id']} must span >= 2 files")
+
+    def test_eval_suite_v2_hidden_verify_not_in_workspace_and_fails_unmodified(self) -> None:
+        tasks = harnesstax_compare._load_tasks(EVAL_V2_DIR)
+        for task in tasks:
+            hv_dir = task["_dir"] / "hidden_verify"
+            ws_dir = task["_dir"] / "workspace"
+            self.assertTrue(hv_dir.is_dir(), f"{task['id']} missing hidden_verify")
+            self.assertTrue((hv_dir / "_verify.py").is_file(), f"{task['id']} missing _verify.py")
+            for hf in hv_dir.rglob("*"):
+                if hf.is_file():
+                    rel = hf.relative_to(hv_dir)
+                    self.assertFalse(
+                        (ws_dir / rel).exists(),
+                        f"hidden verify file {rel} leaked into workspace of {task['id']}",
+                    )
+            with tempfile.TemporaryDirectory(prefix="hv2-neg-") as td:
+                ws = Path(td) / "ws"
+                shutil.copytree(ws_dir, ws)
+                harbor_soma_adapter.inject_hidden_verify(hv_dir, ws)
+                res = harbor_soma_adapter._run_verify_command(task["verify_cmd"], ws, 60)
+                self.assertFalse(
+                    res["passed"],
+                    f"unmodified workspace for {task['id']} unexpectedly PASSED hidden verify",
+                )
+
+    def test_head_to_head_eval_suite_v2_offline_mock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="h2h-v2-") as td:
+            out_dir = Path(td)
+            report = head_to_head.run_head_to_head(
+                tasks_dir=EVAL_V2_DIR,
+                output_dir=out_dir,
+                mode="offline-mock",
+            )
+            self.assertEqual(report["execution_tier"], "OFFLINE_MOCK_SMOKE")
+            self.assertEqual(report["summary"]["soma"]["total_tasks"], 30)
+            self.assertEqual(
+                report["summary"]["soma"]["passed_tasks"],
+                30,
+                json.dumps([t for t in report["tasks"] if not t["soma"]["passed"]], indent=2),
+            )
+            self.assertEqual(
+                report["summary"]["claude_code"]["passed_tasks"],
+                30,
+                json.dumps([t for t in report["tasks"] if not t["claude_code"]["passed"]], indent=2),
+            )
+            self.assertEqual(report["splits"]["soma"]["dev"]["total_tasks"], 15)
+            self.assertEqual(report["splits"]["soma"]["holdout_blind"]["total_tasks"], 15)
+            self.assertFalse(report["overfitting_check"]["soma"]["alert"])
 
 
 if __name__ == "__main__":

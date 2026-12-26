@@ -1,0 +1,73 @@
+{
+  "id": "13_rust_path_normalizer",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "rust",
+  "description": "Fix lexical POSIX path normalizer to collapse slashes, dots, and prevent root escape.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "normalize_posix_path"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/lib.rs"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/lib.rs",
+            "old_str": "pub fn normalize_posix_path(path: &str) -> String {\n    path.replace(\"//\", \"/\")\n}\n",
+            "new_str": "pub fn normalize_posix_path(path: &str) -> String {\n    let abs = path.starts_with('/');\n    let mut stack: Vec<&str> = Vec::new();\n    for seg in path.split('/') {\n        if seg.is_empty() || seg == \".\" {\n            continue;\n        }\n        if seg == \"..\" {\n            if let Some(&last) = stack.last() {\n                if last != \"..\" {\n                    stack.pop();\n                    continue;\n                }\n            }\n            if !abs {\n                stack.push(\"..\");\n            }\n        } else {\n            stack.push(seg);\n        }\n    }\n    if abs {\n        format!(\"/{}\", stack.join(\"/\"))\n    } else if stack.is_empty() {\n        \".\".to_string()\n    } else {\n        stack.join(\"/\")\n    }\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/lib.rs: Fix lexical POSIX path normalizer to collapse slashes, dots, and prevent root escape. (normalize_posix_path).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/lib.rs"
+    },
+    {
+      "action": "edit",
+      "path": "src/lib.rs",
+      "old_str": "pub fn normalize_posix_path(path: &str) -> String {\n    path.replace(\"//\", \"/\")\n}\n",
+      "new_str": "pub fn normalize_posix_path(path: &str) -> String {\n    let abs = path.starts_with('/');\n    let mut stack: Vec<&str> = Vec::new();\n    for seg in path.split('/') {\n        if seg.is_empty() || seg == \".\" {\n            continue;\n        }\n        if seg == \"..\" {\n            if let Some(&last) = stack.last() {\n                if last != \"..\" {\n                    stack.pop();\n                    continue;\n                }\n            }\n            if !abs {\n                stack.push(\"..\");\n            }\n        } else {\n            stack.push(seg);\n        }\n    }\n    if abs {\n        format!(\"/{}\", stack.join(\"/\"))\n    } else if stack.is_empty() {\n        \".\".to_string()\n    } else {\n        stack.join(\"/\")\n    }\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 13_rust_path_normalizer (normalize_posix_path)."
+}

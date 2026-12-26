@@ -125,9 +125,96 @@ ANTHROPIC_API_KEY="<YOUR_KEY>" python3 -I -B -X utf8 benchmarks/head_to_head.py 
   --output-dir ./bench-out/real-vs-cc
 ```
 
+### Command 4 — Same-Model Multi-Harness Real Head-to-Head via Loopback Metering Proxy
+
+> Routes **both** Axon Soma (`AnthropicMessages`) and the real `claude` CLI (`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL`) to the **exact same model weights and gateway**, metered by the pure-stdlib loopback proxy `benchmarks/metering_proxy.py`. Auth headers and query secrets are **never** written to reports or `metering.json`.
+
+#### Option A — DeepSeek Anthropic-Compatible Endpoint
+
+PowerShell:
+```powershell
+$env:DEEPSEEK_API_KEY = "<YOUR_DEEPSEEK_KEY>"
+python -I -B -X utf8 benchmarks/head_to_head.py `
+  --mode real-head-to-head `
+  --tasks-dir benchmarks/eval_suite_v2 `
+  --split holdout_blind `
+  --anthropic-base-url https://api.deepseek.com/anthropic `
+  --anthropic-auth-env DEEPSEEK_API_KEY `
+  --model deepseek-chat `
+  --meter-proxy `
+  --output-dir ./bench-out/real-deepseek-v2
+```
+
+Bash:
+```bash
+DEEPSEEK_API_KEY="<YOUR_DEEPSEEK_KEY>" python3 -I -B -X utf8 benchmarks/head_to_head.py \
+  --mode real-head-to-head \
+  --tasks-dir benchmarks/eval_suite_v2 \
+  --split holdout_blind \
+  --anthropic-base-url https://api.deepseek.com/anthropic \
+  --anthropic-auth-env DEEPSEEK_API_KEY \
+  --model deepseek-chat \
+  --meter-proxy \
+  --output-dir ./bench-out/real-deepseek-v2
+```
+
+#### Option B — Local Loopback Gateway (`http://127.0.0.1:15722`)
+
+> Note: for anti-spoofing honesty, `soma-core` tags loopback endpoints (`127.0.0.1`) as `simulated_mock_server` in self-reported usage provenance, so loopback runs stay outside `REAL_HEAD_TO_HEAD` even though `metering.json` records authoritative wire-level bytes and upstream `usage` for both harnesses identically. Remote HTTPS endpoints (Option A) emit `real_provider_receipt` and `REAL_HEAD_TO_HEAD`.
+
+PowerShell:
+```powershell
+python -I -B -X utf8 benchmarks/head_to_head.py `
+  --mode real-head-to-head `
+  --tasks-dir benchmarks/eval_suite_v2 `
+  --anthropic-base-url http://127.0.0.1:15722 `
+  --model DeepSeek-V4.1-Flash `
+  --meter-proxy `
+  --output-dir ./bench-out/real-local-15722-v2
+```
+
+Bash:
+```bash
+python3 -I -B -X utf8 benchmarks/head_to_head.py \
+  --mode real-head-to-head \
+  --tasks-dir benchmarks/eval_suite_v2 \
+  --anthropic-base-url http://127.0.0.1:15722 \
+  --model DeepSeek-V4.1-Flash \
+  --meter-proxy \
+  --output-dir ./bench-out/real-local-15722-v2
+```
+
+What `--meter-proxy` records per task & per harness (`metering.json`, strictly secret-free):
+- Per-round HTTP request body bytes (`per_round_request_bytes`)
+- First-round prompt body bytes (`first_round_prompt_bytes`)
+- First-round `system` prompt bytes (`first_round_system_prompt_bytes`)
+- First-round `tools` schema bytes (`first_round_tools_schema_bytes`)
+- Request count (`request_count`) and HTTP status codes (`status_codes`)
+- Authoritative upstream `usage` (including `cache_read_input_tokens` and `cache_creation_input_tokens`)
+
+### Windows `claude` CLI Auto-Discovery
+
+In addition to `PATH`, `head_to_head.py` automatically probes `%APPDATA%\npm\claude.cmd`, `%APPDATA%\npm\claude.exe`, `%LOCALAPPDATA%\AnthropicClaude\**\claude.exe`, `%APPDATA%\Claude\claude-code\**\claude.exe`, and `%USERPROFILE%\.local\bin\claude.exe`. If still not found, pass `--claude-bin <path>`.
+
 ---
 
-## 5. Adding Optional 3rd-Party Baselines (Codex / OpenCode)
+## 5. Blind Benchmark Suite v2 (`benchmarks/eval_suite_v2/`, 30 Tasks)
+
+`eval_suite_v1` (15 tasks) remains unchanged. `eval_suite_v2` adds **30 independent engineering tasks** split strictly into **15 `dev`** and **15 `holdout_blind`**, all graded by post-exit injected `hidden_verify/_verify.py` scripts (never visible inside `workspace/`):
+
+- **Python (9 tasks)**: RFC4180 CSV parser, NDJSON recovery, `asyncio` state machine, writer-preferring RWLock, SemVer range matcher, thread-safe token bucket, `asyncio` circuit breaker, multiline INI parser, concurrent TTL memoizer.
+- **Rust single-file pure logic (7 tasks)**: UTF-8 window slice, `Result`/`ParseError` `?` propagation, ring buffer overwrite, POSIX path normalizer, half-open interval merger, `BTreeMap` diff engine, saturating exponential backoff.
+- **TypeScript / JavaScript (7 tasks)**: query string codec, typed `EventEmitter`, immutable deep merge guard, typed debounce controller, glob matcher, byte-budgeted LRU cache, dotted-path HTML template escaper.
+- **Multi-file config & refactoring (7 tasks, 2–4 files + backward compatibility)**: Python auth token compatibility, JS structured logger context, v2 nested config schema migration, Python storage driver rename + alias, JS pricing options compatibility, feature flag rollout engine, Rust labeled metrics extension.
+
+Offline zero-key verification of `eval_suite_v2`:
+```powershell
+python -I -B -X utf8 benchmarks/head_to_head.py --mode offline-mock --tasks-dir benchmarks/eval_suite_v2 --output-dir ./bench-out/offline-v2
+```
+
+---
+
+## 6. Adding Optional 3rd-Party Baselines (Codex / OpenCode)
 
 Pass one or more `--baseline-json <path>` flags to `benchmarks/head_to_head.py`. Minimal JSON schema:
 

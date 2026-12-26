@@ -1,0 +1,1 @@
+Update `verify_token` across `auth/tokens.py`, `auth/middleware.py`, and `auth/service.py` to accept keyword-only `issuer: str | None = None` and `clock_skew_secs: int = 0` while preserving legacy single-arg calls.

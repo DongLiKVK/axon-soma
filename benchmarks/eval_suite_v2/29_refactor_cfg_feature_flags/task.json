@@ -1,0 +1,116 @@
+{
+  "id": "29_refactor_cfg_feature_flags",
+  "split": "holdout_blind",
+  "dimension": "atomic_refactor",
+  "language": "python",
+  "description": "Upgrade feature flag engine across 3 files adding env overrides and deterministic bucket rollout.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 14,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "multi_replace"
+  ],
+  "expected_output_contains": [
+    "FLAG_"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "list_files",
+          "arguments": {}
+        }
+      ],
+      "prompt_tokens": 1320,
+      "cached_tokens": 0,
+      "completion_tokens": 16
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "multi_replace",
+          "arguments": {
+            "files": [
+              {
+                "path": "flags/flags.json",
+                "edits": [
+                  {
+                    "old_str": "{\n  \"dark_mode\": true,\n  \"new_engine\": false\n}",
+                    "new_str": "{\n  \"dark_mode\": true,\n  \"new_engine\": {\n    \"enabled\": true,\n    \"rollout_pct\": 50\n  }\n}"
+                  }
+                ]
+              },
+              {
+                "path": "flags/evaluator.py",
+                "edits": [
+                  {
+                    "old_str": "def is_enabled(flag_name: str, user_id: str = \"\", env: dict | None = None) -> bool:\n    data = json.loads(Path(\"flags/flags.json\").read_text(encoding=\"utf-8\"))\n    return bool(data.get(flag_name, False))",
+                    "new_str": "def is_enabled(flag_name: str, user_id: str = \"\", env: dict | None = None) -> bool:\n    import hashlib\n    env_map = env if env is not None else {}\n    env_key = f\"FLAG_{flag_name.upper()}\"\n    if env_key in env_map:\n        return str(env_map[env_key]).strip().lower() in (\"1\", \"true\", \"yes\", \"on\")\n    data = json.loads(Path(\"flags/flags.json\").read_text(encoding=\"utf-8\"))\n    spec = data.get(flag_name, False)\n    if isinstance(spec, bool):\n        return spec\n    if isinstance(spec, dict):\n        if not spec.get(\"enabled\", False):\n            return False\n        pct = int(spec.get(\"rollout_pct\", 100))\n        if pct >= 100:\n            return True\n        if pct <= 0:\n            return False\n        bucket = int(hashlib.sha256(f\"{flag_name}:{user_id}\".encode(\"utf-8\")).hexdigest()[:8], 16) % 100\n        return bucket < pct\n    return False"
+                  }
+                ]
+              },
+              {
+                "path": "flags/router.py",
+                "edits": [
+                  {
+                    "old_str": "def route_variant(flag_name: str, user_id: str = \"\", env: dict | None = None) -> str:\n    return \"on\" if is_enabled(flag_name, user_id=user_id, env=env) else \"off\"",
+                    "new_str": "def route_variant(flag_name: str, user_id: str = \"\", env: dict | None = None) -> str:\n    return \"on\" if is_enabled(flag_name, user_id=user_id, env=env) else \"off\"\n\n\ndef route_variants(flag_names: list[str], user_id: str = \"\", env: dict | None = None) -> dict[str, str]:\n    return {name: route_variant(name, user_id=user_id, env=env) for name in flag_names}"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "prompt_tokens": 1750,
+      "cached_tokens": 1240,
+      "completion_tokens": 135
+    },
+    {
+      "content": "Applied atomic multi-file refactor: Upgrade feature flag engine across 3 files adding env overrides and deterministic bucket rollout. (FLAG_).",
+      "prompt_tokens": 1910,
+      "cached_tokens": 1650,
+      "completion_tokens": 28
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "flags/flags.json"
+    },
+    {
+      "action": "read",
+      "path": "flags/evaluator.py"
+    },
+    {
+      "action": "read",
+      "path": "flags/router.py"
+    },
+    {
+      "action": "edit",
+      "path": "flags/flags.json",
+      "old_str": "{\n  \"dark_mode\": true,\n  \"new_engine\": false\n}",
+      "new_str": "{\n  \"dark_mode\": true,\n  \"new_engine\": {\n    \"enabled\": true,\n    \"rollout_pct\": 50\n  }\n}"
+    },
+    {
+      "action": "edit",
+      "path": "flags/evaluator.py",
+      "old_str": "def is_enabled(flag_name: str, user_id: str = \"\", env: dict | None = None) -> bool:\n    data = json.loads(Path(\"flags/flags.json\").read_text(encoding=\"utf-8\"))\n    return bool(data.get(flag_name, False))",
+      "new_str": "def is_enabled(flag_name: str, user_id: str = \"\", env: dict | None = None) -> bool:\n    import hashlib\n    env_map = env if env is not None else {}\n    env_key = f\"FLAG_{flag_name.upper()}\"\n    if env_key in env_map:\n        return str(env_map[env_key]).strip().lower() in (\"1\", \"true\", \"yes\", \"on\")\n    data = json.loads(Path(\"flags/flags.json\").read_text(encoding=\"utf-8\"))\n    spec = data.get(flag_name, False)\n    if isinstance(spec, bool):\n        return spec\n    if isinstance(spec, dict):\n        if not spec.get(\"enabled\", False):\n            return False\n        pct = int(spec.get(\"rollout_pct\", 100))\n        if pct >= 100:\n            return True\n        if pct <= 0:\n            return False\n        bucket = int(hashlib.sha256(f\"{flag_name}:{user_id}\".encode(\"utf-8\")).hexdigest()[:8], 16) % 100\n        return bucket < pct\n    return False"
+    },
+    {
+      "action": "edit",
+      "path": "flags/router.py",
+      "old_str": "def route_variant(flag_name: str, user_id: str = \"\", env: dict | None = None) -> str:\n    return \"on\" if is_enabled(flag_name, user_id=user_id, env=env) else \"off\"",
+      "new_str": "def route_variant(flag_name: str, user_id: str = \"\", env: dict | None = None) -> str:\n    return \"on\" if is_enabled(flag_name, user_id=user_id, env=env) else \"off\"\n\n\ndef route_variants(flag_names: list[str], user_id: str = \"\", env: dict | None = None) -> dict[str, str]:\n    return {name: route_variant(name, user_id=user_id, env=env) for name in flag_names}"
+    }
+  ],
+  "mock_claude_output": "Refactored 3 files (FLAG_)."
+}

@@ -1,0 +1,73 @@
+{
+  "id": "09_py_ttl_memoize_lock",
+  "split": "holdout_blind",
+  "dimension": "bugfix_root_cause",
+  "language": "python",
+  "description": "Fix concurrent TTL memoizer with per-key singleflight locking and exception non-caching.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "TTLMemoizer"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "ttl_memo.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "ttl_memo.py",
+            "old_str": "class TTLMemoizer:\n    def __init__(self, ttl_secs: float, clock=None) -> None:\n        self.ttl_secs = ttl_secs\n        self._clock = clock or (lambda: 0.0)\n        self._store = {}\n\n    def get_or_load(self, key: str, loader):\n        if key not in self._store:\n            self._store[key] = loader()\n        return self._store[key]\n",
+            "new_str": "import threading\n\n\nclass TTLMemoizer:\n    def __init__(self, ttl_secs: float, clock=None) -> None:\n        self.ttl_secs = float(ttl_secs)\n        self._clock = clock or (lambda: 0.0)\n        self._store: dict[str, tuple[float, object]] = {}\n        self._meta_lock = threading.Lock()\n        self._key_locks: dict[str, threading.Lock] = {}\n\n    def get_or_load(self, key: str, loader):\n        now = float(self._clock())\n        with self._meta_lock:\n            entry = self._store.get(key)\n            if entry is not None and now < entry[0]:\n                return entry[1]\n            kl = self._key_locks.setdefault(key, threading.Lock())\n\n        with kl:\n            now = float(self._clock())\n            with self._meta_lock:\n                entry = self._store.get(key)\n                if entry is not None and now < entry[0]:\n                    return entry[1]\n            value = loader()\n            expires = float(self._clock()) + self.ttl_secs\n            with self._meta_lock:\n                self._store[key] = (expires, value)\n            return value\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated ttl_memo.py: Fix concurrent TTL memoizer with per-key singleflight locking and exception non-caching. (TTLMemoizer).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "ttl_memo.py"
+    },
+    {
+      "action": "edit",
+      "path": "ttl_memo.py",
+      "old_str": "class TTLMemoizer:\n    def __init__(self, ttl_secs: float, clock=None) -> None:\n        self.ttl_secs = ttl_secs\n        self._clock = clock or (lambda: 0.0)\n        self._store = {}\n\n    def get_or_load(self, key: str, loader):\n        if key not in self._store:\n            self._store[key] = loader()\n        return self._store[key]\n",
+      "new_str": "import threading\n\n\nclass TTLMemoizer:\n    def __init__(self, ttl_secs: float, clock=None) -> None:\n        self.ttl_secs = float(ttl_secs)\n        self._clock = clock or (lambda: 0.0)\n        self._store: dict[str, tuple[float, object]] = {}\n        self._meta_lock = threading.Lock()\n        self._key_locks: dict[str, threading.Lock] = {}\n\n    def get_or_load(self, key: str, loader):\n        now = float(self._clock())\n        with self._meta_lock:\n            entry = self._store.get(key)\n            if entry is not None and now < entry[0]:\n                return entry[1]\n            kl = self._key_locks.setdefault(key, threading.Lock())\n\n        with kl:\n            now = float(self._clock())\n            with self._meta_lock:\n                entry = self._store.get(key)\n                if entry is not None and now < entry[0]:\n                    return entry[1]\n            value = loader()\n            expires = float(self._clock()) + self.ttl_secs\n            with self._meta_lock:\n                self._store[key] = (expires, value)\n            return value\n"
+    }
+  ],
+  "mock_claude_output": "Completed 09_py_ttl_memoize_lock (TTLMemoizer)."
+}

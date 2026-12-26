@@ -1,0 +1,73 @@
+{
+  "id": "11_rust_result_chain_parser",
+  "split": "dev",
+  "dimension": "bugfix_root_cause",
+  "language": "rust",
+  "description": "Replace panicking unwraps with structured Result<_, ParseError> propagation.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "ParseError"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/lib.rs"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/lib.rs",
+            "old_str": "#[derive(Debug, PartialEq, Eq)]\npub enum ParseError {\n    MissingEquals(usize),\n    EmptyKey(usize),\n    InvalidInt(usize),\n}\n\npub fn parse_kv_pairs(input: &str) -> Result<Vec<(String, i64)>, ParseError> {\n    let mut out = Vec::new();\n    for line in input.lines() {\n        let (k, v) = line.split_once('=').unwrap();\n        let num: i64 = v.trim().parse().unwrap();\n        out.push((k.trim().to_string(), num));\n    }\n    Ok(out)\n}\n",
+            "new_str": "#[derive(Debug, PartialEq, Eq)]\npub enum ParseError {\n    MissingEquals(usize),\n    EmptyKey(usize),\n    InvalidInt(usize),\n}\n\npub fn parse_kv_pairs(input: &str) -> Result<Vec<(String, i64)>, ParseError> {\n    let mut out = Vec::new();\n    for (idx, raw) in input.lines().enumerate() {\n        let line_no = idx + 1;\n        let line = raw.trim();\n        if line.is_empty() || line.starts_with('#') {\n            continue;\n        }\n        let (k, v) = line.split_once('=').ok_or(ParseError::MissingEquals(line_no))?;\n        let key = k.trim();\n        if key.is_empty() {\n            return Err(ParseError::EmptyKey(line_no));\n        }\n        let num: i64 = v.trim().parse().map_err(|_| ParseError::InvalidInt(line_no))?;\n        out.push((key.to_string(), num));\n    }\n    Ok(out)\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/lib.rs: Replace panicking unwraps with structured Result<_, ParseError> propagation. (ParseError).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/lib.rs"
+    },
+    {
+      "action": "edit",
+      "path": "src/lib.rs",
+      "old_str": "#[derive(Debug, PartialEq, Eq)]\npub enum ParseError {\n    MissingEquals(usize),\n    EmptyKey(usize),\n    InvalidInt(usize),\n}\n\npub fn parse_kv_pairs(input: &str) -> Result<Vec<(String, i64)>, ParseError> {\n    let mut out = Vec::new();\n    for line in input.lines() {\n        let (k, v) = line.split_once('=').unwrap();\n        let num: i64 = v.trim().parse().unwrap();\n        out.push((k.trim().to_string(), num));\n    }\n    Ok(out)\n}\n",
+      "new_str": "#[derive(Debug, PartialEq, Eq)]\npub enum ParseError {\n    MissingEquals(usize),\n    EmptyKey(usize),\n    InvalidInt(usize),\n}\n\npub fn parse_kv_pairs(input: &str) -> Result<Vec<(String, i64)>, ParseError> {\n    let mut out = Vec::new();\n    for (idx, raw) in input.lines().enumerate() {\n        let line_no = idx + 1;\n        let line = raw.trim();\n        if line.is_empty() || line.starts_with('#') {\n            continue;\n        }\n        let (k, v) = line.split_once('=').ok_or(ParseError::MissingEquals(line_no))?;\n        let key = k.trim();\n        if key.is_empty() {\n            return Err(ParseError::EmptyKey(line_no));\n        }\n        let num: i64 = v.trim().parse().map_err(|_| ParseError::InvalidInt(line_no))?;\n        out.push((key.to_string(), num));\n    }\n    Ok(out)\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 11_rust_result_chain_parser (ParseError)."
+}

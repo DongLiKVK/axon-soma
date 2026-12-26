@@ -1,0 +1,73 @@
+{
+  "id": "12_rust_ring_buffer_borrow",
+  "split": "dev",
+  "dimension": "bugfix_root_cause",
+  "language": "rust",
+  "description": "Fix fixed-capacity RingBuffer wrap-around indexing and oldest-item overwrite semantics.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "RingBuffer"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/lib.rs"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/lib.rs",
+            "old_str": "pub struct RingBuffer<T> {\n    buf: Vec<Option<T>>,\n    head: usize,\n    len: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn new(cap: usize) -> Self {\n        let mut buf = Vec::with_capacity(cap);\n        for _ in 0..cap { buf.push(None); }\n        Self { buf, head: 0, len: 0 }\n    }\n\n    pub fn len(&self) -> usize { self.len }\n    pub fn is_empty(&self) -> bool { self.len == 0 }\n\n    pub fn push(&mut self, value: T) {\n        if self.buf.is_empty() { return; }\n        let idx = self.len % self.buf.len();\n        self.buf[idx] = Some(value);\n        if self.len < self.buf.len() { self.len += 1; }\n    }\n\n    pub fn get(&self, idx: usize) -> Option<&T> {\n        if idx >= self.len { return None; }\n        self.buf[idx].as_ref()\n    }\n\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        self.len -= 1;\n        self.buf[self.head].take()\n    }\n}\n",
+            "new_str": "pub struct RingBuffer<T> {\n    buf: Vec<Option<T>>,\n    head: usize,\n    len: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn new(cap: usize) -> Self {\n        let mut buf = Vec::with_capacity(cap);\n        for _ in 0..cap { buf.push(None); }\n        Self { buf, head: 0, len: 0 }\n    }\n\n    pub fn len(&self) -> usize { self.len }\n    pub fn is_empty(&self) -> bool { self.len == 0 }\n\n    pub fn push(&mut self, value: T) {\n        let cap = self.buf.len();\n        if cap == 0 { return; }\n        if self.len == cap {\n            self.buf[self.head] = Some(value);\n            self.head = (self.head + 1) % cap;\n        } else {\n            let tail = (self.head + self.len) % cap;\n            self.buf[tail] = Some(value);\n            self.len += 1;\n        }\n    }\n\n    pub fn get(&self, idx: usize) -> Option<&T> {\n        if idx >= self.len { return None; }\n        let cap = self.buf.len();\n        self.buf[(self.head + idx) % cap].as_ref()\n    }\n\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        let cap = self.buf.len();\n        let val = self.buf[self.head].take();\n        self.head = (self.head + 1) % cap;\n        self.len -= 1;\n        val\n    }\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/lib.rs: Fix fixed-capacity RingBuffer wrap-around indexing and oldest-item overwrite semantics. (RingBuffer).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/lib.rs"
+    },
+    {
+      "action": "edit",
+      "path": "src/lib.rs",
+      "old_str": "pub struct RingBuffer<T> {\n    buf: Vec<Option<T>>,\n    head: usize,\n    len: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn new(cap: usize) -> Self {\n        let mut buf = Vec::with_capacity(cap);\n        for _ in 0..cap { buf.push(None); }\n        Self { buf, head: 0, len: 0 }\n    }\n\n    pub fn len(&self) -> usize { self.len }\n    pub fn is_empty(&self) -> bool { self.len == 0 }\n\n    pub fn push(&mut self, value: T) {\n        if self.buf.is_empty() { return; }\n        let idx = self.len % self.buf.len();\n        self.buf[idx] = Some(value);\n        if self.len < self.buf.len() { self.len += 1; }\n    }\n\n    pub fn get(&self, idx: usize) -> Option<&T> {\n        if idx >= self.len { return None; }\n        self.buf[idx].as_ref()\n    }\n\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        self.len -= 1;\n        self.buf[self.head].take()\n    }\n}\n",
+      "new_str": "pub struct RingBuffer<T> {\n    buf: Vec<Option<T>>,\n    head: usize,\n    len: usize,\n}\n\nimpl<T> RingBuffer<T> {\n    pub fn new(cap: usize) -> Self {\n        let mut buf = Vec::with_capacity(cap);\n        for _ in 0..cap { buf.push(None); }\n        Self { buf, head: 0, len: 0 }\n    }\n\n    pub fn len(&self) -> usize { self.len }\n    pub fn is_empty(&self) -> bool { self.len == 0 }\n\n    pub fn push(&mut self, value: T) {\n        let cap = self.buf.len();\n        if cap == 0 { return; }\n        if self.len == cap {\n            self.buf[self.head] = Some(value);\n            self.head = (self.head + 1) % cap;\n        } else {\n            let tail = (self.head + self.len) % cap;\n            self.buf[tail] = Some(value);\n            self.len += 1;\n        }\n    }\n\n    pub fn get(&self, idx: usize) -> Option<&T> {\n        if idx >= self.len { return None; }\n        let cap = self.buf.len();\n        self.buf[(self.head + idx) % cap].as_ref()\n    }\n\n    pub fn pop(&mut self) -> Option<T> {\n        if self.len == 0 { return None; }\n        let cap = self.buf.len();\n        let val = self.buf[self.head].take();\n        self.head = (self.head + 1) % cap;\n        self.len -= 1;\n        val\n    }\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 12_rust_ring_buffer_borrow (RingBuffer)."
+}

@@ -1,0 +1,1 @@
+Fix `window_slice(s: &str, center: usize, radius: usize) -> &str` in `src/lib.rs` so it never panics on multi-byte UTF-8 characters (CJK, emoji) or when `center` is past `s.len()` or `radius` underflows 0. Return `""` when `center >= s.len()`. Otherwise snap start down (floor) and end up (ceil) to valid UTF-8 char boundaries.

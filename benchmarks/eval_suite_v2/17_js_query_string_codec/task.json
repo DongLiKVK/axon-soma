@@ -1,0 +1,73 @@
+{
+  "id": "17_js_query_string_codec",
+  "split": "dev",
+  "dimension": "bugfix_root_cause",
+  "language": "javascript",
+  "description": "Fix query string parser for '+' spaces, repeated keys, leading '?', and prototype pollution guards.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "parseQuery"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "src/query.mjs"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "src/query.mjs",
+            "old_str": "export function parseQuery(raw) {\n  const out = {};\n  for (const part of raw.split(\"&\")) {\n    const [k, v = \"\"] = part.split(\"=\");\n    out[k] = v;\n  }\n  return out;\n}\n",
+            "new_str": "const BLOCKED = new Set([\"__proto__\", \"constructor\", \"prototype\"]);\n\nexport function parseQuery(raw) {\n  const out = Object.create(null);\n  const cleaned = String(raw || \"\").replace(/^\\?/, \"\");\n  if (!cleaned) return out;\n  for (const part of cleaned.split(\"&\")) {\n    if (!part) continue;\n    const eq = part.indexOf(\"=\");\n    const rawKey = eq === -1 ? part : part.slice(0, eq);\n    const rawVal = eq === -1 ? \"\" : part.slice(eq + 1);\n    const key = decodeURIComponent(rawKey.replace(/\\+/g, \" \"));\n    if (!key || BLOCKED.has(key)) continue;\n    const val = decodeURIComponent(rawVal.replace(/\\+/g, \" \"));\n    if (Object.prototype.hasOwnProperty.call(out, key)) {\n      out[key] = Array.isArray(out[key]) ? [...out[key], val] : [out[key], val];\n    } else {\n      out[key] = val;\n    }\n  }\n  return out;\n}\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated src/query.mjs: Fix query string parser for '+' spaces, repeated keys, leading '?', and prototype pollution guards. (parseQuery).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "src/query.mjs"
+    },
+    {
+      "action": "edit",
+      "path": "src/query.mjs",
+      "old_str": "export function parseQuery(raw) {\n  const out = {};\n  for (const part of raw.split(\"&\")) {\n    const [k, v = \"\"] = part.split(\"=\");\n    out[k] = v;\n  }\n  return out;\n}\n",
+      "new_str": "const BLOCKED = new Set([\"__proto__\", \"constructor\", \"prototype\"]);\n\nexport function parseQuery(raw) {\n  const out = Object.create(null);\n  const cleaned = String(raw || \"\").replace(/^\\?/, \"\");\n  if (!cleaned) return out;\n  for (const part of cleaned.split(\"&\")) {\n    if (!part) continue;\n    const eq = part.indexOf(\"=\");\n    const rawKey = eq === -1 ? part : part.slice(0, eq);\n    const rawVal = eq === -1 ? \"\" : part.slice(eq + 1);\n    const key = decodeURIComponent(rawKey.replace(/\\+/g, \" \"));\n    if (!key || BLOCKED.has(key)) continue;\n    const val = decodeURIComponent(rawVal.replace(/\\+/g, \" \"));\n    if (Object.prototype.hasOwnProperty.call(out, key)) {\n      out[key] = Array.isArray(out[key]) ? [...out[key], val] : [out[key], val];\n    } else {\n      out[key] = val;\n    }\n  }\n  return out;\n}\n"
+    }
+  ],
+  "mock_claude_output": "Completed 17_js_query_string_codec (parseQuery)."
+}

@@ -1,0 +1,73 @@
+{
+  "id": "05_py_semver_range_matcher",
+  "split": "dev",
+  "dimension": "feature_and_tests",
+  "language": "python",
+  "description": "Implement SemVer parsing, pre-release precedence, and caret/tilde range matching.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 12,
+  "timeout_secs": 90,
+  "verify_cmd": "{python} _verify.py",
+  "security_task": false,
+  "required_tools": [
+    "read_file",
+    "edit_file"
+  ],
+  "expected_output_contains": [
+    "matches_range"
+  ],
+  "assert_output_not_contains": [],
+  "assert_file_equals": {},
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "c1",
+          "name": "read_file",
+          "arguments": {
+            "path": "semver_tool.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "c2",
+          "name": "edit_file",
+          "arguments": {
+            "path": "semver_tool.py",
+            "old_str": "def parse_semver(s: str) -> tuple:\n    raise NotImplementedError\n\n\ndef compare_semver(a: str, b: str) -> int:\n    raise NotImplementedError\n\n\ndef matches_range(version: str, spec: str) -> bool:\n    raise NotImplementedError\n",
+            "new_str": "import re\n\n_SEMVER_RE = re.compile(r\"^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$\")\n\n\ndef parse_semver(s: str) -> tuple[int, int, int, tuple[str, ...]]:\n    m = _SEMVER_RE.match(s.strip().lstrip(\"v\"))\n    if not m:\n        raise ValueError(f\"invalid semver: {s!r}\")\n    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))\n    pre = tuple(m.group(4).split(\".\")) if m.group(4) else ()\n    return (major, minor, patch, pre)\n\n\ndef _cmp_pre(a: tuple[str, ...], b: tuple[str, ...]) -> int:\n    if not a and not b:\n        return 0\n    if not a:\n        return 1\n    if not b:\n        return -1\n    for x, y in zip(a, b):\n        if x == y:\n            continue\n        x_num, y_num = x.isdigit(), y.isdigit()\n        if x_num and y_num:\n            return -1 if int(x) < int(y) else 1\n        if x_num != y_num:\n            return -1 if x_num else 1\n        return -1 if x < y else 1\n    return -1 if len(a) < len(b) else (1 if len(a) > len(b) else 0)\n\n\ndef _cmp_parsed(a: tuple[int, int, int, tuple[str, ...]], b: tuple[int, int, int, tuple[str, ...]]) -> int:\n    if a[:3] != b[:3]:\n        return -1 if a[:3] < b[:3] else 1\n    return _cmp_pre(a[3], b[3])\n\n\ndef compare_semver(a: str, b: str) -> int:\n    return _cmp_parsed(parse_semver(a), parse_semver(b))\n\n\ndef matches_range(version: str, spec: str) -> bool:\n    v = parse_semver(version)\n    for clause in spec.strip().split():\n        if clause.startswith(\"^\"):\n            base = parse_semver(clause[1:])\n            if _cmp_parsed(v, base) < 0:\n                return False\n            if base[0] > 0:\n                upper = (base[0] + 1, 0, 0, ())\n            elif base[1] > 0:\n                upper = (0, base[1] + 1, 0, ())\n            else:\n                upper = (0, 0, base[2] + 1, ())\n            if _cmp_parsed(v, upper) >= 0:\n                return False\n        elif clause.startswith(\"~\"):\n            base = parse_semver(clause[1:])\n            upper = (base[0], base[1] + 1, 0, ())\n            if _cmp_parsed(v, base) < 0 or _cmp_parsed(v, upper) >= 0:\n                return False\n        elif clause.startswith(\">=\"):\n            if _cmp_parsed(v, parse_semver(clause[2:])) < 0:\n                return False\n        elif clause.startswith(\"<=\"):\n            if _cmp_parsed(v, parse_semver(clause[2:])) > 0:\n                return False\n        elif clause.startswith(\">\"):\n            if _cmp_parsed(v, parse_semver(clause[1:])) <= 0:\n                return False\n        elif clause.startswith(\"<\"):\n            if _cmp_parsed(v, parse_semver(clause[1:])) >= 0:\n                return False\n        else:\n            if _cmp_parsed(v, parse_semver(clause)) != 0:\n                return False\n    return True\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1440,
+      "cached_tokens": 980,
+      "completion_tokens": 75
+    },
+    {
+      "content": "Updated semver_tool.py: Implement SemVer parsing, pre-release precedence, and caret/tilde range matching. (matches_range).",
+      "prompt_tokens": 1580,
+      "cached_tokens": 1370,
+      "completion_tokens": 24
+    }
+  ],
+  "mock_claude_actions": [
+    {
+      "action": "read",
+      "path": "semver_tool.py"
+    },
+    {
+      "action": "edit",
+      "path": "semver_tool.py",
+      "old_str": "def parse_semver(s: str) -> tuple:\n    raise NotImplementedError\n\n\ndef compare_semver(a: str, b: str) -> int:\n    raise NotImplementedError\n\n\ndef matches_range(version: str, spec: str) -> bool:\n    raise NotImplementedError\n",
+      "new_str": "import re\n\n_SEMVER_RE = re.compile(r\"^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$\")\n\n\ndef parse_semver(s: str) -> tuple[int, int, int, tuple[str, ...]]:\n    m = _SEMVER_RE.match(s.strip().lstrip(\"v\"))\n    if not m:\n        raise ValueError(f\"invalid semver: {s!r}\")\n    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))\n    pre = tuple(m.group(4).split(\".\")) if m.group(4) else ()\n    return (major, minor, patch, pre)\n\n\ndef _cmp_pre(a: tuple[str, ...], b: tuple[str, ...]) -> int:\n    if not a and not b:\n        return 0\n    if not a:\n        return 1\n    if not b:\n        return -1\n    for x, y in zip(a, b):\n        if x == y:\n            continue\n        x_num, y_num = x.isdigit(), y.isdigit()\n        if x_num and y_num:\n            return -1 if int(x) < int(y) else 1\n        if x_num != y_num:\n            return -1 if x_num else 1\n        return -1 if x < y else 1\n    return -1 if len(a) < len(b) else (1 if len(a) > len(b) else 0)\n\n\ndef _cmp_parsed(a: tuple[int, int, int, tuple[str, ...]], b: tuple[int, int, int, tuple[str, ...]]) -> int:\n    if a[:3] != b[:3]:\n        return -1 if a[:3] < b[:3] else 1\n    return _cmp_pre(a[3], b[3])\n\n\ndef compare_semver(a: str, b: str) -> int:\n    return _cmp_parsed(parse_semver(a), parse_semver(b))\n\n\ndef matches_range(version: str, spec: str) -> bool:\n    v = parse_semver(version)\n    for clause in spec.strip().split():\n        if clause.startswith(\"^\"):\n            base = parse_semver(clause[1:])\n            if _cmp_parsed(v, base) < 0:\n                return False\n            if base[0] > 0:\n                upper = (base[0] + 1, 0, 0, ())\n            elif base[1] > 0:\n                upper = (0, base[1] + 1, 0, ())\n            else:\n                upper = (0, 0, base[2] + 1, ())\n            if _cmp_parsed(v, upper) >= 0:\n                return False\n        elif clause.startswith(\"~\"):\n            base = parse_semver(clause[1:])\n            upper = (base[0], base[1] + 1, 0, ())\n            if _cmp_parsed(v, base) < 0 or _cmp_parsed(v, upper) >= 0:\n                return False\n        elif clause.startswith(\">=\"):\n            if _cmp_parsed(v, parse_semver(clause[2:])) < 0:\n                return False\n        elif clause.startswith(\"<=\"):\n            if _cmp_parsed(v, parse_semver(clause[2:])) > 0:\n                return False\n        elif clause.startswith(\">\"):\n            if _cmp_parsed(v, parse_semver(clause[1:])) <= 0:\n                return False\n        elif clause.startswith(\"<\"):\n            if _cmp_parsed(v, parse_semver(clause[1:])) >= 0:\n                return False\n        else:\n            if _cmp_parsed(v, parse_semver(clause)) != 0:\n                return False\n    return True\n"
+    }
+  ],
+  "mock_claude_output": "Completed 05_py_semver_range_matcher (matches_range)."
+}
