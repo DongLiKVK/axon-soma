@@ -1,0 +1,193 @@
+{
+  "crate_dependency_rules": {
+    "axon-budget": [
+      "axon-protocol"
+    ],
+    "axon-cache": [
+      "axon-protocol"
+    ],
+    "axon-client-context": [
+      "axon-budget",
+      "axon-cache",
+      "axon-live-cut",
+      "axon-memory",
+      "axon-ops-adapter",
+      "axon-protocol",
+      "axon-session"
+    ],
+    "axon-gateway": [
+      "axon-budget",
+      "axon-cache",
+      "axon-client-context",
+      "axon-observability",
+      "axon-protocol"
+    ],
+    "axon-live-cut": [
+      "axon-cache",
+      "axon-protocol",
+      "axon-session"
+    ],
+    "axon-memory": [
+      "axon-protocol"
+    ],
+    "axon-observability": [
+      "axon-protocol"
+    ],
+    "axon-ops-adapter": [
+      "axon-protocol"
+    ],
+    "axon-protocol": [],
+    "axon-session": [
+      "axon-protocol"
+    ],
+    "soma-core": [
+      "axon-budget",
+      "axon-cache",
+      "axon-client-context",
+      "axon-gateway",
+      "axon-live-cut",
+      "axon-memory",
+      "axon-observability",
+      "axon-ops-adapter",
+      "axon-protocol",
+      "axon-session"
+    ],
+    "soma-desktop": [
+      "axon-budget",
+      "axon-protocol",
+      "soma-core"
+    ],
+    "soma-tui": [
+      "axon-budget",
+      "axon-memory",
+      "axon-observability",
+      "axon-protocol",
+      "soma-core"
+    ]
+  },
+  "crate_layers": {
+    "axon-budget": 1,
+    "axon-cache": 1,
+    "axon-client-context": 3,
+    "axon-gateway": 4,
+    "axon-live-cut": 2,
+    "axon-memory": 1,
+    "axon-observability": 1,
+    "axon-ops-adapter": 1,
+    "axon-protocol": 0,
+    "axon-session": 1,
+    "soma-core": 4.5,
+    "soma-desktop": 5,
+    "soma-tui": 5
+  },
+  "file_line_ceilings": {
+    "apps/soma-desktop/src/lib.rs": 448,
+    "apps/soma-desktop/src/main.rs": 411,
+    "apps/soma-desktop/src/server.rs": 827,
+    "apps/soma-tui/src/app.rs": 2416,
+    "apps/soma-tui/src/client.rs": 677,
+    "apps/soma-tui/src/commands/harness.rs": 481,
+    "apps/soma-tui/src/commands/session.rs": 611,
+    "apps/soma-tui/src/composer.rs": 650,
+    "apps/soma-tui/src/event_loop.rs": 1027,
+    "apps/soma-tui/src/palette.rs": 603,
+    "apps/soma-tui/src/ui.rs": 1387,
+    "apps/soma-tui/src/ux.rs": 419,
+    "crates/axon-budget/src/lib.rs": 938,
+    "crates/axon-budget/src/pricing.rs": 486,
+    "crates/axon-budget/src/reconcile.rs": 1200,
+    "crates/axon-client-context/src/orchestrator.rs": 448,
+    "crates/axon-gateway/src/anthropic.rs": 935,
+    "crates/axon-gateway/src/gemini.rs": 541,
+    "crates/axon-gateway/src/lib.rs": 505,
+    "crates/axon-gateway/src/openai.rs": 1432,
+    "crates/axon-gateway/src/router.rs": 556,
+    "crates/axon-gateway/src/transport.rs": 1265,
+    "crates/axon-live-cut/src/condenser.rs": 1038,
+    "crates/axon-live-cut/src/engine.rs": 607,
+    "crates/axon-live-cut/src/planner.rs": 459,
+    "crates/axon-live-cut/src/shadow.rs": 642,
+    "crates/axon-memory/src/evolver.rs": 1536,
+    "crates/axon-memory/src/store.rs": 462,
+    "crates/axon-observability/src/audit_reconcile.rs": 1169,
+    "crates/axon-observability/src/lib.rs": 677,
+    "crates/axon-ops-adapter/src/lib.rs": 1411,
+    "crates/axon-protocol/src/lib.rs": 1848,
+    "crates/axon-session/src/checkpoint.rs": 611,
+    "crates/axon-session/src/ledger.rs": 571,
+    "crates/soma-core/src/bridge/approvals.rs": 1220,
+    "crates/soma-core/src/bridge/compaction.rs": 959,
+    "crates/soma-core/src/bridge/local_subagent.rs": 1049,
+    "crates/soma-core/src/bridge/memory_evolve.rs": 491,
+    "crates/soma-core/src/bridge/mod.rs": 1384,
+    "crates/soma-core/src/bridge/session_ops.rs": 1455,
+    "crates/soma-core/src/bridge/swarm_engine.rs": 1634,
+    "crates/soma-core/src/bridge/tools.rs": 1929,
+    "crates/soma-core/src/bridge/turn.rs": 1795,
+    "crates/soma-core/src/config.rs": 1464,
+    "crates/soma-core/src/doctor.rs": 464,
+    "crates/soma-core/src/engine/budget_guard.rs": 552,
+    "crates/soma-core/src/engine/client.rs": 842,
+    "crates/soma-core/src/engine/swarm.rs": 943,
+    "crates/soma-core/src/engine/types.rs": 1227,
+    "crates/soma-core/src/extensions.rs": 1380,
+    "crates/soma-core/src/headless.rs": 1973,
+    "crates/soma-core/src/hooks_runtime.rs": 804,
+    "crates/soma-core/src/lib.rs": 1193,
+    "crates/soma-core/src/lsp_client.rs": 1536,
+    "crates/soma-core/src/mcp_http.rs": 1419,
+    "crates/soma-core/src/mcp_runtime.rs": 1696,
+    "crates/soma-core/src/migrate.rs": 1259,
+    "crates/soma-core/src/plan_mode.rs": 636,
+    "crates/soma-core/src/process_manager.rs": 964,
+    "crates/soma-core/src/sandbox/env.rs": 486,
+    "crates/soma-core/src/sandbox/guard.rs": 910,
+    "crates/soma-core/src/sandbox/managed.rs": 786,
+    "crates/soma-core/src/sandbox/mod.rs": 1241,
+    "crates/soma-core/src/server.rs": 998,
+    "crates/soma-core/src/skills_discovery.rs": 1649,
+    "crates/soma-core/src/summarizer.rs": 833,
+    "crates/soma-core/src/text_match.rs": 3818,
+    "crates/soma-core/src/web_fetch.rs": 702,
+    "crates/soma-core/src/workspace_ops.rs": 3844
+  },
+  "forbidden_filenames": [
+    "utils.rs",
+    "helpers.rs",
+    "misc.rs",
+    "common.rs",
+    "extra.rs",
+    "part1.rs",
+    "part2.rs",
+    "part3.rs",
+    "part4.rs",
+    "part5.rs",
+    "part6.rs",
+    "part7.rs",
+    "part8.rs",
+    "part9.rs"
+  ],
+  "limits": {
+    "max_prod_crates": 13,
+    "new_prod_file_hard_lines": 400
+  },
+  "scan_roots": [
+    "crates",
+    "apps"
+  ],
+  "schema_version": 1,
+  "test_harness_allowed_deps": [
+    "axon-budget",
+    "axon-cache",
+    "axon-client-context",
+    "axon-gateway",
+    "axon-live-cut",
+    "axon-memory",
+    "axon-observability",
+    "axon-ops-adapter",
+    "axon-protocol",
+    "axon-session"
+  ],
+  "test_harness_crate": "axon-client-tests",
+  "test_harness_dir": "tests"
+}
