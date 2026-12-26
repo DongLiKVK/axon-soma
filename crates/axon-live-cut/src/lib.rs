@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod condenser;
 mod engine;
 mod guard;
 mod ingress;
@@ -11,6 +12,7 @@ mod summarizer;
 #[cfg(test)]
 mod tests;
 
+pub use condenser::*;
 pub use engine::*;
 pub use guard::*;
 pub use ingress::*;

@@ -2554,6 +2554,7 @@ struct PreparedEdit {
     old_text: String,
     new_text: String,
     edit_count: usize,
+    normalized_indent_matches: usize,
 }
 
 fn parse_replace_hunk(item: &Value, context: &str) -> Result<ReplaceHunk, SomaError> {
@@ -2621,6 +2622,7 @@ fn prepare_single_file_hunks(
         old_text,
         new_text: result.new_text,
         edit_count: result.applied_replacements,
+        normalized_indent_matches: result.normalized_indent_matches,
     })
 }
 
@@ -2683,10 +2685,17 @@ fn exec_edit_file(root: &Path, args: &Value) -> Result<(String, String), SomaErr
         .map_err(|err| SomaError::Io(format!("write '{}' failed: {err}", prepared.rel)))?;
     let diff =
         build_multi_hunk_unified_diff(&prepared.rel, &prepared.old_text, &prepared.new_text, 3);
-    let summary = format!(
-        "Applied {} edit(s) to {}",
-        prepared.edit_count, prepared.rel
-    );
+    let summary = if prepared.normalized_indent_matches > 0 {
+        format!(
+            "Applied {} edit(s) to {} [normalized_indent_match={}]",
+            prepared.edit_count, prepared.rel, prepared.normalized_indent_matches
+        )
+    } else {
+        format!(
+            "Applied {} edit(s) to {}",
+            prepared.edit_count, prepared.rel
+        )
+    };
     Ok((summary, diff))
 }
 
@@ -2694,6 +2703,7 @@ fn exec_multi_replace(root: &Path, args: &Value) -> Result<(String, String), Som
     // Validate and compute ALL files in memory before touching disk.
     let prepared = prepare_multi_replace(root, args)?;
     let mut total_replacements = 0usize;
+    let mut total_normalized = 0usize;
     let mut diffs = Vec::with_capacity(prepared.len());
     let file_count = prepared.len();
 
@@ -2701,14 +2711,20 @@ fn exec_multi_replace(root: &Path, args: &Value) -> Result<(String, String), Som
         fs::write(&edit.target, edit.new_text.as_bytes())
             .map_err(|err| SomaError::Io(format!("write '{}' failed: {err}", edit.rel)))?;
         total_replacements += edit.edit_count;
+        total_normalized += edit.normalized_indent_matches;
         let diff = build_multi_hunk_unified_diff(&edit.rel, &edit.old_text, &edit.new_text, 3);
         if !diff.is_empty() {
             diffs.push(diff);
         }
     }
 
-    let summary =
-        format!("Applied {total_replacements} replacement(s) across {file_count} file(s)");
+    let summary = if total_normalized > 0 {
+        format!(
+            "Applied {total_replacements} replacement(s) across {file_count} file(s) [normalized_indent_match={total_normalized}]"
+        )
+    } else {
+        format!("Applied {total_replacements} replacement(s) across {file_count} file(s)")
+    };
     Ok((summary, diffs.join("\n")))
 }
 

@@ -842,8 +842,6 @@ async fn progressive_round1_cuts_schema_bytes_by_at_least_40_percent() {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    let mut expected_core_sorted = expected_core.clone();
-    expected_core_sorted.sort();
     let plan_core_names: Vec<String> = prog_out
         .plan
         .active_tools
@@ -851,7 +849,7 @@ async fn progressive_round1_cuts_schema_bytes_by_at_least_40_percent() {
         .map(|t| t.name.clone())
         .collect();
     assert_eq!(plan_core_names, expected_core);
-    assert_eq!(prog_names, expected_core_sorted);
+    assert_eq!(prog_names, expected_core);
     assert_eq!(prog_out.plan.active_tools.len(), 9);
     assert!(full_out.plan.active_tools.len() >= 25);
 
@@ -909,15 +907,22 @@ async fn load_tools_activates_lsp_and_subagent_tools_and_executes_seamlessly() {
     // Round 0 had only core 9 tools.
     assert_eq!(extract_tool_names(&captured[0]).len(), 9);
 
-    // Round 1 wire payload contains all 9 core tools + 2 activated tools (sorted deterministically by gateway).
+    // Round 1 wire payload preserves core 9 tools verbatim and appends 2 activated tools in order.
     let r1_names = extract_tool_names(&captured[1]);
     let mut expected_r1: Vec<String> = PROGRESSIVE_CORE_TOOLS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     expected_r1.extend(["lsp_diagnostics".to_string(), "subagent_status".to_string()]);
-    expected_r1.sort();
     assert_eq!(r1_names, expected_r1);
+
+    let r0_tools = captured[0]["tools"].as_array().expect("r0 tools array");
+    let r1_tools = captured[1]["tools"].as_array().expect("r1 tools array");
+    assert_eq!(
+        serde_json::to_vec(r0_tools).expect("serialize r0 tools"),
+        serde_json::to_vec(&r1_tools[..9]).expect("serialize r1 core prefix"),
+        "core 9 tool schemas must remain 100% byte-identical after load_tools"
+    );
 
     // Bridge-level effective order strictly appends sorted activated tools after the 9 core tools.
     let eff = bridge

@@ -5,6 +5,7 @@
 
 mod anthropic;
 mod gemini;
+#[allow(dead_code)]
 mod hardening;
 mod openai;
 mod router;
@@ -23,6 +24,21 @@ pub use router::*;
 pub use rustls;
 pub use tokio_rustls;
 pub use transport::*;
+
+/// Preserves upstream `PromptPlan.active_tools` order (append-only for KV-cache prefix
+/// stability) while deduplicating repeated tool names by keeping the first occurrence.
+pub(crate) fn preserve_tools_append_only(
+    schemas: &[axon_protocol::ToolSchema],
+) -> Vec<&axon_protocol::ToolSchema> {
+    let mut seen = std::collections::HashSet::with_capacity(schemas.len());
+    let mut out = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        if seen.insert(schema.name.as_str()) {
+            out.push(schema);
+        }
+    }
+    out
+}
 
 /// Default upper bound (in bytes) for a single SSE line or accumulated SSE frame payload.
 pub const DEFAULT_MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;

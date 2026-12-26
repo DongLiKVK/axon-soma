@@ -17,11 +17,11 @@ use tokio::time::timeout;
 use crate::hardening::{
     MAX_ERROR_BODY_BYTES, MAX_TOOL_CALL_INDEX, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum,
     canonicalize_json_value, parse_nested_u64, parse_optional_u64, parse_tool_arguments_object,
-    parse_tool_index, sort_tools_deterministically, validate_inline_image_attachments,
+    parse_tool_index, validate_inline_image_attachments,
 };
 use crate::{
     CancelToken, GatewayClient, GatewayError, SseDecoder, extract_retry_after, http_status_error,
-    is_retryable_error, is_retryable_status, sleep_with_cancel,
+    is_retryable_error, is_retryable_status, preserve_tools_append_only, sleep_with_cancel,
 };
 
 /// Derives a deterministic OpenAI `prompt_cache_key` from `plan.session_id` and the first
@@ -591,7 +591,7 @@ impl GatewayClient {
 }
 
 fn build_openai_tools(schemas: &[ToolSchema]) -> Vec<OpenAiToolDef<'_>> {
-    sort_tools_deterministically(schemas)
+    preserve_tools_append_only(schemas)
         .into_iter()
         .map(|s| OpenAiToolDef {
             kind: "function",
@@ -1065,7 +1065,7 @@ fn build_openai_responses_payload(req: &GatewayRequest, prompt_cache_key_enabled
     obj.insert("input".to_string(), Value::Array(input));
     obj.insert("stream".to_string(), json!(true));
     if !req.plan.active_tools.is_empty() {
-        let tools: Vec<Value> = sort_tools_deterministically(&req.plan.active_tools)
+        let tools: Vec<Value> = preserve_tools_append_only(&req.plan.active_tools)
             .into_iter()
             .map(|s| {
                 json!({

@@ -14,12 +14,12 @@ use tokio::time::timeout;
 
 use crate::hardening::{
     MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
-    parse_optional_u64, parse_tool_arguments_object, sort_tools_deterministically,
-    validate_inline_image_attachments,
+    parse_optional_u64, parse_tool_arguments_object, validate_inline_image_attachments,
 };
 use crate::{
     CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, SseDecoder, extract_retry_after,
-    http_status_error, is_retryable_error, is_retryable_status, sleep_with_cancel,
+    http_status_error, is_retryable_error, is_retryable_status, preserve_tools_append_only,
+    sleep_with_cancel,
 };
 
 #[derive(Debug, Default)]
@@ -341,7 +341,7 @@ pub(crate) fn build_gemini_payload(req: &GatewayRequest) -> Value {
     obj.insert("contents".to_string(), Value::Array(contents));
 
     if !req.plan.active_tools.is_empty() {
-        let decls: Vec<Value> = sort_tools_deterministically(&req.plan.active_tools)
+        let decls: Vec<Value> = preserve_tools_append_only(&req.plan.active_tools)
             .into_iter()
             .map(|s| {
                 json!({

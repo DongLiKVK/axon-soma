@@ -1200,6 +1200,7 @@ fn compute_hunk_header(
 // ============================================================================
 
 const LINE_HINT_TOLERANCE: usize = 5;
+const CLOSEST_SNIPPET_CONTEXT_LINES: usize = 5;
 const MAX_CLOSEST_WINDOWS: usize = 5_000;
 const MAX_SNIPPET_LINE_CHARS: usize = 160;
 const MAX_REPORTED_MATCH_LOCATIONS: usize = 12;
@@ -1233,6 +1234,7 @@ pub struct MultiReplaceResult {
     pub new_text: String,
     pub applied_replacements: usize,
     pub line_ending: LineEnding,
+    pub normalized_indent_matches: usize,
 }
 
 /// Detects whether `text` predominantly uses `\r\n` (CRLF) or `\n` (LF) line endings.
@@ -1382,9 +1384,38 @@ fn jaccard_score<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64
     }
 }
 
-fn find_closest_snippet(lines: &[&str], target: &str, line_hint: Option<usize>) -> String {
+struct ClosestSnippet {
+    best_start_1: usize,
+    best_end_1: usize,
+    ctx_start_1: usize,
+    ctx_end_1: usize,
+    snippet: String,
+}
+
+impl ClosestSnippet {
+    fn format_hint(&self) -> String {
+        format!(
+            "Closest match hint: L{}..=L{} (showing ±{CLOSEST_SNIPPET_CONTEXT_LINES} lines L{}..=L{}; retry with start_line={}, end_line={}):\n{}",
+            self.best_start_1,
+            self.best_end_1,
+            self.ctx_start_1,
+            self.ctx_end_1,
+            self.best_start_1,
+            self.best_end_1,
+            self.snippet
+        )
+    }
+}
+
+fn find_closest_snippet(lines: &[&str], target: &str, line_hint: Option<usize>) -> ClosestSnippet {
     if lines.is_empty() {
-        return "(file is empty)".to_string();
+        return ClosestSnippet {
+            best_start_1: 1,
+            best_end_1: 1,
+            ctx_start_1: 1,
+            ctx_end_1: 1,
+            snippet: "(file is empty)".to_string(),
+        };
     }
 
     let target_line_count = target.lines().count().clamp(1, 12);
@@ -1427,9 +1458,215 @@ fn find_closest_snippet(lines: &[&str], target: &str, line_hint: Option<usize>) 
         }
     }
 
-    let ctx_start_1 = best_start.saturating_sub(1) + 1;
-    let ctx_end_1 = (best_start + win_size + 1).min(lines.len());
-    format_line_window(lines, ctx_start_1, ctx_end_1)
+    let best_start_1 = best_start + 1;
+    let best_end_1 = (best_start + win_size).min(lines.len());
+    let ctx_start_1 = best_start_1
+        .saturating_sub(CLOSEST_SNIPPET_CONTEXT_LINES)
+        .max(1);
+    let ctx_end_1 = (best_end_1 + CLOSEST_SNIPPET_CONTEXT_LINES).min(lines.len());
+    ClosestSnippet {
+        best_start_1,
+        best_end_1,
+        ctx_start_1,
+        ctx_end_1,
+        snippet: format_line_window(lines, ctx_start_1, ctx_end_1),
+    }
+}
+
+fn split_leading_ws(line: &str) -> (&str, &str) {
+    let split = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    (&line[..split], &line[split..])
+}
+
+fn trim_trailing_horiz_ws(line: &str) -> &str {
+    line.trim_end_matches([' ', '\t'])
+}
+
+fn longest_common_ws_prefix<'a>(indents: &[&'a str]) -> &'a str {
+    let Some(first) = indents.first() else {
+        return "";
+    };
+    let mut prefix_len = first.len();
+    for ind in &indents[1..] {
+        let mut common = 0usize;
+        let max_len = prefix_len.min(ind.len());
+        let fb = first.as_bytes();
+        let ib = ind.as_bytes();
+        while common < max_len && fb[common] == ib[common] {
+            common += 1;
+        }
+        prefix_len = common;
+    }
+    &first[..prefix_len]
+}
+
+fn reindent_replacement(lf_new: &str, old_common: &str, file_common: &str) -> String {
+    if old_common == file_common {
+        return lf_new.to_string();
+    }
+    let had_trailing_nl = lf_new.ends_with('\n');
+    let body = if had_trailing_nl {
+        &lf_new[..lf_new.len() - 1]
+    } else {
+        lf_new
+    };
+    if body.is_empty() {
+        return lf_new.to_string();
+    }
+
+    let mut out_lines = Vec::new();
+    for line in body.split('\n') {
+        if trim_trailing_horiz_ws(line).is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        let stripped = if let Some(rest) = line.strip_prefix(old_common) {
+            rest
+        } else {
+            let common = longest_common_ws_prefix(&[line, old_common]).len();
+            &line[common..]
+        };
+        out_lines.push(format!("{file_common}{stripped}"));
+    }
+
+    let mut joined = out_lines.join("\n");
+    if had_trailing_nl {
+        joined.push('\n');
+    }
+    joined
+}
+
+struct NormalizedCandidate {
+    start_byte: usize,
+    end_byte: usize,
+    start_line: usize,
+    end_line: usize,
+    old_common: String,
+    file_common: String,
+}
+
+fn find_normalized_indent_matches(
+    lf_text: &str,
+    lf_lines: &[&str],
+    line_starts: &[usize],
+    lf_old: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Vec<NormalizedCandidate> {
+    if !lf_old.chars().any(|c| !c.is_whitespace()) {
+        return Vec::new();
+    }
+    let had_trailing_nl = lf_old.ends_with('\n');
+    let old_body = if had_trailing_nl {
+        &lf_old[..lf_old.len() - 1]
+    } else {
+        lf_old
+    };
+    let old_lines: Vec<&str> = old_body.split('\n').collect();
+    if old_lines.is_empty() || old_lines.len() > lf_lines.len() {
+        return Vec::new();
+    }
+
+    let old_trimmed: Vec<&str> = old_lines
+        .iter()
+        .map(|l| trim_trailing_horiz_ws(l))
+        .collect();
+    let old_parsed: Vec<Option<(&str, &str)>> = old_trimmed
+        .iter()
+        .map(|l| {
+            if l.is_empty() {
+                None
+            } else {
+                Some(split_leading_ws(l))
+            }
+        })
+        .collect();
+    let old_indents: Vec<&str> = old_parsed
+        .iter()
+        .filter_map(|p| p.map(|(i, _)| i))
+        .collect();
+    if old_indents.is_empty() {
+        return Vec::new();
+    }
+    let old_common = longest_common_ws_prefix(&old_indents);
+
+    let max_start = lf_lines.len() - old_lines.len();
+    let mut matches = Vec::new();
+
+    for i in 0..=max_start {
+        let cand_start_1 = i + 1;
+        let cand_end_1 = i + old_lines.len();
+        let in_scope = match (start_line, end_line) {
+            (Some(s), Some(e)) => cand_start_1 >= s && cand_end_1 <= e,
+            (Some(s), None) => cand_start_1.abs_diff(s) <= LINE_HINT_TOLERANCE,
+            (None, Some(e)) => cand_end_1 <= e,
+            (None, None) => true,
+        };
+        if !in_scope {
+            continue;
+        }
+
+        let mut body_ok = true;
+        let mut file_indents: Vec<&str> = Vec::with_capacity(old_indents.len());
+        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(old_indents.len());
+
+        for offset in 0..old_lines.len() {
+            let f_trimmed = trim_trailing_horiz_ws(lf_lines[i + offset]);
+            match old_parsed[offset] {
+                None => {
+                    if !f_trimmed.is_empty() {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                Some((o_ind, o_code)) => {
+                    if f_trimmed.is_empty() {
+                        body_ok = false;
+                        break;
+                    }
+                    let (f_ind, f_code) = split_leading_ws(f_trimmed);
+                    if f_code != o_code {
+                        body_ok = false;
+                        break;
+                    }
+                    file_indents.push(f_ind);
+                    pairs.push((o_ind, f_ind));
+                }
+            }
+        }
+        if !body_ok {
+            continue;
+        }
+
+        let file_common = longest_common_ws_prefix(&file_indents);
+        let rel_ok = pairs
+            .iter()
+            .all(|(o_ind, f_ind)| o_ind[old_common.len()..] == f_ind[file_common.len()..]);
+        if !rel_ok {
+            continue;
+        }
+
+        let start_byte = line_starts[i];
+        let last_line_idx = i + old_lines.len() - 1;
+        let mut end_byte = line_starts[last_line_idx] + lf_lines[last_line_idx].len();
+        if had_trailing_nl && end_byte < lf_text.len() && lf_text.as_bytes()[end_byte] == b'\n' {
+            end_byte += 1;
+        }
+
+        matches.push(NormalizedCandidate {
+            start_byte,
+            end_byte,
+            start_line: cand_start_1,
+            end_line: cand_end_1,
+            old_common: old_common.to_string(),
+            file_common: file_common.to_string(),
+        });
+    }
+
+    matches
 }
 
 /// Validates and applies a batch of search-and-replace hunks atomically in memory.
@@ -1457,6 +1694,7 @@ pub fn apply_multi_replace(
     };
 
     let mut resolved_spans: Vec<(usize, usize, String, usize)> = Vec::new();
+    let mut normalized_indent_matches = 0usize;
 
     for (idx, hunk) in hunks.iter().enumerate() {
         if hunk.old_str.is_empty() {
@@ -1481,6 +1719,8 @@ pub fn apply_multi_replace(
 
         let lf_old = normalize_to_lf(&hunk.old_str);
         let lf_new = normalize_to_lf(&hunk.new_str);
+        let allow_normalized_fallback =
+            !hunk.replace_all && hunk.expected_occurrences.is_none_or(|n| n == 1);
 
         let all_matches: Vec<(usize, usize, usize, usize)> = lf_text
             .match_indices(&lf_old)
@@ -1493,6 +1733,40 @@ pub fn apply_multi_replace(
             })
             .collect();
 
+        let try_normalized = |s_opt: Option<usize>,
+                              e_opt: Option<usize>|
+         -> Result<Option<(usize, usize, String)>, String> {
+            if !allow_normalized_fallback {
+                return Ok(None);
+            }
+            let cands = find_normalized_indent_matches(
+                &lf_text,
+                &lf_lines,
+                &line_starts,
+                &lf_old,
+                s_opt,
+                e_opt,
+            );
+            match cands.len() {
+                0 => Ok(None),
+                1 => {
+                    let c = &cands[0];
+                    let reindented = reindent_replacement(&lf_new, &c.old_common, &c.file_common);
+                    Ok(Some((c.start_byte, c.end_byte, reindented)))
+                }
+                n => {
+                    let locs: Vec<(usize, usize, usize, usize)> = cands
+                        .iter()
+                        .map(|c| (c.start_byte, c.end_byte, c.start_line, c.end_line))
+                        .collect();
+                    Err(format!(
+                        "hunk[{idx}]: 'old_str' matched {n} times after whitespace/indent normalization in '{path}'; provide more context or start_line/end_line:\n{}",
+                        format_match_locations(&locs, &lf_lines)
+                    ))
+                }
+            }
+        };
+
         let selected: Vec<(usize, usize, usize, usize)> = match (hunk.start_line, hunk.end_line) {
             (Some(s), Some(e)) => {
                 let in_win: Vec<_> = all_matches
@@ -1501,6 +1775,11 @@ pub fn apply_multi_replace(
                     .filter(|&(_, _, ml_start, ml_end)| ml_start >= s && ml_end <= e)
                     .collect();
                 if in_win.is_empty() {
+                    if let Some((sb, eb, rep)) = try_normalized(Some(s), Some(e))? {
+                        normalized_indent_matches += 1;
+                        resolved_spans.push((sb, eb, rep, idx));
+                        continue;
+                    }
                     let window = format_line_window(&lf_lines, s, e);
                     let mut msg = format!(
                         "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
@@ -1514,6 +1793,10 @@ pub fn apply_multi_replace(
                         );
                     }
                     let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
+                    if all_matches.is_empty() {
+                        let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                        let _ = write!(msg, "\n{}", closest.format_hint());
+                    }
                     return Err(msg);
                 }
                 in_win
@@ -1540,7 +1823,7 @@ pub fn apply_multi_replace(
                                 format_match_locations(&all_matches, &lf_lines)
                             );
                         }
-                        let _ = write!(msg, "\nClosest lines:\n{closest}");
+                        let _ = write!(msg, "\n{}", closest.format_hint());
                         return Err(msg);
                     }
                     from_line
@@ -1551,6 +1834,11 @@ pub fn apply_multi_replace(
                         .filter(|&(_, _, ml_start, _)| ml_start.abs_diff(s) <= LINE_HINT_TOLERANCE)
                         .collect();
                     if near.is_empty() {
+                        if let Some((sb, eb, rep)) = try_normalized(Some(s), None)? {
+                            normalized_indent_matches += 1;
+                            resolved_spans.push((sb, eb, rep, idx));
+                            continue;
+                        }
                         let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
                         let mut msg = format!(
                             "hunk[{idx}]: 'old_str' not found near line L{s} (+/-{LINE_HINT_TOLERANCE}) in '{path}'."
@@ -1563,7 +1851,7 @@ pub fn apply_multi_replace(
                                 format_match_locations(&all_matches, &lf_lines)
                             );
                         }
-                        let _ = write!(msg, "\nClosest lines:\n{closest}");
+                        let _ = write!(msg, "\n{}", closest.format_hint());
                         return Err(msg);
                     }
                     if near.len() > 1 {
@@ -1585,6 +1873,11 @@ pub fn apply_multi_replace(
                     .filter(|&(_, _, _, ml_end)| ml_end <= e)
                     .collect();
                 if before.is_empty() {
+                    if let Some((sb, eb, rep)) = try_normalized(None, Some(e))? {
+                        normalized_indent_matches += 1;
+                        resolved_spans.push((sb, eb, rep, idx));
+                        continue;
+                    }
                     let closest = find_closest_snippet(&lf_lines, &lf_old, Some(e));
                     let mut msg = format!(
                         "hunk[{idx}]: 'old_str' not found at or before line L{e} in '{path}'."
@@ -1597,12 +1890,21 @@ pub fn apply_multi_replace(
                             format_match_locations(&all_matches, &lf_lines)
                         );
                     }
-                    let _ = write!(msg, "\nClosest lines:\n{closest}");
+                    let _ = write!(msg, "\n{}", closest.format_hint());
                     return Err(msg);
                 }
                 before
             }
-            (None, None) => all_matches,
+            (None, None) => {
+                if all_matches.is_empty()
+                    && let Some((sb, eb, rep)) = try_normalized(None, None)?
+                {
+                    normalized_indent_matches += 1;
+                    resolved_spans.push((sb, eb, rep, idx));
+                    continue;
+                }
+                all_matches
+            }
         };
 
         if let Some(expected) = hunk.expected_occurrences {
@@ -1610,7 +1912,8 @@ pub fn apply_multi_replace(
                 if selected.is_empty() {
                     let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
                     return Err(format!(
-                        "hunk[{idx}]: 'old_str' not found in '{path}' (expected {expected} occurrence(s)).\nClosest lines:\n{closest}"
+                        "hunk[{idx}]: 'old_str' not found in '{path}' (expected {expected} occurrence(s)).\n{}",
+                        closest.format_hint()
                     ));
                 }
                 return Err(format!(
@@ -1623,13 +1926,15 @@ pub fn apply_multi_replace(
             if selected.is_empty() {
                 let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
                 return Err(format!(
-                    "hunk[{idx}]: 'old_str' not found in '{path}'.\nClosest lines:\n{closest}"
+                    "hunk[{idx}]: 'old_str' not found in '{path}'.\n{}",
+                    closest.format_hint()
                 ));
             }
         } else if selected.is_empty() {
             let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
             return Err(format!(
-                "hunk[{idx}]: 'old_str' not found in '{path}'.\nClosest lines:\n{closest}"
+                "hunk[{idx}]: 'old_str' not found in '{path}'.\n{}",
+                closest.format_hint()
             ));
         } else if selected.len() > 1 {
             return Err(format!(
@@ -1668,6 +1973,7 @@ pub fn apply_multi_replace(
         new_text,
         applied_replacements: resolved_spans.len(),
         line_ending,
+        normalized_indent_matches,
     })
 }
 
@@ -3182,6 +3488,116 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("not found"));
         assert!(err.contains("L2:     let count = 42;"));
+        assert!(err.contains("start_line=2, end_line=2"));
+    }
+
+    #[test]
+    fn multi_replace_exact_match_reports_zero_normalized_matches() {
+        let orig = "fn main() {\n    let x = 1;\n}\n";
+        let res = apply_multi_replace(
+            "main.rs",
+            orig,
+            &[ReplaceHunk {
+                old_str: "    let x = 1;".to_string(),
+                new_str: "    let x = 2;".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(res.normalized_indent_matches, 0);
+        assert_eq!(res.new_text, "fn main() {\n    let x = 2;\n}\n");
+    }
+
+    #[test]
+    fn multi_replace_heals_unique_indent_and_trailing_ws_and_reindents() {
+        let orig = "fn run() {\n    if ready {   \n        step_a();\t\n    }\n}\n";
+        let res = apply_multi_replace(
+            "run.rs",
+            orig,
+            &[ReplaceHunk {
+                old_str: "if ready {\n    step_a();\n}".to_string(),
+                new_str: "if ready {\n    step_a();\n\n    step_b();\n}".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(res.normalized_indent_matches, 1);
+        assert_eq!(
+            res.new_text,
+            "fn run() {\n    if ready {\n        step_a();\n\n        step_b();\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn multi_replace_rejects_multiple_normalized_candidates_and_broken_relative_indent() {
+        let dup = "fn a() {\n    let k = 1;\n}\nfn b() {\n        let k = 1;\n}\n";
+        let err = apply_multi_replace(
+            "dup.rs",
+            dup,
+            &[ReplaceHunk {
+                old_str: "          let k = 1;".to_string(),
+                new_str: "          let k = 2;".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("matched 2 times after whitespace/indent normalization"));
+        assert!(err.contains("L2:") && err.contains("L5:"));
+
+        let nested = "fn a() {\n    if x {\n        y();\n    }\n}\n";
+        let err_rel = apply_multi_replace(
+            "nested.rs",
+            nested,
+            &[ReplaceHunk {
+                old_str: "if x {\ny();\n}".to_string(),
+                new_str: "if x {\nz();\n}".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err_rel.contains("not found"));
+    }
+
+    #[test]
+    fn multi_replace_miss_returns_plus_minus_five_line_window_and_hint() {
+        let mut lines = Vec::new();
+        for i in 1..=25 {
+            if i == 12 {
+                lines.push("    let special_timeout_ms = 4200;".to_string());
+            } else {
+                lines.push(format!("    let line_{i} = {i};"));
+            }
+        }
+        let orig = format!("{}\n", lines.join("\n"));
+        let err = apply_multi_replace(
+            "cfg.rs",
+            &orig,
+            &[ReplaceHunk {
+                old_str: "let special_timeout_ms = 9999;".to_string(),
+                new_str: "let special_timeout_ms = 8000;".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("start_line=12, end_line=12"));
+        assert!(err.contains("L7:") && err.contains("L12:") && err.contains("L17:"));
+        assert!(!err.contains("L6:"));
+        assert!(!err.contains("L18:"));
     }
 
     // ---- 6. extract_symbols tests ----

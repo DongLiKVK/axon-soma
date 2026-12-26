@@ -312,7 +312,7 @@ async fn openai_chat_tool_permutation_and_crlf_produce_identical_wire_bytes() {
             vec![],
         )],
         vec![],
-        vec![t_grep, t_read_2],
+        vec![t_read_2, t_grep],
     );
     plan_2.prefix_sha256 = plan_1.prefix_sha256.clone();
 
@@ -331,12 +331,12 @@ async fn openai_chat_tool_permutation_and_crlf_produce_identical_wire_bytes() {
     assert_eq!(cap.len(), 2);
     assert_eq!(
         cap[0].1, cap[1].1,
-        "wire bytes must match identically across tool permutations, schema key orders, and CRLF/LF"
+        "wire bytes must match identically across schema key orders and CRLF/LF while preserving append-only tool order"
     );
 
     let parsed: Value = serde_json::from_slice(&cap[0].1).expect("json");
-    assert_eq!(parsed["tools"][0]["function"]["name"], "grep_search");
-    assert_eq!(parsed["tools"][1]["function"]["name"], "read_file");
+    assert_eq!(parsed["tools"][0]["function"]["name"], "read_file");
+    assert_eq!(parsed["tools"][1]["function"]["name"], "grep_search");
 
     server.abort();
 }
@@ -385,8 +385,8 @@ async fn openai_responses_emits_prompt_cache_key_and_sorted_tools() {
     let p_off: Value = serde_json::from_slice(&cap[1].1).expect("json");
     assert_eq!(p_on["prompt_cache_key"], json!(expected_key));
     assert!(p_off.get("prompt_cache_key").is_none());
-    assert_eq!(p_on["tools"][0]["name"], "alpha_tool");
-    assert_eq!(p_on["tools"][1]["name"], "zebra_tool");
+    assert_eq!(p_on["tools"][0]["name"], "zebra_tool");
+    assert_eq!(p_on["tools"][1]["name"], "alpha_tool");
 
     server.abort();
 }
@@ -486,10 +486,10 @@ async fn anthropic_three_tier_breakpoints_tools_system_and_tail_cap_four() {
     let payload: Value = serde_json::from_slice(&cap[0].1).expect("json");
     assert_eq!(count_all_cache_control(&payload), 4);
 
-    // Tier 1: sorted tools tail (zeta_tool)
-    assert_eq!(payload["tools"][0]["name"], "read_file");
+    // Tier 1: append-only tools tail (read_file)
+    assert_eq!(payload["tools"][0]["name"], "zeta_tool");
     assert!(payload["tools"][0].get("cache_control").is_none());
-    assert_eq!(payload["tools"][1]["name"], "zeta_tool");
+    assert_eq!(payload["tools"][1]["name"], "read_file");
     assert_eq!(payload["tools"][1]["cache_control"]["type"], "ephemeral");
 
     // Tier 2: system tail (sys-2)
@@ -717,8 +717,8 @@ async fn gemini_sorts_function_declarations_and_stabilizes_system_instruction() 
         )],
         vec![],
         vec![
-            mk_tool("alpha", json!({"type": "object"})),
             mk_tool("zeta", Value::Object(schema_2)),
+            mk_tool("alpha", json!({"type": "object"})),
         ],
     );
 
@@ -752,11 +752,11 @@ async fn gemini_sorts_function_declarations_and_stabilizes_system_instruction() 
     );
     assert_eq!(
         payload["tools"][0]["functionDeclarations"][0]["name"],
-        "alpha"
+        "zeta"
     );
     assert_eq!(
         payload["tools"][0]["functionDeclarations"][1]["name"],
-        "zeta"
+        "alpha"
     );
 
     let raw = std::str::from_utf8(&cap[0].1).expect("utf8");
@@ -1334,4 +1334,238 @@ async fn router_does_not_failover_on_non_retryable_4xx_or_cancel_and_redacts_sec
 
     srv_400.abort();
     srv_fb.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Append-Only Tools Prefix Stability (OpenAI / Responses / Anthropic / Gemini)
+// ---------------------------------------------------------------------------
+
+const CORE_NINE_TOOLS: &[&str] = &[
+    "list_files",
+    "read_file",
+    "list_symbols",
+    "glob_files",
+    "search_text",
+    "edit_file",
+    "multi_replace",
+    "run_command",
+    "load_tools",
+];
+
+fn core_nine_schemas() -> Vec<ToolSchema> {
+    CORE_NINE_TOOLS
+        .iter()
+        .map(|name| mk_tool(name, json!({"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "number"}}})))
+        .collect()
+}
+
+fn extended_with_dup_schemas() -> Vec<ToolSchema> {
+    let mut tools = core_nine_schemas();
+    tools.push(mk_tool("lsp_diagnostics", json!({"type": "object"})));
+    // Duplicate of an existing core tool must be deduplicated keeping the first occurrence.
+    tools.push(mk_tool(
+        "read_file",
+        json!({"type": "object", "properties": {"dup": {"type": "boolean"}}}),
+    ));
+    tools.push(mk_tool("ask_user", json!({"type": "object"})));
+    tools
+}
+
+fn expected_append_only_names() -> Vec<&'static str> {
+    let mut names = CORE_NINE_TOOLS.to_vec();
+    names.extend(["lsp_diagnostics", "ask_user"]);
+    names
+}
+
+#[tokio::test]
+async fn append_only_tools_prefix_bytes_identical_across_openai_chat_and_responses() {
+    let (base_url, captured, server) = spawn_capture_server(|path, _| {
+        if path.ends_with("/responses") {
+            ok_sse("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"gpt-5\"}}\n\n")
+        } else {
+            ok_sse("data: {\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }
+    })
+    .await;
+
+    let sys = vec![CanonicalSegment::new(
+        "s0",
+        SegmentKind::System,
+        TrustTier::User,
+        true,
+        "System",
+        vec![],
+    )];
+    let plan_core = mk_plan("sess-ao-oai", sys.clone(), vec![], core_nine_schemas());
+    let plan_ext = mk_plan("sess-ao-oai", sys, vec![], extended_with_dup_schemas());
+
+    let client =
+        GatewayClient::new(cfg_with_secret("oai", base_url, "gpt-5", "sk-test")).expect("client");
+
+    // OpenAI Chat
+    client
+        .send_openai_chat_stream(&mk_request(plan_core.clone(), "gpt-5"), |_| {})
+        .await
+        .expect("chat core");
+    client
+        .send_openai_chat_stream(&mk_request(plan_ext.clone(), "gpt-5"), |_| {})
+        .await
+        .expect("chat ext");
+
+    // OpenAI Responses
+    client
+        .send_openai_responses_stream_cancellable(&mk_request(plan_core, "gpt-5"), None, |_| {})
+        .await
+        .expect("resp core");
+    client
+        .send_openai_responses_stream_cancellable(&mk_request(plan_ext, "gpt-5"), None, |_| {})
+        .await
+        .expect("resp ext");
+
+    let cap = captured.lock().expect("lock");
+    assert_eq!(cap.len(), 4);
+
+    // Chat checks
+    let chat_c: Value = serde_json::from_slice(&cap[0].1).expect("json");
+    let chat_e: Value = serde_json::from_slice(&cap[1].1).expect("json");
+    let chat_c_arr = chat_c["tools"].as_array().expect("chat core tools");
+    let chat_e_arr = chat_e["tools"].as_array().expect("chat ext tools");
+    let chat_names: Vec<&str> = chat_e_arr
+        .iter()
+        .map(|t| t["function"]["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(chat_names, expected_append_only_names());
+    assert_eq!(
+        serde_json::to_vec(chat_c_arr).expect("ser"),
+        serde_json::to_vec(&chat_e_arr[..9]).expect("ser"),
+        "OpenAI Chat tools[0..9] bytes must be 100% identical after load_tools"
+    );
+
+    // Responses checks
+    let resp_c: Value = serde_json::from_slice(&cap[2].1).expect("json");
+    let resp_e: Value = serde_json::from_slice(&cap[3].1).expect("json");
+    let resp_c_arr = resp_c["tools"].as_array().expect("resp core tools");
+    let resp_e_arr = resp_e["tools"].as_array().expect("resp ext tools");
+    let resp_names: Vec<&str> = resp_e_arr
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(resp_names, expected_append_only_names());
+    assert_eq!(
+        serde_json::to_vec(resp_c_arr).expect("ser"),
+        serde_json::to_vec(&resp_e_arr[..9]).expect("ser"),
+        "OpenAI Responses tools[0..9] bytes must be 100% identical after load_tools"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn append_only_tools_prefix_bytes_identical_on_anthropic_and_gemini() {
+    let (base_url, captured, server) = spawn_capture_server(|path, _| {
+        if path.contains("messages") {
+            ok_sse("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        } else {
+            ok_sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+        }
+    })
+    .await;
+
+    let sys = vec![
+        CanonicalSegment::new(
+            "s0",
+            SegmentKind::System,
+            TrustTier::User,
+            true,
+            "System",
+            vec![],
+        ),
+        CanonicalSegment::new(
+            "u1",
+            SegmentKind::UserMessage,
+            TrustTier::User,
+            true,
+            "hello",
+            vec![],
+        ),
+    ];
+    let plan_core = mk_plan("sess-ao-ag", sys.clone(), vec![], core_nine_schemas());
+    let plan_ext = mk_plan("sess-ao-ag", sys, vec![], extended_with_dup_schemas());
+
+    let anth_client = GatewayClient::new(cfg_with_secret(
+        "anth",
+        base_url.clone(),
+        "claude-sonnet-4-5",
+        "sk-ant",
+    ))
+    .expect("anth client");
+    anth_client
+        .send_anthropic_messages_stream(&mk_request(plan_core.clone(), "claude-sonnet-4-5"), |_| {})
+        .await
+        .expect("anth core");
+    anth_client
+        .send_anthropic_messages_stream(&mk_request(plan_ext.clone(), "claude-sonnet-4-5"), |_| {})
+        .await
+        .expect("anth ext");
+
+    let gem_client = GatewayClient::new(cfg_with_secret(
+        "gem",
+        format!("{base_url}/v1beta"),
+        "gemini-2.5-pro",
+        "gm-key",
+    ))
+    .expect("gem client");
+    gem_client
+        .send_gemini_stream_cancellable(&mk_request(plan_core, "gemini-2.5-pro"), None, |_| {})
+        .await
+        .expect("gem core");
+    gem_client
+        .send_gemini_stream_cancellable(&mk_request(plan_ext, "gemini-2.5-pro"), None, |_| {})
+        .await
+        .expect("gem ext");
+
+    let cap = captured.lock().expect("lock");
+    assert_eq!(cap.len(), 4);
+
+    // Anthropic checks
+    let anth_c: Value = serde_json::from_slice(&cap[0].1).expect("json");
+    let anth_e: Value = serde_json::from_slice(&cap[1].1).expect("json");
+    let anth_c_arr = anth_c["tools"].as_array().expect("anth core tools");
+    let anth_e_arr = anth_e["tools"].as_array().expect("anth ext tools");
+    let anth_names: Vec<&str> = anth_e_arr
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(anth_names, expected_append_only_names());
+    assert_eq!(anth_e_arr[8]["name"], "load_tools");
+    assert_eq!(anth_e_arr[8]["cache_control"]["type"], "ephemeral");
+    assert_eq!(anth_e_arr[10]["cache_control"]["type"], "ephemeral");
+    assert!(count_all_cache_control(&anth_e) <= 4);
+    assert_eq!(
+        serde_json::to_vec(anth_c_arr).expect("ser"),
+        serde_json::to_vec(&anth_e_arr[..9]).expect("ser"),
+        "Anthropic tools[0..9] bytes (including load_tools cache_control) must be 100% identical after load_tools"
+    );
+
+    // Gemini checks
+    let gem_c: Value = serde_json::from_slice(&cap[2].1).expect("json");
+    let gem_e: Value = serde_json::from_slice(&cap[3].1).expect("json");
+    let gem_c_arr = gem_c["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("gem core decls");
+    let gem_e_arr = gem_e["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("gem ext decls");
+    let gem_names: Vec<&str> = gem_e_arr
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(gem_names, expected_append_only_names());
+    assert_eq!(
+        serde_json::to_vec(gem_c_arr).expect("ser"),
+        serde_json::to_vec(&gem_e_arr[..9]).expect("ser"),
+        "Gemini functionDeclarations[0..9] bytes must be 100% identical after load_tools"
+    );
+
+    server.abort();
 }

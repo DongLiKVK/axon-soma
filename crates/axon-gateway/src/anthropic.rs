@@ -19,12 +19,12 @@ use url::Url;
 use crate::hardening::{
     MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
     parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
-    sort_tools_deterministically, validate_inline_image_attachments,
+    validate_inline_image_attachments,
 };
 use crate::{
     CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, ProviderAuth, SseDecoder,
     extract_retry_after, http_status_error, is_retryable_error, is_retryable_status,
-    sleep_with_cancel,
+    preserve_tools_append_only, sleep_with_cancel,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -593,7 +593,7 @@ fn build_anthropic_messages_payload(
         });
     }
 
-    let mut tools: Vec<AnthropicToolDef<'_>> = sort_tools_deterministically(&req.plan.active_tools)
+    let mut tools: Vec<AnthropicToolDef<'_>> = preserve_tools_append_only(&req.plan.active_tools)
         .into_iter()
         .map(|s| AnthropicToolDef {
             name: &s.name,
@@ -604,10 +604,20 @@ fn build_anthropic_messages_payload(
         .collect();
 
     // Strengthened 3-tier Anthropic breakpoint strategy (strictly <= 4 markers total):
-    // 1. Tools definition tail
+    // 1. Progressive core tools tail (`load_tools`) when extended tools are appended, plus tools tail
     // 2. System prompt tail
     // 3. Most recent stable message history blocks (remaining budget)
     let mut placed_markers: usize = 0;
+    let tools_prefix_len = tools.len().saturating_sub(1);
+    if placed_markers < MAX_CACHE_BREAKPOINTS
+        && let Some(core_tail) = tools
+            .iter_mut()
+            .take(tools_prefix_len)
+            .find(|t| t.name == "load_tools")
+    {
+        core_tail.cache_control = Some(CacheControl::ephemeral());
+        placed_markers += 1;
+    }
     if placed_markers < MAX_CACHE_BREAKPOINTS
         && let Some(last_tool) = tools.last_mut()
     {

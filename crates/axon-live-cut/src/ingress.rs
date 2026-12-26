@@ -70,6 +70,7 @@ pub fn offload_tool_output(
     let estimated_tokens = (raw_content.chars().count() as u64).div_ceil(chars_per_token);
     let is_failure = detect_tool_failure(ok, error, raw_content);
 
+    let detected_kind = crate::condenser::detect_output_kind(tool_name, raw_content);
     let base_threshold = if tool_name == "read_file" {
         policy.read_file_offload_tokens
     } else {
@@ -81,7 +82,13 @@ pub fn offload_tool_output(
         base_threshold
     };
 
-    if estimated_tokens <= effective_threshold {
+    let should_condense_structured = tool_name != "read_file"
+        && detected_kind != crate::condenser::OutputKind::Generic
+        && estimated_tokens > base_threshold.min(500)
+        && crate::condenser::condense_tool_output(tool_name, raw_content, raw_content.len())
+            .is_some_and(|c| c.compression_ratio_pct >= 30);
+
+    if estimated_tokens <= effective_threshold && !should_condense_structured {
         return IngressOffloadOutcome {
             content: raw_content.to_string(),
             offloaded: false,
@@ -125,7 +132,19 @@ pub fn offload_tool_output(
         }
     };
 
-    let preview = if is_failure {
+    let preview = if tool_name != "read_file"
+        && detected_kind != crate::condenser::OutputKind::Generic
+        && let Some(condensed_preview) = build_condensed_preview(
+            tool_name,
+            error,
+            raw_content,
+            &shadow_ref,
+            is_failure,
+            policy,
+            estimated_tokens,
+        ) {
+        condensed_preview
+    } else if is_failure {
         build_failed_preview(
             tool_name,
             error,
@@ -216,6 +235,68 @@ fn has_nonzero_exit_code(text: &str) -> bool {
         rest = after;
     }
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_condensed_preview(
+    tool_name: &str,
+    error: Option<&str>,
+    raw_content: &str,
+    shadow_ref: &str,
+    is_failure: bool,
+    policy: &IngressPolicy,
+    estimated_tokens: u64,
+) -> Option<String> {
+    let preview_cap = if is_failure {
+        policy.failed_preview_max_bytes
+    } else {
+        policy
+            .preview_head_bytes
+            .saturating_add(policy.preview_tail_bytes)
+            .max(2048)
+    };
+    let kind = crate::condenser::detect_output_kind(tool_name, raw_content);
+    let kind_label = kind.as_str();
+    let total_lines = raw_content.lines().count();
+    let err_line = error
+        .map(|msg| format!("\nerror: {msg}"))
+        .unwrap_or_default();
+    let footer = if kind == crate::condenser::OutputKind::GitDiff {
+        format!(
+            "\n[Shadow recall: context_recall(action=\"read\", target=\"{shadow_ref}#L<start>-L<end>\") or shadow_read(\"{shadow_ref}\") for full verbatim diff]"
+        )
+    } else {
+        format!(
+            "\n[Shadow recall: context_recall(action=\"read\", target=\"{shadow_ref}\") or shadow_read(\"{shadow_ref}\") for full verbatim output]"
+        )
+    };
+    let status_tag = if is_failure { " | FAILED" } else { "" };
+    let header_reserve = 192 + err_line.len() + footer.len();
+    let body_budget = preview_cap.saturating_sub(header_reserve);
+    if body_budget == 0 {
+        return None;
+    }
+
+    let condensed = crate::condenser::condense_tool_output(tool_name, raw_content, body_budget)?;
+    if condensed.condensed_bytes >= raw_content.len() {
+        return None;
+    }
+
+    let header = format!(
+        "[INGRESS-CONDENSED | kind={kind_label} | tool={tool_name}{status_tag} | raw_bytes={} condensed_bytes={} saved={}% lines={total_lines} est_tokens={estimated_tokens}]",
+        condensed.original_bytes, condensed.condensed_bytes, condensed.compression_ratio_pct
+    );
+    let overhead = header
+        .len()
+        .saturating_add(err_line.len())
+        .saturating_add(footer.len())
+        .saturating_add(1);
+    if overhead >= preview_cap {
+        return None;
+    }
+    let final_body_budget = preview_cap - overhead;
+    let body = truncate_utf8_bytes(&condensed.condensed, final_body_budget);
+    Some(format!("{header}{err_line}\n{body}{footer}"))
 }
 
 fn build_failed_preview(
