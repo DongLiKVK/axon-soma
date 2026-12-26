@@ -1,9 +1,11 @@
 //! Soma native in-process subagent runtime (fallback when `axon-rs :4771` is offline or disabled).
 
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_budget::BudgetLimits;
 use axon_ops_adapter::{PermissionMode, WorkspacePermissionRules};
@@ -187,12 +189,14 @@ pub fn inspect_worktree_diff(
     if !owned_files.is_empty() {
         let normalized_owned: Vec<String> = owned_files
             .iter()
-            .map(|p| p.trim().replace('\\', "/"))
+            .map(|p| normalize_rel_for_match(p))
+            .filter(|p| !p.is_empty())
             .collect();
         for p in changed_files.iter().chain(untracked_files.iter()) {
+            let p_norm = normalize_rel_for_match(p);
             let allowed = normalized_owned
                 .iter()
-                .any(|pat| pat == p || crate::text_match::glob_matches(pat, p));
+                .any(|pat| pat == &p_norm || crate::text_match::glob_matches(pat, &p_norm));
             if !allowed {
                 owned_files_violations.push(p.clone());
             }
@@ -241,6 +245,524 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (input[..end].to_string(), true)
+}
+
+fn normalize_rel_for_match(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_string();
+    }
+    s
+}
+
+const MAX_VERIFY_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_UNTRACKED_DIFF_BYTES: u64 = 16 * 1024;
+const VERIFY_POLL_INTERVAL_MS: u64 = 15;
+
+/// Input descriptor for a single isolated git worktree candidate in Best-of-N racing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCandidateInput {
+    pub candidate_id: String,
+    pub worktree_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub owned_files: Vec<String>,
+    #[serde(default)]
+    pub generation_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+/// Evaluation telemetry and elimination status for a single raced worktree candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCandidateEvaluation {
+    pub candidate_id: String,
+    pub worktree_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    pub boundary_clean: bool,
+    #[serde(default)]
+    pub owned_files_violations: Vec<String>,
+    pub verify_ran: bool,
+    pub verify_ok: bool,
+    pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub added_lines: u64,
+    pub removed_lines: u64,
+    pub total_changed_lines: u64,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub untracked_files: Vec<String>,
+    pub verify_duration_ms: u64,
+    pub total_duration_ms: u64,
+    pub verify_output_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elimination_reason: Option<String>,
+    pub diff_preview: String,
+    pub diff_truncated: bool,
+}
+
+/// Structured outcome produced by [`evaluate_worktree_candidates`].
+///
+/// Always sets `auto_merged = false`; callers must still confirm explicitly before merging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BestOfNSelectionReport {
+    pub verify_command: String,
+    pub timeout_ms: u64,
+    pub evaluated_count: usize,
+    pub auto_merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner: Option<WorktreeCandidateEvaluation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_unified_diff: Option<String>,
+    #[serde(default)]
+    pub eliminated: Vec<WorktreeCandidateEvaluation>,
+    #[serde(default)]
+    pub all_candidates: Vec<WorktreeCandidateEvaluation>,
+}
+
+fn kill_verify_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+fn read_bounded_stream<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem > 0 {
+            let take = n.min(rem);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    out
+}
+
+fn count_diff_numstat_and_untracked(
+    worktree_path: &Path,
+    untracked_files: &[String],
+) -> (u64, u64, String) {
+    let mut added: u64 = 0;
+    let mut removed: u64 = 0;
+
+    if let Ok(out) = Command::new("git")
+        .args(["diff", "--numstat"])
+        .current_dir(worktree_path)
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let mut cols = line.split('\t');
+            let (Some(a), Some(r)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            if let Ok(n) = a.trim().parse::<u64>() {
+                added = added.saturating_add(n);
+            }
+            if let Ok(n) = r.trim().parse::<u64>() {
+                removed = removed.saturating_add(n);
+            }
+        }
+    }
+
+    let mut synthetic_untracked_diff = String::new();
+    for rel in untracked_files {
+        let full = worktree_path.join(rel);
+        let Ok(meta) = std::fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let read_res = std::fs::File::open(&full).and_then(|file| {
+            let mut buf = Vec::new();
+            file.take(MAX_UNTRACKED_DIFF_BYTES).read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        let Ok(bytes) = read_res else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            // Binary untracked file counts as 1 changed line marker.
+            added = added.saturating_add(1);
+            synthetic_untracked_diff.push_str(&format!(
+                "diff --git a/{rel} b/{rel}\nnew file mode 100644\nBinary files /dev/null and b/{rel} differ\n"
+            ));
+            continue;
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = content.lines().collect();
+        let line_count = lines.len() as u64;
+        added = added.saturating_add(line_count);
+        synthetic_untracked_diff.push_str(&format!(
+            "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+        ));
+        for line in lines {
+            synthetic_untracked_diff.push('+');
+            synthetic_untracked_diff.push_str(line);
+            synthetic_untracked_diff.push('\n');
+        }
+    }
+
+    (added, removed, synthetic_untracked_diff)
+}
+
+fn run_sandboxed_verify_command(
+    worktree_path: &Path,
+    verify_command: &str,
+    timeout_ms: u64,
+) -> Result<(bool, bool, Option<i32>, u64, String), SomaError> {
+    let (mut cmd, _report) = crate::sandbox::build_sandboxed_command_checked(
+        worktree_path,
+        verify_command,
+        crate::SandboxProfile::WorkspaceStandard,
+    )?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(|err| {
+        SomaError::Io(format!(
+            "failed to spawn verify command in '{}': {err}",
+            worktree_path.display()
+        ))
+    })?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        stdout.map_or_else(Vec::new, |s| {
+            read_bounded_stream(s, MAX_VERIFY_OUTPUT_BYTES)
+        })
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        stderr.map_or_else(Vec::new, |s| {
+            read_bounded_stream(s, MAX_VERIFY_OUTPUT_BYTES)
+        })
+    });
+
+    let limit = Duration::from_millis(timeout_ms);
+    let poll = Duration::from_millis(VERIFY_POLL_INTERVAL_MS);
+    let mut timed_out = false;
+    let mut exit_status = None;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed() >= limit {
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(poll);
+            }
+            Err(_) => {
+                timed_out = false;
+                break;
+            }
+        }
+    }
+
+    if timed_out {
+        let pid = child.id();
+        kill_verify_process_tree(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let out_bytes = stdout_reader.join().unwrap_or_default();
+    let err_bytes = stderr_reader.join().unwrap_or_default();
+
+    let mut combined = String::new();
+    let stdout_text = String::from_utf8_lossy(&out_bytes);
+    let stderr_text = String::from_utf8_lossy(&err_bytes);
+    if !stdout_text.trim().is_empty() {
+        combined.push_str(stdout_text.trim_end());
+    }
+    if !stderr_text.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr_text.trim_end());
+    }
+    let (preview, _) = truncate_utf8(&combined, 4096);
+    let exit_code = exit_status.and_then(|s| s.code());
+    let verify_ok = !timed_out && exit_status.is_some_and(|s| s.success());
+    Ok((verify_ok, timed_out, exit_code, elapsed_ms, preview))
+}
+
+/// Evaluates 2..=3 isolated git worktree candidates and deterministically picks the best
+/// passing minimal-diff candidate without auto-merging into the main workspace.
+///
+/// Selection priority:
+/// `verify_ok && boundary_clean` > smallest `total_changed_lines` > shortest `total_duration_ms` > `candidate_id` ascending.
+pub fn evaluate_worktree_candidates(
+    candidates: &[WorktreeCandidateInput],
+    verify_command: &str,
+    timeout_ms: u64,
+) -> Result<BestOfNSelectionReport, SomaError> {
+    if !(2..=3).contains(&candidates.len()) {
+        return Err(SomaError::InvalidRequest(format!(
+            "best-of-n evaluation requires 2..=3 worktree candidates, got {}",
+            candidates.len()
+        )));
+    }
+    let trimmed_cmd = verify_command.trim();
+    if trimmed_cmd.is_empty() {
+        return Err(SomaError::InvalidRequest(
+            "best-of-n verify_command must not be empty".to_string(),
+        ));
+    }
+    if timeout_ms == 0 || timeout_ms > 600_000 {
+        return Err(SomaError::InvalidRequest(format!(
+            "best-of-n timeout_ms must be in 1..=600000, got {timeout_ms}"
+        )));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for cand in candidates {
+        let id = cand.candidate_id.trim();
+        if id.is_empty() {
+            return Err(SomaError::InvalidRequest(
+                "best-of-n candidate_id must not be empty".to_string(),
+            ));
+        }
+        if !seen_ids.insert(id.to_string()) {
+            return Err(SomaError::InvalidRequest(format!(
+                "duplicate best-of-n candidate_id '{id}'"
+            )));
+        }
+    }
+
+    // Fail-closed preflight sandbox validation on the verification command before running any worktree.
+    let anchor_dir = candidates
+        .iter()
+        .find(|c| c.worktree_path.is_dir())
+        .map(|c| c.worktree_path.as_path())
+        .unwrap_or_else(|| Path::new("."));
+    crate::sandbox::validate_command_policy(
+        anchor_dir,
+        trimmed_cmd,
+        crate::SandboxProfile::WorkspaceStandard,
+    )?;
+
+    let mut evals = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let id = cand.candidate_id.trim().to_string();
+        let review = match inspect_worktree_diff(
+            &cand.worktree_path,
+            cand.branch.clone(),
+            &cand.owned_files,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                evals.push(WorktreeCandidateEvaluation {
+                    candidate_id: id,
+                    worktree_path: cand.worktree_path.display().to_string(),
+                    branch: cand.branch.clone(),
+                    slot_id: cand.slot_id.clone(),
+                    model_id: cand.model_id.clone(),
+                    boundary_clean: false,
+                    owned_files_violations: Vec::new(),
+                    verify_ran: false,
+                    verify_ok: false,
+                    timed_out: false,
+                    exit_code: None,
+                    added_lines: 0,
+                    removed_lines: 0,
+                    total_changed_lines: 0,
+                    changed_files: Vec::new(),
+                    untracked_files: Vec::new(),
+                    verify_duration_ms: 0,
+                    total_duration_ms: cand.generation_duration_ms,
+                    verify_output_preview: String::new(),
+                    elimination_reason: Some(format!("worktree inspection failed: {err}")),
+                    diff_preview: String::new(),
+                    diff_truncated: false,
+                });
+                continue;
+            }
+        };
+
+        let (added_lines, removed_lines, synthetic_untracked) =
+            count_diff_numstat_and_untracked(&cand.worktree_path, &review.untracked_files);
+        let total_changed_lines = added_lines.saturating_add(removed_lines);
+        let mut combined_diff = review.diff_preview.clone();
+        if !synthetic_untracked.is_empty() {
+            if !combined_diff.is_empty() && !combined_diff.ends_with('\n') {
+                combined_diff.push('\n');
+            }
+            combined_diff.push_str(&synthetic_untracked);
+        }
+        let (diff_preview, diff_truncated) = truncate_utf8(&combined_diff, MAX_REVIEW_DIFF_BYTES);
+        let boundary_clean = review.owned_files_violations.is_empty();
+
+        if !boundary_clean {
+            let viol = review.owned_files_violations.join(", ");
+            evals.push(WorktreeCandidateEvaluation {
+                candidate_id: id,
+                worktree_path: review.worktree_path,
+                branch: review.branch,
+                slot_id: cand.slot_id.clone(),
+                model_id: cand.model_id.clone(),
+                boundary_clean: false,
+                owned_files_violations: review.owned_files_violations,
+                verify_ran: false,
+                verify_ok: false,
+                timed_out: false,
+                exit_code: None,
+                added_lines,
+                removed_lines,
+                total_changed_lines,
+                changed_files: review.changed_files,
+                untracked_files: review.untracked_files,
+                verify_duration_ms: 0,
+                total_duration_ms: cand.generation_duration_ms,
+                verify_output_preview: String::new(),
+                elimination_reason: Some(format!(
+                    "owned_files boundary violation: modified unowned file(s) [{viol}]"
+                )),
+                diff_preview,
+                diff_truncated,
+            });
+            continue;
+        }
+
+        let (verify_ok, timed_out, exit_code, verify_duration_ms, verify_output_preview) =
+            match run_sandboxed_verify_command(&cand.worktree_path, trimmed_cmd, timeout_ms) {
+                Ok(res) => res,
+                Err(err) => (false, false, None, 0, err.to_string()),
+            };
+        let total_duration_ms = cand
+            .generation_duration_ms
+            .saturating_add(verify_duration_ms);
+        let elimination_reason = if timed_out {
+            Some(format!(
+                "verify command timed out after {timeout_ms}ms and was terminated"
+            ))
+        } else if !verify_ok {
+            let code_desc = exit_code.map_or_else(|| "none".to_string(), |c| c.to_string());
+            Some(format!("verify command failed (exit_code={code_desc})"))
+        } else {
+            None
+        };
+
+        evals.push(WorktreeCandidateEvaluation {
+            candidate_id: id,
+            worktree_path: review.worktree_path,
+            branch: review.branch,
+            slot_id: cand.slot_id.clone(),
+            model_id: cand.model_id.clone(),
+            boundary_clean: true,
+            owned_files_violations: Vec::new(),
+            verify_ran: true,
+            verify_ok,
+            timed_out,
+            exit_code,
+            added_lines,
+            removed_lines,
+            total_changed_lines,
+            changed_files: review.changed_files,
+            untracked_files: review.untracked_files,
+            verify_duration_ms,
+            total_duration_ms,
+            verify_output_preview,
+            elimination_reason,
+            diff_preview,
+            diff_truncated,
+        });
+    }
+
+    let mut ranked_eligible: Vec<usize> = evals
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.verify_ok && e.boundary_clean)
+        .map(|(idx, _)| idx)
+        .collect();
+    ranked_eligible.sort_by(|&ia, &ib| {
+        let a = &evals[ia];
+        let b = &evals[ib];
+        a.total_changed_lines
+            .cmp(&b.total_changed_lines)
+            .then_with(|| a.total_duration_ms.cmp(&b.total_duration_ms))
+            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+    });
+
+    let winner_idx = ranked_eligible.first().copied();
+    if let Some(w_idx) = winner_idx {
+        let w_id = evals[w_idx].candidate_id.clone();
+        let w_lines = evals[w_idx].total_changed_lines;
+        let w_ms = evals[w_idx].total_duration_ms;
+        for &idx in &ranked_eligible[1..] {
+            let e = &mut evals[idx];
+            let reason = if e.total_changed_lines > w_lines {
+                format!(
+                    "lost to winner '{w_id}': larger diff ({} vs {} changed lines)",
+                    e.total_changed_lines, w_lines
+                )
+            } else if e.total_duration_ms > w_ms {
+                format!(
+                    "lost to winner '{w_id}': slower total duration ({}ms vs {}ms at equal {} changed lines)",
+                    e.total_duration_ms, w_ms, w_lines
+                )
+            } else {
+                format!(
+                    "lost to winner '{w_id}': lexicographical candidate_id tie-break at equal {} changed lines and {}ms",
+                    w_lines, w_ms
+                )
+            };
+            e.elimination_reason = Some(reason);
+        }
+    }
+
+    let winner = winner_idx.map(|idx| evals[idx].clone());
+    let winner_unified_diff = winner.as_ref().map(|w| w.diff_preview.clone());
+    let eliminated: Vec<WorktreeCandidateEvaluation> = evals
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| Some(*idx) != winner_idx)
+        .map(|(_, e)| e.clone())
+        .collect();
+
+    Ok(BestOfNSelectionReport {
+        verify_command: trimmed_cmd.to_string(),
+        timeout_ms,
+        evaluated_count: evals.len(),
+        auto_merged: false,
+        winner,
+        winner_unified_diff,
+        eliminated,
+        all_candidates: evals,
+    })
 }
 
 fn build_child_rules(

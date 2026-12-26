@@ -142,6 +142,12 @@ impl AxonEngineClient {
         decode_json_response(status, &bytes, "axon-rs /api/status")
     }
 
+    /// Calls `GET /v1/status` (supporting root-level `slotProfiles`, `degradedSlots`, and `readySlots`).
+    pub async fn status_v1(&self) -> Result<AxonEngineStatus, SomaError> {
+        let (status, bytes) = self.http_request(Method::GET, "/v1/status", None).await?;
+        decode_json_response(status, &bytes, "axon-rs /v1/status")
+    }
+
     /// Calls `GET /api/jobs`.
     pub async fn list_jobs(&self) -> Result<serde_json::Value, SomaError> {
         let (status, bytes) = self.http_request(Method::GET, "/api/jobs", None).await?;
@@ -250,6 +256,9 @@ impl AxonEngineClient {
         }
         if let Some(verify_command) = params.verify_command.filter(|s| !s.trim().is_empty()) {
             args["verifyCommand"] = serde_json::Value::String(verify_command);
+        }
+        if !params.exclude_slots.is_empty() {
+            args["excludeSlots"] = serde_json::json!(params.exclude_slots);
         }
         self.call_mcp_tool("axon_dispatch", args).await
     }

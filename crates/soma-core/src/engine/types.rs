@@ -127,8 +127,9 @@ pub struct AxonEngineHealth {
     pub writer_enabled: bool,
 }
 
-/// Response from `GET /api/status` on `axon-rs`.
+/// Response from `GET /api/status` or `GET /v1/status` on `axon-rs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "AxonEngineStatusWire")]
 #[serde(rename_all = "camelCase")]
 pub struct AxonEngineStatus {
     pub ok: bool,
@@ -156,6 +157,196 @@ pub struct AxonEngineStatus {
     pub healthy_free_writer_idle: usize,
     #[serde(default)]
     pub pool: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AxonEngineStatusWire {
+    ok: bool,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    pid: u64,
+    #[serde(default)]
+    writer_enabled: bool,
+    #[serde(default)]
+    active_jobs: usize,
+    #[serde(default)]
+    running_jobs: usize,
+    #[serde(default)]
+    queued_jobs: usize,
+    #[serde(default)]
+    active_missions: usize,
+    #[serde(default)]
+    free_readonly_idle: usize,
+    #[serde(default)]
+    free_writer_idle: usize,
+    #[serde(default)]
+    healthy_free_writer_idle: usize,
+    #[serde(default)]
+    pool: serde_json::Value,
+    #[serde(default, alias = "slot_profiles")]
+    slot_profiles: Option<Value>,
+    #[serde(default, alias = "degraded_slots")]
+    degraded_slots: Option<Value>,
+    #[serde(default, alias = "ready_slots")]
+    ready_slots: Option<Value>,
+}
+
+impl From<AxonEngineStatusWire> for AxonEngineStatus {
+    fn from(wire: AxonEngineStatusWire) -> Self {
+        let mut pool = wire.pool;
+        let has_extra = wire.slot_profiles.is_some()
+            || wire.degraded_slots.is_some()
+            || wire.ready_slots.is_some();
+        if has_extra {
+            if !pool.is_object() {
+                pool = serde_json::json!({});
+            }
+            if let Some(obj) = pool.as_object_mut() {
+                if let Some(val) = wire.slot_profiles {
+                    obj.entry("slotProfiles".to_string()).or_insert(val);
+                }
+                if let Some(val) = wire.degraded_slots {
+                    obj.entry("degradedSlots".to_string()).or_insert(val);
+                }
+                if let Some(val) = wire.ready_slots {
+                    obj.entry("readySlots".to_string()).or_insert(val);
+                }
+            }
+        }
+        Self {
+            ok: wire.ok,
+            mode: wire.mode,
+            port: wire.port,
+            pid: wire.pid,
+            writer_enabled: wire.writer_enabled,
+            active_jobs: wire.active_jobs,
+            running_jobs: wire.running_jobs,
+            queued_jobs: wire.queued_jobs,
+            active_missions: wire.active_missions,
+            free_readonly_idle: wire.free_readonly_idle,
+            free_writer_idle: wire.free_writer_idle,
+            healthy_free_writer_idle: wire.healthy_free_writer_idle,
+            pool,
+        }
+    }
+}
+
+/// Circuit breaker state reported for a compute-pool slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotCircuitState {
+    Open,
+    HalfOpen,
+    Closed,
+    Unknown,
+}
+
+impl SlotCircuitState {
+    /// Parses a wire circuit state string into [`SlotCircuitState`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" | "tripped" => Self::Open,
+            "half_open" | "half-open" | "halfopen" => Self::HalfOpen,
+            "closed" | "healthy" | "ok" => Self::Closed,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` when this circuit state marks the slot as degraded.
+    #[must_use]
+    pub const fn is_degraded(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+}
+
+/// Empirical slot health telemetry entry reported by `:4771` status payloads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotHealthProfile {
+    #[serde(alias = "slot_id", alias = "id")]
+    pub slot_id: String,
+    #[serde(default, alias = "task_profile")]
+    pub task_profile: String,
+    #[serde(default)]
+    pub samples: u64,
+    #[serde(default, alias = "success_rate")]
+    pub success_rate: f64,
+    #[serde(default, alias = "timeout_rate")]
+    pub timeout_rate: f64,
+    #[serde(default, alias = "p50_ms")]
+    pub p50_ms: u64,
+    #[serde(default, alias = "p95_ms")]
+    pub p95_ms: u64,
+}
+
+/// Degraded slot entry parsed from `:4771` `degradedSlots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DegradedSlotEntry {
+    pub slot_id: String,
+    pub state: SlotCircuitState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Scored candidate slot evaluated by [`crate::engine::select_healthy_slots`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoredSlotCandidate {
+    pub slot_id: String,
+    pub role_tier: String,
+    pub score: f64,
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_state: Option<SlotCircuitState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SlotHealthProfile>,
+    pub reason: String,
+}
+
+/// Explanation for excluding an unhealthy or degraded slot from routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcludedSlotRecommendation {
+    pub slot_id: String,
+    pub reason: String,
+}
+
+/// Deterministic health-aware routing decision for a compute-pool dispatch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlotHealthRoutingDecision {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_profile: Option<String>,
+    #[serde(default)]
+    pub healthy_slots: Vec<ScoredSlotCandidate>,
+    #[serde(default)]
+    pub exclude_slots: Vec<String>,
+    #[serde(default)]
+    pub exclusions: Vec<ExcludedSlotRecommendation>,
+    pub all_degraded_fallback: bool,
+    #[serde(default)]
+    pub fallback_slots: Vec<ScoredSlotCandidate>,
+    pub diagnostic: String,
+}
+
+/// Zero-cost local/LAN coprocessor slot selection for pre-summarization and search triage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCoprocessorSelection {
+    pub slot_id: String,
+    pub is_lan_or_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_rate: Option<f64>,
+    pub reason: String,
 }
 
 pub(crate) fn default_role() -> String {
@@ -345,6 +536,8 @@ pub struct AxonDispatchParams {
     pub context_symbols: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_slots: Vec<String>,
 }
 
 impl Default for AxonDispatchParams {
@@ -362,6 +555,7 @@ impl Default for AxonDispatchParams {
             hedge_after_ms: None,
             context_symbols: Vec::new(),
             verify_command: None,
+            exclude_slots: Vec::new(),
         }
     }
 }

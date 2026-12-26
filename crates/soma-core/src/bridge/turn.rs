@@ -5,10 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use axon_budget::{
-    CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord, usd_to_micros,
+    CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord, ModelPricingCatalog,
+    usd_to_micros,
 };
 use axon_client_context::ContextAssemblyRequest;
-use axon_gateway::{CancelToken, GatewayError, ModelTier, OpenAiStreamDelta};
+use axon_gateway::{
+    CancelToken, GatewayError, ModelTier, ModelTierRouter, OpenAiStreamDelta, RetryPolicy,
+    RouteTarget, TierConfig,
+};
 use axon_memory::{MemoryQuery, TrajectoryEventKind, TrajectoryOutcomeEvent};
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
 use axon_protocol::{
@@ -487,10 +491,13 @@ impl SessionBridge {
             };
             (tier, active.budget.is_hard_cost_limit_reached())
         };
-        let use_router = active_router.as_ref().is_some_and(|router| {
-            router.tier_config(selected_tier).is_some()
-                || router.tier_config(ModelTier::Fallback).is_some()
-        });
+        let router_has_selected = active_router
+            .as_ref()
+            .is_some_and(|router| router.tier_config(selected_tier).is_some());
+        let router_has_fallback = active_router
+            .as_ref()
+            .is_some_and(|router| router.tier_config(ModelTier::Fallback).is_some());
+        let use_router = router_has_selected || (active_gateway.is_none() && router_has_fallback);
         if !dry_run && !use_router && active_gateway.is_none() {
             return Err(SomaError::InvalidRequest(
                 "no configured gateway or matching routing tier available".to_string(),
@@ -801,6 +808,7 @@ impl SessionBridge {
             ));
         }
 
+        let primary_model_for_trace = gw_req_model.clone();
         let mut gw_req = GatewayRequest {
             protocol_version: ProtocolVersion::CURRENT,
             request_id: Uuid::new_v4(),
@@ -873,54 +881,231 @@ impl SessionBridge {
                 }
             }
         };
+        let pricing_catalog = self.pricing_catalog.read().clone();
         let gw_started = Instant::now();
+        let mut fallback_triggered: Option<FallbackTriggerInfo> = None;
+        let mut fallback_blocked: Option<FallbackBlockedInfo> = None;
         let (gw_res, resolved_provider_id, api_format_str, route_receipt) = if use_router
             && let Some(router) = active_router.as_ref()
         {
-            match router
-                .send_routed_stream(selected_tier, &gw_req, cancel, on_stream_delta)
+            let primary_tier_cfg = router.tier_config(selected_tier);
+            let fallback_tier_cfg = (selected_tier != ModelTier::Fallback)
+                .then(|| router.tier_config(ModelTier::Fallback))
+                .flatten();
+            let (primary_provider_hint, primary_model_hint, primary_endpoint_hint) =
+                primary_tier_cfg
+                    .and_then(|tc| tc.targets.first())
+                    .map(|t| {
+                        (
+                            t.gateway.provider_id.clone(),
+                            t.effective_model().to_string(),
+                            t.gateway.endpoint_url.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "routed".to_string(),
+                            primary_model_for_trace.clone(),
+                            String::new(),
+                        )
+                    });
+            let primary_is_free = is_free_or_local_model(
+                &primary_provider_hint,
+                &primary_model_hint,
+                &primary_endpoint_hint,
+                &pricing_catalog,
+            );
+            let (eligible_fallback_targets, blocked_paid_count) = fallback_tier_cfg
+                .map(|fc| {
+                    filter_non_escalating_fallback_targets(
+                        primary_is_free,
+                        &fc.targets,
+                        &pricing_catalog,
+                    )
+                })
+                .unwrap_or_else(|| (Vec::new(), 0));
+            let router_to_call = if let Some(pc) = primary_tier_cfg
+                && fallback_tier_cfg.is_some()
+                && blocked_paid_count > 0
+            {
+                if eligible_fallback_targets.is_empty() {
+                    ModelTierRouter::new(vec![pc.clone()]).ok()
+                } else if let Some(fc) = fallback_tier_cfg {
+                    let mut filtered_fc = fc.clone();
+                    filtered_fc.targets = eligible_fallback_targets.clone();
+                    ModelTierRouter::new(vec![pc.clone(), filtered_fc]).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let active_call_router = router_to_call.as_ref().unwrap_or(router);
+
+            match active_call_router
+                .send_routed_stream(selected_tier, &gw_req, cancel, &on_stream_delta)
                 .await
             {
                 Ok(routed) => {
                     let prov = routed.receipt.provider_id.clone();
                     let fmt_str = format!("{:?}", routed.receipt.protocol);
+                    if routed.receipt.resolved_tier == ModelTier::Fallback
+                        && routed.receipt.requested_tier != ModelTier::Fallback
+                        && !routed.receipt.failover_attempts.is_empty()
+                    {
+                        let first_fail = &routed.receipt.failover_attempts[0];
+                        fallback_triggered = Some(FallbackTriggerInfo {
+                            requested_tier: format!("{:?}", selected_tier),
+                            primary_provider_id: first_fail.provider_id.clone(),
+                            primary_model_id: first_fail.model_id.clone(),
+                            route_id: routed.receipt.route_id.clone(),
+                            provider_id: routed.receipt.provider_id.clone(),
+                            model_id: if routed.response.model.trim().is_empty() {
+                                routed.receipt.model_id.clone()
+                            } else {
+                                routed.response.model.clone()
+                            },
+                            provenance: routed.response.usage.provenance,
+                            reason: first_fail.error.clone(),
+                        });
+                    }
                     (Ok(routed.response), prov, fmt_str, Some(routed.receipt))
                 }
-                Err(err) => (Err(err), "routed".to_string(), "routed".to_string(), None),
+                Err(err) => {
+                    let any_delta = first_token_seen.load(Ordering::Acquire);
+                    if is_pre_delta_fallback_eligible(&err, any_delta)
+                        && let Some(fc) = fallback_tier_cfg
+                    {
+                        if eligible_fallback_targets.is_empty() {
+                            if blocked_paid_count > 0 {
+                                fallback_blocked = Some(FallbackBlockedInfo {
+                                    requested_tier: format!("{:?}", selected_tier),
+                                    primary_provider_id: primary_provider_hint,
+                                    primary_model_id: primary_model_hint,
+                                    reason: format!(
+                                        "refused silent free-to-paid fallback escalation ({blocked_paid_count} paid target(s) skipped) after primary error: {err}"
+                                    ),
+                                });
+                            }
+                            (Err(err), "routed".to_string(), "routed".to_string(), None)
+                        } else {
+                            let mut filtered_fc = fc.clone();
+                            filtered_fc.targets = eligible_fallback_targets;
+                            match ModelTierRouter::new(vec![filtered_fc]) {
+                                Ok(fb_router) => {
+                                    match fb_router
+                                        .send_routed_stream(
+                                            ModelTier::Fallback,
+                                            &gw_req,
+                                            cancel,
+                                            &on_stream_delta,
+                                        )
+                                        .await
+                                    {
+                                        Ok(routed) => {
+                                            let prov = routed.receipt.provider_id.clone();
+                                            let fmt_str = format!("{:?}", routed.receipt.protocol);
+                                            let resolved_model =
+                                                if routed.response.model.trim().is_empty() {
+                                                    routed.receipt.model_id.clone()
+                                                } else {
+                                                    routed.response.model.clone()
+                                                };
+                                            fallback_triggered = Some(FallbackTriggerInfo {
+                                                requested_tier: format!("{:?}", selected_tier),
+                                                primary_provider_id: primary_provider_hint,
+                                                primary_model_id: primary_model_hint,
+                                                route_id: routed.receipt.route_id.clone(),
+                                                provider_id: prov.clone(),
+                                                model_id: resolved_model,
+                                                provenance: routed.response.usage.provenance,
+                                                reason: err.to_string(),
+                                            });
+                                            (
+                                                Ok(routed.response),
+                                                prov,
+                                                fmt_str,
+                                                Some(routed.receipt),
+                                            )
+                                        }
+                                        Err(fb_err) => (
+                                            Err(fb_err),
+                                            "fallback".to_string(),
+                                            "routed".to_string(),
+                                            None,
+                                        ),
+                                    }
+                                }
+                                Err(_) => {
+                                    (Err(err), "routed".to_string(), "routed".to_string(), None)
+                                }
+                            }
+                        }
+                    } else {
+                        (Err(err), "routed".to_string(), "routed".to_string(), None)
+                    }
+                }
             }
         } else {
             let gw = active_gateway
                 .ok_or_else(|| SomaError::InvalidRequest("gateway not configured".to_string()))?;
-            let prov = gw.client.config().provider_id.clone();
+            let primary_cfg = gw.client.config();
+            let prov = primary_cfg.provider_id.clone();
+            let primary_endpoint = primary_cfg.endpoint_url.clone();
             let fmt_str = format!("{:?}", gw.api_format);
+
+            let fallback_tier_cfg = active_router
+                .as_ref()
+                .and_then(|r| r.tier_config(ModelTier::Fallback));
+            let primary_is_free = is_free_or_local_model(
+                &prov,
+                &primary_model_for_trace,
+                &primary_endpoint,
+                &pricing_catalog,
+            );
+            let (eligible_fallback_targets, blocked_paid_count) = fallback_tier_cfg
+                .map(|fc| {
+                    filter_non_escalating_fallback_targets(
+                        primary_is_free,
+                        &fc.targets,
+                        &pricing_catalog,
+                    )
+                })
+                .unwrap_or_else(|| (Vec::new(), 0));
+
+            let primary_client = if !eligible_fallback_targets.is_empty() {
+                gw.client.clone().with_retry_policy(RetryPolicy::disabled())
+            } else {
+                gw.client.clone()
+            };
             let res = match gw.api_format {
                 GatewayApiFormat::OpenaiCompat => {
-                    gw.client
-                        .send_openai_chat_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                    primary_client
+                        .send_openai_chat_stream_cancellable(&gw_req, cancel, &on_stream_delta)
                         .await
                 }
                 GatewayApiFormat::AnthropicMessages => {
-                    gw.client
+                    primary_client
                         .send_anthropic_messages_stream_cancellable(
                             &gw_req,
                             cancel,
-                            on_stream_delta,
+                            &on_stream_delta,
                         )
                         .await
                 }
                 GatewayApiFormat::OpenaiResponses => {
-                    gw.client
-                        .send_openai_responses_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                    primary_client
+                        .send_openai_responses_stream_cancellable(&gw_req, cancel, &on_stream_delta)
                         .await
                 }
                 GatewayApiFormat::GeminiNative => {
-                    gw.client
-                        .send_gemini_stream_cancellable(&gw_req, cancel, on_stream_delta)
+                    primary_client
+                        .send_gemini_stream_cancellable(&gw_req, cancel, &on_stream_delta)
                         .await
                 }
                 #[allow(deprecated)]
                 GatewayApiFormat::AxonProtocol if stream => {
-                    gw.client
+                    primary_client
                         .send_stream_with_callback(&gw_req, |chunk| {
                             first_token_seen.store(true, Ordering::Release);
                             let _ = delta_tx.send(BridgeEvent::TurnDelta {
@@ -932,9 +1117,88 @@ impl SessionBridge {
                         .await
                 }
                 #[allow(deprecated)]
-                GatewayApiFormat::AxonProtocol => gw.client.send_request(&gw_req).await,
+                GatewayApiFormat::AxonProtocol => primary_client.send_request(&gw_req).await,
             };
-            (res, prov, fmt_str, None)
+
+            match res {
+                Ok(ok_resp) => (Ok(ok_resp), prov, fmt_str, None),
+                Err(primary_err) => {
+                    let any_delta = first_token_seen.load(Ordering::Acquire);
+                    if is_pre_delta_fallback_eligible(&primary_err, any_delta)
+                        && let Some(fc) = fallback_tier_cfg
+                    {
+                        if eligible_fallback_targets.is_empty() {
+                            if blocked_paid_count > 0 {
+                                fallback_blocked = Some(FallbackBlockedInfo {
+                                    requested_tier: format!("{:?}", selected_tier),
+                                    primary_provider_id: prov.clone(),
+                                    primary_model_id: primary_model_for_trace.clone(),
+                                    reason: format!(
+                                        "refused silent free-to-paid fallback escalation ({blocked_paid_count} paid target(s) skipped) after primary error: {primary_err}"
+                                    ),
+                                });
+                            }
+                            (Err(primary_err), prov, fmt_str, None)
+                        } else {
+                            let fb_cfg =
+                                TierConfig::new(ModelTier::Fallback, eligible_fallback_targets)
+                                    .with_circuit_breaker(fc.circuit_breaker);
+                            let fb_cfg = match &fc.reasoning_effort {
+                                Some(eff) => fb_cfg.with_reasoning_effort(eff.clone()),
+                                None => fb_cfg,
+                            };
+                            let fb_cfg = match fc.thinking_budget_tokens {
+                                Some(toks) => fb_cfg.with_thinking_budget_tokens(toks),
+                                None => fb_cfg,
+                            };
+                            match ModelTierRouter::new(vec![fb_cfg]) {
+                                Ok(fb_router) => {
+                                    match fb_router
+                                        .send_routed_stream(
+                                            ModelTier::Fallback,
+                                            &gw_req,
+                                            cancel,
+                                            &on_stream_delta,
+                                        )
+                                        .await
+                                    {
+                                        Ok(routed) => {
+                                            let fb_prov = routed.receipt.provider_id.clone();
+                                            let fb_fmt = format!("{:?}", routed.receipt.protocol);
+                                            let fb_model =
+                                                if routed.response.model.trim().is_empty() {
+                                                    routed.receipt.model_id.clone()
+                                                } else {
+                                                    routed.response.model.clone()
+                                                };
+                                            fallback_triggered = Some(FallbackTriggerInfo {
+                                                requested_tier: format!("{:?}", selected_tier),
+                                                primary_provider_id: prov,
+                                                primary_model_id: primary_model_for_trace.clone(),
+                                                route_id: routed.receipt.route_id.clone(),
+                                                provider_id: fb_prov.clone(),
+                                                model_id: fb_model,
+                                                provenance: routed.response.usage.provenance,
+                                                reason: primary_err.to_string(),
+                                            });
+                                            (
+                                                Ok(routed.response),
+                                                fb_prov,
+                                                fb_fmt,
+                                                Some(routed.receipt),
+                                            )
+                                        }
+                                        Err(fb_err) => (Err(fb_err), prov, fmt_str, None),
+                                    }
+                                }
+                                Err(_) => (Err(primary_err), prov, fmt_str, None),
+                            }
+                        }
+                    } else {
+                        (Err(primary_err), prov, fmt_str, None)
+                    }
+                }
+            }
         };
         let gw_latency_ms = gw_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         drop(hb_guard);
@@ -950,6 +1214,35 @@ impl SessionBridge {
                 return Err(SomaError::Gateway(GatewayError::Cancelled));
             }
             Err(err) => {
+                if let Some(blocked) = fallback_blocked
+                    && let Some(active) = self.sessions.write().get_mut(session_id)
+                {
+                    let mut fields = BTreeMap::new();
+                    fields.insert(
+                        "requested_tier".to_string(),
+                        serde_json::Value::String(blocked.requested_tier),
+                    );
+                    fields.insert(
+                        "primary_provider_id".to_string(),
+                        serde_json::Value::String(blocked.primary_provider_id),
+                    );
+                    fields.insert(
+                        "primary_model_id".to_string(),
+                        serde_json::Value::String(blocked.primary_model_id),
+                    );
+                    fields.insert(
+                        "reason".to_string(),
+                        serde_json::Value::String(blocked.reason),
+                    );
+                    let _ = active.trace.emit(
+                        TraceLevel::Warn,
+                        timestamp_ms,
+                        TraceEventKind::Custom {
+                            name: "routing.fallback_blocked".to_string(),
+                            fields,
+                        },
+                    );
+                }
                 self.emit(BridgeEvent::TurnFailed {
                     session_id: session_id.to_string(),
                     turn_index,
@@ -969,6 +1262,14 @@ impl SessionBridge {
         } else {
             CallUsagePurpose::ToolRound
         };
+        let call_model_id = if resp.model.trim().is_empty() {
+            route_receipt
+                .as_ref()
+                .map(|r| r.model_id.clone())
+                .unwrap_or_else(|| primary_model_for_trace.clone())
+        } else {
+            resp.model.clone()
+        };
         let mut call_usage = CallUsageRecord {
             call_id: resp.request_id.to_string(),
             session_id: session_id.to_string(),
@@ -976,7 +1277,7 @@ impl SessionBridge {
             round_index,
             purpose: call_purpose,
             provider_id: resolved_provider_id.clone(),
-            model_id: resp.model.clone(),
+            model_id: call_model_id.clone(),
             api_format: api_format_str.clone(),
             input_tokens: resp.usage.total_input_tokens,
             cached_input_tokens: resp.usage.cached_input_tokens,
@@ -988,7 +1289,6 @@ impl SessionBridge {
             estimated_cost_usd: None,
             timestamp_ms,
         };
-        let pricing_catalog = self.pricing_catalog.read().clone();
         let budget_result = {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -1011,6 +1311,54 @@ impl SessionBridge {
                             assembly.prefix_identity.clone(),
                             &resp.usage,
                         );
+                    }
+                    if let Some(ref fb) = fallback_triggered {
+                        let mut fields = BTreeMap::new();
+                        fields.insert(
+                            "requested_tier".to_string(),
+                            serde_json::Value::String(fb.requested_tier.clone()),
+                        );
+                        fields.insert(
+                            "resolved_tier".to_string(),
+                            serde_json::Value::String("Fallback".to_string()),
+                        );
+                        fields.insert(
+                            "primary_provider_id".to_string(),
+                            serde_json::Value::String(fb.primary_provider_id.clone()),
+                        );
+                        fields.insert(
+                            "primary_model_id".to_string(),
+                            serde_json::Value::String(fb.primary_model_id.clone()),
+                        );
+                        fields.insert(
+                            "route_id".to_string(),
+                            serde_json::Value::String(fb.route_id.clone()),
+                        );
+                        fields.insert(
+                            "provider_id".to_string(),
+                            serde_json::Value::String(fb.provider_id.clone()),
+                        );
+                        fields.insert(
+                            "model_id".to_string(),
+                            serde_json::Value::String(fb.model_id.clone()),
+                        );
+                        fields.insert(
+                            "provenance".to_string(),
+                            serde_json::Value::String(format!("{:?}", fb.provenance)),
+                        );
+                        fields.insert(
+                            "reason".to_string(),
+                            serde_json::Value::String(fb.reason.clone()),
+                        );
+                        fields.insert("pre_delta".to_string(), serde_json::Value::Bool(true));
+                        active.trace.emit(
+                            TraceLevel::Warn,
+                            timestamp_ms,
+                            TraceEventKind::Custom {
+                                name: "routing.fallback_triggered".to_string(),
+                                fields,
+                            },
+                        )?;
                     }
                     if let Some(ref receipt) = route_receipt {
                         let mut fields = BTreeMap::new();
@@ -1190,4 +1538,116 @@ impl SessionBridge {
             resp.tool_calls,
         ))
     }
+}
+
+struct FallbackTriggerInfo {
+    requested_tier: String,
+    primary_provider_id: String,
+    primary_model_id: String,
+    route_id: String,
+    provider_id: String,
+    model_id: String,
+    provenance: axon_protocol::UsageProvenance,
+    reason: String,
+}
+
+struct FallbackBlockedInfo {
+    requested_tier: String,
+    primary_provider_id: String,
+    primary_model_id: String,
+    reason: String,
+}
+
+fn is_pre_delta_fallback_eligible(err: &GatewayError, any_delta_emitted: bool) -> bool {
+    if any_delta_emitted {
+        return false;
+    }
+    match err {
+        GatewayError::Transport(_) => true,
+        GatewayError::HttpStatus { status, .. } => (500..=599).contains(status),
+        GatewayError::InvalidConfig(_)
+        | GatewayError::Protocol(_)
+        | GatewayError::Budget(_)
+        | GatewayError::Observability(_)
+        | GatewayError::Tls(_)
+        | GatewayError::Decode(_)
+        | GatewayError::Cancelled => false,
+    }
+}
+
+fn is_free_or_local_model(
+    provider_id: &str,
+    model_id: &str,
+    endpoint_url: &str,
+    catalog: &ModelPricingCatalog,
+) -> bool {
+    if let Some(entry) = catalog.lookup(model_id) {
+        return entry.input_per_1m == 0.0 && entry.output_per_1m == 0.0;
+    }
+    let prov_low = provider_id.trim().to_ascii_lowercase();
+    let model_low = model_id.trim().to_ascii_lowercase();
+    if prov_low.contains("paid") || model_low.contains("paid") {
+        return false;
+    }
+    let free_markers = [
+        "free",
+        "free_pool",
+        "local",
+        "ollama",
+        "lan-",
+        "lan_",
+        "lmstudio",
+        "zero-cost",
+        "zero_cost",
+    ];
+    if free_markers
+        .iter()
+        .any(|m| prov_low.contains(m) || model_low.contains(m))
+    {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(endpoint_url.trim())
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn target_is_paid(target: &RouteTarget, catalog: &ModelPricingCatalog) -> bool {
+    let model = target.effective_model();
+    if let Some(entry) = catalog.lookup(model)
+        && (entry.input_per_1m > 0.0 || entry.output_per_1m > 0.0)
+    {
+        return true;
+    }
+    let rid = target.route_id.trim().to_ascii_lowercase();
+    let prov = target.gateway.provider_id.trim().to_ascii_lowercase();
+    rid.contains("paid")
+        || rid.contains("premium")
+        || prov.contains("paid")
+        || prov.contains("premium")
+}
+
+fn filter_non_escalating_fallback_targets(
+    primary_is_free: bool,
+    targets: &[RouteTarget],
+    catalog: &ModelPricingCatalog,
+) -> (Vec<RouteTarget>, usize) {
+    if !primary_is_free {
+        return (targets.to_vec(), 0);
+    }
+    let mut allowed = Vec::new();
+    let mut blocked = 0usize;
+    for target in targets {
+        if target_is_paid(target, catalog) {
+            blocked += 1;
+        } else {
+            allowed.push(target.clone());
+        }
+    }
+    (allowed, blocked)
 }

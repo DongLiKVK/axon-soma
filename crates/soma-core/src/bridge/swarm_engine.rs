@@ -6,6 +6,10 @@ use axon_protocol::ToolCallRequest;
 use serde::{Deserialize, Serialize};
 
 use super::SessionBridge;
+pub use super::local_subagent::{
+    BestOfNSelectionReport, WorktreeCandidateEvaluation, WorktreeCandidateInput,
+    evaluate_worktree_candidates,
+};
 use super::session_ops::validate_session_id;
 use crate::sandbox::{
     AxonManagedSandboxRouteSpec, SandboxCapabilityMatrix, SandboxProbeReport, SandboxProfile,
@@ -560,6 +564,7 @@ impl SessionBridge {
                 hedge_after_ms: None,
                 context_symbols: Vec::new(),
                 verify_command: None,
+                exclude_slots: Vec::new(),
             };
             match self.dispatch_to_engine(session_id, params).await {
                 Ok(mut val) => {
