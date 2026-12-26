@@ -4,24 +4,27 @@
 //! assertion proves the **OS kernel itself** (Windows LPAC + Job Object via `axon-rs`, or Linux
 //! Bubblewrap) enforces the boundary. Zero `#[ignore]` tests.
 
+#[cfg(target_os = "windows")]
 use std::fs;
+#[cfg(target_os = "windows")]
 use std::path::{Path, PathBuf};
 
 use axon_protocol::{ToolAccessMode, ToolCallRequest};
 use serde_json::json;
 use soma_core::LocalWorkspaceOps;
 use soma_core::SomaError;
-use soma_core::sandbox::{
-    ManagedChannel, ManagedSandboxConfig, SandboxProfile, execute_managed_lpac_command,
-    probe_sandbox_with_config,
-};
+#[cfg(target_os = "windows")]
+use soma_core::sandbox::{ManagedChannel, execute_managed_lpac_command, probe_sandbox_with_config};
+use soma_core::sandbox::{ManagedSandboxConfig, SandboxProfile};
 
+#[cfg(target_os = "windows")]
 fn is_ci_env() -> bool {
     std::env::var("CI")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+#[cfg(target_os = "windows")]
 fn find_axon_helper_for_kernel_tests() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("SOMA_SANDBOX_HELPER") {
         let p = PathBuf::from(explicit.trim());
