@@ -1499,3 +1499,111 @@ async fn w8_10_malformed_tool_call_json_auto_recovers_once() {
     assert_eq!(cap_b.lock().len(), 2, "must cap at 1 retry");
     srv_b.abort();
 }
+
+// ============================================================================
+// 11. ToolLoadingMode::Minimal (4-tool ultra-lean mode) wire proof
+// ============================================================================
+
+#[tokio::test]
+async fn w8_11_minimal_4_tool_mode_schema_and_prompt() {
+    assert_eq!(
+        ToolLoadingMode::parse_str("minimal"),
+        Some(ToolLoadingMode::Minimal)
+    );
+    assert_eq!(
+        ToolLoadingMode::parse_str("minimal4"),
+        Some(ToolLoadingMode::Minimal)
+    );
+    assert_eq!(ToolLoadingMode::Minimal.as_str(), "minimal");
+
+    let ws = tempdir().expect("ws");
+    std::fs::write(ws.path().join("app.py"), "x = 1\n").expect("app");
+    let data_dir = tempdir().expect("data");
+
+    // OpenAI wire check
+    let (oai_url, oai_cap, oai_srv) = spawn_mock_openai(vec![stop_sse("ok")]).await;
+    let bridge = open_bridge(data_dir.path(), ws.path(), &oai_url);
+    bridge.set_tool_loading_mode(ToolLoadingMode::Minimal);
+    create_sess(&bridge, "w88-min-oai");
+    let _ = bridge
+        .submit_turn(
+            "w88-min-oai",
+            SubmitTurnRequest {
+                content: "hi".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(1),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("oai turn");
+    {
+        let reqs = oai_cap.lock();
+        let tools = reqs[0].1["tools"].as_array().expect("tools");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["read_file", "edit_file", "write_file", "run_command"]
+        );
+        let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(!sys.contains("load_tools"));
+        assert!(!sys.contains("invoke_tool"));
+        assert!(!sys.contains("multi_replace"));
+        assert!(sys.contains("Workspace files (initial snapshot): (1) app.py"));
+    }
+    oai_srv.abort();
+
+    // Anthropic wire check: tools[] bytes <= 1,800 B
+    let (anth_url, anth_cap, anth_srv) = spawn_mock_anthropic("ok").await;
+    bridge
+        .configure_gateway(ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("mock".to_string()),
+            endpoint_url: Some(anth_url),
+            default_model: Some("mock-model".to_string()),
+            api_format: GatewayApiFormat::AnthropicMessages,
+            api_key: None,
+            api_key_env: None,
+            timeout_ms: Some(5_000),
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        })
+        .expect("cfg anth");
+    create_sess(&bridge, "w88-min-anth");
+    let _ = bridge
+        .submit_turn(
+            "w88-min-anth",
+            SubmitTurnRequest {
+                content: "hi".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(1),
+                timestamp_ms: 2_000,
+            },
+        )
+        .await
+        .expect("anth turn");
+    let anth_bytes = {
+        let reqs = anth_cap.lock();
+        let tools = reqs[0].1["tools"].as_array().expect("anth tools");
+        assert_eq!(tools.len(), 4);
+        serde_json::to_vec(&reqs[0].1["tools"]).expect("ser").len()
+    };
+    anth_srv.abort();
+    eprintln!("W8.8 Minimal4 proof: anthropic_tools={anth_bytes} B");
+    assert!(
+        anth_bytes <= 1_800,
+        "Minimal4 Anthropic tools schema exceeded 1,800 B: {anth_bytes} B"
+    );
+}

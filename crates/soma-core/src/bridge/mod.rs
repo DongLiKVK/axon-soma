@@ -152,10 +152,33 @@ pub fn scan_small_workspace_snapshot(workspace_root: &Path) -> Option<String> {
     Some(format!("({}) {joined}", files.len()))
 }
 
+pub(super) const BUILTIN_MINIMAL_SYSTEM_PROMPT: &str = "\
+You are Axon Soma, a concise coding assistant in a local workspace.
+Tools: `read_file` (supports `paths[]`), `edit_file`, `write_file`, `run_command`.
+Rules:
+- Read relevant files first; skip shell probes (`--version`, `ls -la`, dotdirs) unless an error requires them.
+- Make clean, complete edits in one pass (`edit_file` for targeted changes, `write_file` for new/small files).
+- Run one concise verification check (existing tests if present, else a short inline command; never `rm -rf`); stop as soon as it passes.
+- Keep final answers brief (1-3 sentences); report only observed results.";
+
 /// Builds the deterministic harness system prompt declaring the active shell backend
 /// and optional frozen initial workspace file snapshot.
 #[must_use]
 pub fn build_harness_system_prompt_with_snapshot(
+    workspace_root: &Path,
+    windows_shell: Option<&crate::sandbox::WindowsShellBackend>,
+    files_snapshot: Option<&str>,
+) -> String {
+    build_prompt_with_base(
+        BUILTIN_HARNESS_SYSTEM_PROMPT,
+        workspace_root,
+        windows_shell,
+        files_snapshot,
+    )
+}
+
+fn build_prompt_with_base(
+    base: &str,
     workspace_root: &Path,
     windows_shell: Option<&crate::sandbox::WindowsShellBackend>,
     files_snapshot: Option<&str>,
@@ -189,7 +212,7 @@ pub fn build_harness_system_prompt_with_snapshot(
         None => String::new(),
     };
     format!(
-        "{BUILTIN_HARNESS_SYSTEM_PROMPT}\nEnvironment:\n- OS: {os_name}\n- Shell: {shell_line}\n- Workspace: {ws_display}{files_line}"
+        "{base}\nEnvironment:\n- OS: {os_name}\n- Shell: {shell_line}\n- Workspace: {ws_display}{files_line}"
     )
 }
 
@@ -202,19 +225,37 @@ pub fn build_harness_system_prompt_for_shell(
     build_harness_system_prompt_with_snapshot(workspace_root, windows_shell, None)
 }
 
+pub(super) fn build_harness_system_prompt_for_mode(
+    workspace_root: &Path,
+    files_snapshot: Option<&str>,
+    mode: ToolLoadingMode,
+) -> String {
+    let base = if mode == ToolLoadingMode::Minimal {
+        BUILTIN_MINIMAL_SYSTEM_PROMPT
+    } else {
+        BUILTIN_HARNESS_SYSTEM_PROMPT
+    };
+    #[cfg(windows)]
+    {
+        let shell = crate::sandbox::detect_windows_shell();
+        build_prompt_with_base(base, workspace_root, Some(&shell), files_snapshot)
+    }
+    #[cfg(not(windows))]
+    {
+        build_prompt_with_base(base, workspace_root, None, files_snapshot)
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn build_harness_system_prompt(
     workspace_root: &Path,
     files_snapshot: Option<&str>,
 ) -> String {
-    #[cfg(windows)]
-    {
-        let shell = crate::sandbox::detect_windows_shell();
-        build_harness_system_prompt_with_snapshot(workspace_root, Some(&shell), files_snapshot)
-    }
-    #[cfg(not(windows))]
-    {
-        build_harness_system_prompt_with_snapshot(workspace_root, None, files_snapshot)
-    }
+    build_harness_system_prompt_for_mode(
+        workspace_root,
+        files_snapshot,
+        ToolLoadingMode::Progressive,
+    )
 }
 
 /// Configuration for opening a [`SessionBridge`].
@@ -1019,6 +1060,17 @@ impl SessionBridge {
 
         match mode {
             ToolLoadingMode::Full => all_registered.into_iter().collect(),
+            ToolLoadingMode::Minimal => {
+                let mut out = Vec::with_capacity(crate::MINIMAL_CORE_TOOLS.len());
+                let mut seen = BTreeSet::new();
+                for &core_name in crate::MINIMAL_CORE_TOOLS {
+                    if all_registered.contains(core_name) && seen.insert(core_name.to_string()) {
+                        out.push(core_name.to_string());
+                    }
+                }
+                let _ = activated;
+                out
+            }
             ToolLoadingMode::Progressive => {
                 // Keep top-level `tools[]` strictly immutable across the entire session so
                 // extended/MCP tool discovery via `load_tools` + `invoke_tool` never invalidates

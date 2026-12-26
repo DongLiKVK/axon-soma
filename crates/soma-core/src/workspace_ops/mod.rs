@@ -23,7 +23,7 @@ mod tests;
 
 pub(crate) use path_guard::normalize_workspace_rel_for_policy;
 pub use path_guard::{build_unified_diff, resolve_safe_path};
-pub use tool_catalog::PROGRESSIVE_CORE_TOOLS;
+pub use tool_catalog::{MINIMAL_CORE_TOOLS, PROGRESSIVE_CORE_TOOLS};
 pub(crate) use tool_catalog::{score_tool_directory_entry, tokenize_tool_query};
 pub use truncation::{
     effective_command_timeout_ms, inline_budget_for_tool, truncate_head_tail,
