@@ -168,7 +168,7 @@ impl DesktopState {
         DesktopMeta {
             app: "axon-soma-desktop".to_string(),
             version: SOMA_DESKTOP_VERSION.to_string(),
-            license: "AGPL-3.0-only".to_string(),
+            license: "LicenseRef-MITNC-1.1".to_string(),
             mode: mode.to_string(),
             bridge_url: self.effective_bridge_url(),
             engine_url: self.engine_url.clone(),

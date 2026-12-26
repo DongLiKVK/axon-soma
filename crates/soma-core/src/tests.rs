@@ -347,7 +347,7 @@ async fn http_api_roundtrip_and_audit_export() {
     assert_eq!(status, StatusCode::OK);
     let h_json: serde_json::Value = serde_json::from_slice(&health).unwrap();
     assert_eq!(h_json["name"], "axon-soma");
-    assert_eq!(h_json["license"], "AGPL-3.0-only");
+    assert_eq!(h_json["license"], "LicenseRef-MITNC-1.1");
 
     let (status, _) = http_call(
         addr,

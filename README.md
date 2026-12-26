@@ -6,7 +6,9 @@ Pure-Rust, same-core dual-surface client for **AXON** — combining a native ter
 
 ## License
 
-Licensed under **AGPL-3.0-only** — see [LICENSE](LICENSE).
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
+Licensed under **MIT + No Capture License (MITNC-1.1)** (`LicenseRef-MITNC-1.1`, source-available) — see [LICENSE](LICENSE).
 
 ## Workspace Architecture
 

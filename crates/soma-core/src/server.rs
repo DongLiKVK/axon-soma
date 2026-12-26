@@ -200,7 +200,7 @@ pub async fn route_bridge_request(
                     "name": "axon-soma",
                     "version": SOMA_CORE_VERSION,
                     "protocol_version": PROTOCOL_VERSION,
-                    "license": "AGPL-3.0-only",
+                    "license": "LicenseRef-MITNC-1.1",
                     "active_sessions": bridge.active_session_count(),
                     "engine_configured": bridge.has_engine(),
                     "sandbox_badge": sbx.badge,

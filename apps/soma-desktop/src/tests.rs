@@ -246,7 +246,7 @@ async fn embedded_mode_full_roundtrip_and_sse() {
     assert_eq!(st, StatusCode::OK);
     let meta: DesktopMeta = serde_json::from_slice(&meta_bytes).expect("parse meta");
     assert_eq!(meta.mode, "embedded");
-    assert_eq!(meta.license, "AGPL-3.0-only");
+    assert_eq!(meta.license, "LicenseRef-MITNC-1.1");
     assert_eq!(meta.bridge_url, handle.base_url());
 
     let (st, _, health_bytes) = send_http(addr, Method::GET, "/health", None).await;

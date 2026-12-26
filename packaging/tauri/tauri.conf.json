@@ -27,7 +27,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
-    "license": "AGPL-3.0-only",
+    "license": "LicenseRef-MITNC-1.1",
     "licenseFile": "../../LICENSE",
     "shortDescription": "Pure-Rust dual-surface desktop client for AXON",
     "icon": [

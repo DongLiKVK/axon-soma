@@ -83,7 +83,7 @@ async fn run_cli() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 "name": "axon-soma",
                 "version": SOMA_CORE_VERSION,
                 "protocol_version": PROTOCOL_VERSION,
-                "license": "AGPL-3.0-only",
+                "license": "LicenseRef-MITNC-1.1",
             });
             println!("{}", serde_json::to_string_pretty(&payload)?);
             Ok(ExitCode::SUCCESS)
