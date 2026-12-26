@@ -1,6 +1,6 @@
 # Headless CLI Runner & Benchmark Adapter (`soma-core run`)
 
-`soma-core run` executes a single non-interactive turn of the Axon Soma runtime with deterministic exit codes, structured event streaming (`text`, `json`, `jsonl`), and zero-credential `plan_only` dry-run planning for CI and benchmark harnesses.
+`soma-core run` executes a single non-interactive turn of the Axon Soma runtime with deterministic exit codes, structured event streaming (`text`, `json`, `jsonl`), machine-readable HarnessTax metrics, and zero-credential `plan_only` dry-run planning for CI and benchmark harnesses.
 
 ## CLI Flags
 
@@ -24,9 +24,21 @@
 | --- | --- | --- |
 | `0` | `EXIT_OK` | Turn completed successfully (including `plan_only` dry runs). |
 | `2` | `EXIT_APPROVAL_BLOCKED` | Turn paused because one or more mutating tool calls require interactive approval. |
-| `3` | `EXIT_LIMIT_EXCEEDED` | Turn exceeded `--timeout-secs`, `--max-rounds`, or budget limits. |
+| `3` | `EXIT_LIMIT_EXCEEDED` | Turn exceeded `--timeout-secs`, `--max-rounds` (including unexecuted trailing tool calls), doom-loop guard, or budget limits. |
 | `4` | `EXIT_GATEWAY_ERROR` | No LLM gateway configured (for non-`plan_only` runs) or upstream gateway/turn error. |
 | `5` | `EXIT_CONFIG_ERROR` | Invalid CLI flags, missing/empty prompt, invalid `--permission-mode`, or malformed config. |
+
+## Honest `usage_provenance` Labels
+
+Every `HeadlessRunReport` and `final` event records `harness_tax.usage_provenance`:
+
+| Value | Meaning |
+| --- | --- |
+| `plan_only` | Zero-key dry-run planning; no network or LLM call was made. |
+| `simulated_mock_server` | Endpoint is loopback (`127.0.0.1`, `::1`, `0.0.0.0`, `localhost`, `*.localhost`), uses a mock provider ID, or was tagged via `SOMA_USAGE_PROVENANCE=simulated_mock_server`. |
+| `estimated_unavailable` | Provider did not supply billing receipts or was tagged `estimated_unavailable`. |
+| `real_provider_receipt` | External live provider receipt only. **Loopback/mock endpoints cannot spoof this label** even if `SOMA_USAGE_PROVENANCE=real_provider_receipt` is set. |
+| `none` | Run exited before configuring a gateway or executing any model call. |
 
 ## Output Formats & Event Schema
 
@@ -34,7 +46,7 @@
 Prints the assistant response (or dry-run plan summary) on success, or a single-line `error (exit_code=<N>): <message>` on failure.
 
 ### `json`
-Prints a single pretty-printed `HeadlessRunReport` object:
+Prints a single pretty-printed `HeadlessRunReport` object including an optional `harness_tax` summary (backward-compatible with legacy consumers that omit `harness_tax`):
 
 ```json
 {
@@ -43,31 +55,25 @@ Prints a single pretty-printed `HeadlessRunReport` object:
   "dry_run": false,
   "session_id": "bench-task-001",
   "model_id": "gpt-4o-mini",
-  "permission_mode": "safe_auto",
+  "permission_mode": "auto_edit",
   "output_text": "All tests pass.",
-  "events": [
-    {
-      "event": "turn_start",
-      "timestamp_ms": 1760000000000,
-      "session_id": "bench-task-001",
-      "payload": {
-        "dry_run": false,
-        "model_id": "gpt-4o-mini",
-        "permission_mode": "safe_auto",
-        "prompt_bytes": 42
-      }
-    },
-    {
-      "event": "final",
-      "timestamp_ms": 1760000001234,
-      "session_id": "bench-task-001",
-      "payload": {
-        "ok": true,
-        "exit_code": 0,
-        "dry_run": false
-      }
-    }
-  ]
+  "harness_tax": {
+    "total_rounds": 3,
+    "first_round_prompt_bytes": 6842,
+    "first_round_prefix_bytes": 6720,
+    "first_round_prefix_sha256": "<64-hex>",
+    "first_round_plan_fingerprint": "<64-hex>",
+    "active_tool_count": 11,
+    "input_tokens": 3720,
+    "cached_tokens": 2230,
+    "output_tokens": 62,
+    "cache_hit_rate_pct": 59.94623655913978,
+    "usage_provenance": "simulated_mock_server",
+    "tool_call_count": 2,
+    "tool_failure_count": 0,
+    "wall_clock_ms": 215
+  },
+  "events": []
 }
 ```
 
@@ -76,72 +82,64 @@ Emits one compact JSON object per line (`HeadlessEvent` with `event`, `timestamp
 
 Event kinds:
 - `turn_start`: Emitted when the turn starts (`dry_run`, `model_id`, `permission_mode`, `prompt_bytes`).
+- `prompt_plan`: Emitted for each compiled prompt plan (`turn_index`, `plan_id`, `prefix_sha256`, `prefix_bytes`, `compacted`, `folded_segments`).
 - `tool_call`: Emitted when a tool call is proposed (`call_id`, `tool_name`, `access_mode`, `arguments_preview`).
 - `tool_result`: Emitted when a tool finishes (`call_id`, `tool_name`, `ok`, `output_preview`, `offloaded_handle`, `has_diff`).
 - `compaction`: Emitted on context compaction start/finish (`phase`, `compaction_id`, `turn_index`, `trigger_reason`/`status`).
-- `usage_call`: Emitted when provider usage is recorded (`turn_index`, `usage`).
-- `final`: Terminal event emitted for every run (including dry runs and errors) containing `ok`, `exit_code`, `dry_run`, and either `plan`/`output_text`/`usage` or `error`.
+- `usage_call`: Authoritative per-call usage record (emitted once per LLM call, never duplicated).
+- `turn_round_completed`: Round completion marker with round receipt (`turn_index`, `usage`).
+- `turn_failed`: Emitted if the turn loop emits a failure event (`turn_index`, `error`).
+- `final`: Terminal event emitted for **every** run (including dry runs, blocks, timeouts, and errors) containing `ok`, `exit_code`, `dry_run`, `harness_tax`, and either `plan`/`output_text`/`usage` or `error`.
 
 ## `plan_only` Dry-Check Behavior
 
-When **no gateway is configured** (no provider API key in environment and no gateway in `.soma/config.json`) **and** `--permission-mode plan_only` is set:
-- `soma-core run` automatically executes `submit_turn` with `dry_run: true`.
-- Full L3 context assembly and prompt planning run locally without making any network calls.
-- The process exits with code `0`, sets `"dry_run": true`, and emits a `final` event containing prompt plan metadata (`plan_id`, `prefix_sha256`, `prefix_bytes`, `plan_fingerprint`, segment counts, and active tool count).
-- For any other permission mode without a configured gateway, `soma-core run` exits deterministically with code `4` (`EXIT_GATEWAY_ERROR`).
+When **no gateway is configured** and `--permission-mode plan_only` is set:
+- `soma-core run` executes `submit_turn` with `dry_run: true`.
+- Full L3 context assembly and prompt planning run locally with zero network calls.
+- Exits `0` with `dry_run: true`, `harness_tax.usage_provenance: "plan_only"`, and prompt plan metadata (`plan_id`, `prefix_sha256`, `prefix_bytes`, `plan_fingerprint`, `active_tools`).
+- Any other permission mode without a configured gateway exits deterministically with code `4` (`EXIT_GATEWAY_ERROR`).
 
-## Benchmark Harness Integration Examples
+## Benchmark Suite (`benchmarks/`)
 
-### 1. CI / Zero-Key Smoke Check (`plan_only` dry run)
+Pure Python 3 standard library scripts (zero third-party dependencies):
 
-```bash
-soma-core run \
-  --workspace ./repo \
-  --data-dir /tmp/soma-ci \
-  --permission-mode plan_only \
-  --no-engine \
-  --output-format jsonl \
-  -p "Inspect the workspace and outline a test plan."
-```
+- `benchmarks/harbor_soma_adapter.py`: Harbor / Terminal-Bench compatible single-task adapter. Invokes `soma-core run --output-format jsonl --no-engine`, parses exit codes `0/2/3/4/5`, runs optional `--verify-cmd`, and writes `trajectory.jsonl` + `metrics.json`.
+- `benchmarks/harnesstax_compare.py`: Batch suite runner and HarnessTax comparator (Soma vs `pi_4tool` and `opencode` reference templates, or a measured `--baseline-metrics` JSON). Writes `metrics.json` + `report.md` with an explicit execution tier banner (`OFFLINE_MOCK_SMOKE` / `OFFLINE_PLAN_ONLY` vs `REAL_API_RUN`).
+- `benchmarks/smoke_tasks/`: 5 self-contained local coding benchmark tasks (`01_read_version`, `02_search_symbol`, `03_edit_bugfix`, `04_test_verify`, `05_permission_block`).
 
-### 2. Hugging Face `headless-harness-bench` Adapter
+## Quickstart Commands
 
-Invoke `soma-core run` from a benchmark adapter script with `jsonl` tracing and explicit round/timeout budgets:
+### Real-Model First Run (copy-pasteable)
 
 ```bash
-OPENAI_API_KEY="$OPENAI_API_KEY" \
-soma-core run \
-  --workspace "$TASK_REPO_DIR" \
-  --data-dir "$TASK_ARTIFACTS_DIR/.soma" \
-  --session "$TASK_ID" \
+OPENAI_API_KEY="$OPENAI_API_KEY" python benchmarks/harbor_soma_adapter.py \
+  --task-id soma-first-real-run \
+  --workspace ./path/to/repo \
+  --artifacts-dir ./bench-out/first-real-run \
   --permission-mode auto_edit \
-  --model "${SOMA_BENCH_MODEL:-gpt-4o-mini}" \
+  --model gpt-4o-mini \
   --max-rounds 30 \
   --timeout-secs 300 \
-  --no-engine \
-  --output-format jsonl \
-  --prompt-file "$TASK_PROMPT_FILE" \
-  > "$TASK_ARTIFACTS_DIR/trace.jsonl"
+  --instruction "Inspect the repository and explain how tests are executed."
 ```
 
-Inspect `$?` in the adapter:
-- `0`: completed — proceed to benchmark grading.
-- `2`: approval blocked — record policy block in harness metrics (check `--permission-mode`).
-- `3`: timeout or round/budget limit exceeded — record limit exhaustion.
-- `4`: gateway/provider failure — eligible for harness retry.
-- `5`: adapter configuration error — fail fast.
+### HarnessTax Comparison Suite (copy-pasteable)
 
-### 3. Terminal-Bench Style Stdin Pipe
+Offline zero-key mock smoke (5/5 tasks via loopback SSE, tagged `simulated_mock_server`):
 
 ```bash
-cat instruction.md | soma-core run \
-  --workspace /workspace \
-  --data-dir /tmp/soma-tb \
-  --permission-mode auto_edit \
-  --max-rounds 40 \
-  --timeout-secs 600 \
-  --no-engine \
-  --output-format json \
-  --prompt-file - \
-  > /tmp/soma-tb/report.json
+python benchmarks/harnesstax_compare.py \
+  --mode offline-mock \
+  --tasks-dir benchmarks/smoke_tasks \
+  --output-dir /tmp/soma-harnesstax-smoke
+```
+
+Real API run (requires provider API key in environment; only labeled `REAL_API_RUN` when every call returns `real_provider_receipt`):
+
+```bash
+OPENAI_API_KEY="$OPENAI_API_KEY" python benchmarks/harnesstax_compare.py \
+  --mode real-api \
+  --model gpt-4o-mini \
+  --tasks-dir benchmarks/smoke_tasks \
+  --output-dir /tmp/soma-harnesstax-real
 ```

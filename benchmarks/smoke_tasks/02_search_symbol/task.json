@@ -1,0 +1,31 @@
+{
+  "id": "02_search_symbol",
+  "category": "search",
+  "description": "Search for SOMA_TAX_FACTOR across Python source files.",
+  "permission_mode": "safe_auto",
+  "expected_exit_code": 0,
+  "max_rounds": 10,
+  "timeout_secs": 60,
+  "required_tools": ["search_text"],
+  "expected_output_contains": ["beta.py", "42"],
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_search_1",
+          "name": "search_text",
+          "arguments": { "query": "SOMA_TAX_FACTOR", "include_glob": "*.py" }
+        }
+      ],
+      "prompt_tokens": 1180,
+      "cached_tokens": 0,
+      "completion_tokens": 22
+    },
+    {
+      "content": "SOMA_TAX_FACTOR is defined in src/beta.py with value 42.",
+      "prompt_tokens": 1260,
+      "cached_tokens": 1100,
+      "completion_tokens": 18
+    }
+  ]
+}

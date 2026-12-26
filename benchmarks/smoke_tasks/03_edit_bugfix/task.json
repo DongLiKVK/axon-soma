@@ -1,0 +1,48 @@
+{
+  "id": "03_edit_bugfix",
+  "category": "edit",
+  "description": "Fix add(a, b) bug in calc.py using edit_file.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 10,
+  "timeout_secs": 60,
+  "verify_cmd": "python -m unittest test_calc.py",
+  "required_tools": ["edit_file"],
+  "expected_output_contains": ["calc.py"],
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_read_calc",
+          "name": "read_file",
+          "arguments": { "path": "calc.py" }
+        }
+      ],
+      "prompt_tokens": 1160,
+      "cached_tokens": 0,
+      "completion_tokens": 18
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_edit_calc",
+          "name": "edit_file",
+          "arguments": {
+            "path": "calc.py",
+            "old_str": "return a - b",
+            "new_str": "return a + b"
+          }
+        }
+      ],
+      "prompt_tokens": 1240,
+      "cached_tokens": 1080,
+      "completion_tokens": 28
+    },
+    {
+      "content": "Fixed add(a, b) in calc.py to return a + b.",
+      "prompt_tokens": 1320,
+      "cached_tokens": 1150,
+      "completion_tokens": 16
+    }
+  ]
+}

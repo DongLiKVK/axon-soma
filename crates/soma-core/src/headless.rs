@@ -3,14 +3,17 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axon_budget::BudgetLimits;
+use axon_budget::{BudgetLimits, CallUsageRecord};
 use axon_gateway::ProviderAuth;
 use axon_ops_adapter::PermissionMode;
+use axon_protocol::{SegmentKind, UsageProvenance};
+use axon_session::RolloutEvent;
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::config::load_effective_config_with_env;
@@ -105,6 +108,31 @@ pub struct HeadlessEvent {
     pub payload: serde_json::Value,
 }
 
+/// Machine-readable HarnessTax summary emitted in [`HeadlessRunReport`] and `final` events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HarnessTaxSummary {
+    pub total_rounds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_round_prompt_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_round_prefix_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_round_prefix_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_round_plan_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool_count: Option<usize>,
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hit_rate_pct: Option<f64>,
+    pub usage_provenance: String,
+    pub tool_call_count: u64,
+    pub tool_failure_count: u64,
+    pub wall_clock_ms: u64,
+}
+
 /// Final report returned by [`execute_headless_run`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeadlessRunReport {
@@ -118,7 +146,175 @@ pub struct HeadlessRunReport {
     pub output_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_tax: Option<HarnessTaxSummary>,
     pub events: Vec<HeadlessEvent>,
+}
+
+#[derive(Debug, Default)]
+struct CollectedTelemetry {
+    events: Vec<HeadlessEvent>,
+    approval_blocked: bool,
+    turn_failed_reason: Option<String>,
+    first_prompt_plan: Option<(u64, String)>,
+    tool_call_count: u64,
+    tool_failure_count: u64,
+}
+
+fn provenance_label(provenance: UsageProvenance) -> &'static str {
+    match provenance {
+        UsageProvenance::RealProviderReceipt => "real_provider_receipt",
+        UsageProvenance::SimulatedMockServer => "simulated_mock_server",
+        UsageProvenance::EstimatedUnavailable => "estimated_unavailable",
+    }
+}
+
+fn is_loopback_or_unspecified_endpoint(endpoint_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint_url.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        None => false,
+    }
+}
+
+fn is_mock_provider_id(provider_id: &str) -> bool {
+    let lower = provider_id.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "mock" | "simulated" | "offline" | "local-mock"
+    ) || lower.starts_with("mock-")
+        || lower.starts_with("mock_")
+        || lower.starts_with("sim-")
+}
+
+/// Prevents loopback/mock gateways from ever reporting `RealProviderReceipt`.
+fn enforce_honest_provenance<F>(gw: &mut axon_gateway::GatewayConfig, env_lookup: &F)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let is_mock_target = is_loopback_or_unspecified_endpoint(&gw.endpoint_url)
+        || is_mock_provider_id(&gw.provider_id);
+    if is_mock_target {
+        gw.expected_provenance = UsageProvenance::SimulatedMockServer;
+    }
+
+    if let Some(raw) = env_lookup("SOMA_USAGE_PROVENANCE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "simulated_mock_server" => {
+                gw.expected_provenance = UsageProvenance::SimulatedMockServer;
+            }
+            "estimated_unavailable" => {
+                gw.expected_provenance = UsageProvenance::EstimatedUnavailable;
+            }
+            "real_provider_receipt" if !is_mock_target => {
+                gw.expected_provenance = UsageProvenance::RealProviderReceipt;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn aggregate_usage_provenance(
+    dry_run: bool,
+    run_calls: &[CallUsageRecord],
+    fallback_provenance: Option<UsageProvenance>,
+) -> String {
+    if dry_run {
+        return "plan_only".to_string();
+    }
+    if !run_calls.is_empty() {
+        if run_calls
+            .iter()
+            .any(|c| c.provenance == UsageProvenance::SimulatedMockServer)
+        {
+            return "simulated_mock_server".to_string();
+        }
+        if run_calls
+            .iter()
+            .any(|c| c.provenance == UsageProvenance::EstimatedUnavailable)
+        {
+            return "estimated_unavailable".to_string();
+        }
+        return "real_provider_receipt".to_string();
+    }
+    fallback_provenance
+        .map(|p| provenance_label(p).to_string())
+        .unwrap_or_else(|| "none".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_harness_tax_summary(
+    dry_run: bool,
+    prompt_bytes: usize,
+    run_calls: &[CallUsageRecord],
+    fallback_provenance: Option<UsageProvenance>,
+    first_prompt_plan: Option<(u64, String)>,
+    plan_fingerprint: Option<String>,
+    active_tool_count: Option<usize>,
+    tool_call_count: u64,
+    tool_failure_count: u64,
+    wall_clock_ms: u64,
+) -> HarnessTaxSummary {
+    let input_tokens: u64 = run_calls.iter().filter_map(|c| c.input_tokens).sum();
+    let cached_tokens: u64 = run_calls.iter().filter_map(|c| c.cached_input_tokens).sum();
+    let output_tokens: u64 = run_calls.iter().filter_map(|c| c.output_tokens).sum();
+    let cache_hit_rate_pct = if input_tokens > 0 {
+        Some((cached_tokens as f64 / input_tokens as f64) * 100.0)
+    } else {
+        None
+    };
+    let (first_round_prefix_bytes, first_round_prefix_sha256) = match first_prompt_plan {
+        Some((bytes, sha)) => (Some(bytes), Some(sha)),
+        None => (None, None),
+    };
+    let first_round_prompt_bytes =
+        first_round_prefix_bytes.map(|pb| pb.saturating_add(prompt_bytes as u64));
+
+    HarnessTaxSummary {
+        total_rounds: run_calls.len() as u64,
+        first_round_prompt_bytes,
+        first_round_prefix_bytes,
+        first_round_prefix_sha256,
+        first_round_plan_fingerprint: plan_fingerprint,
+        active_tool_count,
+        input_tokens,
+        cached_tokens,
+        output_tokens,
+        cache_hit_rate_pct,
+        usage_provenance: aggregate_usage_provenance(dry_run, run_calls, fallback_provenance),
+        tool_call_count,
+        tool_failure_count,
+        wall_clock_ms,
+    }
+}
+
+fn last_assistant_has_unexecuted_tool_calls(bridge: &SessionBridge, session_id: &str) -> bool {
+    let Ok(detail) = bridge.resume_session(session_id) else {
+        return false;
+    };
+    for rec in detail.records.iter().rev() {
+        if let RolloutEvent::TurnAppended { segments, .. } = &rec.event {
+            return segments.last().is_some_and(|seg| {
+                seg.kind == SegmentKind::AssistantMessage && !seg.tool_calls.is_empty()
+            });
+        }
+    }
+    false
+}
+
+fn empty_error_harness_tax(wall_clock_ms: u64, usage_provenance: &str) -> HarnessTaxSummary {
+    HarnessTaxSummary {
+        usage_provenance: usage_provenance.to_string(),
+        wall_clock_ms,
+        ..HarnessTaxSummary::default()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -144,6 +340,7 @@ fn build_error_report(
     permission_mode: String,
     error: String,
     mut events: Vec<HeadlessEvent>,
+    harness_tax: HarnessTaxSummary,
 ) -> HeadlessRunReport {
     events.push(make_event(
         &session_id,
@@ -153,6 +350,7 @@ fn build_error_report(
             "exit_code": exit_code,
             "dry_run": false,
             "error": error,
+            "harness_tax": harness_tax,
         }),
     ));
     HeadlessRunReport {
@@ -164,6 +362,7 @@ fn build_error_report(
         permission_mode,
         output_text: None,
         error: Some(error),
+        harness_tax: Some(harness_tax),
         events,
     }
 }
@@ -229,6 +428,7 @@ pub async fn execute_headless_run_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let started = Instant::now();
     let session_id = args
         .session
         .clone()
@@ -251,6 +451,7 @@ where
                 .unwrap_or_else(|| PermissionMode::SafeAuto.as_str().to_string()),
             err.to_string(),
             Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
         );
     }
 
@@ -267,6 +468,7 @@ where
                         "invalid --permission-mode '{raw}': expected one of plan_only, safe_auto, auto_edit, ask_all"
                     ),
                     Vec::new(),
+                    empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
                 );
             }
         },
@@ -288,6 +490,7 @@ where
                 "--max-rounds must be between 1 and {MAX_ALLOWED_AUTO_TOOL_ROUNDS}, got {rounds}"
             ),
             Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
         );
     }
 
@@ -303,6 +506,7 @@ where
                 .to_string(),
             "--timeout-secs must be greater than 0".to_string(),
             Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
         );
     }
 
@@ -319,6 +523,7 @@ where
                     .to_string(),
                 err,
                 Vec::new(),
+                empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
             );
         }
     };
@@ -340,6 +545,7 @@ where
                     .to_string(),
                 format!("configuration error: {err}"),
                 Vec::new(),
+                empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
             );
         }
     };
@@ -350,16 +556,19 @@ where
     let permission_mode_str = permission_mode.as_str().to_string();
 
     let mut gateway_config = resolved.gateway_config.clone();
-    if let Some(ref mut gw) = gateway_config
-        && let Some(model_override) = args
+    if let Some(ref mut gw) = gateway_config {
+        if let Some(model_override) = args
             .model
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        gw.default_model = model_override.to_string();
+        {
+            gw.default_model = model_override.to_string();
+        }
+        enforce_honest_provenance(gw, &env_lookup);
     }
 
+    let fallback_provenance = gateway_config.as_ref().map(|gw| gw.expected_provenance);
     let (model_id, provider_id) = match gateway_config.as_ref() {
         Some(gw) => (gw.default_model.clone(), gw.provider_id.clone()),
         None => (fallback_model, "none".to_string()),
@@ -376,10 +585,16 @@ where
                 permission_mode_str,
                 "no LLM gateway configured; set a provider API key or .soma/config.json, or use --permission-mode plan_only for dry-run planning".to_string(),
                 Vec::new(),
+                empty_error_harness_tax(started.elapsed().as_millis() as u64, "none"),
             );
         }
     } else {
         false
+    };
+    let error_provenance_label = if dry_run {
+        "plan_only"
+    } else {
+        fallback_provenance.map_or("none", provenance_label)
     };
 
     let engine = if args.no_engine {
@@ -408,12 +623,31 @@ where
                 permission_mode_str,
                 format!("failed to open session bridge: {err}"),
                 Vec::new(),
+                empty_error_harness_tax(
+                    started.elapsed().as_millis() as u64,
+                    error_provenance_label,
+                ),
             );
         }
     };
 
-    if let (Some(gw), Some(api_format)) = (&gateway_config, resolved.gateway_api_format)
-        && api_format != GatewayApiFormat::OpenaiCompat
+    let reasoning_effort = resolved
+        .config
+        .gateway
+        .as_ref()
+        .and_then(|g| g.reasoning_effort.clone());
+    let thinking_budget_tokens = resolved
+        .config
+        .gateway
+        .as_ref()
+        .and_then(|g| g.thinking_budget_tokens);
+    let api_format = resolved
+        .gateway_api_format
+        .unwrap_or(GatewayApiFormat::OpenaiCompat);
+    if let Some(gw) = &gateway_config
+        && (api_format != GatewayApiFormat::OpenaiCompat
+            || reasoning_effort.is_some()
+            || thinking_budget_tokens.is_some())
     {
         let api_key = match &gw.auth {
             ProviderAuth::Bearer(secret) => Some(secret.clone()),
@@ -428,16 +662,8 @@ where
             api_key,
             timeout_ms: Some(gw.timeout_ms),
             expected_provenance: Some(gw.expected_provenance),
-            reasoning_effort: resolved
-                .config
-                .gateway
-                .as_ref()
-                .and_then(|g| g.reasoning_effort.clone()),
-            thinking_budget_tokens: resolved
-                .config
-                .gateway
-                .as_ref()
-                .and_then(|g| g.thinking_budget_tokens),
+            reasoning_effort,
+            thinking_budget_tokens,
         }) {
             return build_error_report(
                 EXIT_CONFIG_ERROR,
@@ -446,6 +672,10 @@ where
                 permission_mode_str,
                 format!("failed to configure gateway format: {err}"),
                 Vec::new(),
+                empty_error_harness_tax(
+                    started.elapsed().as_millis() as u64,
+                    error_provenance_label,
+                ),
             );
         }
     }
@@ -472,6 +702,10 @@ where
                     permission_mode_str,
                     format!("failed to resume existing session: {err}"),
                     Vec::new(),
+                    empty_error_harness_tax(
+                        started.elapsed().as_millis() as u64,
+                        error_provenance_label,
+                    ),
                 );
             }
         }
@@ -483,6 +717,10 @@ where
                 permission_mode_str,
                 format!("failed to create session: {err}"),
                 Vec::new(),
+                empty_error_harness_tax(
+                    started.elapsed().as_millis() as u64,
+                    error_provenance_label,
+                ),
             );
         }
     }
@@ -495,9 +733,15 @@ where
             permission_mode_str,
             format!("failed to set permission mode: {err}"),
             Vec::new(),
+            empty_error_harness_tax(started.elapsed().as_millis() as u64, error_provenance_label),
         );
     }
 
+    let baseline_usage_calls = bridge
+        .usage_calls(&session_id)
+        .map(|u| u.calls.len())
+        .unwrap_or(0);
+    let prompt_bytes = prompt.len();
     let mut events = vec![make_event(
         &session_id,
         "turn_start",
@@ -505,7 +749,7 @@ where
             "dry_run": dry_run,
             "model_id": model_id,
             "permission_mode": permission_mode_str,
-            "prompt_bytes": prompt.len(),
+            "prompt_bytes": prompt_bytes,
         }),
     )];
 
@@ -513,15 +757,14 @@ where
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let target_session = session_id.clone();
     let collector = tokio::spawn(async move {
-        let mut collected = Vec::new();
-        let mut approval_blocked = false;
+        let mut telemetry = CollectedTelemetry::default();
         loop {
             tokio::select! {
                 recv = rx.recv() => {
                     match recv {
                         Ok(ev) => {
                             if ev.session_id() == target_session {
-                                map_bridge_event(ev, &mut collected, &mut approval_blocked);
+                                map_bridge_event(ev, &mut telemetry);
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -531,14 +774,14 @@ where
                 _ = &mut stop_rx => {
                     while let Ok(ev) = rx.try_recv() {
                         if ev.session_id() == target_session {
-                            map_bridge_event(ev, &mut collected, &mut approval_blocked);
+                            map_bridge_event(ev, &mut telemetry);
                         }
                     }
                     break;
                 }
             }
         }
-        (collected, approval_blocked)
+        telemetry
     });
 
     let turn_req = SubmitTurnRequest {
@@ -563,20 +806,58 @@ where
     }
 
     let _ = stop_tx.send(());
-    let (collected_events, saw_approval_request) = collector.await.unwrap_or_default();
-    events.extend(collected_events);
+    let telemetry = collector.await.unwrap_or_default();
+    events.extend(telemetry.events);
+
+    let all_usage_calls = bridge
+        .usage_calls(&session_id)
+        .map(|u| u.calls)
+        .unwrap_or_default();
+    let run_calls = if baseline_usage_calls <= all_usage_calls.len() {
+        &all_usage_calls[baseline_usage_calls..]
+    } else {
+        &[]
+    };
+    let wall_clock_ms = started.elapsed().as_millis() as u64;
 
     match turn_result {
-        Err(_) => build_error_report(
-            EXIT_LIMIT_EXCEEDED,
-            session_id,
-            model_id,
-            permission_mode_str,
-            format!("turn timed out after {timeout_secs}s"),
-            events,
-        ),
+        Err(_) => {
+            let harness_tax = build_harness_tax_summary(
+                dry_run,
+                prompt_bytes,
+                run_calls,
+                fallback_provenance,
+                telemetry.first_prompt_plan,
+                None,
+                None,
+                telemetry.tool_call_count,
+                telemetry.tool_failure_count,
+                wall_clock_ms,
+            );
+            build_error_report(
+                EXIT_LIMIT_EXCEEDED,
+                session_id,
+                model_id,
+                permission_mode_str,
+                format!("turn timed out after {timeout_secs}s"),
+                events,
+                harness_tax,
+            )
+        }
         Ok(Err(err)) => {
             let exit_code = classify_turn_error(&err);
+            let harness_tax = build_harness_tax_summary(
+                dry_run,
+                prompt_bytes,
+                run_calls,
+                fallback_provenance,
+                telemetry.first_prompt_plan,
+                None,
+                None,
+                telemetry.tool_call_count,
+                telemetry.tool_failure_count,
+                wall_clock_ms,
+            );
             build_error_report(
                 exit_code,
                 session_id,
@@ -584,11 +865,33 @@ where
                 permission_mode_str,
                 err.to_string(),
                 events,
+                harness_tax,
             )
         }
         Ok(Ok(outcome)) => {
+            let plan_fp = Some(outcome.plan.plan_fingerprint.clone());
+            let active_tools = Some(outcome.plan.active_tools.len());
+            let first_plan = telemetry.first_prompt_plan.or_else(|| {
+                Some((
+                    outcome.plan.prefix_bytes,
+                    outcome.plan.prefix_sha256.clone(),
+                ))
+            });
+            let harness_tax = build_harness_tax_summary(
+                dry_run,
+                prompt_bytes,
+                run_calls,
+                fallback_provenance,
+                first_plan,
+                plan_fp,
+                active_tools,
+                telemetry.tool_call_count,
+                telemetry.tool_failure_count,
+                wall_clock_ms,
+            );
+
             let pending_approvals = bridge.list_approvals(&session_id).unwrap_or_default();
-            if saw_approval_request || !pending_approvals.is_empty() {
+            if telemetry.approval_blocked || !pending_approvals.is_empty() {
                 let err_msg = format!(
                     "turn blocked awaiting approval ({} pending approval(s))",
                     pending_approvals.len().max(1)
@@ -602,6 +905,7 @@ where
                         "dry_run": dry_run,
                         "pending_approvals": pending_approvals.len(),
                         "error": err_msg,
+                        "harness_tax": harness_tax,
                     }),
                 ));
                 return HeadlessRunReport {
@@ -613,8 +917,35 @@ where
                     permission_mode: permission_mode_str,
                     output_text: outcome.output_text,
                     error: Some(err_msg),
+                    harness_tax: Some(harness_tax),
                     events,
                 };
+            }
+
+            if let Some(reason) = telemetry.turn_failed_reason {
+                let exit_code = classify_error_message(&reason);
+                return build_error_report(
+                    exit_code,
+                    session_id,
+                    model_id,
+                    permission_mode_str,
+                    reason,
+                    events,
+                    harness_tax,
+                );
+            }
+
+            if !dry_run && last_assistant_has_unexecuted_tool_calls(&bridge, &session_id) {
+                let limit = effective_max_rounds.unwrap_or(crate::DEFAULT_MAX_AUTO_TOOL_ROUNDS);
+                return build_error_report(
+                    EXIT_LIMIT_EXCEEDED,
+                    session_id,
+                    model_id,
+                    permission_mode_str,
+                    format!("turn exceeded max tool rounds limit ({limit})"),
+                    events,
+                    harness_tax,
+                );
             }
 
             if dry_run {
@@ -647,6 +978,7 @@ where
                         },
                         "compacted": outcome.compacted,
                         "output_text": summary_text,
+                        "harness_tax": harness_tax,
                     }),
                 ));
                 return HeadlessRunReport {
@@ -658,6 +990,7 @@ where
                     permission_mode: permission_mode_str,
                     output_text: Some(summary_text),
                     error: None,
+                    harness_tax: Some(harness_tax),
                     events,
                 };
             }
@@ -674,6 +1007,7 @@ where
                     "compacted": outcome.compacted,
                     "output_text": outcome.output_text,
                     "usage": outcome.usage,
+                    "harness_tax": harness_tax,
                 }),
             ));
             HeadlessRunReport {
@@ -685,21 +1019,23 @@ where
                 permission_mode: permission_mode_str,
                 output_text: outcome.output_text,
                 error: None,
+                harness_tax: Some(harness_tax),
                 events,
             }
         }
     }
 }
 
-fn classify_turn_error(err: &SomaError) -> i32 {
-    if matches!(err, SomaError::Budget(_)) {
-        return EXIT_LIMIT_EXCEEDED;
-    }
-    let lower = err.to_string().to_ascii_lowercase();
+fn classify_error_message(message: &str) -> i32 {
+    let lower = message.to_ascii_lowercase();
     if lower.contains("max tool rounds")
         || lower.contains("round limit")
         || lower.contains("max_tool_rounds")
         || lower.contains("tool rounds")
+        || lower.contains("doom loop")
+        || lower.contains("doom-loop")
+        || lower.contains("repeated identical")
+        || lower.contains("budget")
     {
         EXIT_LIMIT_EXCEEDED
     } else {
@@ -707,8 +1043,40 @@ fn classify_turn_error(err: &SomaError) -> i32 {
     }
 }
 
-fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_blocked: &mut bool) {
+fn classify_turn_error(err: &SomaError) -> i32 {
+    if matches!(err, SomaError::Budget(_)) {
+        return EXIT_LIMIT_EXCEEDED;
+    }
+    classify_error_message(&err.to_string())
+}
+
+fn map_bridge_event(event: BridgeEvent, telemetry: &mut CollectedTelemetry) {
     match event {
+        BridgeEvent::PromptPlanned {
+            session_id,
+            turn_index,
+            plan_id,
+            prefix_sha256,
+            prefix_bytes,
+            compacted,
+            folded_segments,
+        } => {
+            if telemetry.first_prompt_plan.is_none() {
+                telemetry.first_prompt_plan = Some((prefix_bytes, prefix_sha256.clone()));
+            }
+            telemetry.events.push(make_event(
+                &session_id,
+                "prompt_plan",
+                serde_json::json!({
+                    "turn_index": turn_index,
+                    "plan_id": plan_id.to_string(),
+                    "prefix_sha256": prefix_sha256,
+                    "prefix_bytes": prefix_bytes,
+                    "compacted": compacted,
+                    "folded_segments": folded_segments,
+                }),
+            ));
+        }
         BridgeEvent::ToolCallProposed {
             session_id,
             call_id,
@@ -716,7 +1084,7 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             access_mode,
             arguments_preview,
         } => {
-            out.push(make_event(
+            telemetry.events.push(make_event(
                 &session_id,
                 "tool_call",
                 serde_json::json!({
@@ -736,7 +1104,11 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             offloaded_handle,
             unified_diff,
         } => {
-            out.push(make_event(
+            telemetry.tool_call_count += 1;
+            if !ok {
+                telemetry.tool_failure_count += 1;
+            }
+            telemetry.events.push(make_event(
                 &session_id,
                 "tool_result",
                 serde_json::json!({
@@ -750,7 +1122,7 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             ));
         }
         BridgeEvent::CallUsageRecorded { session_id, record } => {
-            out.push(make_event(
+            telemetry.events.push(make_event(
                 &session_id,
                 "usage_call",
                 serde_json::to_value(record).unwrap_or(serde_json::Value::Null),
@@ -762,7 +1134,7 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             turn_index,
             trigger_reason,
         } => {
-            out.push(make_event(
+            telemetry.events.push(make_event(
                 &session_id,
                 "compaction",
                 serde_json::json!({
@@ -781,7 +1153,7 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             fold_id,
             detail,
         } => {
-            out.push(make_event(
+            telemetry.events.push(make_event(
                 &session_id,
                 "compaction",
                 serde_json::json!({
@@ -795,7 +1167,7 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             ));
         }
         BridgeEvent::ApprovalRequested { .. } => {
-            *approval_blocked = true;
+            telemetry.approval_blocked = true;
         }
         BridgeEvent::TurnCompleted {
             session_id,
@@ -803,16 +1175,30 @@ fn map_bridge_event(event: BridgeEvent, out: &mut Vec<HeadlessEvent>, approval_b
             usage,
             ..
         } => {
-            out.push(make_event(
+            telemetry.events.push(make_event(
                 &session_id,
-                "usage_call",
+                "turn_round_completed",
                 serde_json::json!({
                     "turn_index": turn_index,
                     "usage": usage,
                 }),
             ));
         }
-        BridgeEvent::PromptPlanned { .. } => {}
+        BridgeEvent::TurnFailed {
+            session_id,
+            turn_index,
+            error,
+        } => {
+            telemetry.turn_failed_reason = Some(error.clone());
+            telemetry.events.push(make_event(
+                &session_id,
+                "turn_failed",
+                serde_json::json!({
+                    "turn_index": turn_index,
+                    "error": error,
+                }),
+            ));
+        }
         _ => {}
     }
 }

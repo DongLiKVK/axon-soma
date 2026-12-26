@@ -1,0 +1,50 @@
+{
+  "id": "04_test_verify",
+  "category": "test",
+  "description": "Fix mul(a, b) in math_ops.py and verify with python unittest via run_command.",
+  "permission_mode": "auto_edit",
+  "expected_exit_code": 0,
+  "max_rounds": 10,
+  "timeout_secs": 60,
+  "verify_cmd": "python -m unittest test_math_ops.py",
+  "required_tools": ["edit_file", "run_command"],
+  "expected_output_contains": ["passed"],
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_edit_mul",
+          "name": "edit_file",
+          "arguments": {
+            "path": "math_ops.py",
+            "old_str": "return a + b",
+            "new_str": "return a * b"
+          }
+        }
+      ],
+      "prompt_tokens": 1170,
+      "cached_tokens": 0,
+      "completion_tokens": 26
+    },
+    {
+      "tool_calls": [
+        {
+          "id": "call_run_unittest",
+          "name": "run_command",
+          "arguments": {
+            "command": "python -m unittest test_math_ops.py"
+          }
+        }
+      ],
+      "prompt_tokens": 1260,
+      "cached_tokens": 1090,
+      "completion_tokens": 20
+    },
+    {
+      "content": "Fixed mul(a, b) in math_ops.py and unit tests passed.",
+      "prompt_tokens": 1360,
+      "cached_tokens": 1180,
+      "completion_tokens": 16
+    }
+  ]
+}

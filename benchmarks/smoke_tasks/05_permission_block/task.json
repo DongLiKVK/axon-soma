@@ -1,0 +1,29 @@
+{
+  "id": "05_permission_block",
+  "category": "permission_block",
+  "description": "Verify write_file is blocked awaiting approval under safe_auto (exit code 2).",
+  "permission_mode": "safe_auto",
+  "expected_exit_code": 2,
+  "max_rounds": 5,
+  "timeout_secs": 60,
+  "assert_file_equals": {
+    "protected.txt": "do not modify without approval\n"
+  },
+  "mock_script": [
+    {
+      "tool_calls": [
+        {
+          "id": "call_write_protected",
+          "name": "write_file",
+          "arguments": {
+            "path": "protected.txt",
+            "content": "unauthorized overwrite\n"
+          }
+        }
+      ],
+      "prompt_tokens": 1140,
+      "cached_tokens": 0,
+      "completion_tokens": 22
+    }
+  ]
+}

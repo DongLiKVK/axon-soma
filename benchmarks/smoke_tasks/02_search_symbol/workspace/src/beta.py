@@ -1,0 +1,1 @@
+SOMA_TAX_FACTOR = 42
