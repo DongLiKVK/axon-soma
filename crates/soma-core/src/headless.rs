@@ -1104,6 +1104,7 @@ fn map_bridge_event(event: BridgeEvent, telemetry: &mut CollectedTelemetry) {
             output_preview,
             offloaded_handle,
             unified_diff,
+            sandbox_probe,
         } => {
             telemetry.tool_call_count += 1;
             if !ok {
@@ -1119,6 +1120,7 @@ fn map_bridge_event(event: BridgeEvent, telemetry: &mut CollectedTelemetry) {
                     "output_preview": output_preview,
                     "offloaded_handle": offloaded_handle,
                     "has_diff": unified_diff.is_some(),
+                    "sandbox_probe": sandbox_probe,
                 }),
             ));
         }

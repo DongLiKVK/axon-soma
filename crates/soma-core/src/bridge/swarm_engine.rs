@@ -57,6 +57,10 @@ pub struct SandboxHealthSummary {
     pub host_probe: SandboxProbeReport,
     pub host_matrix: SandboxCapabilityMatrix,
     pub local_kernel_enforced: bool,
+    #[serde(default)]
+    pub fail_closed: bool,
+    #[serde(default)]
+    pub badge: String,
     pub platform_matrices: ThreePlatformSandboxSummary,
     pub managed_route: ManagedSandboxRouteStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,8 +130,11 @@ impl SessionBridge {
     /// `host_matrix.degraded_reason`, or `local_kernel_enforced`.
     pub async fn sandbox_health_summary(&self) -> SandboxHealthSummary {
         let profile = *self.sandbox_profile.read();
-        let host_probe = probe_sandbox(profile);
+        let fail_closed = *self.sandbox_fail_closed.read();
+        let managed = self.managed_sandbox.read().clone();
+        let (host_probe, _) = crate::sandbox::probe_sandbox_with_config(profile, &managed);
         let local_kernel_enforced = host_probe.is_kernel_enforced();
+        let badge = crate::sandbox::sandbox_badge_label(profile, &host_probe, fail_closed);
         let mut host_matrix = host_probe.capability_matrix();
         let route_spec = self.configured_managed_route_spec();
         host_matrix.managed_escalation_route = route_spec.clone();
@@ -187,6 +194,8 @@ impl SessionBridge {
             host_probe,
             host_matrix,
             local_kernel_enforced,
+            fail_closed,
+            badge,
             platform_matrices,
             managed_route,
             effective_degraded_reason,
@@ -197,8 +206,10 @@ impl SessionBridge {
     #[must_use]
     pub fn sandbox_health_summary_offline(&self) -> SandboxHealthSummary {
         let profile = *self.sandbox_profile.read();
+        let fail_closed = *self.sandbox_fail_closed.read();
         let host_probe = probe_sandbox(profile);
         let local_kernel_enforced = host_probe.is_kernel_enforced();
+        let badge = crate::sandbox::sandbox_badge_label(profile, &host_probe, fail_closed);
         let mut host_matrix = host_probe.capability_matrix();
         let route_spec = self.configured_managed_route_spec();
         host_matrix.managed_escalation_route = route_spec.clone();
@@ -239,6 +250,8 @@ impl SessionBridge {
             host_probe,
             host_matrix,
             local_kernel_enforced,
+            fail_closed,
+            badge,
             platform_matrices,
             managed_route,
             effective_degraded_reason,
@@ -367,6 +380,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some("delegate_subagent requires non-empty 'prompt'".to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         }
         let role = args
@@ -385,6 +399,7 @@ impl SessionBridge {
                     "invalid role '{role}'; expected 'readonly' or 'writer'"
                 )),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         }
         let max_cost_tier = args
@@ -404,6 +419,7 @@ impl SessionBridge {
                         .to_string(),
                 ),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         }
         let owned_files: Vec<String> = args
@@ -427,6 +443,7 @@ impl SessionBridge {
                     "writer subagent requires 1..=32 non-empty owned_files entries".to_string(),
                 ),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         }
         let workspace_key = args
@@ -468,6 +485,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: None,
                 duration_ms: 0,
+                sandbox_probe: None,
             }),
             Err(err) => Ok(ToolExecutionOutput {
                 ok: false,
@@ -476,6 +494,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some(err.to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             }),
         }
     }
@@ -498,6 +517,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some("subagent_status requires non-empty 'job_id'".to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         }
         match self.engine_job_status(job_id).await {
@@ -528,6 +548,7 @@ impl SessionBridge {
                     unified_diff: None,
                     error: None,
                     duration_ms: 0,
+                    sandbox_probe: None,
                 })
             }
             Err(err) => Ok(ToolExecutionOutput {
@@ -537,6 +558,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some(err.to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             }),
         }
     }

@@ -1464,6 +1464,7 @@ where
     out
 }
 
+#[cfg(test)]
 pub(crate) fn apply_workspace_command_sanitized_env(cmd: &mut Command) {
     let safe_vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
         .filter(|(key, _)| !is_sensitive_env_key(&key.to_string_lossy()))

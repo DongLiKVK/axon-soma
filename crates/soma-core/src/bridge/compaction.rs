@@ -701,6 +701,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some("shadow vault is unavailable for this session".to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             });
         };
 
@@ -733,6 +734,7 @@ impl SessionBridge {
                             unified_diff: None,
                             error: None,
                             duration_ms: 0,
+                            sandbox_probe: None,
                         })
                     }
                     Err(err) => Ok(ToolExecutionOutput {
@@ -742,6 +744,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: 0,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -770,6 +773,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: None,
                         duration_ms: 0,
+                        sandbox_probe: None,
                     }),
                     Err(err) => Ok(ToolExecutionOutput {
                         ok: false,
@@ -778,6 +782,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: 0,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -788,6 +793,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some(format!("unsupported context_recall action: {other}")),
                 duration_ms: 0,
+                sandbox_probe: None,
             }),
         }
     }
@@ -828,6 +834,7 @@ impl SessionBridge {
                         Some(resp.summary_preview)
                     },
                     duration_ms: 0,
+                    sandbox_probe: None,
                 })
             }
             Err(err) => Ok(ToolExecutionOutput {
@@ -837,6 +844,7 @@ impl SessionBridge {
                 unified_diff: None,
                 error: Some(err.to_string()),
                 duration_ms: 0,
+                sandbox_probe: None,
             }),
         }
     }

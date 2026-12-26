@@ -1267,7 +1267,7 @@ fn status_bar_and_header_highlight_degraded_sandbox_and_usage_provenance() {
     });
 
     let wide = sample_buffer_text(140, 36, &state);
-    assert!(wide.contains("SBOX:"));
+    assert!(wide.contains("DEGRADED (Userspace)"));
     assert!(wide.contains("DEGRADED"));
     assert!(wide.contains("Real:3"));
     assert!(wide.contains("Mock:2"));

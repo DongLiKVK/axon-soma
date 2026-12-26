@@ -191,18 +191,27 @@ pub async fn route_bridge_request(
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     match (method, parts.as_slice()) {
-        (Method::GET, ["health"]) => json_response(
-            StatusCode::OK,
-            &serde_json::json!({
-                "ok": true,
-                "name": "axon-soma",
-                "version": SOMA_CORE_VERSION,
-                "protocol_version": PROTOCOL_VERSION,
-                "license": "AGPL-3.0-only",
-                "active_sessions": bridge.active_session_count(),
-                "engine_configured": bridge.has_engine(),
-            }),
-        ),
+        (Method::GET, ["health"]) => {
+            let sbx = bridge.sandbox_health_summary_offline();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ok": true,
+                    "name": "axon-soma",
+                    "version": SOMA_CORE_VERSION,
+                    "protocol_version": PROTOCOL_VERSION,
+                    "license": "AGPL-3.0-only",
+                    "active_sessions": bridge.active_session_count(),
+                    "engine_configured": bridge.has_engine(),
+                    "sandbox_badge": sbx.badge,
+                    "sandbox_fail_closed": sbx.fail_closed,
+                }),
+            )
+        }
+        (Method::GET, ["v1", "sandbox", "health"]) => {
+            let snap = bridge.health_snapshot().await;
+            json_response(StatusCode::OK, &snap.sandbox)
+        }
         (Method::GET, ["v1", "sessions"]) => match bridge.list_sessions() {
             Ok(list) => json_response(StatusCode::OK, &list),
             Err(err) => error_response(err),
@@ -689,6 +698,7 @@ fn error_response(err: SomaError) -> Response<BridgeBody> {
         | SomaError::Protocol(_)
         | SomaError::Memory(_)
         | SomaError::Context(_) => StatusCode::BAD_REQUEST,
+        SomaError::SandboxKernelRequired { .. } => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_response(

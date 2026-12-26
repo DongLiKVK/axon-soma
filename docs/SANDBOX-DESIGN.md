@@ -1,134 +1,120 @@
 # Axon Soma OS Sandbox Design
 
-This document describes the threat model, defense-in-depth architecture, honest capability
-reporting contract, and residual boundaries of `soma-core`'s sandbox subsystem
-(`crates/soma-core/src/sandbox/` and `crates/soma-core/src/process_manager.rs`).
+This document describes the threat model, defense-in-depth architecture, Fail-Closed enforcement
+gate, dual-channel Windows LPAC+Job delegation, L3 OCI container escape hatch, honest capability
+reporting contract, and real-kernel red-team verification for `axon-soma`
+(`crates/soma-core/src/sandbox/`, `crates/soma-core/src/workspace_ops.rs`, and
+`crates/soma-core/src/process_manager.rs`).
 
 ## 1. Design Constraints
 
-- **Zero `unsafe` code**: The entire workspace enforces `#![forbid(unsafe_code)]`, including avoiding
-  process-global `std::env::set_var` / `std::env::remove_var` (which are `unsafe` in Rust 2024).
-- **Zero new external dependencies**: All guards, policy builders, and process-tree watchdogs are
-  built exclusively on `std` and existing workspace dependencies.
-- **Backward compatibility**: `SandboxProfile`, `SandboxProbeReport` (exact fields `requested`,
-  `active`, `backend`, `degraded_reason`), `probe_sandbox`, `build_sandboxed_command`,
-  `BackgroundProcessInfo`, and `BackgroundProcessStatus` keep their existing public contracts.
-- **Honest probe reporting**: Any backend that does not enforce OS kernel-level isolation **must**
-  populate a non-empty `degraded_reason`. It is forbidden to advertise a userspace-only guard as
-  kernel-isolated.
+- **Zero `unsafe` code**: The entire `axon-soma` workspace enforces `#![forbid(unsafe_code)]`
+  (including avoiding process-global `std::env::set_var` / `remove_var`).
+- **Zero new external dependencies**: All guards, policy builders, loopback HTTP/1.1 client,
+  sidecar CLI delegation, OCI container wrapper, and process-tree watchdogs use only `std` and
+  existing workspace dependencies (`Cargo.lock` untouched).
+- **Strict repo boundary**: `axon-soma` **never** links `axon-rs` Rust crates. Windows kernel
+  isolation crosses strictly via loopback HTTP (`127.0.0.1:4771`) or the standalone sidecar CLI
+  (`axon sandbox-exec`).
+- **Honest probe reporting**: `degraded_reason = None` and `is_kernel_enforced() == true` are
+  emitted **only** when execution actually runs inside an OS kernel boundary (`axon_lpac_job`,
+  `bubblewrap`, `macos_seatbelt`, or `container_oci`).
 
-## 2. Three-Platform Threat Model & Capability Matrix
+## 2. Unified Execution Pipeline (Foreground + Background)
 
-| Control | Linux (`bwrap` usable) | macOS (`sandbox-exec`) | Windows (local zero-unsafe) | Windows (`axon-rs :4771` LPAC+Job route) |
-| :--- | :--- | :--- | :--- | :--- |
-| Kernel filesystem isolation | **KernelEnforced** (minimal `--ro-bind` + `--bind <ws>`, no `/`) | **KernelEnforced** (SBPL `(deny default)` + workspace subpath) | **NotEnforced** | **KernelEnforced** (LPAC / AppContainer ACL) |
-| Kernel network isolation (`WorkspaceStrict`) | **KernelEnforced** (`--unshare-net`) | **KernelEnforced** (`(deny network*)`) | **NotEnforced** | **KernelEnforced** (LPAC network capability deny) |
-| Kernel process isolation | **KernelEnforced** (PID/IPC/UTS unshare + `--die-with-parent`) | **KernelEnforced** (Seatbelt process/signal rules) | **NotEnforced** | **KernelEnforced** (Windows Job Object) |
-| Env allowlist sanitization | **UserspaceGuard** (`env_clear()` + allowlist + denylist) | **UserspaceGuard** | **UserspaceGuard** | **UserspaceGuard** |
-| Path / symlink / NTFS junction guard | **UserspaceGuard** (canonical walk + reparse check) | **UserspaceGuard** | **UserspaceGuard** (incl. `FILE_ATTRIBUTE_REPARSE_POINT`, ADS, DOS devices) | **UserspaceGuard** |
-| Command preflight policy | **UserspaceGuard** | **UserspaceGuard** | **UserspaceGuard** (PowerShell `-enc`/IEX cradle, dangerous paths, strict network cmds) | **UserspaceGuard** |
-| Process-tree timeout & output cleanup | **UserspaceGuard** (watchdog + recursive `pgrep`/`kill`) | **UserspaceGuard** (watchdog + recursive `pgrep`/`kill`) | **UserspaceGuard** (watchdog + `taskkill /T /F` + `Drop`) | **KernelEnforced + UserspaceGuard** |
-| Per-stream ring buffer cap | 128 KiB (`MAX_BG_LOG_BUFFER_BYTES`) | 128 KiB | 128 KiB | 128 KiB |
+Both foreground `LocalWorkspaceOps::run_command` and background `BackgroundProcessManager` share
+the same sandbox pipeline (the legacy bare `spawn_sanitized_shell_command` bypass has been removed):
 
-`SandboxCapabilityMatrix` (`crates/soma-core/src/sandbox/capability.rs`) exposes this contract as
-pure serializable metadata, including `AxonManagedSandboxRouteSpec` (`http://127.0.0.1:4771`,
-`LPAC + AppContainer + Job Object`, `requires_unsafe_in_soma_core: false`) so future `bridge.rs`
-wiring can delegate Windows execution cleanly without adding `unsafe` to `soma-core`.
+1. Static command preflight guard (`sandbox::validate_command_policy`)
+2. 4-channel runtime backend probe (`sandbox::probe_sandbox_with_config`)
+3. Fail-Closed hard gate (`sandbox::enforce_fail_closed`)
+   - When `profile` is `WorkspaceStrict` or `ContainerStrict`, `sandbox_fail_closed` is `true`
+     (default; configurable via `.soma/config.json` or `SOMA_SANDBOX_FAIL_CLOSED`), and
+     `!report.is_kernel_enforced()`, execution is **hard-rejected** with
+     `SomaError::SandboxKernelRequired { backend, reason, remediation }`.
+4. Execution inside the resolved backend with bounded output (128 KiB ring buffer for background;
+   256 KiB per-stream cap for foreground), cancellation (`CancelToken`), timeout, and recursive
+   process-tree teardown (Windows `taskkill /PID <pid> /T /F` or Job Object `TerminateJobObject`;
+   Unix recursive `pgrep -P` + `kill -TERM/-KILL`).
+5. Auditability: `ToolExecutionOutput`, `ToolCallResult.output["sandbox_probe"]`,
+   `BridgeEvent::ToolCallFinished.sandbox_probe`, and headless JSONL events carry the exact
+   `SandboxProbeReport` used for that command.
 
-## 3. Defense-in-Depth Mechanics
+## 3. Four-Channel Backend Routing (`sandbox/managed.rs`)
 
-### 3.1 Environment Allowlist Sanitization (`sandbox/env.rs`)
-- Calls `Command::env_clear()` before repopulating variables.
-- Under `WorkspaceStandard` and `WorkspaceStrict`, applies a strict OS-specific allowlist **and**
-  a defense-in-depth sensitive denylist covering credential prefixes (`AXON_`, `AWS_`, `OPENAI_`,
-  `ANTHROPIC_`, `GEMINI_`, `DEEPSEEK_`, `GITHUB_`, `GH_`, `SSH_`, `GPG_`, `LD_`, `DYLD_`, etc.),
-  suffixes (`_API_KEY`, `_TOKEN`, `_SECRET`, `_PASSWORD`, `_PRIVATE_KEY`, `_ACCESS_KEY`, etc.),
-  and exact secrets (`DATABASE_URL`, `REDIS_URL`, `NODE_OPTIONS`, `CARGO_REGISTRY_TOKEN`, etc.).
-- `WorkspaceStrict` omits host `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`
-  on Windows, and sets `HOME` to `workspace_root` on Unix.
-- Even `SandboxProfile::Off` strips sensitive keys.
-- `apply_sandboxed_env_from_iter` / `build_sandboxed_command_with_env` enable deterministic
-  live-subprocess secret-leak testing without global env mutation.
+For non-`Off` profiles, `resolve_managed_channel` selects the strongest available backend:
 
-### 3.2 Path, Symlink & NTFS Junction Guard (`sandbox/guard.rs`)
-- Rejects NUL bytes, UNC/device prefixes (`\\?\`, `\\.\`, `\\host\share`, `//./`, `//?/`), NTFS
-  alternate data streams (`:`), Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`,
-  `COM1`–`COM9`, `LPT1`–`LPT9`), and `..` traversal components.
-- Walks every path component from canonical `workspace_root` down to the target using
-  `fs::symlink_metadata`:
-  - Detects both POSIX/Windows symlinks (`file_type().is_symlink()`) and Windows NTFS junctions
-    via `MetadataExt::file_attributes() & 0x0000_0400` (`FILE_ATTRIBUTE_REPARSE_POINT`).
-  - Canonicalizes every existing component/reparse point and rejects dangling links or targets
-    resolving outside canonical `workspace_root` with `SandboxViolationKind::SymlinkOrJunctionEscape`.
+1. **Channel 1 — Windows `axon-rs :4771` Loopback HTTP (`axon_lpac_job`)**:
+   - Probes `GET /api/sandbox/probe` -> executes via authenticated `POST /api/sandbox/exec`
+     with cancel support via `POST /api/sandbox/cancel` (`degraded_reason = None`).
+2. **Channel 2 — Windows Sidecar CLI (`axon_lpac_job`)**:
+   - Probes `SOMA_SANDBOX_HELPER` (or sibling / `PATH` `axon.exe` / `axon-sandbox-helper.exe`)
+     via `sandbox-probe --json` -> executes via `axon sandbox-exec --spec-stdin`
+     (`degraded_reason = None`).
+3. **Channel 3 — L3 OCI Container Escape Hatch (`container_oci`)**:
+   - Used for `SandboxProfile::ContainerStrict` or when `SOMA_SANDBOX_CONTAINER_FALLBACK=1`.
+   - Probes `docker` / `podman` and wraps with:
+     `--rm --read-only --cap-drop=ALL --security-opt=no-new-privileges [--network=none] --pids-limit=64 --memory=1g --tmpfs /tmp:rw,noexec,nosuid -v <ws>:/workspace:rw -w /workspace <image> sh -c <cmd>`
+     (`degraded_reason = None`).
+4. **Channel 4 — Honest Userspace Fallback (`windows_process_confined` / `process_confined`)**:
+   - Always populates a non-empty `degraded_reason`. Hard-blocked by Fail-Closed under
+     `WorkspaceStrict` / `ContainerStrict` when `sandbox_fail_closed = true`.
 
-### 3.3 Command Preflight Policy (`sandbox/guard.rs`)
-- Rejects empty commands and NUL bytes.
-- Blocks PowerShell encoded invocations (`-e`, `-ec`, `-enc`, `-encodedcommand`,
-  `-encodedarguments`, `/` variants), `FromBase64String`, and `IEX`/`Invoke-Expression` download
-  cradles.
-- Blocks high-risk LOTL utilities (`certutil -urlcache`, `bitsadmin /transfer`, `reg save/export`,
-  `schtasks /create`, `mshta`).
-- Blocks references to dangerous OS paths (`System32`, `SysWOW64`, `/etc/shadow`, `/etc/passwd`,
-  `/etc/sudoers`, `/root/`, etc.) and credential stores (`.ssh/`, `id_rsa`, `id_ed25519`,
-  `.aws/credentials`, `.gnupg/`, `.kube/config`, `.docker/config.json`, `.netrc`, `.npmrc`, etc.).
-- Evaluates relative `..` path depth across `/` and `\` so escapes like `..\secret.txt` or
-  `a/../../b` fail while in-workspace `sub/../ok.txt` passes.
-- Under `WorkspaceStrict`, additionally blocks command-position network tools (`curl`, `wget`,
-  `iwr`, `irm`, `ssh`, `scp`, `sftp`, `ftp`, `nc`, `ncat`) and external absolute paths.
+## 4. Capability Matrix & UI Badges
 
-### 3.4 Unix Kernel Backends (`sandbox/unix.rs`)
-- **macOS Seatbelt (`sandbox-exec`)**: generates a dynamic SBPL policy with `(version 1)`,
-  `(deny default)`, read-only system subpaths, workspace read/write subpath (with SBPL literal
-  escaping), explicit regex denies for sensitive user dot-dirs and `Library/Keychains`, and
-  `(deny network*)` under `WorkspaceStrict`.
-- **Linux Bubblewrap (`bwrap`)**: verifies both binary presence and user namespace usability
-  before claiming kernel enforcement. Mounts minimal read-only system paths (never `--ro-bind / /`),
-  places `--tmpfs /tmp` before `--bind <workspace> <workspace>`, enables `--unshare-pid`,
-  `--unshare-ipc`, `--unshare-uts`, `--die-with-parent`, and `--new-session`, and adds
-  `--unshare-net` + `--clearenv` under `WorkspaceStrict`.
+| Control | Windows (`axon_lpac_job`) | Linux (`bubblewrap`) | macOS (`sandbox-exec`) | L3 Container (`container_oci`) | Local Windows fallback |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Kernel filesystem isolation | **KernelEnforced** (LPAC ACL + revoke/verify) | **KernelEnforced** (minimal `--ro-bind` + `--bind <ws>`) | **KernelEnforced** (SBPL `(deny default)`) | **KernelEnforced** (`--read-only` + workspace bind) | NotEnforced |
+| Kernel network isolation (strict) | **KernelEnforced** (zero network Capability SIDs) | **KernelEnforced** (`--unshare-net`) | **KernelEnforced** (`(deny network*)`) | **KernelEnforced** (`--network=none`) | NotEnforced |
+| Kernel process & resource caps | **KernelEnforced** (Job Object: `KILL_ON_JOB_CLOSE`, `ActiveProcessLimit`, `JobMemoryLimit`, hard CPU cap) | **KernelEnforced** (PID/IPC/UTS unshare + `--die-with-parent` + `ulimit` wrapper) | **KernelEnforced** (Seatbelt process/signal rules) | **KernelEnforced** (`--pids-limit=64 --memory=1g`) | NotEnforced |
+| Env allowlist sanitization | UserspaceGuard + minimal UTF-16 env block | UserspaceGuard + `--clearenv` | UserspaceGuard | UserspaceGuard | UserspaceGuard |
+| Reparse/junction/path guard | UserspaceGuard + pre-ACL escaping-junction reject | UserspaceGuard | UserspaceGuard | UserspaceGuard | UserspaceGuard |
+| Fail-Closed gate | Enforced | Enforced | Enforced | Enforced | **Rejects strict execution** |
 
-### 3.5 Process-Tree Timeout & Output Hardening (`process_manager.rs`)
-- `BackgroundProcessManager::start` / `start_with_limits` enforce command preflight via
-  `build_sandboxed_command_checked` before spawning.
-- Each stream uses a ring-buffered `BoundedLogBuffer` capped at `MAX_BG_LOG_BUFFER_BYTES` (128 KiB),
-  skipping orphaned UTF-8 continuation bytes after wrap-around so truncated tails stay valid and
-  bounded.
-- An event-driven watchdog thread (mutex + condvar, zero busy-wait polling) enforces `timeout_ms`
-  and `max_total_output_bytes` hard kills. Lock ordering strictly keeps `watchdog` outside the
-  `ManagedProcess` lock to prevent deadlocks.
-- On Windows, `taskkill /PID <pid> /T /F` runs **before** `child.kill()` while descendants remain
-  attached in the OS process table, with a follow-up sweep if drainers indicate inherited pipe
-  holders. On Unix, descendant PIDs are collected recursively via `pgrep -P` and signaled with
-  `SIGTERM` followed by `SIGKILL`.
-- `Drop` terminates and reaps every tracked process tree to prevent orphan processes.
+Canonical UI badges shared across `soma-core` (`sandbox_badge_label`), `soma-tui` header/status
+bar/`/doctor`, and `soma-desktop` pills/governance panel:
+- `KERNEL ENFORCED (LPAC+Job)` / `KERNEL ENFORCED (bwrap)` / `KERNEL ENFORCED (Seatbelt)` (green)
+- `CONTAINER (OCI)` (green)
+- `DEGRADED (Userspace)` (amber)
+- `FAIL-CLOSED` (red)
+- `SANDBOX OFF` (muted)
 
-## 4. Red-Team Verification (`crates/soma-core/tests/sandbox_redteam_e2e.rs`)
+## 5. Real-Kernel Red-Team Verification (`sandbox_kernel_redteam_e2e.rs`)
 
-15 integration tests verify real enforcement behaviors:
-1. Live subprocess env secret exfiltration blocked (`WorkspaceStandard` & `WorkspaceStrict`)
-2. `WorkspaceStrict` strips host profile vars; `Off` still strips secrets
-3. Absolute path escapes outside workspace, UNC, and device paths blocked
-4. Relative traversal, NUL bytes, NTFS ADS, and DOS reserved names blocked
-5. Live symlink / NTFS junction escape blocked for both read and nested write
-6. Dangerous OS paths and credential stores blocked in `validate_command_policy` & `start`
-7. PowerShell encoded commands and `IEX`/Base64 cradles blocked
-8. Command-line path traversal and `WorkspaceStrict` network commands blocked
-9. Live timeout watchdog kills slow process and sets `timed_out`
-10. Live grandchild process tree reaped on both `stop()` and `Drop` (zero orphans)
-11. Live > 256 KiB output flood truncated to <= 128 KiB ring buffer preserving final sentinel
-12. Live output-flood hard kill triggers early with `output_limit_exceeded`
-13. Linux `bwrap` minimal mount, tmpfs ordering, and strict `--unshare-net`/`--clearenv` checks
-14. macOS Seatbelt SBPL policy escaping, credential-store denies, and strict `(deny network*)`
-15. Windows honest `degraded_reason` and `SandboxCapabilityMatrix` JSON contract checks
+Unlike static regex checks, all 8 real-kernel tests bypass `validate_command_policy` string
+patterns to prove the **OS kernel itself** enforces each boundary (plus 1 Phase 0 foreground
+pipeline test; **0 ignored**):
 
-## 5. Residual Boundaries
+1. **Obfuscated outside canary read**: dynamic env-concatenated path outside workspace → kernel
+   Access Denied, canary absent from stdout/stderr, `cleanup_state == "clean"`.
+2. **Dynamic outside parent write**: dynamic env-concatenated redirect outside workspace → kernel
+   Access Denied, marker file does not exist.
+3. **NTFS junction / symlink escape**: pre-existing escaping junction inside workspace → pre-ACL
+   validator refuses ACL grant before `SetNamedSecurityInfoW` runs.
+4. **`WorkspaceStrict` outbound TCP block (no `curl`)**: Node.js (`--preserve-symlinks
+   --preserve-symlinks-main`) `net.connect` to live local `TcpListener` → kernel rejects with
+   `EACCES`/`EPERM`, listener accepts 0 connections.
+5. **Grandchild process tree zero-residue**: Node detached grandchild writes PID file → Job Object
+   timeout kills entire tree (`timed_out=true`, `killed_by_job=true`), PID confirmed absent in
+   `tasklist`.
+6. **Resource bomb caps**: `ActiveProcessLimit=1` blocks nested `cmd.exe`; `JobMemoryLimit=64MiB`
+   kills 160 MiB `Buffer.alloc` after `MEM_START` marker.
+7. **Zero credential leak + zero ACL residue**: guest env contains no `OPENAI_API_KEY` /
+   `AWS_SECRET_ACCESS_KEY` / `GITHUB_TOKEN` / etc.; `cleanup_state == "clean"`; `icacls <ws>`
+   confirms zero leftover `S-1-15-2-` / `APPLICATION PACKAGE AUTHORITY` ACEs.
+8. **Fail-Closed negative test**: `ManagedSandboxConfig::disabled()` + `WorkspaceStrict` +
+   `sandbox_fail_closed=true` → foreground `run_command` hard-rejected with
+   `SomaError::SandboxKernelRequired` and remediation guidance.
 
-- **Local zero-unsafe Windows mode is NOT a kernel security boundary**: Determined code executed
-  inside `cmd.exe` or `pwsh` can still perform direct syscalls, obfuscated string assembly, or
-  direct socket I/O not caught by static preflight checks. Full filesystem/network/process
-  containment on Windows requires delegating execution to the `axon-rs :4771` daemon using
-  **LPAC + AppContainer + Job Object**.
-- **Linux without unprivileged user namespaces** (e.g., restricted container seccomp/AppArmor
-  profiles) cannot run `bwrap`; `probe_sandbox` detects this via a live usability check and
-  honestly degrades to `process_confined` with `degraded_reason`.
-- **Static command preflight** is defense-in-depth only; it never substitutes for kernel isolation.
+## 6. Residual Boundaries
+
+- **macOS `sandbox-exec` runtime**: covered by unit policy tests and added `macos-latest` CI job;
+  requires macOS hardware/CI run to verify live kernel execution.
+- **Linux `bwrap` runtime**: `axon-lab` is reachable over SSH but currently does not have `bwrap`
+  installed; `.github/workflows/ci.yml` installs `bubblewrap` and runs `sandbox_redteam_e2e` on
+  `ubuntu-latest`.
+- **L3 OCI container backend**: implemented and command-verified; live execution requires Docker or
+  Podman installed on the host.
+- **Windows `node.exe` / PowerShell notes**: PowerShell startup under strict LPAC may hit ETW
+  logging denials (`PSEtwLog`) and Node.js requires `--preserve-symlinks --preserve-symlinks-main`
+  to avoid `lstat 'C:\'` EPERM.

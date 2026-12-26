@@ -467,7 +467,10 @@ fn check_segment_command_policy(
     }
 
     // Check command-position network exfiltration tools under WorkspaceStrict.
-    if profile == SandboxProfile::WorkspaceStrict {
+    if matches!(
+        profile,
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+    ) {
         let mut idx = 0usize;
         while idx < tokens.len() {
             let clean = strip_wrapping_quotes(&tokens[idx]).to_ascii_lowercase();
@@ -529,7 +532,10 @@ fn check_segment_command_policy(
                 ));
             }
 
-            if profile == SandboxProfile::WorkspaceStrict {
+            if matches!(
+                profile,
+                SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+            ) {
                 let lower = val.to_ascii_lowercase().replace('\\', "/");
                 if SAFE_ABSOLUTE_PATHS.contains(&lower.as_str()) {
                     continue;

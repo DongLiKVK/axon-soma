@@ -99,7 +99,7 @@ pub fn generate_macos_seatbelt_policy(
             lines.push("(allow network-outbound)".to_string());
             lines.push("(allow network-inbound (local ip \"localhost:*\"))".to_string());
         }
-        SandboxProfile::WorkspaceStrict => {
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict => {
             lines.push("(deny network*)".to_string());
         }
         SandboxProfile::Off => {
@@ -185,7 +185,10 @@ pub fn build_linux_bwrap_args(
         "--new-session".to_string(),
     ];
 
-    if profile == SandboxProfile::WorkspaceStrict {
+    if matches!(
+        profile,
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+    ) {
         args.extend([
             "--unshare-net".to_string(),
             "--clearenv".to_string(),
@@ -208,4 +211,13 @@ pub fn build_linux_bwrap_args(
         command.to_string(),
     ]);
     args
+}
+
+/// Wraps a Unix shell command with soft `ulimit` process and virtual-memory caps as a
+/// defense-in-depth fallback inside Linux namespaces (ignoring unsupported limits cleanly).
+#[must_use]
+pub fn wrap_unix_rlimit_command(command: &str, max_procs: u32, max_mem_kib: usize) -> String {
+    format!(
+        "ulimit -u {max_procs} 2>/dev/null || true; ulimit -v {max_mem_kib} 2>/dev/null || true; {command}"
+    )
 }

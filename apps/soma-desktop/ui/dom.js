@@ -356,9 +356,9 @@
     return `${val.toFixed(1)}%`;
   }
 
-  function applySandboxPillState(pill, labelNode, degradedNode, sandboxProbe) {
+  function applySandboxPillState(pill, labelNode, degradedNode, sandboxProbe, failClosed) {
     if (!pill || !labelNode) return;
-    pill.classList.remove("is-enforced", "is-degraded", "is-off");
+    pill.classList.remove("is-enforced", "is-degraded", "is-fail-closed", "is-off");
 
     if (!sandboxProbe) {
       pill.classList.add("is-off");
@@ -372,10 +372,40 @@
     const backend = String(sandboxProbe.backend || "none");
     const active = String(sandboxProbe.active || "off");
     const reason = sandboxProbe.degraded_reason ? String(sandboxProbe.degraded_reason) : "";
+    const isStrict = active === "workspace_strict" || active === "container_strict";
+    const kernelBackends = {
+      axon_lpac_job: "KERNEL ENFORCED (LPAC+Job)",
+      bubblewrap: "KERNEL ENFORCED (bwrap)",
+      macos_seatbelt: "KERNEL ENFORCED (Seatbelt)",
+      container_oci: "CONTAINER (OCI)",
+    };
 
-    if (reason) {
+    if (active === "off" || backend === "none") {
+      pill.classList.add("is-off");
+      labelNode.textContent = "沙箱 · 关闭 (off)";
+      if (degradedNode) degradedNode.classList.add("is-hidden");
+      pill.title = "OS 沙箱当前已关闭（点击查看治理面板）";
+      pill.setAttribute("aria-label", "OS 沙箱状态：已关闭");
+    } else if (!reason && kernelBackends[backend]) {
+      pill.classList.add("is-enforced");
+      labelNode.textContent = kernelBackends[backend];
+      if (degradedNode) degradedNode.classList.add("is-hidden");
+      const desc = `OS 内核沙箱已启用：${kernelBackends[backend]} · ${active}`;
+      pill.title = desc;
+      pill.setAttribute("aria-label", desc);
+    } else if (failClosed && isStrict) {
+      pill.classList.add("is-fail-closed");
+      labelNode.textContent = "FAIL-CLOSED";
+      if (degradedNode) {
+        degradedNode.textContent = "阻断";
+        degradedNode.classList.remove("is-hidden");
+      }
+      const desc = `OS 沙箱 Fail-Closed 硬阻断：${backend} (${active}) — ${reason || "未检测到内核隔离后端"}`;
+      pill.title = desc;
+      pill.setAttribute("aria-label", desc);
+    } else {
       pill.classList.add("is-degraded");
-      labelNode.textContent = `沙箱 · ${backend} (${active})`;
+      labelNode.textContent = "DEGRADED (Userspace)";
       if (degradedNode) {
         degradedNode.textContent = "降级";
         degradedNode.classList.remove("is-hidden");
@@ -383,35 +413,24 @@
       const desc = `OS 沙箱降级：${backend} (${active}) — ${reason}`;
       pill.title = desc;
       pill.setAttribute("aria-label", desc);
-    } else if (active === "off" || backend === "none") {
-      pill.classList.add("is-off");
-      labelNode.textContent = "沙箱 · 关闭 (off)";
-      if (degradedNode) degradedNode.classList.add("is-hidden");
-      pill.title = "OS 沙箱当前已关闭（点击查看治理面板）";
-      pill.setAttribute("aria-label", "OS 沙箱状态：已关闭");
-    } else {
-      pill.classList.add("is-enforced");
-      labelNode.textContent = `沙箱 · ${backend} (${active})`;
-      if (degradedNode) degradedNode.classList.add("is-hidden");
-      const desc = `OS 内核沙箱已启用：${backend} (${active})`;
-      pill.title = desc;
-      pill.setAttribute("aria-label", desc);
     }
   }
 
-  function renderSandboxPill(sandboxProbe) {
+  function renderSandboxPill(sandboxProbe, failClosed = true) {
     state.sandboxProbe = sandboxProbe || null;
     applySandboxPillState(
       $("sandbox-boundary-pill"),
       $("sandbox-pill-label"),
       $("sandbox-pill-degraded"),
-      state.sandboxProbe
+      state.sandboxProbe,
+      failClosed
     );
     applySandboxPillState(
       $("geek-sandbox-pill"),
       $("geek-sandbox-pill-label"),
       $("geek-sandbox-pill-degraded"),
-      state.sandboxProbe
+      state.sandboxProbe,
+      failClosed
     );
   }
 

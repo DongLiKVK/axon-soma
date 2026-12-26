@@ -21,6 +21,7 @@ pub enum EnforcementLevel {
 pub enum SandboxExecutionRoute {
     LocalZeroUnsafe,
     AxonManagedLpacJob,
+    ContainerOci,
 }
 
 /// Individual security control entry in a [`SandboxCapabilityMatrix`].
@@ -88,7 +89,10 @@ pub fn capability_matrix_for_target(
     degraded_reason: Option<String>,
 ) -> SandboxCapabilityMatrix {
     let is_off = profile == SandboxProfile::Off;
-    let is_strict = profile == SandboxProfile::WorkspaceStrict;
+    let is_strict = matches!(
+        profile,
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+    );
 
     let (kernel_fs, kernel_net, kernel_proc) = if is_off {
         (
@@ -125,6 +129,15 @@ pub fn capability_matrix_for_target(
                 },
                 EnforcementLevel::KernelEnforced,
             ),
+            "container_oci" => (
+                EnforcementLevel::KernelEnforced,
+                if is_strict {
+                    EnforcementLevel::KernelEnforced
+                } else {
+                    EnforcementLevel::NotEnforced
+                },
+                EnforcementLevel::KernelEnforced,
+            ),
             _ => (
                 EnforcementLevel::NotEnforced,
                 EnforcementLevel::NotEnforced,
@@ -133,10 +146,10 @@ pub fn capability_matrix_for_target(
         }
     };
 
-    let active_route = if backend == "axon_lpac_job" {
-        SandboxExecutionRoute::AxonManagedLpacJob
-    } else {
-        SandboxExecutionRoute::LocalZeroUnsafe
+    let active_route = match backend {
+        "axon_lpac_job" => SandboxExecutionRoute::AxonManagedLpacJob,
+        "container_oci" => SandboxExecutionRoute::ContainerOci,
+        _ => SandboxExecutionRoute::LocalZeroUnsafe,
     };
 
     let env_level = EnforcementLevel::UserspaceGuard;
@@ -160,6 +173,7 @@ pub fn capability_matrix_for_target(
                 "bubblewrap" => "Linux mount namespace (--ro-bind minimal + --bind workspace)",
                 "macos_seatbelt" => "macOS Seatbelt SBPL (deny default + workspace subpath)",
                 "axon_lpac_job" => "axon-rs :4771 LPAC/AppContainer ACL",
+                "container_oci" => "OCI container (--read-only --cap-drop=ALL + workspace bind)",
                 _ => "none (local zero-unsafe host mode)",
             }
             .to_string(),
@@ -171,6 +185,7 @@ pub fn capability_matrix_for_target(
                 ("bubblewrap", true) => "Linux network namespace (--unshare-net)",
                 ("macos_seatbelt", true) => "macOS Seatbelt (deny network*)",
                 ("axon_lpac_job", true) => "axon-rs :4771 LPAC network capability deny",
+                ("container_oci", true) => "OCI container --network=none",
                 _ => "not kernel-enforced for this profile/backend",
             }
             .to_string(),
@@ -182,6 +197,7 @@ pub fn capability_matrix_for_target(
                 "bubblewrap" => "Linux PID/IPC/UTS namespaces + --die-with-parent",
                 "macos_seatbelt" => "macOS Seatbelt process/signal confinement",
                 "axon_lpac_job" => "axon-rs :4771 Windows Job Object containment",
+                "container_oci" => "OCI container (--pids-limit=64 --memory=1g --security-opt=no-new-privileges)",
                 _ => "none (local zero-unsafe host mode)",
             }
             .to_string(),
@@ -247,4 +263,34 @@ pub fn probe_capability_matrix(profile: SandboxProfile) -> SandboxCapabilityMatr
 #[must_use]
 pub fn axon_managed_lpac_job_matrix(profile: SandboxProfile) -> SandboxCapabilityMatrix {
     capability_matrix_for_target("windows", profile, "axon_lpac_job", None)
+}
+
+/// Human-readable enforcement badge label shared across bridge health, TUI, and Desktop.
+#[must_use]
+pub fn sandbox_badge_label(
+    profile: SandboxProfile,
+    report: &crate::sandbox::SandboxProbeReport,
+    fail_closed: bool,
+) -> String {
+    if profile == SandboxProfile::Off {
+        return "SANDBOX OFF".to_string();
+    }
+    if report.is_kernel_enforced() {
+        return match report.backend.as_str() {
+            "axon_lpac_job" => "KERNEL ENFORCED (LPAC+Job)".to_string(),
+            "bubblewrap" => "KERNEL ENFORCED (bwrap)".to_string(),
+            "macos_seatbelt" => "KERNEL ENFORCED (Seatbelt)".to_string(),
+            "container_oci" => "CONTAINER (OCI)".to_string(),
+            other => format!("KERNEL ENFORCED ({other})"),
+        };
+    }
+    if fail_closed
+        && matches!(
+            profile,
+            SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+        )
+    {
+        return "FAIL-CLOSED".to_string();
+    }
+    "DEGRADED (Userspace)".to_string()
 }

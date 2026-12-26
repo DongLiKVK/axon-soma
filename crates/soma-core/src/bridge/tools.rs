@@ -246,6 +246,7 @@ impl SessionBridge {
                             unified_diff: None,
                             error: out.error,
                             duration_ms: out.duration_ms,
+                            sandbox_probe: None,
                         },
                         None,
                     )
@@ -258,6 +259,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(format!("MCP tool not found: {name}")),
                         duration_ms: 0,
+                        sandbox_probe: None,
                     },
                     None,
                 ),
@@ -274,6 +276,7 @@ impl SessionBridge {
                             "extension '{extension_id}' degraded and isolated: {diagnostic}"
                         )),
                         duration_ms: 0,
+                        sandbox_probe: None,
                     },
                     Some((extension_id, diagnostic)),
                 ),
@@ -360,6 +363,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: None,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                     Err(err) => Ok(ToolExecutionOutput {
                         ok: false,
@@ -368,6 +372,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -396,6 +401,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: None,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                     Err(err) => Ok(ToolExecutionOutput {
                         ok: false,
@@ -404,6 +410,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -414,13 +421,19 @@ impl SessionBridge {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let profile = *self.sandbox_profile.read();
-                match self.bg_processes.start(
+                let fail_closed = *self.sandbox_fail_closed.read();
+                let managed = self.managed_sandbox.read().clone();
+                match self.bg_processes.start_with_policy(
                     session_id,
                     &self.ops.workspace_root(),
                     command,
                     profile,
+                    crate::process_manager::ProcessExecutionLimits::default(),
+                    fail_closed,
+                    &managed,
                 ) {
                     Ok(info) => {
+                        let sbx = Some(info.sandbox_report.clone());
                         self.emit(BridgeEvent::BackgroundProcessUpdated {
                             session_id: session_id.to_string(),
                             proc_id: info.proc_id.clone(),
@@ -433,6 +446,7 @@ impl SessionBridge {
                             unified_diff: None,
                             error: None,
                             duration_ms: started.elapsed().as_millis() as u64,
+                            sandbox_probe: sbx,
                         })
                     }
                     Err(err) => Ok(ToolExecutionOutput {
@@ -442,6 +456,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -465,6 +480,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: None,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                     Err(err) => Ok(ToolExecutionOutput {
                         ok: false,
@@ -473,6 +489,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -497,6 +514,7 @@ impl SessionBridge {
                             unified_diff: None,
                             error: None,
                             duration_ms: started.elapsed().as_millis() as u64,
+                            sandbox_probe: None,
                         })
                     }
                     Err(err) => Ok(ToolExecutionOutput {
@@ -506,6 +524,7 @@ impl SessionBridge {
                         unified_diff: None,
                         error: Some(err.to_string()),
                         duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
                     }),
                 }
             }
@@ -535,6 +554,7 @@ impl SessionBridge {
                     call.tool_name
                 )),
                 duration_ms: 0,
+                sandbox_probe: None,
             })),
             _ => None,
         }
@@ -603,6 +623,7 @@ impl SessionBridge {
                 output: serde_json::json!({
                     "preview": final_preview,
                     "offloaded_handle": exec.offloaded_handle,
+                    "sandbox_probe": exec.sandbox_probe,
                 }),
                 error: exec.error.clone(),
                 duration_ms: Some(exec.duration_ms),
@@ -630,6 +651,7 @@ impl SessionBridge {
             output_preview: preview_or_err,
             offloaded_handle: exec.offloaded_handle.clone(),
             unified_diff: exec.unified_diff.clone(),
+            sandbox_probe: exec.sandbox_probe.clone(),
         });
         let _ = self.run_session_hooks(
             session_id,
@@ -790,6 +812,7 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
                     unified_diff: None,
                     error: res.error,
                     duration_ms: res.duration_ms,
+                    sandbox_probe: None,
                 },
                 None,
             ))
@@ -805,6 +828,7 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
                 unified_diff: None,
                 error: Some(diagnostic.clone()),
                 duration_ms: 0,
+                sandbox_probe: None,
             },
             Some((extension_id, diagnostic)),
         )),

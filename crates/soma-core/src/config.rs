@@ -28,6 +28,10 @@ fn default_sandbox_profile() -> String {
     DEFAULT_SANDBOX_PROFILE.to_string()
 }
 
+fn default_sandbox_fail_closed() -> bool {
+    true
+}
+
 /// Persisted LLM gateway configuration.
 ///
 /// Raw credential values are never stored on disk; only the environment variable
@@ -60,6 +64,14 @@ pub struct SomaConfigV1 {
     pub default_permission_mode: Option<PermissionMode>,
     #[serde(default = "default_sandbox_profile")]
     pub sandbox_profile: String,
+    #[serde(default = "default_sandbox_fail_closed")]
+    pub sandbox_fail_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_helper_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_container_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_auto_tool_rounds: Option<usize>,
 }
@@ -71,6 +83,10 @@ impl Default for SomaConfigV1 {
             gateway: None,
             default_permission_mode: None,
             sandbox_profile: DEFAULT_SANDBOX_PROFILE.to_string(),
+            sandbox_fail_closed: true,
+            sandbox_endpoint_url: None,
+            sandbox_helper_path: None,
+            sandbox_container_image: None,
             max_auto_tool_rounds: None,
         }
     }
@@ -105,6 +121,14 @@ struct PartialSomaConfigV1 {
     default_permission_mode: Option<PermissionMode>,
     #[serde(default)]
     sandbox_profile: Option<String>,
+    #[serde(default)]
+    sandbox_fail_closed: Option<bool>,
+    #[serde(default)]
+    sandbox_endpoint_url: Option<String>,
+    #[serde(default)]
+    sandbox_helper_path: Option<String>,
+    #[serde(default)]
+    sandbox_container_image: Option<String>,
     #[serde(default)]
     max_auto_tool_rounds: Option<usize>,
 }
@@ -479,6 +503,34 @@ fn apply_file_layer(
         config.sandbox_profile = profile;
     }
 
+    if let Some(fail_closed) = layer.sandbox_fail_closed {
+        config.sandbox_fail_closed = fail_closed;
+    }
+
+    if let Some(endpoint) = layer
+        .sandbox_endpoint_url
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        config.sandbox_endpoint_url = Some(endpoint);
+    }
+
+    if let Some(helper) = layer
+        .sandbox_helper_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        config.sandbox_helper_path = Some(helper);
+    }
+
+    if let Some(image) = layer
+        .sandbox_container_image
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        config.sandbox_container_image = Some(image);
+    }
+
     if let Some(rounds) = layer.max_auto_tool_rounds {
         config.max_auto_tool_rounds = Some(rounds);
     }
@@ -557,6 +609,43 @@ where
         report
             .env_overrides_applied
             .push("SOMA_SANDBOX_PROFILE".to_string());
+    }
+
+    if let Some(raw_fc) = lookup_non_empty(env_lookup, "SOMA_SANDBOX_FAIL_CLOSED") {
+        let parsed = match raw_fc.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(SomaError::InvalidRequest(format!(
+                    "invalid SOMA_SANDBOX_FAIL_CLOSED '{raw_fc}': expected true/false/1/0"
+                )));
+            }
+        };
+        config.sandbox_fail_closed = parsed;
+        report
+            .env_overrides_applied
+            .push("SOMA_SANDBOX_FAIL_CLOSED".to_string());
+    }
+
+    if let Some(endpoint) = lookup_non_empty(env_lookup, "SOMA_SANDBOX_ENDPOINT_URL") {
+        config.sandbox_endpoint_url = Some(endpoint);
+        report
+            .env_overrides_applied
+            .push("SOMA_SANDBOX_ENDPOINT_URL".to_string());
+    }
+
+    if let Some(helper) = lookup_non_empty(env_lookup, "SOMA_SANDBOX_HELPER") {
+        config.sandbox_helper_path = Some(helper);
+        report
+            .env_overrides_applied
+            .push("SOMA_SANDBOX_HELPER".to_string());
+    }
+
+    if let Some(image) = lookup_non_empty(env_lookup, "SOMA_SANDBOX_CONTAINER_IMAGE") {
+        config.sandbox_container_image = Some(image);
+        report
+            .env_overrides_applied
+            .push("SOMA_SANDBOX_CONTAINER_IMAGE".to_string());
     }
 
     if let Some(raw_rounds) = lookup_non_empty(env_lookup, "SOMA_MAX_TOOL_ROUNDS") {
@@ -661,6 +750,10 @@ mod tests {
             }),
             default_permission_mode: Some(PermissionMode::AskAll),
             sandbox_profile: "user_profile".to_string(),
+            sandbox_fail_closed: true,
+            sandbox_endpoint_url: None,
+            sandbox_helper_path: None,
+            sandbox_container_image: None,
             max_auto_tool_rounds: Some(15),
         };
         save_config_to_path(&user_path, &user_cfg).unwrap();
@@ -924,6 +1017,10 @@ mod tests {
             }),
             default_permission_mode: Some(PermissionMode::SafeAuto),
             sandbox_profile: "workspace_standard".to_string(),
+            sandbox_fail_closed: true,
+            sandbox_endpoint_url: None,
+            sandbox_helper_path: None,
+            sandbox_container_image: None,
             max_auto_tool_rounds: Some(20),
         };
 

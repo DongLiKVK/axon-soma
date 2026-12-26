@@ -103,6 +103,7 @@ impl SessionBridge {
                 output_preview: reject_msg,
                 offloaded_handle: None,
                 unified_diff: None,
+                sandbox_probe: None,
             });
             InvokeToolResponse {
                 status: "rejected".to_string(),

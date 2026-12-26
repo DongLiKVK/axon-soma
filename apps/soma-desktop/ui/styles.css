@@ -871,6 +871,16 @@ html[data-mode="studio"] .center-stage > .studio-toast {
   background: var(--warn);
 }
 
+.sandbox-pill.is-fail-closed {
+  border-color: color-mix(in srgb, var(--err, #ef4444) 65%, var(--border));
+  background: color-mix(in srgb, var(--err, #ef4444) 14%, transparent);
+  color: var(--err, #ef4444);
+}
+
+.sandbox-pill.is-fail-closed .sandbox-dot {
+  background: var(--err, #ef4444);
+}
+
 .sandbox-pill.is-off {
   color: var(--ink-muted);
 }

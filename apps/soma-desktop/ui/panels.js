@@ -745,7 +745,11 @@
   }
 
   function renderConfigAndSandbox(cfgView) {
-    UI.renderSandboxPill(cfgView && cfgView.sandbox_probe);
+    const failClosed =
+      cfgView && cfgView.config && typeof cfgView.config.sandbox_fail_closed === "boolean"
+        ? cfgView.config.sandbox_fail_closed
+        : true;
+    UI.renderSandboxPill(cfgView && cfgView.sandbox_probe, failClosed);
 
     const srcBox = $("config-source-report");
     const sbBox = $("sandbox-probe-box");
@@ -755,41 +759,29 @@
       if (!rep) {
         srcBox.appendChild(el("div", { className: "empty-hint", text: "无配置来源信息。" }));
       } else {
-        const sources = Array.isArray(rep.loaded_sources)
-          ? rep.loaded_sources
-          : Array.isArray(rep.sources)
-            ? rep.sources
-            : [];
-        const agents = Array.isArray(rep.instruction_files)
-          ? rep.instruction_files
-          : Array.isArray(rep.agents_files)
-            ? rep.agents_files
-            : [];
-        if (sources.length) {
-          for (const s of sources) {
-            srcBox.appendChild(
-              el("div", { className: "audit-row" }, [
-                el("span", { text: "Config" }),
-                el("span", { className: "mono truncate", text: typeof s === "string" ? s : JSON.stringify(s) }),
-              ])
-            );
-          }
+        const files = Array.isArray(rep.loaded_files) ? rep.loaded_files : [];
+        const overrides = Array.isArray(rep.env_overrides_applied) ? rep.env_overrides_applied : [];
+        for (const f of files) {
+          srcBox.appendChild(
+            el("div", { className: "audit-row" }, [
+              el("span", { text: "Config File" }),
+              el("span", { className: "mono truncate", text: String(f) }),
+            ])
+          );
         }
-        if (agents.length) {
-          for (const a of agents) {
-            srcBox.appendChild(
-              el("div", { className: "audit-row" }, [
-                el("span", { text: "AGENTS.md" }),
-                el("span", { className: "mono truncate", text: typeof a === "string" ? a : JSON.stringify(a) }),
-              ])
-            );
-          }
+        if (overrides.length) {
+          srcBox.appendChild(
+            el("div", { className: "audit-row" }, [
+              el("span", { text: "Env Overrides" }),
+              el("span", { className: "mono truncate", text: overrides.join(", ") }),
+            ])
+          );
         }
-        if (!sources.length && !agents.length) {
+        if (!files.length && !overrides.length) {
           srcBox.appendChild(
             el("div", { className: "audit-row" }, [
               el("span", { text: "Source Report" }),
-              el("span", { className: "mono truncate", text: JSON.stringify(rep) }),
+              el("span", { className: "mono truncate", text: rep.auto_detected_provider || "defaults" }),
             ])
           );
         }
@@ -811,6 +803,12 @@
           el("div", { className: "audit-row" }, [
             el("span", { text: "Backend" }),
             el("span", { className: "mono", text: String(sb.backend || "none") }),
+          ])
+        );
+        sbBox.appendChild(
+          el("div", { className: "audit-row" }, [
+            el("span", { text: "Fail-Closed Gate" }),
+            el("span", { className: "mono", text: failClosed ? "enabled (strict)" : "disabled (allow degrade)" }),
           ])
         );
         if (sb.degraded_reason) {

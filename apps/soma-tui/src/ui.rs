@@ -4,7 +4,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
-use soma_core::{ExtensionHealth, McpRuntimeStatus, SandboxProfile};
+use soma_core::{ExtensionHealth, McpRuntimeStatus};
 
 use crate::{
     AppState, FeedKind, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarPanel,
@@ -123,18 +123,30 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
     }
     if let Some(sp) = &state.sandbox_probe {
         spans.push(Span::raw("  │  "));
-        if sp.degraded_reason.is_some() {
+        let label = soma_core::sandbox::sandbox_badge_label(sp.active, sp, true);
+        if sp.is_kernel_enforced() {
             spans.push(Span::styled(
-                format!(" SBOX:{} [DEGRADED] ", sp.backend),
+                format!(" {label} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(OK)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if label == "FAIL-CLOSED" {
+            spans.push(Span::styled(
+                format!(" {label} "),
+                Style::default()
+                    .fg(Color::White)
+                    .bg(ERR)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if sp.degraded_reason.is_some() {
+            spans.push(Span::styled(
+                format!(" {label} "),
                 Style::default()
                     .fg(Color::Black)
                     .bg(WARN)
                     .add_modifier(Modifier::BOLD),
-            ));
-        } else if sp.is_kernel_enforced() {
-            spans.push(Span::styled(
-                format!("SBOX:{}({})", sp.backend, sp.active.as_str()),
-                Style::default().fg(OK),
             ));
         } else {
             spans.push(Span::styled(
@@ -799,18 +811,24 @@ fn render_telemetry_bar(frame: &mut Frame, area: Rect, state: &AppState) {
     ];
     if let Some(sp) = &state.sandbox_probe {
         spans.push(Span::raw(" │ "));
-        if sp.degraded_reason.is_some() {
+        let label = soma_core::sandbox::sandbox_badge_label(sp.active, sp, true);
+        if sp.is_kernel_enforced() {
             spans.push(Span::styled(
-                format!("Sbox:{} DEGRADED", sp.backend),
+                label,
+                Style::default().fg(OK).add_modifier(Modifier::BOLD),
+            ));
+        } else if label == "FAIL-CLOSED" {
+            spans.push(Span::styled(
+                label,
+                Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+            ));
+        } else if sp.degraded_reason.is_some() {
+            spans.push(Span::styled(
+                label,
                 Style::default().fg(WARN).add_modifier(Modifier::BOLD),
             ));
-        } else if sp.active == SandboxProfile::Off {
-            spans.push(Span::styled("Sbox:off", Style::default().fg(MUTED)));
         } else {
-            spans.push(Span::styled(
-                format!("Sbox:{}", sp.backend),
-                Style::default().fg(OK),
-            ));
+            spans.push(Span::styled("Sbox:off", Style::default().fg(MUTED)));
         }
     }
     let line = Line::from(spans);

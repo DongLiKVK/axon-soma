@@ -146,7 +146,9 @@ pub fn is_allowlisted_env_key(key: &str, profile: SandboxProfile) -> bool {
     let upper = key.to_ascii_uppercase();
     match profile {
         SandboxProfile::Off => true,
-        SandboxProfile::WorkspaceStrict => STRICT_ALLOWLIST_KEYS.contains(&upper.as_str()),
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict => {
+            STRICT_ALLOWLIST_KEYS.contains(&upper.as_str())
+        }
         SandboxProfile::WorkspaceStandard => {
             STRICT_ALLOWLIST_KEYS.contains(&upper.as_str())
                 || STANDARD_EXTRA_ALLOWLIST_KEYS.contains(&upper.as_str())
@@ -186,8 +188,10 @@ where
     }
 
     #[cfg(not(windows))]
-    if profile == SandboxProfile::WorkspaceStrict
-        && let Some(ws) = workspace_root
+    if matches!(
+        profile,
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+    ) && let Some(ws) = workspace_root
     {
         out.insert("HOME".to_string(), ws.to_string_lossy().into_owned());
     }
@@ -226,8 +230,10 @@ where
     }
 
     #[cfg(not(windows))]
-    if profile == SandboxProfile::WorkspaceStrict
-        && let Some(ws) = workspace_root
+    if matches!(
+        profile,
+        SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+    ) && let Some(ws) = workspace_root
     {
         out.insert(OsString::from("HOME"), ws.as_os_str().to_os_string());
     }

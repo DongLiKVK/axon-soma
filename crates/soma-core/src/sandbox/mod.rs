@@ -3,11 +3,13 @@
 pub mod capability;
 pub mod env;
 pub mod guard;
+pub mod managed;
 pub mod unix;
 
 pub use capability::*;
 pub use env::*;
 pub use guard::*;
+pub use managed::*;
 pub use unix::*;
 
 use std::ffi::OsStr;
@@ -26,6 +28,7 @@ pub enum SandboxProfile {
     #[default]
     WorkspaceStandard,
     WorkspaceStrict,
+    ContainerStrict,
 }
 
 impl SandboxProfile {
@@ -36,6 +39,7 @@ impl SandboxProfile {
             "off" => Some(Self::Off),
             "workspace_standard" => Some(Self::WorkspaceStandard),
             "workspace_strict" => Some(Self::WorkspaceStrict),
+            "container_strict" => Some(Self::ContainerStrict),
             _ => None,
         }
     }
@@ -47,6 +51,7 @@ impl SandboxProfile {
             Self::Off => "off",
             Self::WorkspaceStandard => "workspace_standard",
             Self::WorkspaceStrict => "workspace_strict",
+            Self::ContainerStrict => "container_strict",
         }
     }
 }
@@ -68,7 +73,7 @@ impl SandboxProbeReport {
         self.degraded_reason.is_none()
             && matches!(
                 self.backend.as_str(),
-                "bubblewrap" | "macos_seatbelt" | "axon_lpac_job"
+                "bubblewrap" | "macos_seatbelt" | "axon_lpac_job" | "container_oci"
             )
     }
 
@@ -82,6 +87,115 @@ impl SandboxProbeReport {
             self.degraded_reason.clone(),
         )
     }
+}
+
+/// Fail-closed hard gate: rejects execution when strict/container isolation is requested
+/// with `fail_closed = true` and the active backend is not kernel-enforced.
+pub fn enforce_fail_closed(
+    profile: SandboxProfile,
+    report: &SandboxProbeReport,
+    fail_closed: bool,
+) -> Result<(), SomaError> {
+    if fail_closed
+        && matches!(
+            profile,
+            SandboxProfile::WorkspaceStrict | SandboxProfile::ContainerStrict
+        )
+        && !report.is_kernel_enforced()
+    {
+        let reason = report.degraded_reason.clone().unwrap_or_else(|| {
+            "active sandbox backend does not enforce OS kernel isolation".to_string()
+        });
+        let remediation = if cfg!(target_os = "windows") {
+            "Start axon-rs daemon (`axon daemon` on 127.0.0.1:4771), set SOMA_SANDBOX_HELPER=/path/to/axon.exe, or enable Docker/Podman with container_strict (or set SOMA_SANDBOX_FAIL_CLOSED=0 to allow degraded execution)"
+        } else if cfg!(target_os = "linux") {
+            "Install bubblewrap (`bwrap`) with unprivileged user namespaces enabled, or enable Docker/Podman with container_strict (or set SOMA_SANDBOX_FAIL_CLOSED=0 to allow degraded execution)"
+        } else {
+            "Enable sandbox-exec (macOS Seatbelt) or Docker/Podman with container_strict (or set SOMA_SANDBOX_FAIL_CLOSED=0 to allow degraded execution)"
+        };
+        return Err(SomaError::SandboxKernelRequired {
+            backend: report.backend.clone(),
+            reason,
+            remediation: remediation.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Probes the host OS **and** managed LPAC+Job / L3 OCI container routes for `profile`.
+#[must_use]
+pub fn probe_sandbox_with_config(
+    profile: SandboxProfile,
+    managed: &ManagedSandboxConfig,
+) -> (SandboxProbeReport, Option<ManagedChannel>) {
+    if profile == SandboxProfile::Off {
+        return (
+            SandboxProbeReport {
+                requested: profile,
+                active: SandboxProfile::Off,
+                backend: "none".to_string(),
+                degraded_reason: None,
+            },
+            None,
+        );
+    }
+
+    if let Some(channel) = resolve_managed_channel(profile, managed) {
+        let backend = match channel {
+            ManagedChannel::DaemonHttp { .. } | ManagedChannel::SidecarCli { .. } => {
+                "axon_lpac_job"
+            }
+            ManagedChannel::ContainerOci { .. } => "container_oci",
+        };
+        return (
+            SandboxProbeReport {
+                requested: profile,
+                active: profile,
+                backend: backend.to_string(),
+                degraded_reason: None,
+            },
+            Some(channel),
+        );
+    }
+
+    if profile == SandboxProfile::ContainerStrict {
+        return (
+            SandboxProbeReport {
+                requested: profile,
+                active: profile,
+                backend: "container_unavailable".to_string(),
+                degraded_reason: Some(
+                    "container_strict requested but neither docker nor podman is available and responding"
+                        .to_string(),
+                ),
+            },
+            None,
+        );
+    }
+
+    (probe_sandbox(profile), None)
+}
+
+/// Builds a wrapped [`Command`] honoring managed container routing (`container_oci`) when selected.
+pub fn build_sandboxed_command_with_config(
+    workspace_root: &Path,
+    command: &str,
+    profile: SandboxProfile,
+    managed: &ManagedSandboxConfig,
+) -> Result<(Command, SandboxProbeReport, Option<ManagedChannel>), SomaError> {
+    validate_command_policy(workspace_root, command, profile)?;
+    let (mut report, channel) = probe_sandbox_with_config(profile, managed);
+    if let Some(ManagedChannel::ContainerOci {
+        ref runtime,
+        ref image,
+    }) = channel
+    {
+        let cmd = build_container_oci_command(runtime, image, workspace_root, command, profile);
+        return Ok((cmd, report, channel));
+    }
+    let mut cmd = wrap_platform_command(workspace_root, command, profile, &mut report);
+    apply_sandboxed_env(&mut cmd, profile, workspace_root);
+    Ok((cmd, report, channel))
 }
 
 /// Probes the host OS for available sandbox enforcement backends for `profile`.
@@ -233,8 +347,9 @@ fn wrap_platform_command(
     #[cfg(target_os = "linux")]
     {
         if profile != SandboxProfile::Off && report.backend == "bubblewrap" {
+            let wrapped = wrap_unix_rlimit_command(command, 64, 1024 * 1024);
             let mut bwrap = Command::new("bwrap");
-            bwrap.args(build_linux_bwrap_args(workspace_root, command, profile));
+            bwrap.args(build_linux_bwrap_args(workspace_root, &wrapped, profile));
             return bwrap;
         }
         let mut sh = Command::new("sh");

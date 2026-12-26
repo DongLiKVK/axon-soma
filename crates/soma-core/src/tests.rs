@@ -1440,7 +1440,7 @@ fn run_command_succeeds_fast_and_hard_kills_on_timeout() {
     assert!(fast.error.is_none());
 
     let slow_cmd = if cfg!(windows) {
-        "Start-Sleep -Seconds 15"
+        "ping -n 16 127.0.0.1 >nul"
     } else {
         "sleep 15"
     };
@@ -3522,7 +3522,7 @@ fn run_command_strips_sensitive_env_streams_chunks_and_cancels() {
 
     // 3. CancelToken cleanly aborts a sleeping command well before timeout.
     let slow_cmd = if cfg!(windows) {
-        "Start-Sleep -Seconds 15"
+        "ping -n 16 127.0.0.1 >nul"
     } else {
         "sleep 15"
     };

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::SomaError;
-use crate::sandbox::{SandboxProbeReport, SandboxProfile, build_sandboxed_command_checked};
+use crate::sandbox::{SandboxProbeReport, SandboxProfile};
 
 /// Maximum number of bytes retained per output stream (`stdout` and `stderr`).
 pub const MAX_BG_LOG_BUFFER_BYTES: usize = 128 * 1024;
@@ -340,6 +340,31 @@ impl BackgroundProcessManager {
         sandbox_profile: SandboxProfile,
         limits: ProcessExecutionLimits,
     ) -> Result<BackgroundProcessInfo, SomaError> {
+        let managed = crate::sandbox::ManagedSandboxConfig::from_env();
+        self.start_with_policy(
+            session_id,
+            workspace_root,
+            command,
+            sandbox_profile,
+            limits,
+            false,
+            &managed,
+        )
+    }
+
+    /// Spawns a background command with explicit timeout, output-size limits, fail-closed policy,
+    /// and managed sandbox configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_policy(
+        &self,
+        session_id: &str,
+        workspace_root: &Path,
+        command: &str,
+        sandbox_profile: SandboxProfile,
+        limits: ProcessExecutionLimits,
+        fail_closed: bool,
+        managed: &crate::sandbox::ManagedSandboxConfig,
+    ) -> Result<BackgroundProcessInfo, SomaError> {
         if session_id.trim().is_empty() {
             return Err(SomaError::InvalidRequest(
                 "session_id must not be empty".to_string(),
@@ -357,8 +382,18 @@ impl BackgroundProcessManager {
             )));
         }
 
-        let (mut cmd, sandbox_report) =
-            build_sandboxed_command_checked(workspace_root, command, sandbox_profile)?;
+        let (probe_report, _channel) =
+            crate::sandbox::probe_sandbox_with_config(sandbox_profile, managed);
+        crate::sandbox::enforce_fail_closed(sandbox_profile, &probe_report, fail_closed)?;
+
+        let (mut cmd, sandbox_report, _exec_channel) =
+            crate::sandbox::build_sandboxed_command_with_config(
+                workspace_root,
+                command,
+                sandbox_profile,
+                managed,
+            )?;
+        crate::sandbox::enforce_fail_closed(sandbox_profile, &sandbox_report, fail_closed)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

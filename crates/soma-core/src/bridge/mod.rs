@@ -254,6 +254,8 @@ pub struct SessionBridge {
     pub(super) prefill_heartbeat_interval_ms: RwLock<u64>,
     pub(super) config_report: RwLock<ConfigSourceReport>,
     pub(super) sandbox_profile: RwLock<SandboxProfile>,
+    pub(super) sandbox_fail_closed: RwLock<bool>,
+    pub(super) managed_sandbox: RwLock<crate::sandbox::ManagedSandboxConfig>,
     pub(super) bg_processes: Arc<crate::process_manager::BackgroundProcessManager>,
 }
 
@@ -349,6 +351,27 @@ impl SessionBridge {
         });
         let sandbox_profile =
             SandboxProfile::parse_str(&resolved_cfg.config.sandbox_profile).unwrap_or_default();
+        let sandbox_fail_closed = resolved_cfg.config.sandbox_fail_closed;
+        let mut managed_sandbox = crate::sandbox::ManagedSandboxConfig::from_env();
+        if let Some(ref ep) = resolved_cfg.config.sandbox_endpoint_url {
+            managed_sandbox.daemon_endpoint = Some(ep.clone());
+        } else if let Some(ref eng) = config.engine {
+            managed_sandbox.daemon_endpoint = Some(eng.base_url.clone());
+            if let Some(ref tok) = eng.mcp_token {
+                managed_sandbox.auth_token = Some(tok.clone());
+            }
+        }
+        if let Some(ref hp) = resolved_cfg.config.sandbox_helper_path {
+            managed_sandbox.helper_path = Some(PathBuf::from(hp));
+        }
+        if let Some(ref img) = resolved_cfg.config.sandbox_container_image {
+            managed_sandbox.container_image = img.clone();
+        }
+        ops.configure_sandbox(
+            sandbox_profile,
+            sandbox_fail_closed,
+            managed_sandbox.clone(),
+        );
         let max_auto_tool_rounds = resolved_cfg
             .config
             .max_auto_tool_rounds
@@ -414,6 +437,8 @@ impl SessionBridge {
             prefill_heartbeat_interval_ms: RwLock::new(1_000),
             config_report: RwLock::new(resolved_cfg.source_report),
             sandbox_profile: RwLock::new(sandbox_profile),
+            sandbox_fail_closed: RwLock::new(sandbox_fail_closed),
+            managed_sandbox: RwLock::new(managed_sandbox),
             bg_processes: Arc::new(crate::process_manager::BackgroundProcessManager::new()),
         };
         bridge.reconcile_mcp_runtime();
@@ -549,10 +574,12 @@ impl SessionBridge {
             Err(_) => (SomaConfigV1::default(), self.config_report.read().clone()),
         };
         let profile = *self.sandbox_profile.read();
+        let managed = self.managed_sandbox.read().clone();
+        let (sandbox_probe, _) = crate::sandbox::probe_sandbox_with_config(profile, &managed);
         ConfigResponseView {
             config,
             source_report,
-            sandbox_probe: crate::sandbox::probe_sandbox(profile),
+            sandbox_probe,
         }
     }
 
@@ -562,6 +589,24 @@ impl SessionBridge {
         let _ = crate::config::save_workspace_config(&ws, &config)?;
         if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
             *self.sandbox_profile.write() = profile;
+        }
+        *self.sandbox_fail_closed.write() = config.sandbox_fail_closed;
+        {
+            let mut managed = self.managed_sandbox.write();
+            if let Some(ref ep) = config.sandbox_endpoint_url {
+                managed.daemon_endpoint = Some(ep.clone());
+            }
+            if let Some(ref hp) = config.sandbox_helper_path {
+                managed.helper_path = Some(PathBuf::from(hp));
+            }
+            if let Some(ref img) = config.sandbox_container_image {
+                managed.container_image = img.clone();
+            }
+            self.ops.configure_sandbox(
+                *self.sandbox_profile.read(),
+                config.sandbox_fail_closed,
+                managed.clone(),
+            );
         }
         if let Some(rounds) = config.max_auto_tool_rounds {
             self.set_max_auto_tool_rounds(rounds);
@@ -582,6 +627,24 @@ impl SessionBridge {
         }
         if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
             *self.sandbox_profile.write() = profile;
+        }
+        *self.sandbox_fail_closed.write() = config.sandbox_fail_closed;
+        {
+            let mut managed = self.managed_sandbox.write();
+            if let Some(ref ep) = config.sandbox_endpoint_url {
+                managed.daemon_endpoint = Some(ep.clone());
+            }
+            if let Some(ref hp) = config.sandbox_helper_path {
+                managed.helper_path = Some(PathBuf::from(hp));
+            }
+            if let Some(ref img) = config.sandbox_container_image {
+                managed.container_image = img.clone();
+            }
+            self.ops.configure_sandbox(
+                *self.sandbox_profile.read(),
+                config.sandbox_fail_closed,
+                managed.clone(),
+            );
         }
         if let Some(rounds) = config.max_auto_tool_rounds {
             self.set_max_auto_tool_rounds(rounds);

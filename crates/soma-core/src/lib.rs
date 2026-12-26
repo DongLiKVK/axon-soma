@@ -116,6 +116,15 @@ pub enum SomaError {
 
     #[error("budget error: {0}")]
     Budget(String),
+
+    #[error(
+        "OS kernel sandbox required (backend={backend}): {reason} (remediation: {remediation})"
+    )]
+    SandboxKernelRequired {
+        backend: String,
+        reason: String,
+        remediation: String,
+    },
 }
 
 /// Active UI surface or in-window presentation mode bound to a session.
@@ -280,6 +289,8 @@ pub enum BridgeEvent {
         offloaded_handle: Option<ResultHandle>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unified_diff: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox_probe: Option<SandboxProbeReport>,
     },
     ExtensionStateChanged {
         session_id: String,

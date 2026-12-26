@@ -57,6 +57,7 @@ pub struct ToolExecutionOutput {
     pub unified_diff: Option<String>,
     pub error: Option<String>,
     pub duration_ms: u64,
+    pub sandbox_probe: Option<crate::sandbox::SandboxProbeReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +133,9 @@ pub struct LocalWorkspaceOps {
     tools: BTreeMap<String, LoadedToolSchema>,
     directory: Vec<ToolDirectoryEntry>,
     store: RwLock<HashMap<String, String>>,
+    sandbox_profile: RwLock<crate::sandbox::SandboxProfile>,
+    sandbox_fail_closed: RwLock<bool>,
+    managed_sandbox: RwLock<crate::sandbox::ManagedSandboxConfig>,
 }
 
 impl LocalWorkspaceOps {
@@ -147,7 +151,40 @@ impl LocalWorkspaceOps {
             tools,
             directory,
             store: RwLock::new(HashMap::new()),
+            sandbox_profile: RwLock::new(crate::sandbox::SandboxProfile::default()),
+            sandbox_fail_closed: RwLock::new(true),
+            managed_sandbox: RwLock::new(crate::sandbox::ManagedSandboxConfig::from_env()),
         })
+    }
+
+    /// Configures active sandbox profile, fail-closed policy, and managed kernel backend settings.
+    pub fn configure_sandbox(
+        &self,
+        profile: crate::sandbox::SandboxProfile,
+        fail_closed: bool,
+        managed: crate::sandbox::ManagedSandboxConfig,
+    ) {
+        *self.sandbox_profile.write() = profile;
+        *self.sandbox_fail_closed.write() = fail_closed;
+        *self.managed_sandbox.write() = managed;
+    }
+
+    /// Returns the currently configured sandbox profile.
+    #[must_use]
+    pub fn sandbox_profile(&self) -> crate::sandbox::SandboxProfile {
+        *self.sandbox_profile.read()
+    }
+
+    /// Returns whether fail-closed kernel enforcement is enabled.
+    #[must_use]
+    pub fn sandbox_fail_closed(&self) -> bool {
+        *self.sandbox_fail_closed.read()
+    }
+
+    /// Returns a clone of the active managed sandbox configuration.
+    #[must_use]
+    pub fn managed_sandbox_config(&self) -> crate::sandbox::ManagedSandboxConfig {
+        self.managed_sandbox.read().clone()
     }
 
     /// Replaces the active workspace permission rules on the policy evaluator.
@@ -378,39 +415,54 @@ impl LocalWorkspaceOps {
         let started = Instant::now();
         let root = self.workspace_root();
 
-        let (ok, raw_output, unified_diff, error) = match call.tool_name.as_str() {
+        let (ok, raw_output, unified_diff, error, sandbox_probe) = match call.tool_name.as_str() {
             "list_files" => match exec_list_files(&root, &call.arguments) {
-                Ok(text) => (true, text, None, None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "read_file" => match exec_read_file(&root, &call.arguments) {
-                Ok(text) => (true, text, None, None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "search_text" => match exec_search_text(&root, &call.arguments) {
-                Ok(text) => (true, text, None, None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "list_symbols" => match exec_list_symbols(&root, &call.arguments) {
-                Ok(text) => (true, text, None, None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok(text) => (true, text, None, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "edit_file" => match exec_edit_file(&root, &call.arguments) {
-                Ok((summary, diff)) => (true, summary, Some(diff), None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok((summary, diff)) => (true, summary, Some(diff), None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "multi_replace" => match exec_multi_replace(&root, &call.arguments) {
-                Ok((summary, diff)) => (true, summary, Some(diff), None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok((summary, diff)) => (true, summary, Some(diff), None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "write_file" => match exec_write_file(&root, &call.arguments) {
-                Ok((summary, diff)) => (true, summary, Some(diff), None),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
+                Ok((summary, diff)) => (true, summary, Some(diff), None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
-            "run_command" => match exec_run_command(&root, &call.arguments, cancel, on_chunk) {
-                Ok((cmd_ok, text, cmd_err)) => (cmd_ok, text, None, cmd_err),
-                Err(err) => (false, String::new(), None, Some(err.to_string())),
-            },
+            "run_command" => {
+                let profile = self.sandbox_profile();
+                let fail_closed = self.sandbox_fail_closed();
+                let managed = self.managed_sandbox_config();
+                match exec_run_command(
+                    &root,
+                    &call.arguments,
+                    profile,
+                    fail_closed,
+                    &managed,
+                    cancel,
+                    on_chunk,
+                ) {
+                    Ok((cmd_ok, text, cmd_err, probe)) => {
+                        (cmd_ok, text, None, cmd_err, Some(probe))
+                    }
+                    Err(err) => (false, String::new(), None, Some(err.to_string()), None),
+                }
+            }
             name @ ("delegate_subagent"
             | "subagent_status"
             | "load_skill"
@@ -422,12 +474,14 @@ impl LocalWorkspaceOps {
                 String::new(),
                 None,
                 Some(format!("{name} is handled by SessionBridge")),
+                None,
             ),
             other => (
                 false,
                 String::new(),
                 None,
                 Some(format!("unknown workspace tool: {other}")),
+                None,
             ),
         };
 
@@ -457,6 +511,7 @@ impl LocalWorkspaceOps {
             unified_diff,
             error,
             duration_ms,
+            sandbox_probe,
         })
     }
 }
@@ -2181,50 +2236,24 @@ fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaEr
     Ok((summary, diff))
 }
 
-fn spawn_sanitized_shell_command(
-    root: &Path,
-    command: &str,
-) -> Result<std::process::Child, SomaError> {
-    if cfg!(windows) {
-        let mut pwsh = Command::new("pwsh");
-        pwsh.args(["-NoProfile", "-Command", command])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut pwsh);
-
-        pwsh.spawn()
-            .or_else(|_| {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/C", command])
-                    .current_dir(root)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut cmd);
-                cmd.spawn()
-            })
-            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))
-    } else {
-        let mut sh = Command::new("sh");
-        sh.args(["-c", command])
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::mcp_runtime::apply_workspace_command_sanitized_env(&mut sh);
-        sh.spawn()
-            .map_err(|err| SomaError::Io(format!("spawn command failed: {err}")))
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn exec_run_command(
     root: &Path,
     args: &Value,
+    profile: crate::sandbox::SandboxProfile,
+    fail_closed: bool,
+    managed: &crate::sandbox::ManagedSandboxConfig,
     cancel: Option<&axon_gateway::CancelToken>,
     on_chunk: Option<&CommandChunkFn>,
-) -> Result<(bool, String, Option<String>), SomaError> {
+) -> Result<
+    (
+        bool,
+        String,
+        Option<String>,
+        crate::sandbox::SandboxProbeReport,
+    ),
+    SomaError,
+> {
     enum RunOutcome {
         Exited(std::process::ExitStatus),
         TimedOut,
@@ -2239,7 +2268,79 @@ fn exec_run_command(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_MS)
         .clamp(MIN_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS);
 
-    let mut child = spawn_sanitized_shell_command(root, &command)?;
+    // 1. Static command preflight guard (shared with process_manager).
+    crate::sandbox::validate_command_policy(root, &command, profile)?;
+
+    // 2. Probe active kernel backend and enforce Fail-Closed gate before launching anything.
+    let (probe_report, channel) = crate::sandbox::probe_sandbox_with_config(profile, managed);
+    crate::sandbox::enforce_fail_closed(profile, &probe_report, fail_closed)?;
+
+    // 3. Managed LPAC+Job channel (axon-rs :4771 HTTP or Sidecar CLI).
+    if let Some(ref ch) = channel
+        && matches!(
+            ch,
+            crate::sandbox::ManagedChannel::DaemonHttp { .. }
+                | crate::sandbox::ManagedChannel::SidecarCli { .. }
+        )
+    {
+        let (res, exec_report) = crate::sandbox::execute_managed_lpac_command(
+            ch,
+            managed,
+            root,
+            &command,
+            profile,
+            timeout_ms,
+            MAX_CMD_STREAM_BYTES,
+            cancel,
+        )?;
+        if let Some(cb) = on_chunk {
+            if !res.stdout.is_empty() {
+                cb("stdout", &res.stdout);
+            }
+            if !res.stderr.is_empty() {
+                cb("stderr", &res.stderr);
+            }
+        }
+        let mut text = String::new();
+        let err_msg = if res.cancelled {
+            text.push_str("exit_code=cancelled\n");
+            Some("command cancelled".to_string())
+        } else if res.timed_out {
+            text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
+            Some(format!(
+                "command timed out after {timeout_ms}ms and was terminated by Job Object"
+            ))
+        } else {
+            let code = res.exit_code.unwrap_or(-1);
+            text.push_str(&format!("exit_code={code}\n"));
+            None
+        };
+        if !res.stdout.is_empty() {
+            text.push_str(&res.stdout);
+        }
+        if !res.stderr.is_empty() {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("[stderr]\n");
+            text.push_str(&res.stderr);
+        }
+        if res.truncated {
+            text.push_str("\n...[truncated]");
+        }
+        return Ok((res.ok, text.trim_end().to_string(), err_msg, exec_report));
+    }
+
+    // 4. Unified local/container sandboxed subprocess path (zero raw shell bypass).
+    let (mut cmd, report, _ch) =
+        crate::sandbox::build_sandboxed_command_with_config(root, &command, profile, managed)?;
+    crate::sandbox::enforce_fail_closed(profile, &report, fail_closed)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| SomaError::Io(format!("spawn sandboxed command failed: {err}")))?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -2319,7 +2420,7 @@ fn exec_run_command(
         text.push_str("[stderr]\n");
         text.push_str(&stderr);
     }
-    Ok((ok, text.trim_end().to_string(), err_msg))
+    Ok((ok, text.trim_end().to_string(), err_msg, report))
 }
 
 fn read_bounded_stream<R: std::io::Read>(
@@ -2373,7 +2474,44 @@ fn kill_process_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = pid;
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = Vec::new();
+        queue.push_back(pid);
+        while let Some(parent) = queue.pop_front() {
+            let Ok(output) = Command::new("pgrep")
+                .args(["-P", &parent.to_string()])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !output.status.success() {
+                continue;
+            }
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Ok(child_pid) = line.trim().parse::<u32>()
+                    && child_pid != pid
+                    && !visited.contains(&child_pid)
+                {
+                    visited.push(child_pid);
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+        visited.push(pid);
+        for sig in ["-TERM", "-KILL"] {
+            let mut cmd = Command::new("kill");
+            cmd.arg(sig);
+            for p in &visited {
+                cmd.arg(p.to_string());
+            }
+            let _ = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 

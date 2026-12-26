@@ -1312,17 +1312,10 @@ pub fn format_doctor_report_v3(
             ));
 
             let sp = &cfg.sandbox_probe;
-            let status = if sp.degraded_reason.is_some() {
-                "DEGRADED"
-            } else if sp.active == soma_core::SandboxProfile::Off {
-                "OFF"
-            } else if sp.is_kernel_enforced() {
-                "KERNEL-ENFORCED"
-            } else {
-                "CONFINED"
-            };
+            let fail_closed = cfg.config.sandbox_fail_closed;
+            let status = soma_core::sandbox::sandbox_badge_label(sp.active, sp, fail_closed);
             lines.push(format!(
-                "OS Sbox:  {status} | backend={} | active={} (req={})",
+                "OS Sbox:  {status} | backend={} | active={} (req={}) | fail_closed={fail_closed}",
                 sp.backend,
                 sp.active.as_str(),
                 sp.requested.as_str()
