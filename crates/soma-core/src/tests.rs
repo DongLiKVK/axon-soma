@@ -2290,9 +2290,24 @@ fn is_os_pid_alive(pid: u32) -> bool {
         let needle = format!("\"{pid}\"");
         text.lines().any(|line| line.contains(&needle))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stat.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('Z')
     }
 }
 
