@@ -1235,6 +1235,98 @@ pub struct MultiReplaceResult {
     pub applied_replacements: usize,
     pub line_ending: LineEnding,
     pub normalized_indent_matches: usize,
+    /// 1-based inclusive `(start_line, end_line)` spans in `new_text` for each applied edit.
+    pub edited_ranges: Vec<(usize, usize)>,
+}
+
+/// Formats a compact line-numbered context preview around `edited_ranges` (capped at `max_bytes`).
+#[must_use]
+pub fn format_edited_context_preview(
+    new_text: &str,
+    edited_ranges: &[(usize, usize)],
+    context_lines: usize,
+    max_bytes: usize,
+) -> String {
+    if edited_ranges.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let lf = normalize_to_lf(new_text);
+    let lines: Vec<&str> = if lf.is_empty() {
+        Vec::new()
+    } else {
+        lf.lines().collect()
+    };
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return "(file is empty)".to_string();
+    }
+
+    let mut windows: Vec<(usize, usize)> = edited_ranges
+        .iter()
+        .map(|&(s, e)| {
+            let lo = s
+                .max(1)
+                .saturating_sub(context_lines)
+                .max(1)
+                .min(total_lines);
+            let hi = e
+                .max(s)
+                .saturating_add(context_lines)
+                .min(total_lines)
+                .max(lo);
+            (lo, hi)
+        })
+        .collect();
+    windows.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (lo, hi) in windows {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (idx, &(lo, hi)) in merged.iter().enumerate() {
+        if idx > 0 {
+            parts.push("---".to_string());
+        }
+        for line_no in lo..=hi {
+            parts.push(format!("L{line_no}: {}", lines[line_no - 1]));
+        }
+    }
+    let rendered = parts.join("\n");
+    if rendered.len() <= max_bytes {
+        return rendered;
+    }
+    let min_start = edited_ranges
+        .iter()
+        .map(|&(s, _)| s.max(1))
+        .min()
+        .unwrap_or(1)
+        .min(total_lines);
+    let max_end = edited_ranges
+        .iter()
+        .map(|&(_, e)| e.max(1))
+        .max()
+        .unwrap_or(min_start)
+        .min(total_lines)
+        .max(min_start);
+    let folded =
+        format!("... [context folded; edited L{min_start}..=L{max_end} of {total_lines} lines]");
+    if folded.len() <= max_bytes {
+        folded
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !folded.is_char_boundary(end) {
+            end -= 1;
+        }
+        folded[..end].to_string()
+    }
 }
 
 /// Detects whether `text` predominantly uses `\r\n` (CRLF) or `\n` (LF) line endings.
@@ -1964,9 +2056,36 @@ pub fn apply_multi_replace(
     }
 
     let mut updated_lf = lf_text;
+    let mut edited_ranges: Vec<(usize, usize)> = Vec::with_capacity(resolved_spans.len());
+    let mut byte_delta: isize = 0;
+    for (start, end, replacement, _) in &resolved_spans {
+        let new_start = (*start as isize + byte_delta).max(0) as usize;
+        let rep_len = replacement.len() as isize;
+        let old_len = (*end - *start) as isize;
+        let start_line_approx = byte_to_line_1(&line_starts, *start);
+        // Compute exact line delta from prior replacements using current prefix before new_start.
+        let _ = start_line_approx;
+        byte_delta += rep_len - old_len;
+        edited_ranges.push((new_start, new_start + replacement.len()));
+    }
     for (start, end, replacement, _) in resolved_spans.iter().rev() {
         updated_lf.replace_range(*start..*end, replacement);
     }
+    let updated_line_starts = compute_line_starts(&updated_lf);
+    let edited_line_ranges: Vec<(usize, usize)> = edited_ranges
+        .into_iter()
+        .map(|(new_start, new_end)| {
+            let s_line = byte_to_line_1(&updated_line_starts, new_start.min(updated_lf.len()));
+            let end_probe = if new_end > new_start {
+                new_end - 1
+            } else {
+                new_start
+            }
+            .min(updated_lf.len());
+            let e_line = byte_to_line_1(&updated_line_starts, end_probe).max(s_line);
+            (s_line, e_line)
+        })
+        .collect();
 
     let new_text = apply_line_ending(&updated_lf, line_ending);
     Ok(MultiReplaceResult {
@@ -1974,6 +2093,7 @@ pub fn apply_multi_replace(
         applied_replacements: resolved_spans.len(),
         line_ending,
         normalized_indent_matches,
+        edited_ranges: edited_line_ranges,
     })
 }
 

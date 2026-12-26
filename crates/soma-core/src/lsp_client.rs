@@ -28,6 +28,12 @@ pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 10_000;
 /// Hard upper bound for post-edit diagnostic summaries appended to tool output (2 KiB).
 pub const MAX_POST_EDIT_DIAGNOSTICS_BYTES: usize = 2_048;
 
+/// Strict timeout budget for auto-discovered post-edit LSP diagnostics (<= 800 ms).
+pub const POST_EDIT_AUTO_TIMEOUT_MS: u64 = 800;
+
+/// Maximum diagnostic items appended automatically after an edit.
+pub const MAX_POST_EDIT_DIAGNOSTIC_ITEMS: usize = 8;
+
 const MIN_LSP_TIMEOUT_MS: u64 = 100;
 const MAX_LSP_TIMEOUT_MS: u64 = 60_000;
 const MAX_LSP_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -1038,10 +1044,12 @@ impl LspManager {
     }
 
     /// Pushes `didOpen`/`didChange` notifications for recently edited files and returns a
-    /// compact diagnostic summary capped at [`MAX_POST_EDIT_DIAGNOSTICS_BYTES`] (2 KiB).
+    /// compact diagnostic summary capped at [`MAX_POST_EDIT_DIAGNOSTIC_ITEMS`] items and
+    /// [`MAX_POST_EDIT_DIAGNOSTICS_BYTES`] (2 KiB).
     ///
-    /// Only runs for languages whose LSP server is already online or explicitly configured in
-    /// `.soma/config.json`, so unrelated edits never spawn unexpected background binaries.
+    /// Returns `None` (0 extra bytes) when there are 0 errors/warnings, LSP is disabled, or no
+    /// matching binary is available. Auto-discovered servers run under a strict
+    /// [`POST_EDIT_AUTO_TIMEOUT_MS`] (`<= 800ms`) budget so edits are never blocked.
     #[must_use]
     pub fn notify_files_changed_and_collect(&self, rel_paths: &[String]) -> Option<String> {
         let cfg = self.config.read().clone();
@@ -1050,20 +1058,33 @@ impl LspManager {
         }
         let canon_root = self.workspace_root.read().clone();
         let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-        let mut lines = Vec::new();
+        let mut collected: Vec<LspDiagnostic> = Vec::new();
+        let auto_deadline = Instant::now() + Duration::from_millis(POST_EDIT_AUTO_TIMEOUT_MS);
 
         for rel in rel_paths {
             let Some(lang) = LspLanguage::from_extension(rel) else {
                 continue;
             };
-            let Some(spec) = resolve_server_spec(&cfg, lang) else {
+            let Some(mut spec) = resolve_server_spec(&cfg, lang) else {
                 continue;
             };
             let is_live = servers
                 .get_mut(&lang)
                 .is_some_and(|proc| proc.poll_exited().is_none());
             if !is_live && !spec.explicitly_configured {
-                continue;
+                if !is_default_binary_available(&spec.command) {
+                    continue;
+                }
+                let remaining_ms = auto_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                if remaining_ms < MIN_LSP_TIMEOUT_MS {
+                    continue;
+                }
+                spec.timeout_ms = spec
+                    .timeout_ms
+                    .min(remaining_ms)
+                    .min(POST_EDIT_AUTO_TIMEOUT_MS);
             }
             let Ok(abs_path) = validate_workspace_rel_path(&canon_root, rel, false) else {
                 continue;
@@ -1082,7 +1103,17 @@ impl LspManager {
                     continue;
                 }
             };
-            proc.drain_notifications(POST_EDIT_SETTLE_MS, Some(&uri_str));
+            let settle_ms = if spec.explicitly_configured {
+                POST_EDIT_SETTLE_MS
+            } else {
+                auto_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(POST_EDIT_SETTLE_MS)) as u64
+            };
+            if settle_ms > 0 {
+                proc.drain_notifications(settle_ms, Some(&uri_str));
+            }
             if let Some(diags) = proc.diagnostics_cache.get(&uri_str) {
                 for d in diags.iter().filter(|d| {
                     matches!(
@@ -1090,25 +1121,46 @@ impl LspManager {
                         LspDiagnosticSeverity::Error | LspDiagnosticSeverity::Warning
                     )
                 }) {
-                    let code_part = d
-                        .code
-                        .as_deref()
-                        .map(|c| format!(" [{c}]"))
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "{}:{}:{}: {}{code_part}: {}",
-                        d.path,
-                        d.line,
-                        d.character,
-                        d.severity.as_str(),
-                        d.message
-                    ));
+                    collected.push(d.clone());
                 }
             }
         }
 
-        if lines.is_empty() {
+        if collected.is_empty() {
             return None;
+        }
+        collected.sort_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.character.cmp(&b.character))
+        });
+        let total = collected.len();
+        let mut lines: Vec<String> = collected
+            .into_iter()
+            .take(MAX_POST_EDIT_DIAGNOSTIC_ITEMS)
+            .map(|d| {
+                let code_part = d
+                    .code
+                    .as_deref()
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
+                format!(
+                    "{}:{}:{}: {}{code_part}: {}",
+                    d.path,
+                    d.line,
+                    d.character,
+                    d.severity.as_str(),
+                    d.message
+                )
+            })
+            .collect();
+        if total > MAX_POST_EDIT_DIAGNOSTIC_ITEMS {
+            lines.push(format!(
+                "... (+{} more diagnostic(s))",
+                total - MAX_POST_EDIT_DIAGNOSTIC_ITEMS
+            ));
         }
         Some(truncate_utf8_with_marker(
             &lines.join("\n"),
@@ -1153,6 +1205,34 @@ impl LspManager {
         }
         lines.join("\n")
     }
+}
+
+fn is_default_binary_available(cmd: &str) -> bool {
+    static CACHE: std::sync::OnceLock<Mutex<BTreeMap<String, bool>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(cmd)
+    {
+        return cached;
+    }
+    let found = std::env::var_os("PATH").is_some_and(|path_os| {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.join(cmd).is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{cmd}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cmd.to_string(), found);
+    }
+    found
 }
 
 fn resolve_server_spec(cfg: &LspConfigV1, lang: LspLanguage) -> Option<ResolvedServerSpec> {

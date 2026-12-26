@@ -480,17 +480,17 @@ fn permission_modes_cover_read_edit_command_and_mcp_calls() {
             policy.evaluate_with_mode(&read, mode),
             ExecDecision::Allow { .. }
         ));
-        for (call, auto_mode) in [
-            (&edit, Some(AutoEdit)),
-            (&write, Some(AutoEdit)),
-            (&safe, Some(SafeAuto)),
-            (&other, None),
-            (&mcp, None),
+        for (call, auto_modes) in [
+            (&edit, &[AutoEdit][..]),
+            (&write, &[AutoEdit][..]),
+            (&safe, &[SafeAuto, AutoEdit][..]),
+            (&other, &[][..]),
+            (&mcp, &[][..]),
         ] {
             let result = policy.evaluate_with_mode(call, mode);
             let expected = if mode == PlanOnly {
                 matches!(result, ExecDecision::Deny { .. })
-            } else if Some(mode) == auto_mode {
+            } else if auto_modes.contains(&mode) {
                 matches!(result, ExecDecision::Allow { .. })
             } else {
                 matches!(result, ExecDecision::PromptUser { .. })

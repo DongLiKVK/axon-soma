@@ -636,7 +636,7 @@ else:
         .unwrap_or_default()
         .to_string();
     assert!(
-        preview.contains("[LSP diagnostics]") && preview.contains("wave2 unified diagnostic ok"),
+        preview.contains("<lsp_diagnostics>") && preview.contains("wave2 unified diagnostic ok"),
         "expected post-edit LSP diagnostic in preview, got: {preview}"
     );
 

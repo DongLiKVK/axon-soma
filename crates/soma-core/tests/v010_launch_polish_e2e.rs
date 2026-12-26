@@ -850,7 +850,10 @@ async fn progressive_round1_cuts_schema_bytes_by_at_least_40_percent() {
         .collect();
     assert_eq!(plan_core_names, expected_core);
     assert_eq!(prog_names, expected_core);
-    assert_eq!(prog_out.plan.active_tools.len(), 9);
+    assert_eq!(
+        prog_out.plan.active_tools.len(),
+        PROGRESSIVE_CORE_TOOLS.len()
+    );
     assert!(full_out.plan.active_tools.len() >= 25);
 
     let prog_bytes = tools_schema_bytes(&prog_bodies[0]);
@@ -875,7 +878,11 @@ async fn load_tools_activates_lsp_and_subagent_tools_and_executes_seamlessly() {
             "load_tools",
             &json!({ "names": ["subagent_status", "lsp_diagnostics"] }),
         ),
-        tool_call_reply_sse("call_lsp_2", "lsp_diagnostics", &json!({})),
+        tool_call_reply_sse(
+            "call_lsp_2",
+            "invoke_tool",
+            &json!({ "name": "lsp_diagnostics", "arguments": {} }),
+        ),
         text_reply_sse("LSP checked cleanly"),
     ])
     .await;
@@ -904,35 +911,31 @@ async fn load_tools_activates_lsp_and_subagent_tools_and_executes_seamlessly() {
     let captured = srv.captured();
     assert_eq!(captured.len(), 3);
 
-    // Round 0 had only core 9 tools.
-    assert_eq!(extract_tool_names(&captured[0]).len(), 9);
+    let core_len = PROGRESSIVE_CORE_TOOLS.len();
+    // Round 0 had only core tools.
+    assert_eq!(extract_tool_names(&captured[0]).len(), core_len);
 
-    // Round 1 wire payload preserves core 9 tools verbatim and appends 2 activated tools in order.
-    let r1_names = extract_tool_names(&captured[1]);
-    let mut expected_r1: Vec<String> = PROGRESSIVE_CORE_TOOLS
+    // Round 1 & 2 wire payloads keep top-level `tools[]` 100% byte-identical (zero KV cache invalidation).
+    let expected_core: Vec<String> = PROGRESSIVE_CORE_TOOLS
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    expected_r1.extend(["lsp_diagnostics".to_string(), "subagent_status".to_string()]);
-    assert_eq!(r1_names, expected_r1);
+    assert_eq!(extract_tool_names(&captured[1]), expected_core);
+    assert_eq!(extract_tool_names(&captured[2]), expected_core);
 
     let r0_tools = captured[0]["tools"].as_array().expect("r0 tools array");
     let r1_tools = captured[1]["tools"].as_array().expect("r1 tools array");
     assert_eq!(
         serde_json::to_vec(r0_tools).expect("serialize r0 tools"),
-        serde_json::to_vec(&r1_tools[..9]).expect("serialize r1 core prefix"),
-        "core 9 tool schemas must remain 100% byte-identical after load_tools"
+        serde_json::to_vec(r1_tools).expect("serialize r1 tools"),
+        "top-level tools[] must remain 100% byte-identical after load_tools"
     );
 
-    // Bridge-level effective order strictly appends sorted activated tools after the 9 core tools.
+    // Bridge-level effective list stays immutable at core tools while activated tools are tracked.
     let eff = bridge
         .effective_tool_names_for_session("s-dyn")
         .expect("effective");
-    assert_eq!(&eff[..9], PROGRESSIVE_CORE_TOOLS);
-    assert_eq!(
-        &eff[9..],
-        &["lsp_diagnostics".to_string(), "subagent_status".to_string()]
-    );
+    assert_eq!(eff, expected_core);
     assert_eq!(
         bridge.session_activated_tools("s-dyn").expect("activated"),
         vec!["lsp_diagnostics", "subagent_status"]
@@ -1083,6 +1086,13 @@ for line in sys.stdin:
     assert!(load_res.result.expect("res").ok);
     assert!(
         bridge
+            .session_activated_tools("s-mcp")
+            .expect("activated")
+            .contains(&mcp_tool)
+    );
+    // Top-level progressive tools stay immutable to preserve KV cache; invoke via `invoke_tool`.
+    assert!(
+        !bridge
             .effective_tool_names_for_session("s-mcp")
             .expect("names")
             .contains(&mcp_tool)
@@ -1092,8 +1102,8 @@ for line in sys.stdin:
         .invoke_tool_async(
             "s-mcp",
             InvokeToolRequest {
-                tool_name: mcp_tool,
-                arguments: json!({}),
+                tool_name: "invoke_tool".to_string(),
+                arguments: json!({ "name": mcp_tool, "arguments": {} }),
                 timestamp_ms: 2_001,
             },
         )
@@ -1236,7 +1246,7 @@ async fn headless_runner_respects_progressive_vs_full_tool_loading_mode() {
         .harness_tax
         .and_then(|h| h.active_tool_count)
         .expect("full active_tool_count");
-    assert_eq!(prog_count, 9);
+    assert_eq!(prog_count, PROGRESSIVE_CORE_TOOLS.len());
     assert!(full_count >= 25);
 }
 
@@ -1255,8 +1265,10 @@ fn migrate_handles_missing_source_dir_cleanly() {
 }
 
 #[test]
-fn progressive_core_tools_constant_has_exact_nine_entries() {
-    assert_eq!(PROGRESSIVE_CORE_TOOLS.len(), 9);
+fn progressive_core_tools_constant_has_exact_eleven_entries() {
+    assert_eq!(PROGRESSIVE_CORE_TOOLS.len(), 11);
+    assert!(PROGRESSIVE_CORE_TOOLS.contains(&"write_file"));
+    assert!(PROGRESSIVE_CORE_TOOLS.contains(&"invoke_tool"));
     assert!(PROGRESSIVE_CORE_TOOLS.contains(&"load_tools"));
     assert!(PROGRESSIVE_CORE_TOOLS.contains(&"multi_replace"));
     assert!(PROGRESSIVE_CORE_TOOLS.contains(&"run_command"));

@@ -859,6 +859,8 @@ pub struct PendingToolApproval {
     pub created_at_ms: u64,
     #[serde(default)]
     pub origin_from_llm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper_tool_name: Option<String>,
 }
 
 /// Request payload for `POST /v1/sessions/{id}/tools/invoke`.

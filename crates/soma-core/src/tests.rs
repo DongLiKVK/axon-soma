@@ -3318,7 +3318,7 @@ fn edit_file_single_batch_overlap_and_ambiguous_rejection() {
 #[test]
 fn read_file_outputs_line_numbers_and_paginates() {
     let ws = TempDir::new().unwrap();
-    let content = (1..=300)
+    let content = (1..=700)
         .map(|i| format!("row_{i:03}"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -3341,16 +3341,16 @@ fn read_file_outputs_line_numbers_and_paginates() {
     assert!(
         first_page
             .output_preview
-            .contains("// long.txt (lines 1..=250 of 300)"),
+            .contains("// long.txt (lines 1..=600 of 700)"),
         "missing pagination header in:\n{}",
         first_page.output_preview
     );
     assert!(first_page.output_preview.contains("L1: row_001"));
-    assert!(first_page.output_preview.contains("L250: row_250"));
-    assert!(!first_page.output_preview.contains("L251:"));
+    assert!(first_page.output_preview.contains("L600: row_600"));
+    assert!(!first_page.output_preview.contains("L601:"));
     assert!(
-        first_page.output_preview.contains("251"),
-        "expected continuation hint referencing line 251"
+        first_page.output_preview.contains("601"),
+        "expected continuation hint referencing line 601"
     );
 
     let explicit_page = ops
@@ -3360,8 +3360,8 @@ fn read_file_outputs_line_numbers_and_paginates() {
                 tool_name: "read_file".to_string(),
                 arguments: serde_json::json!({
                     "path": "long.txt",
-                    "start_line": 251,
-                    "end_line": 260
+                    "start_line": 601,
+                    "end_line": 610
                 }),
                 access_mode: axon_protocol::ToolAccessMode::ReadOnly,
                 timeout_ms: None,
@@ -3373,12 +3373,12 @@ fn read_file_outputs_line_numbers_and_paginates() {
     assert!(
         explicit_page
             .output_preview
-            .contains("// long.txt (lines 251..=260 of 300)")
+            .contains("// long.txt (lines 601..=610 of 700)")
     );
-    assert!(explicit_page.output_preview.contains("L251: row_251"));
-    assert!(explicit_page.output_preview.contains("L260: row_260"));
-    assert!(!explicit_page.output_preview.contains("L250:"));
-    assert!(!explicit_page.output_preview.contains("L261:"));
+    assert!(explicit_page.output_preview.contains("L601: row_601"));
+    assert!(explicit_page.output_preview.contains("L610: row_610"));
+    assert!(!explicit_page.output_preview.contains("L600:"));
+    assert!(!explicit_page.output_preview.contains("L611:"));
 }
 
 #[test]
@@ -4621,7 +4621,8 @@ async fn permission_modes_plan_only_safe_auto_auto_edit_and_ask_all() {
         "expected plan_only error, got: {plan_edit_err}"
     );
 
-    // Switch to AutoEdit: edit_file executes automatically; run_command requires approval.
+    // Switch to AutoEdit: edit_file, multi_replace, and safe read/test commands auto-execute;
+    // mutating/redirected shell commands still require approval.
     bridge
         .set_permission_mode("perm-s", crate::PermissionMode::AutoEdit)
         .unwrap();
@@ -4641,7 +4642,7 @@ async fn permission_modes_plan_only_safe_auto_auto_edit_and_ask_all() {
         .unwrap();
     assert_eq!(auto_edit.status, "executed");
 
-    let auto_edit_cmd = bridge
+    let auto_edit_safe_cmd = bridge
         .invoke_tool(
             "perm-s",
             crate::InvokeToolRequest {
@@ -4651,7 +4652,19 @@ async fn permission_modes_plan_only_safe_auto_auto_edit_and_ask_all() {
             },
         )
         .unwrap();
-    assert_eq!(auto_edit_cmd.status, "approval_required");
+    assert_eq!(auto_edit_safe_cmd.status, "executed");
+
+    let auto_edit_unsafe_cmd = bridge
+        .invoke_tool(
+            "perm-s",
+            crate::InvokeToolRequest {
+                tool_name: "run_command".to_string(),
+                arguments: serde_json::json!({ "command": "echo hi > out.txt" }),
+                timestamp_ms: 7,
+            },
+        )
+        .unwrap();
+    assert_eq!(auto_edit_unsafe_cmd.status, "approval_required");
 
     // Switch to AskAll: even read-only run_command requires approval.
     bridge

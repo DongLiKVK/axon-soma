@@ -221,7 +221,7 @@ async fn start_mock_engine_server(
 
 #[test]
 fn t01_progressive_core_tools_unchanged_and_new_tools_excluded() {
-    assert_eq!(PROGRESSIVE_CORE_TOOLS.len(), 9);
+    assert_eq!(PROGRESSIVE_CORE_TOOLS.len(), 11);
     assert!(!PROGRESSIVE_CORE_TOOLS.contains(&"plan_validate_dag"));
     assert!(!PROGRESSIVE_CORE_TOOLS.contains(&"race_worktree_candidates"));
 

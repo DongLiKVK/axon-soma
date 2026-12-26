@@ -550,7 +550,7 @@ async fn t02_post_edit_auto_diagnostics_on_edit_file() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(preview.contains("[LSP diagnostics]"), "preview={preview}");
+    assert!(preview.contains("<lsp_diagnostics>"), "preview={preview}");
     assert!(preview.contains("E0425"), "preview={preview}");
     assert!(preview.contains("BROKEN_TOKEN"), "preview={preview}");
 }
@@ -626,7 +626,16 @@ fn t04_post_edit_diagnostics_capped_at_2kib() {
         "len={} > 2048",
         summary.len()
     );
-    assert!(summary.contains("[truncated]"));
+    assert!(
+        summary.contains("[truncated]") || summary.contains("more diagnostic(s)"),
+        "expected truncation marker in summary:\n{summary}"
+    );
+    let item_lines = summary.lines().filter(|l| !l.starts_with("... ")).count();
+    assert!(
+        item_lines <= soma_core::MAX_POST_EDIT_DIAGNOSTIC_ITEMS,
+        "expected <= {} diagnostic items, got {item_lines}",
+        soma_core::MAX_POST_EDIT_DIAGNOSTIC_ITEMS
+    );
 }
 
 #[test]

@@ -145,24 +145,26 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         match self.prepare_tool_call(session_id, turn_index, call, false, timestamp_ms)? {
             PreparedToolCall::Pending(resp) => Ok(*resp),
-            PreparedToolCall::Execute(call) => {
+            PreparedToolCall::Execute { call, wrapper } => {
                 if let Some(exec_res) =
                     self.execute_session_builtin_tool(session_id, &call, timestamp_ms)
                 {
                     let exec = exec_res?;
-                    return self.record_tool_execution(
+                    return self.record_tool_execution_with_wrapper(
                         session_id,
                         turn_index,
                         &call,
+                        wrapper.as_deref(),
                         exec,
                         timestamp_ms,
                     );
                 }
+                let budget = crate::inline_budget_for_tool(&call.tool_name);
                 let (exec, degraded) = execute_tool_call_blocking_with_hooks(
                     self.ops.as_ref(),
                     self.mcp.as_ref(),
                     &call,
-                    DEFAULT_INLINE_TOOL_BUDGET,
+                    budget,
                     None,
                     Some(&self.events),
                     Some(session_id),
@@ -170,7 +172,14 @@ impl SessionBridge {
                 if let Some((ext_id, diag)) = degraded {
                     self.handle_mcp_degraded(&ext_id, diag);
                 }
-                self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
+                self.record_tool_execution_with_wrapper(
+                    session_id,
+                    turn_index,
+                    &call,
+                    wrapper.as_deref(),
+                    exec,
+                    timestamp_ms,
+                )
             }
         }
     }
@@ -185,32 +194,61 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         match self.prepare_tool_call(session_id, turn_index, call, origin_from_llm, timestamp_ms)? {
             PreparedToolCall::Pending(resp) => Ok(*resp),
-            PreparedToolCall::Execute(call) => {
-                self.execute_and_record_tool_async(session_id, turn_index, call, timestamp_ms, None)
-                    .await
+            PreparedToolCall::Execute { call, wrapper } => {
+                self.execute_and_record_tool_async_with_wrapper(
+                    session_id,
+                    turn_index,
+                    call,
+                    wrapper.as_deref(),
+                    timestamp_ms,
+                    None,
+                )
+                .await
             }
         }
     }
 
-    pub(super) async fn execute_and_record_tool_async(
+    pub(super) async fn execute_and_record_tool_async_with_wrapper(
         &self,
         session_id: &str,
         turn_index: u64,
         call: ToolCallRequest,
+        wrapper_tool_name: Option<&str>,
         timestamp_ms: u64,
         cancel: Option<&CancelToken>,
     ) -> Result<InvokeToolResponse, SomaError> {
         if let Some(exec_fut) = self.execute_async_subagent_tool(session_id, &call) {
             let exec = exec_fut.await?;
-            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+            return self.record_tool_execution_with_wrapper(
+                session_id,
+                turn_index,
+                &call,
+                wrapper_tool_name,
+                exec,
+                timestamp_ms,
+            );
         }
         if let Some(exec_res) = self.execute_async_v3_builtin_tool(session_id, &call).await {
             let exec = exec_res?;
-            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+            return self.record_tool_execution_with_wrapper(
+                session_id,
+                turn_index,
+                &call,
+                wrapper_tool_name,
+                exec,
+                timestamp_ms,
+            );
         }
         if let Some(exec_res) = self.execute_session_builtin_tool(session_id, &call, timestamp_ms) {
             let exec = exec_res?;
-            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+            return self.record_tool_execution_with_wrapper(
+                session_id,
+                turn_index,
+                &call,
+                wrapper_tool_name,
+                exec,
+                timestamp_ms,
+            );
         }
         // Dispatch MCP extension tools (stdio + HTTP/SSE) asynchronously with fault isolation.
         if self.mcp.lookup_tool(&call.tool_name).is_some() {
@@ -286,7 +324,14 @@ impl SessionBridge {
             if let Some((ext_id, diag)) = degraded {
                 self.handle_mcp_degraded(&ext_id, diag);
             }
-            return self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms);
+            return self.record_tool_execution_with_wrapper(
+                session_id,
+                turn_index,
+                &call,
+                wrapper_tool_name,
+                exec,
+                timestamp_ms,
+            );
         }
         // Capture a content-addressed checkpoint before edit_file / write_file mutates disk.
         if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
@@ -318,12 +363,13 @@ impl SessionBridge {
         let cancel_owned = cancel.cloned();
         let events_tx = self.events.clone();
         let sess_id = session_id.to_string();
+        let budget = crate::inline_budget_for_tool(&call.tool_name);
         let (mut exec, degraded) = tokio::task::spawn_blocking(move || {
             execute_tool_call_blocking_with_hooks(
                 ops.as_ref(),
                 mcp.as_ref(),
                 &call_clone,
-                DEFAULT_INLINE_TOOL_BUDGET,
+                budget,
                 cancel_owned.as_ref(),
                 Some(&events_tx),
                 Some(&sess_id),
@@ -351,12 +397,20 @@ impl SessionBridge {
                     if !exec.output_preview.is_empty() {
                         exec.output_preview.push_str("\n\n");
                     }
-                    exec.output_preview.push_str("[LSP diagnostics]\n");
+                    exec.output_preview.push_str("<lsp_diagnostics>\n");
                     exec.output_preview.push_str(&diag_summary);
+                    exec.output_preview.push_str("\n</lsp_diagnostics>");
                 }
             }
         }
-        self.record_tool_execution(session_id, turn_index, &call, exec, timestamp_ms)
+        self.record_tool_execution_with_wrapper(
+            session_id,
+            turn_index,
+            &call,
+            wrapper_tool_name,
+            exec,
+            timestamp_ms,
+        )
     }
 
     async fn execute_async_v3_builtin_tool(
@@ -693,12 +747,21 @@ impl SessionBridge {
         let mut already_active = Vec::new();
         let mut unknown_names = Vec::new();
         let mut valid_to_activate = std::collections::BTreeSet::new();
+        let mut loaded_schemas_json: Vec<serde_json::Value> = Vec::new();
         for name in candidates {
             match ops_view.load_schemas(std::slice::from_ref(&name)) {
-                Ok(_) => {
+                Ok(mut loaded) => {
                     if crate::PROGRESSIVE_CORE_TOOLS.contains(&name.as_str()) {
                         already_active.push(name);
                     } else {
+                        if let Some(item) = loaded.pop() {
+                            loaded_schemas_json.push(serde_json::json!({
+                                "name": item.schema.name,
+                                "access_mode": item.schema.access_mode,
+                                "description": item.schema.description,
+                                "parameters": item.schema.input_schema,
+                            }));
+                        }
                         valid_to_activate.insert(name);
                     }
                 }
@@ -723,14 +786,18 @@ impl SessionBridge {
             active.activated_tools.iter().cloned().collect()
         };
 
-        let catalog_entries: Vec<ToolDirectoryEntry> = if list_all {
+        let fallback_catalog = query.is_some()
+            && matched_entries.is_empty()
+            && newly_activated.is_empty()
+            && already_active.is_empty();
+        let catalog_entries: Vec<ToolDirectoryEntry> = if list_all || fallback_catalog {
             let all = ops_view
                 .list_directory()
                 .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
             all.into_iter()
+                .filter(|entry| !crate::PROGRESSIVE_CORE_TOOLS.contains(&entry.name.as_str()))
                 .filter(|entry| {
-                    !crate::PROGRESSIVE_CORE_TOOLS.contains(&entry.name.as_str())
-                        && !active_extended_tools.iter().any(|a| a == &entry.name)
+                    fallback_catalog || !active_extended_tools.iter().any(|a| a == &entry.name)
                 })
                 .collect()
         } else {
@@ -743,10 +810,11 @@ impl SessionBridge {
         let catalog: Vec<serde_json::Value> = catalog_entries
             .into_iter()
             .map(|entry| {
+                let short_summary: String = entry.summary.chars().take(120).collect();
                 serde_json::json!({
                     "name": entry.name,
                     "access_mode": entry.access_mode,
-                    "summary": entry.summary,
+                    "summary": short_summary,
                 })
             })
             .collect();
@@ -756,7 +824,10 @@ impl SessionBridge {
             "already_active": already_active,
             "active_extended_tools": active_extended_tools,
             "unknown_names": unknown_names,
+            "schemas": loaded_schemas_json,
             "catalog": catalog,
+            "fallback_catalog": fallback_catalog,
+            "usage_hint": "Call extended tools via invoke_tool(name=\"<tool_name>\", arguments={...}) to preserve KV cache.",
         }))
         .unwrap_or_default();
 
@@ -1234,15 +1305,17 @@ impl SessionBridge {
         }
     }
 
-    pub(super) fn record_tool_execution(
+    pub(super) fn record_tool_execution_with_wrapper(
         &self,
         session_id: &str,
         turn_index: u64,
         call: &ToolCallRequest,
+        wrapper_tool_name: Option<&str>,
         exec: ToolExecutionOutput,
         timestamp_ms: u64,
     ) -> Result<InvokeToolResponse, SomaError> {
         let mut coprocessor_trigger: Option<(String, String)> = None;
+        let recorded_tool_name = wrapper_tool_name.unwrap_or(&call.tool_name).to_string();
         let (result, preview_or_err) = {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -1308,7 +1381,7 @@ impl SessionBridge {
                 outcome.content
             };
 
-            let output_json = if call.tool_name == "todo_write"
+            let mut output_json = if call.tool_name == "todo_write"
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&final_preview)
             {
                 serde_json::json!({
@@ -1324,9 +1397,17 @@ impl SessionBridge {
                     "sandbox_probe": exec.sandbox_probe,
                 })
             };
+            if wrapper_tool_name.is_some()
+                && let Some(obj) = output_json.as_object_mut()
+            {
+                obj.insert(
+                    "invoked_tool".to_string(),
+                    serde_json::Value::String(call.tool_name.clone()),
+                );
+            }
             let result = ToolCallResult {
                 call_id: call.call_id.clone(),
-                tool_name: call.tool_name.clone(),
+                tool_name: recorded_tool_name.clone(),
                 ok: exec.ok,
                 output: output_json,
                 error: exec.error.clone(),
@@ -1423,21 +1504,21 @@ impl ToolDirectory for BridgeOpsView<'_> {
     }
 
     fn search_tools(&self, query: &str) -> Result<Vec<ToolDirectoryEntry>, OpsError> {
-        let mut out = self.workspace.search_tools(query)?;
-        let q = query.trim().to_ascii_lowercase();
-        for entry in self.mcp.list_directory() {
-            if q.is_empty()
-                || entry.name.to_ascii_lowercase().contains(&q)
-                || entry.summary.to_ascii_lowercase().contains(&q)
-                || entry
-                    .tags
-                    .iter()
-                    .any(|tag| tag.to_ascii_lowercase().contains(&q))
-            {
-                out.push(entry);
-            }
+        let tokens = crate::workspace_ops::tokenize_tool_query(query);
+        let mut combined = self.workspace.list_directory()?;
+        combined.extend(self.mcp.list_directory());
+        if tokens.is_empty() {
+            return Ok(combined);
         }
-        Ok(out)
+        let mut scored: Vec<(u32, ToolDirectoryEntry)> = combined
+            .into_iter()
+            .filter_map(|entry| {
+                let score = crate::workspace_ops::score_tool_directory_entry(&entry, &tokens);
+                (score > 0).then_some((score, entry))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        Ok(scored.into_iter().map(|(_, entry)| entry).collect())
     }
 }
 
@@ -1599,6 +1680,7 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
         "context_recall"
             | "compact_context"
             | "load_tools"
+            | "invoke_tool"
             | "todo_write"
             | "ask_user"
             | "lsp_diagnostics"

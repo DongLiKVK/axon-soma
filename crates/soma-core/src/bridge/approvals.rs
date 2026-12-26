@@ -23,7 +23,73 @@ use crate::{
 
 pub(super) enum PreparedToolCall {
     Pending(Box<InvokeToolResponse>),
-    Execute(ToolCallRequest),
+    Execute {
+        call: ToolCallRequest,
+        wrapper: Option<String>,
+    },
+}
+
+/// Unwraps `invoke_tool(name, arguments)` BEFORE policy evaluation so every target tool
+/// is strictly checked against access_mode, deny rules, owned_files, hooks, and approvals.
+pub(super) fn unwrap_invoke_tool_call(
+    call: ToolCallRequest,
+) -> Result<(ToolCallRequest, Option<String>), SomaError> {
+    if call.tool_name != "invoke_tool" {
+        return Ok((call, None));
+    }
+    let Some(target_name) = call
+        .arguments
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(SomaError::InvalidRequest(
+            "invoke_tool requires a non-empty string 'name'".to_string(),
+        ));
+    };
+    if target_name == "invoke_tool" {
+        return Err(SomaError::InvalidRequest(
+            "invoke_tool cannot recursively call itself".to_string(),
+        ));
+    }
+    let target_args = match call.arguments.get("arguments") {
+        None | Some(serde_json::Value::Null) => serde_json::json!({}),
+        Some(val) if val.is_object() => val.clone(),
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                serde_json::json!({})
+            } else {
+                let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+                    SomaError::InvalidRequest(format!(
+                        "invoke_tool 'arguments' string must be valid JSON object: {err}"
+                    ))
+                })?;
+                if !parsed.is_object() {
+                    return Err(SomaError::InvalidRequest(
+                        "invoke_tool 'arguments' must be a JSON object".to_string(),
+                    ));
+                }
+                parsed
+            }
+        }
+        Some(_) => {
+            return Err(SomaError::InvalidRequest(
+                "invoke_tool 'arguments' must be a JSON object".to_string(),
+            ));
+        }
+    };
+    Ok((
+        ToolCallRequest {
+            call_id: call.call_id,
+            tool_name: target_name.to_string(),
+            arguments: target_args,
+            access_mode: call.access_mode,
+            timeout_ms: call.timeout_ms,
+        },
+        Some("invoke_tool".to_string()),
+    ))
 }
 
 /// In-memory session-scoped approval grant derived from a user's `ApprovalScope::Session` approval.
@@ -459,11 +525,20 @@ impl SessionBridge {
 
         let mut response = if !req.approve {
             let reject_msg = req.reason.unwrap_or_else(|| "rejected by user".to_string());
+            let recorded_name = approval
+                .wrapper_tool_name
+                .clone()
+                .unwrap_or_else(|| approval.call.tool_name.clone());
+            let output_val = if approval.wrapper_tool_name.is_some() {
+                serde_json::json!({ "rejected": true, "invoked_tool": approval.call.tool_name })
+            } else {
+                serde_json::json!({ "rejected": true })
+            };
             let result = ToolCallResult {
                 call_id: approval.call.call_id.clone(),
-                tool_name: approval.call.tool_name.clone(),
+                tool_name: recorded_name,
                 ok: false,
-                output: serde_json::json!({ "rejected": true }),
+                output: output_val,
                 error: Some(reject_msg.clone()),
                 duration_ms: Some(0),
             };
@@ -499,10 +574,11 @@ impl SessionBridge {
                 continuation: None,
             }
         } else {
-            self.execute_and_record_tool_async(
+            self.execute_and_record_tool_async_with_wrapper(
                 session_id,
                 turn_index,
                 approval.call.clone(),
+                approval.wrapper_tool_name.as_deref(),
                 req.timestamp_ms,
                 Some(&cancel),
             )
@@ -561,10 +637,11 @@ impl SessionBridge {
         &self,
         session_id: &str,
         turn_index: u64,
-        mut call: ToolCallRequest,
+        call: ToolCallRequest,
         origin_from_llm: bool,
         timestamp_ms: u64,
     ) -> Result<PreparedToolCall, SomaError> {
+        let (mut call, wrapper_tool_name) = unwrap_invoke_tool_call(call)?;
         call.access_mode = self.lookup_tool_access_mode(&call.tool_name)?;
         let (stored_mode, plan_restricts, session_grants) = {
             let sessions = self.sessions.read();
@@ -744,6 +821,7 @@ impl SessionBridge {
                     unified_diff: unified_diff.clone(),
                     created_at_ms: timestamp_ms,
                     origin_from_llm,
+                    wrapper_tool_name,
                 };
                 {
                     let mut sessions = self.sessions.write();
@@ -772,7 +850,10 @@ impl SessionBridge {
                     continuation: None,
                 })))
             }
-            ExecDecision::Allow { .. } => Ok(PreparedToolCall::Execute(call)),
+            ExecDecision::Allow { .. } => Ok(PreparedToolCall::Execute {
+                call,
+                wrapper: wrapper_tool_name,
+            }),
         }
     }
 

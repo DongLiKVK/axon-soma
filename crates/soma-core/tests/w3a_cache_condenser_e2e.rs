@@ -375,9 +375,10 @@ async fn t01_openai_chat_append_only_tools_and_prefix_byte_invariance() {
     let mut expected = PROGRESSIVE_CORE_TOOLS.to_vec();
     expected.extend(["lsp_diagnostics", "ask_user"]);
     assert_eq!(names1, expected);
+    let n = PROGRESSIVE_CORE_TOOLS.len();
     assert_eq!(
         serde_json::to_vec(t0).unwrap(),
-        serde_json::to_vec(&t1[..9]).unwrap()
+        serde_json::to_vec(&t1[..n]).unwrap()
     );
     srv.abort();
 }
@@ -417,9 +418,10 @@ async fn t02_openai_responses_append_only_tools_and_prefix_byte_invariance() {
     let mut expected = PROGRESSIVE_CORE_TOOLS.to_vec();
     expected.extend(["lsp_diagnostics", "ask_user"]);
     assert_eq!(names1, expected);
+    let n = PROGRESSIVE_CORE_TOOLS.len();
     assert_eq!(
         serde_json::to_vec(t0).unwrap(),
-        serde_json::to_vec(&t1[..9]).unwrap()
+        serde_json::to_vec(&t1[..n]).unwrap()
     );
     srv.abort();
 }
@@ -450,13 +452,14 @@ async fn t03_anthropic_append_only_tools_prefix_invariance_and_breakpoint_cap() 
     let bodies = cap.lock().clone();
     let t0 = bodies[0].1["tools"].as_array().expect("t0");
     let t1 = bodies[1].1["tools"].as_array().expect("t1");
-    assert_eq!(t1[8]["name"], "load_tools");
-    assert_eq!(t1[8]["cache_control"]["type"], "ephemeral");
-    assert_eq!(t1[10]["name"], "ask_user");
-    assert_eq!(t1[10]["cache_control"]["type"], "ephemeral");
+    let n = PROGRESSIVE_CORE_TOOLS.len();
+    assert_eq!(t1[n - 1]["name"], "load_tools");
+    assert_eq!(t1[n - 1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(t1[n + 1]["name"], "ask_user");
+    assert_eq!(t1[n + 1]["cache_control"]["type"], "ephemeral");
     assert_eq!(
         serde_json::to_vec(t0).unwrap(),
-        serde_json::to_vec(&t1[..9]).unwrap()
+        serde_json::to_vec(&t1[..n]).unwrap()
     );
 
     let mut markers = 0usize;
@@ -521,9 +524,10 @@ async fn t04_gemini_append_only_function_declarations_and_byte_invariance() {
     let mut expected = PROGRESSIVE_CORE_TOOLS.to_vec();
     expected.extend(["lsp_diagnostics", "ask_user"]);
     assert_eq!(names1, expected);
+    let n = PROGRESSIVE_CORE_TOOLS.len();
     assert_eq!(
         serde_json::to_vec(t0).unwrap(),
-        serde_json::to_vec(&t1[..9]).unwrap()
+        serde_json::to_vec(&t1[..n]).unwrap()
     );
     srv.abort();
 }
@@ -590,13 +594,16 @@ async fn t05_session_bridge_load_tools_preserves_wire_prefix_bytes() {
     assert_eq!(bodies.len(), 2);
     let r0 = bodies[0].1["tools"].as_array().expect("r0");
     let r1 = bodies[1].1["tools"].as_array().expect("r1");
-    assert_eq!(r0.len(), 9);
-    assert_eq!(r1.len(), 11);
-    assert_eq!(r1[9]["function"]["name"], "git_diff");
-    assert_eq!(r1[10]["function"]["name"], "lsp_diagnostics");
+    let n = PROGRESSIVE_CORE_TOOLS.len();
+    assert_eq!(r0.len(), n);
+    assert_eq!(r1.len(), n);
     assert_eq!(
         serde_json::to_vec(r0).unwrap(),
-        serde_json::to_vec(&r1[..9]).unwrap()
+        serde_json::to_vec(r1).unwrap()
+    );
+    assert_eq!(
+        bridge.session_activated_tools("s-w3a").expect("activated"),
+        vec!["git_diff".to_string(), "lsp_diagnostics".to_string()]
     );
     srv.abort();
 }

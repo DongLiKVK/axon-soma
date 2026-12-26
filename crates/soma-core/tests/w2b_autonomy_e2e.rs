@@ -894,9 +894,14 @@ async fn e2e_headless_ci_pipe_resume_worktree_tool_filter_budget_exit3_and_json_
         json_schema: Some(schema_path),
     };
     let rep2 = execute_headless_run_with_env_and_stdin(args2, None, None, &env).await;
-    assert!(!rep2.ok);
-    assert_eq!(rep2.exit_code, EXIT_GATEWAY_ERROR);
-    assert_eq!(rep2.schema_valid, Some(false));
+    assert!(!rep2.ok, "rep2 unexpectedly ok: {rep2:?}");
+    assert_eq!(rep2.exit_code, EXIT_GATEWAY_ERROR, "rep2={rep2:?}");
+    assert_eq!(
+        rep2.schema_valid,
+        Some(false),
+        "rep2.error={:?}",
+        rep2.error
+    );
 
     // 3. --continue with tiny --max-budget-usd triggers deterministic exit code 3.
     let args3 = HeadlessRunArgs {

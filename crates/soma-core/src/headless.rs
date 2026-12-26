@@ -1040,6 +1040,9 @@ where
             );
         }
     };
+    if args.no_engine {
+        bridge.disable_daemon_sandbox();
+    }
 
     let reasoning_effort = resolved
         .config

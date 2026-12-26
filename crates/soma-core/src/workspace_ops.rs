@@ -20,13 +20,108 @@ use serde_json::{Value, json};
 use crate::SomaError;
 use crate::text_match::{
     CodeSymbol, GitIgnoreStack, ReplaceHunk, SimpleRegex, SymbolKind, apply_multi_replace,
-    build_multi_hunk_unified_diff, detect_symbol_language, extract_symbols, format_symbol_outline,
-    glob_matches, parse_symbol_kind, score_search_match,
+    build_multi_hunk_unified_diff, detect_symbol_language, extract_symbols,
+    format_edited_context_preview, format_symbol_outline, glob_matches, parse_symbol_kind,
+    score_search_match,
 };
 
-const DEFAULT_INLINE_BUDGET: usize = 4_096;
+/// Default inline byte budget for `read_file` (24 KiB, line-boundary truncated).
+pub const READ_FILE_INLINE_BUDGET: usize = 24_576;
+/// Default inline byte budget for `run_command`, `search_text`, and `glob_files` (8 KiB).
+pub const COMMAND_SEARCH_INLINE_BUDGET: usize = 8_192;
+/// Default inline byte budget for all other tools (4 KiB).
+pub const DEFAULT_TOOL_INLINE_BUDGET: usize = 4_096;
+/// Maximum byte length of compact edited-context echo appended to `edit_file` output.
+const EDIT_CONTEXT_ECHO_MAX_BYTES: usize = 1_536;
+const EDIT_CONTEXT_ECHO_LINES: usize = 3;
+
+/// Returns the tiered inline byte budget for `tool_name`.
+#[must_use]
+pub fn inline_budget_for_tool(tool_name: &str) -> usize {
+    match tool_name {
+        "read_file" => READ_FILE_INLINE_BUDGET,
+        "run_command" | "search_text" | "glob_files" => COMMAND_SEARCH_INLINE_BUDGET,
+        _ => DEFAULT_TOOL_INLINE_BUDGET,
+    }
+}
+
+/// Truncates `text` strictly on a `\n` line boundary (unless line 1 alone exceeds `max_bytes`),
+/// appending a compact offload reference within `max_bytes`.
+#[must_use]
+pub fn truncate_on_line_boundary(text: &str, max_bytes: usize, handle_id: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let marker = format!(
+        "\n... [truncated at line boundary; full output ({} bytes) in {handle_id}]",
+        text.len()
+    );
+    if max_bytes <= marker.len() {
+        let end = floor_char_boundary(text, max_bytes);
+        return text[..end].to_string();
+    }
+    let avail = max_bytes - marker.len();
+    let candidate_end = floor_char_boundary(text, avail);
+    let prefix = &text[..candidate_end];
+    // First line alone exceeded `avail`: fall back to UTF-8 char boundary.
+    let cut = prefix.rfind('\n').unwrap_or(candidate_end);
+    let mut out = String::with_capacity(cut + marker.len());
+    out.push_str(&text[..cut]);
+    out.push_str(&marker);
+    out
+}
+
+/// Head + Tail truncation retaining ~35% head and ~65% tail (preserving compiler/test errors at tail).
+#[must_use]
+pub fn truncate_head_tail(text: &str, max_bytes: usize, handle_id: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let total_bytes = text.len();
+    let total_lines = text.lines().count();
+    let marker_template = |lines: usize, bytes: usize| {
+        format!("\n... [omitted {lines} lines / {bytes} bytes; full output in {handle_id}] ...\n")
+    };
+    let worst_marker = marker_template(total_lines, total_bytes);
+    if max_bytes <= worst_marker.len() + 32 {
+        return truncate_on_line_boundary(text, max_bytes, handle_id);
+    }
+    let content_budget = max_bytes - worst_marker.len();
+    let head_target = (content_budget * 35) / 100;
+    let tail_target = content_budget - head_target;
+
+    let head_raw_end = floor_char_boundary(text, head_target);
+    let head_end = text[..head_raw_end]
+        .rfind('\n')
+        .filter(|&pos| pos > 0)
+        .unwrap_or(head_raw_end);
+
+    let mut tail_raw_start = text.len().saturating_sub(tail_target);
+    while tail_raw_start < text.len() && !text.is_char_boundary(tail_raw_start) {
+        tail_raw_start += 1;
+    }
+    let tail_start = text[tail_raw_start..]
+        .find('\n')
+        .map(|off| tail_raw_start + off + 1)
+        .filter(|&pos| pos < text.len() && pos >= head_end)
+        .unwrap_or_else(|| tail_raw_start.max(head_end));
+
+    let omitted = &text[head_end..tail_start];
+    let omitted_bytes = omitted.len();
+    let omitted_lines = omitted.lines().count();
+    let marker = marker_template(omitted_lines, omitted_bytes);
+    let mut out = String::with_capacity(head_end + marker.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    if out.len() > max_bytes {
+        return truncate_on_line_boundary(text, max_bytes, handle_id);
+    }
+    out
+}
+
 const DEFAULT_MAX_LIST_ENTRIES: usize = 200;
-const DEFAULT_READ_FILE_MAX_LINES: usize = 250;
+const DEFAULT_READ_FILE_MAX_LINES: usize = 600;
 const MAX_READ_FILE_LINES: usize = 1000;
 const MAX_READ_FILE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_SEARCH_MATCHES: usize = 100;
@@ -245,23 +340,10 @@ impl LocalWorkspaceOps {
                         "command argument must not be empty after hook rewrite".to_string(),
                     ));
                 }
-                if self.sandbox_fail_closed() {
-                    let profile = self.sandbox_profile();
-                    let managed = self.managed_sandbox_config();
-                    let (probe, _) = crate::sandbox::probe_sandbox_with_config(profile, &managed);
-                    if profile != crate::sandbox::SandboxProfile::Off && !probe.is_kernel_enforced()
-                    {
-                        return Err(SomaError::SandboxKernelRequired {
-                            backend: probe.backend,
-                            reason: probe.degraded_reason.unwrap_or_else(|| {
-                                "OS kernel sandbox unavailable under fail_closed policy".to_string()
-                            }),
-                            remediation:
-                                "configure managed :4771 sandbox route or set sandbox_fail_closed=false"
-                                    .to_string(),
-                        });
-                    }
-                }
+                let profile = self.sandbox_profile();
+                let managed = self.managed_sandbox_config();
+                let (probe, _) = crate::sandbox::probe_sandbox_with_config(profile, &managed);
+                crate::sandbox::enforce_fail_closed(profile, &probe, self.sandbox_fail_closed())?;
             }
             _ => {}
         }
@@ -562,7 +644,8 @@ impl LocalWorkspaceOps {
             | "enter_plan_mode"
             | "submit_plan"
             | "plan_validate_dag"
-            | "race_worktree_candidates") => (
+            | "race_worktree_candidates"
+            | "invoke_tool") => (
                 false,
                 String::new(),
                 None,
@@ -580,18 +663,24 @@ impl LocalWorkspaceOps {
 
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let budget = if inline_byte_budget == 0 {
-            DEFAULT_INLINE_BUDGET
+            inline_budget_for_tool(&call.tool_name)
         } else {
             inline_byte_budget
         };
 
         let (output_preview, offloaded_handle) = if raw_output.len() > budget {
             let handle = self
-                .put(raw_output)
+                .put(raw_output.clone())
                 .map_err(|err| SomaError::Io(err.to_string()))?;
-            let preview = self
-                .preview(&handle, budget)
-                .map_err(|err| SomaError::Io(err.to_string()))?;
+            let preview = match call.tool_name.as_str() {
+                "run_command" => truncate_head_tail(&raw_output, budget, &handle.id),
+                "read_file" | "search_text" | "glob_files" => {
+                    truncate_on_line_boundary(&raw_output, budget, &handle.id)
+                }
+                _ => self
+                    .preview(&handle, budget)
+                    .map_err(|err| SomaError::Io(err.to_string()))?,
+            };
             (preview, Some(handle))
         } else {
             (raw_output, None)
@@ -909,20 +998,20 @@ impl ToolDirectory for LocalWorkspaceOps {
     }
 
     fn search_tools(&self, query: &str) -> Result<Vec<ToolDirectoryEntry>, OpsError> {
-        let q = query.trim().to_ascii_lowercase();
-        Ok(self
+        let tokens = tokenize_tool_query(query);
+        if tokens.is_empty() {
+            return Ok(self.directory.clone());
+        }
+        let mut scored: Vec<(u32, ToolDirectoryEntry)> = self
             .directory
             .iter()
-            .filter(|t| {
-                q.is_empty()
-                    || t.name.to_ascii_lowercase().contains(&q)
-                    || t.summary.to_ascii_lowercase().contains(&q)
-                    || t.tags
-                        .iter()
-                        .any(|tag| tag.to_ascii_lowercase().contains(&q))
+            .filter_map(|entry| {
+                let score = score_tool_directory_entry(entry, &tokens);
+                (score > 0).then(|| (score, entry.clone()))
             })
-            .cloned()
-            .collect())
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        Ok(scored.into_iter().map(|(_, entry)| entry).collect())
     }
 }
 
@@ -1068,7 +1157,68 @@ pub fn build_unified_diff(path: &str, old_text: &str, new_text: &str) -> String 
     build_multi_hunk_unified_diff(path, old_text, new_text, 3)
 }
 
-/// Core built-in tools plus `load_tools` loaded on Round 1 under progressive tool loading.
+/// Splits a tool discovery query into deduplicated lowercase alphanumeric tokens.
+#[must_use]
+pub(crate) fn tokenize_tool_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let tok = raw.to_ascii_lowercase();
+        if !tok.is_empty() && seen.insert(tok.clone()) {
+            tokens.push(tok);
+        }
+    }
+    tokens
+}
+
+/// Computes a multi-token relevance score for a tool directory entry.
+#[must_use]
+pub(crate) fn score_tool_directory_entry(entry: &ToolDirectoryEntry, tokens: &[String]) -> u32 {
+    if tokens.is_empty() {
+        return 1;
+    }
+    let name_lower = entry.name.to_ascii_lowercase();
+    let name_segs: Vec<&str> = name_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let summary_lower = entry.summary.to_ascii_lowercase();
+    let tags_lower: Vec<String> = entry.tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+
+    let mut total_score = 0u32;
+    let mut matched_tokens = 0u32;
+    for tok in tokens {
+        let mut tok_score = 0u32;
+        if name_lower == *tok {
+            tok_score += 100;
+        }
+        if name_segs.contains(&tok.as_str()) {
+            tok_score += 15;
+        } else if name_lower.contains(tok.as_str()) {
+            tok_score += 10;
+        }
+        if tags_lower.iter().any(|tag| tag == tok) {
+            tok_score += 8;
+        } else if tags_lower.iter().any(|tag| tag.contains(tok.as_str())) {
+            tok_score += 5;
+        }
+        if summary_lower.contains(tok.as_str()) {
+            tok_score += 3;
+        }
+        if tok_score > 0 {
+            matched_tokens += 1;
+            total_score += tok_score;
+        }
+    }
+    if matched_tokens == 0 {
+        0
+    } else {
+        total_score + matched_tokens * 20
+    }
+}
+
+/// Core built-in tools plus `invoke_tool` and `load_tools` kept immutable on Round 1 under
+/// progressive tool loading to preserve provider KV cache prefix bytes.
 pub const PROGRESSIVE_CORE_TOOLS: &[&str] = &[
     "list_files",
     "read_file",
@@ -1076,8 +1226,10 @@ pub const PROGRESSIVE_CORE_TOOLS: &[&str] = &[
     "glob_files",
     "search_text",
     "edit_file",
+    "write_file",
     "multi_replace",
     "run_command",
+    "invoke_tool",
     "load_tools",
 ];
 
@@ -1825,8 +1977,29 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         ),
         (
             ToolSchema {
+                name: "invoke_tool".to_string(),
+                description: "Invoke an extended built-in or MCP tool by name (discover schemas with load_tools first). Preserves KV cache.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec![
+                "tools".to_string(),
+                "dispatch".to_string(),
+                "invoke".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
                 name: "load_tools".to_string(),
-                description: "Discover and activate extended built-in or MCP tools (LSP, git, plan, subagents, bg, web_fetch, write_file, load_skill, context) on demand.".to_string(),
+                description: "Discover extended built-in/MCP tool schemas (LSP, git, plan, subagents, bg, web_fetch, load_skill, context) on demand; call them via invoke_tool.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1908,6 +2081,20 @@ fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, SomaErro
     Ok(Some(n as usize))
 }
 
+fn path_explicitly_targets_soma(rel: &str, pattern: Option<&str>) -> bool {
+    let seg_is_soma = |s: &str| s.split(['/', '\\']).any(|seg| seg == ".soma");
+    if seg_is_soma(rel) {
+        return true;
+    }
+    if let Some(pat) = pattern {
+        let norm = pat.replace('\\', "/");
+        if norm.contains(".soma/") || seg_is_soma(&norm) {
+            return true;
+        }
+    }
+    false
+}
+
 fn exec_glob_files(root: &Path, args: &Value) -> Result<String, SomaError> {
     let pattern = require_string_arg(args, "pattern")?;
     let trimmed_pattern = pattern.trim();
@@ -1932,6 +2119,7 @@ fn exec_glob_files(root: &Path, args: &Value) -> Result<String, SomaError> {
         .and_then(Value::as_u64)
         .map_or(DEFAULT_MAX_LIST_ENTRIES, |v| (v as usize).clamp(1, 500));
 
+    let include_soma = path_explicitly_targets_soma(rel, Some(trimmed_pattern));
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
     let mut matches = gather_target_files(
@@ -1940,6 +2128,7 @@ fn exec_glob_files(root: &Path, args: &Value) -> Result<String, SomaError> {
         respect_gitignore,
         Some(trimmed_pattern),
         None,
+        include_soma,
     );
 
     if sort_by == "mtime" {
@@ -1981,12 +2170,20 @@ fn exec_list_files(root: &Path, args: &Value) -> Result<String, SomaError> {
         .map_or(DEFAULT_MAX_LIST_ENTRIES, |v| {
             (v as usize).clamp(1, DEFAULT_MAX_LIST_ENTRIES)
         });
+    let include_soma = path_explicitly_targets_soma(rel, None);
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
     let mut visited = HashSet::new();
     visited.insert(dir.clone());
     let mut out = Vec::new();
-    collect_files(&canon_root, &dir, max_entries, &mut visited, &mut out);
+    collect_files(
+        &canon_root,
+        &dir,
+        max_entries,
+        include_soma,
+        &mut visited,
+        &mut out,
+    );
     Ok(if out.is_empty() {
         "(empty)".to_string()
     } else {
@@ -1998,6 +2195,7 @@ fn collect_files(
     canon_root: &Path,
     dir: &Path,
     limit: usize,
+    include_soma: bool,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
@@ -2030,10 +2228,20 @@ fn collect_files(
             meta.is_dir()
         };
         if is_dir {
-            if SKIP_DIRS.contains(&name) || !visited_dirs.insert(canon_entry.clone()) {
+            if SKIP_DIRS.contains(&name)
+                || (name == ".soma" && !include_soma)
+                || !visited_dirs.insert(canon_entry.clone())
+            {
                 continue;
             }
-            collect_files(canon_root, &canon_entry, limit, visited_dirs, out);
+            collect_files(
+                canon_root,
+                &canon_entry,
+                limit,
+                include_soma,
+                visited_dirs,
+                out,
+            );
         } else if let Ok(rel) = path.strip_prefix(canon_root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
@@ -2195,6 +2403,7 @@ fn collect_search_files(
     canon_root: &Path,
     dir: &Path,
     limit: usize,
+    include_soma: bool,
     mut gitignore: Option<&mut GitIgnoreStack>,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
@@ -2231,7 +2440,10 @@ fn collect_search_files(
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         if is_dir {
-            if SKIP_DIRS.contains(&name) || !visited_dirs.insert(canon_entry.clone()) {
+            if SKIP_DIRS.contains(&name)
+                || (name == ".soma" && !include_soma)
+                || !visited_dirs.insert(canon_entry.clone())
+            {
                 continue;
             }
             if let Some(ig) = gitignore.as_deref()
@@ -2247,6 +2459,7 @@ fn collect_search_files(
                 canon_root,
                 &canon_entry,
                 limit,
+                include_soma,
                 gitignore.as_deref_mut(),
                 visited_dirs,
                 out,
@@ -2275,6 +2488,7 @@ fn collect_symbols_in_path(
     respect_gitignore: bool,
     max_symbols: usize,
 ) -> Result<(Vec<(String, CodeSymbol)>, bool), SomaError> {
+    let include_soma = path_explicitly_targets_soma(rel, include_glob);
     let target = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
     let files = gather_target_files(
@@ -2283,6 +2497,7 @@ fn collect_symbols_in_path(
         respect_gitignore,
         include_glob,
         exclude_glob,
+        include_soma,
     );
 
     let q_lower = query
@@ -2339,6 +2554,7 @@ fn gather_target_files(
     respect_gitignore: bool,
     include_glob: Option<&str>,
     exclude_glob: Option<&str>,
+    include_soma: bool,
 ) -> Vec<String> {
     let mut files = Vec::new();
     if target.is_file() {
@@ -2365,6 +2581,7 @@ fn gather_target_files(
             canon_root,
             target,
             MAX_SEARCH_FILES,
+            include_soma,
             Some(&mut gitignore),
             &mut visited,
             &mut files,
@@ -2376,6 +2593,7 @@ fn gather_target_files(
             canon_root,
             target,
             MAX_SEARCH_FILES,
+            include_soma,
             None,
             &mut visited,
             &mut files,
@@ -2539,6 +2757,7 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
         None
     };
 
+    let include_soma = path_explicitly_targets_soma(rel, include_glob);
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
     let files = gather_target_files(
@@ -2547,6 +2766,7 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
         respect_gitignore,
         include_glob,
         exclude_glob,
+        include_soma,
     );
 
     let q_lower = (!is_regex && !case_sensitive).then(|| query.to_ascii_lowercase());
@@ -2646,6 +2866,7 @@ struct PreparedEdit {
     new_text: String,
     edit_count: usize,
     normalized_indent_matches: usize,
+    edited_ranges: Vec<(usize, usize)>,
 }
 
 fn parse_replace_hunk(item: &Value, context: &str) -> Result<ReplaceHunk, SomaError> {
@@ -2714,6 +2935,7 @@ fn prepare_single_file_hunks(
         new_text: result.new_text,
         edit_count: result.applied_replacements,
         normalized_indent_matches: result.normalized_indent_matches,
+        edited_ranges: result.edited_ranges,
     })
 }
 
@@ -2776,17 +2998,35 @@ fn exec_edit_file(root: &Path, args: &Value) -> Result<(String, String), SomaErr
         .map_err(|err| SomaError::Io(format!("write '{}' failed: {err}", prepared.rel)))?;
     let diff =
         build_multi_hunk_unified_diff(&prepared.rel, &prepared.old_text, &prepared.new_text, 3);
-    let summary = if prepared.normalized_indent_matches > 0 {
+    let range_suffix = if let (Some(&(s, _)), Some(&(_, e))) = (
+        prepared.edited_ranges.first(),
+        prepared.edited_ranges.last(),
+    ) {
+        format!(" (L{s}..=L{e})")
+    } else {
+        String::new()
+    };
+    let mut summary = if prepared.normalized_indent_matches > 0 {
         format!(
-            "Applied {} edit(s) to {} [normalized_indent_match={}]",
+            "Applied {} edit(s) to {}{range_suffix} [normalized_indent_match={}]",
             prepared.edit_count, prepared.rel, prepared.normalized_indent_matches
         )
     } else {
         format!(
-            "Applied {} edit(s) to {}",
+            "Applied {} edit(s) to {}{range_suffix}",
             prepared.edit_count, prepared.rel
         )
     };
+    let ctx = format_edited_context_preview(
+        &prepared.new_text,
+        &prepared.edited_ranges,
+        EDIT_CONTEXT_ECHO_LINES,
+        EDIT_CONTEXT_ECHO_MAX_BYTES,
+    );
+    if !ctx.is_empty() {
+        summary.push('\n');
+        summary.push_str(&ctx);
+    }
     Ok((summary, diff))
 }
 
@@ -2878,6 +3118,8 @@ fn exec_run_command(
     crate::sandbox::enforce_fail_closed(profile, &probe_report, fail_closed)?;
 
     // 3. Managed LPAC+Job channel (axon-rs :4771 HTTP or Sidecar CLI).
+    let mut auth_degraded_reason: Option<String> = None;
+    let mut effective_managed = managed.clone();
     if let Some(ref ch) = channel
         && matches!(
             ch,
@@ -2885,7 +3127,7 @@ fn exec_run_command(
                 | crate::sandbox::ManagedChannel::SidecarCli { .. }
         )
     {
-        let (res, exec_report) = crate::sandbox::execute_managed_lpac_command(
+        match crate::sandbox::execute_managed_lpac_command(
             ch,
             managed,
             root,
@@ -2894,48 +3136,71 @@ fn exec_run_command(
             timeout_ms,
             MAX_CMD_STREAM_BYTES,
             cancel,
-        )?;
-        if let Some(cb) = on_chunk {
-            if !res.stdout.is_empty() {
-                cb("stdout", &res.stdout);
+        ) {
+            Ok((res, exec_report)) => {
+                if let Some(cb) = on_chunk {
+                    if !res.stdout.is_empty() {
+                        cb("stdout", &res.stdout);
+                    }
+                    if !res.stderr.is_empty() {
+                        cb("stderr", &res.stderr);
+                    }
+                }
+                let mut text = String::new();
+                let err_msg = if res.cancelled {
+                    text.push_str("exit_code=cancelled\n");
+                    Some("command cancelled".to_string())
+                } else if res.timed_out {
+                    text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
+                    Some(format!(
+                        "command timed out after {timeout_ms}ms and was terminated by Job Object"
+                    ))
+                } else {
+                    let code = res.exit_code.unwrap_or(-1);
+                    text.push_str(&format!("exit_code={code}\n"));
+                    None
+                };
+                if !res.stdout.is_empty() {
+                    text.push_str(&res.stdout);
+                }
+                if !res.stderr.is_empty() {
+                    if !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str("[stderr]\n");
+                    text.push_str(&res.stderr);
+                }
+                if res.truncated {
+                    text.push_str("\n...[truncated]");
+                }
+                return Ok((res.ok, text.trim_end().to_string(), err_msg, exec_report));
             }
-            if !res.stderr.is_empty() {
-                cb("stderr", &res.stderr);
+            Err(err)
+                if matches!(ch, crate::sandbox::ManagedChannel::DaemonHttp { .. })
+                    && profile == crate::sandbox::SandboxProfile::WorkspaceStandard
+                    && crate::sandbox::is_daemon_auth_error(&err) =>
+            {
+                // Safely degrade non-strict WorkspaceStandard runs when daemon auth is rejected.
+                effective_managed.daemon_endpoint = None;
+                effective_managed.auth_token = None;
+                auth_degraded_reason = Some(format!(
+                    "managed sandbox daemon auth failed ({err}); degraded to local workspace_standard process confinement (OS kernel isolation not enforced)"
+                ));
             }
+            Err(err) => return Err(err),
         }
-        let mut text = String::new();
-        let err_msg = if res.cancelled {
-            text.push_str("exit_code=cancelled\n");
-            Some("command cancelled".to_string())
-        } else if res.timed_out {
-            text.push_str(&format!("exit_code=timeout ({timeout_ms}ms)\n"));
-            Some(format!(
-                "command timed out after {timeout_ms}ms and was terminated by Job Object"
-            ))
-        } else {
-            let code = res.exit_code.unwrap_or(-1);
-            text.push_str(&format!("exit_code={code}\n"));
-            None
-        };
-        if !res.stdout.is_empty() {
-            text.push_str(&res.stdout);
-        }
-        if !res.stderr.is_empty() {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str("[stderr]\n");
-            text.push_str(&res.stderr);
-        }
-        if res.truncated {
-            text.push_str("\n...[truncated]");
-        }
-        return Ok((res.ok, text.trim_end().to_string(), err_msg, exec_report));
     }
 
     // 4. Unified local/container sandboxed subprocess path (zero raw shell bypass).
-    let (mut cmd, report, _ch) =
-        crate::sandbox::build_sandboxed_command_with_config(root, &command, profile, managed)?;
+    let (mut cmd, mut report, _ch) = crate::sandbox::build_sandboxed_command_with_config(
+        root,
+        &command,
+        profile,
+        &effective_managed,
+    )?;
+    if let Some(reason) = auth_degraded_reason {
+        report.degraded_reason = Some(reason);
+    }
     crate::sandbox::enforce_fail_closed(profile, &report, fail_closed)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

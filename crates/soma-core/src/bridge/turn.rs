@@ -28,8 +28,8 @@ use super::approvals::PreparedToolCall;
 use super::session_ops::{require_non_empty, validate_session_id};
 use super::tools::{BridgeOpsView, execute_tool_call_blocking_with_hooks, is_session_builtin_tool};
 use super::{
-    ActiveCancelGuard, BUILTIN_HARNESS_SYSTEM_PROMPT, DEFAULT_INLINE_TOOL_BUDGET, DoomLoopGuard,
-    MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS, SessionBridge, tool_args_sha256,
+    ActiveCancelGuard, DoomLoopGuard, MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS,
+    SessionBridge, build_harness_system_prompt, tool_args_sha256,
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
@@ -187,7 +187,7 @@ impl SessionBridge {
             }
 
             let mut any_pending_approval = false;
-            let mut ready_calls = Vec::new();
+            let mut ready_calls: Vec<(ToolCallRequest, Option<String>)> = Vec::new();
             for call in tool_calls {
                 match self.prepare_tool_call(
                     session_id,
@@ -199,8 +199,8 @@ impl SessionBridge {
                     Ok(PreparedToolCall::Pending(_)) => {
                         any_pending_approval = true;
                     }
-                    Ok(PreparedToolCall::Execute(prepared)) => {
-                        ready_calls.push(prepared);
+                    Ok(PreparedToolCall::Execute { call, wrapper }) => {
+                        ready_calls.push((call, wrapper));
                     }
                     Err(_) => {}
                 }
@@ -218,25 +218,26 @@ impl SessionBridge {
                     return Ok(outcome);
                 }
 
-                if ready_calls[idx].access_mode == ToolAccessMode::ReadOnly
-                    && !is_session_builtin_tool(&ready_calls[idx].tool_name)
+                if ready_calls[idx].0.access_mode == ToolAccessMode::ReadOnly
+                    && !is_session_builtin_tool(&ready_calls[idx].0.tool_name)
                 {
                     let start = idx;
                     while idx < ready_calls.len()
-                        && ready_calls[idx].access_mode == ToolAccessMode::ReadOnly
-                        && !is_session_builtin_tool(&ready_calls[idx].tool_name)
+                        && ready_calls[idx].0.access_mode == ToolAccessMode::ReadOnly
+                        && !is_session_builtin_tool(&ready_calls[idx].0.tool_name)
                     {
                         idx += 1;
                     }
                     let batch = &ready_calls[start..idx];
                     if batch.len() == 1 {
-                        let call = &batch[0];
+                        let (call, wrapper) = &batch[0];
                         let args_hash = tool_args_sha256(&call.arguments);
                         if let Ok(res) = self
-                            .execute_and_record_tool_async(
+                            .execute_and_record_tool_async_with_wrapper(
                                 session_id,
                                 outcome.turn_index,
                                 call.clone(),
+                                wrapper.as_deref(),
                                 timestamp_ms,
                                 Some(cancel),
                             )
@@ -248,7 +249,7 @@ impl SessionBridge {
                     } else {
                         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
                         let mut join_set = JoinSet::new();
-                        for (offset, call) in batch.iter().cloned().enumerate() {
+                        for (offset, (call, wrapper)) in batch.iter().cloned().enumerate() {
                             let permit_sem = Arc::clone(&sem);
                             let ops = Arc::clone(&self.ops);
                             let mcp = Arc::clone(&self.mcp);
@@ -260,12 +261,13 @@ impl SessionBridge {
                                     SomaError::Io(format!("semaphore closed: {err}"))
                                 })?;
                                 let call_for_blocking = call.clone();
+                                let budget = crate::inline_budget_for_tool(&call.tool_name);
                                 let res = tokio::task::spawn_blocking(move || {
                                     execute_tool_call_blocking_with_hooks(
                                         ops.as_ref(),
                                         mcp.as_ref(),
                                         &call_for_blocking,
-                                        DEFAULT_INLINE_TOOL_BUDGET,
+                                        budget,
                                         Some(&cancel_tok),
                                         Some(&events_tx),
                                         Some(&sess_id),
@@ -275,7 +277,7 @@ impl SessionBridge {
                                 .map_err(|err| {
                                     SomaError::Io(format!("tool execution join failed: {err}"))
                                 })?;
-                                Ok::<_, SomaError>((offset, call, res))
+                                Ok::<_, SomaError>((offset, call, wrapper, res))
                             });
                         }
 
@@ -291,19 +293,20 @@ impl SessionBridge {
                                 }
                             }
                         }
-                        completed.sort_by_key(|(offset, _, _)| *offset);
+                        completed.sort_by_key(|(offset, _, _, _)| *offset);
 
-                        for (_, call, exec_res) in completed {
+                        for (_, call, wrapper, exec_res) in completed {
                             if let Ok((exec, degraded)) = exec_res {
                                 if let Some((ext_id, diag)) = degraded {
                                     self.handle_mcp_degraded(&ext_id, diag);
                                 }
                                 let ok = exec.ok;
                                 let args_hash = tool_args_sha256(&call.arguments);
-                                let _ = self.record_tool_execution(
+                                let _ = self.record_tool_execution_with_wrapper(
                                     session_id,
                                     outcome.turn_index,
                                     &call,
+                                    wrapper.as_deref(),
                                     exec,
                                     timestamp_ms,
                                 )?;
@@ -312,14 +315,15 @@ impl SessionBridge {
                         }
                     }
                 } else {
-                    let call = &ready_calls[idx];
+                    let (call, wrapper) = &ready_calls[idx];
                     idx += 1;
                     let args_hash = tool_args_sha256(&call.arguments);
                     if let Ok(res) = self
-                        .execute_and_record_tool_async(
+                        .execute_and_record_tool_async_with_wrapper(
                             session_id,
                             outcome.turn_index,
                             call.clone(),
+                            wrapper.as_deref(),
                             timestamp_ms,
                             Some(cancel),
                         )
@@ -598,7 +602,7 @@ impl SessionBridge {
                 kind: SegmentKind::System,
                 trust_tier: TrustTier::User,
                 source: "builtin:harness".to_string(),
-                content: BUILTIN_HARNESS_SYSTEM_PROMPT.to_string(),
+                content: build_harness_system_prompt(&ws_root),
                 token_estimate: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -675,7 +679,7 @@ impl SessionBridge {
                     .invalidate(CalibrationInvalidationReason::ModelSwitched);
                 active.last_model_id = model_for_gw.clone();
             }
-            let assemble_req = ContextAssemblyRequest {
+            let mut assemble_req = ContextAssemblyRequest {
                 session_id: snap.session_id.clone(),
                 session_mode: snap.mode,
                 model_id: model_for_gw.clone(),
@@ -701,22 +705,43 @@ impl SessionBridge {
             };
             let memory_guard = self.memory.read();
             let attachments_guard = self.attachments.read();
-            let mut outcome = self
-                .orchestrator
-                .assemble(
-                    &assemble_req,
-                    &*attachments_guard,
-                    &ops_view,
-                    Some(&*memory_guard),
-                    Some(&active.budget),
-                )
-                .map_err(|err| SomaError::Context(err.to_string()))?;
+            let mut snap_for_cut = snap.clone();
+            let mut outcome = match self.orchestrator.assemble(
+                &assemble_req,
+                &*attachments_guard,
+                &ops_view,
+                Some(&*memory_guard),
+                Some(&active.budget),
+            ) {
+                Ok(out) => out,
+                Err(err)
+                    if assemble_req.confirmed_watermark.is_some() && {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        matches!(err, axon_client_context::ContextError::LiveCut(_))
+                            || msg.contains("watermark")
+                            || msg.contains("prefix")
+                    } =>
+                {
+                    assemble_req.confirmed_watermark = None;
+                    snap_for_cut.confirmed_watermark = None;
+                    self.orchestrator
+                        .assemble(
+                            &assemble_req,
+                            &*attachments_guard,
+                            &ops_view,
+                            Some(&*memory_guard),
+                            Some(&active.budget),
+                        )
+                        .map_err(|retry_err| SomaError::Context(retry_err.to_string()))?
+                }
+                Err(err) => return Err(SomaError::Context(err.to_string())),
+            };
             drop(attachments_guard);
             drop(memory_guard);
 
             let stage_fold_notice = Self::apply_live_cut_and_hard_cap(
                 active,
-                &snap,
+                &snap_for_cut,
                 &model_for_gw,
                 turn_index,
                 user_content.is_some(),

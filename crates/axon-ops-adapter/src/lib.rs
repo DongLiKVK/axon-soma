@@ -299,6 +299,20 @@ pub const DEFAULT_SAFE_COMMAND_PREFIXES: &[&str] = &[
     "cargo clippy",
     "cargo fmt --all -- --check",
     "cargo fmt --check",
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "py -m pytest",
+    "python -m unittest",
+    "python3 -m unittest",
+    "py -m unittest",
+    "python -m py_compile",
+    "python3 -m py_compile",
+    "node --test",
+    "node --check",
+    "npm test",
+    "go test",
+    "go vet",
     "git status",
     "git diff",
     "git log",
@@ -788,6 +802,7 @@ fn is_mutating_file_tool(call: &ToolCallRequest) -> bool {
             call.tool_name.as_str(),
             "edit_file"
                 | "write_file"
+                | "multi_replace"
                 | "create_file"
                 | "delete_file"
                 | "remove_file"
@@ -934,7 +949,10 @@ impl RuleBasedExecutorPolicy {
             return prompt("ask_all mode requires user confirmation for mutating tools");
         }
         if mode == PermissionMode::AutoEdit
-            && matches!(call.tool_name.as_str(), "edit_file" | "write_file")
+            && matches!(
+                call.tool_name.as_str(),
+                "edit_file" | "write_file" | "multi_replace"
+            )
         {
             return ExecDecision::Allow {
                 reason: "file edit auto-approved under auto_edit mode".to_string(),
@@ -945,7 +963,7 @@ impl RuleBasedExecutorPolicy {
                 reason: "mutating tool allowed by policy".to_string(),
             };
         }
-        if mode == PermissionMode::SafeAuto
+        if matches!(mode, PermissionMode::SafeAuto | PermissionMode::AutoEdit)
             && call.tool_name == "run_command"
             && call
                 .arguments
@@ -954,7 +972,10 @@ impl RuleBasedExecutorPolicy {
                 .is_some_and(|cmd| is_safe_auto_command(cmd, &self.safe_command_prefixes))
         {
             return ExecDecision::Allow {
-                reason: "safe read/test command auto-approved under safe_auto mode".to_string(),
+                reason: format!(
+                    "safe read/test command auto-approved under {} mode",
+                    mode.as_str()
+                ),
             };
         }
         prompt("mutating tool requires user confirmation")

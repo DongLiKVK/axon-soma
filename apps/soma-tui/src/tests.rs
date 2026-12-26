@@ -437,6 +437,7 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         unified_diff: Some("--- a/a.txt\n+++ b/a.txt\n+hi".to_string()),
         created_at_ms: 1,
         origin_from_llm: false,
+        wrapper_tool_name: None,
     };
     state.apply_bridge_event(BridgeEvent::ApprovalRequested {
         session_id: "s1".to_string(),
@@ -1690,6 +1691,7 @@ fn make_pending_approval(
         unified_diff: diff.map(ToString::to_string),
         created_at_ms: 1000,
         origin_from_llm: true,
+        wrapper_tool_name: None,
     }
 }
 

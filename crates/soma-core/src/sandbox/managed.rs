@@ -212,7 +212,20 @@ fn parse_loopback_addr(endpoint: &str) -> Option<(SocketAddr, String, u16)> {
     Some((addr, host.to_string(), port))
 }
 
-fn resolve_daemon_auth_token(config: &ManagedSandboxConfig, port: u16) -> Option<String> {
+/// Returns `true` when `err` represents an HTTP 401/403 authentication rejection from the managed daemon.
+#[must_use]
+pub fn is_daemon_auth_error(err: &SomaError) -> bool {
+    matches!(
+        err,
+        SomaError::Io(msg)
+            if msg.contains("returned HTTP 401") || msg.contains("returned HTTP 403")
+    )
+}
+
+pub(crate) fn resolve_daemon_auth_token(
+    config: &ManagedSandboxConfig,
+    port: u16,
+) -> Option<String> {
     if let Some(ref tok) = config.auth_token
         && !tok.trim().is_empty()
     {
@@ -352,6 +365,13 @@ pub fn probe_daemon_sandbox(config: &ManagedSandboxConfig) -> Option<String> {
         .get("backend")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+    let auth_required = val
+        .get("auth_required")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if auth_required && resolve_daemon_auth_token(config, port).is_none() {
+        return None;
+    }
     if ok && kernel_enforced && backend == "axon_lpac_job" {
         Some(endpoint.to_string())
     } else {
