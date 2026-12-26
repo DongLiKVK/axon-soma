@@ -317,7 +317,11 @@ async fn usage_endpoints_fail_closed_on_oversized_truncated_and_error_responses(
         .await;
         assert!(res.is_err(), "expected error for limit={limit}");
         if limit == 5 {
-            assert!(!res.unwrap_err().to_string().contains(&["sk", "proj", "secret"].join("-")));
+            assert!(
+                !res.unwrap_err()
+                    .to_string()
+                    .contains(&["sk", "proj", "secret"].join("-"))
+            );
         }
     }
 
@@ -763,7 +767,10 @@ fn failure_lineage_jsonl_redacts_secrets_and_prevents_newline_injection() {
     }
 
     // Verify UTF-8 text survives redaction intact.
-    let zh_input = format!("请求超时 {} {} 中文日志 {}={}", "Bearer", "secretXYZ", "api_key", "abc");
+    let zh_input = format!(
+        "请求超时 {} {} 中文日志 {}={}",
+        "Bearer", "secretXYZ", "api_key", "abc"
+    );
     let zh = redact_sensitive_text(&zh_input);
     assert!(zh.contains("请求超时"));
     assert!(zh.contains("中文日志"));
