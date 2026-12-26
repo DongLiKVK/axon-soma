@@ -68,55 +68,17 @@ impl SessionBridge {
                 fields,
             },
         )?;
-        let mut budget = BudgetLedger::new(self.config.budget_limits.clone())
-            .map_err(|err| SomaError::Budget(err.to_string()))?;
-        if let Some(limit) = *self.hard_cost_usd_limit.read() {
-            budget
-                .set_hard_cost_usd_limit(Some(limit))
-                .map_err(|err| SomaError::Budget(err.to_string()))?;
-        }
-        let shadow = ShadowVault::open(
-            &self.config.data_dir,
-            &req.session_id,
-            DEFAULT_SHADOW_MAX_BYTES,
-        )
-        .ok();
-        let spine_log = JsonlSpineDecisionsLog::open_or_create(
-            self.spine_log_path(&req.session_id),
-            &req.session_id,
-        )?;
-
-        let active = ActiveSession {
+        let (budget, shadow, spine_log) = self.open_session_stores(&req.session_id)?;
+        let active = build_active_session(
             ledger,
             trace,
             budget,
             shadow,
-            cut_state: CutRuntimeState::default(),
             spine_log,
-            cut_usage: CutUsageTracker::new(),
-            view_mode: ViewMode::Studio,
-            permission_mode: PermissionMode::SafeAuto,
-            model_tier: axon_gateway::ModelTier::Executor,
-            attached_clients: BTreeMap::new(),
-            pending_approvals: BTreeMap::new(),
-            pending_plan_review: None,
-            pending_hook_contexts: Vec::new(),
-            last_plan_id: None,
-            calibrator: PrefixUsageCalibrator::default(),
-            last_model_id: req.model_id.clone(),
-            compaction_lock: Arc::new(CompactionLock::default()),
-            compaction_breaker: CompactionCircuitBreaker::default(),
-            staged_annotations: Vec::new(),
-            trajectory_events: Vec::new(),
-            todos: Vec::new(),
-            pending_question: None,
-            plan_state: PlanSessionState::Idle,
-            session_grants: Vec::new(),
-            activated_tools: BTreeSet::new(),
-            last_race_report: None,
-            consecutive_tool_failures_by_name: BTreeMap::new(),
-            initial_workspace_files_snapshot: None,
-        };
+            CutUsageTracker::new(),
+            req.model_id.clone(),
+            Vec::new(),
+        );
         let summary = active.summary();
         let model_id = summary.model_id.clone();
         sessions.insert(req.session_id.clone(), active);
@@ -163,7 +125,7 @@ impl SessionBridge {
             if map.contains_key(stem) {
                 continue;
             }
-            let ledger = SessionLedger::open_replay(&path)?;
+            let ledger = open_replay_with_tail_recovery(&path)?;
             let snap = ledger.snapshot();
             let turn_count = ledger
                 .records()
@@ -374,50 +336,28 @@ impl SessionBridge {
 
     /// Exports a deterministic rollout audit summary for a session.
     pub fn export_audit(&self, session_id: &str) -> Result<RolloutAuditExport, SomaError> {
-        validate_session_id(session_id)?;
-        let (_, _) = self.ensure_loaded(session_id)?;
-        let sessions = self.sessions.read();
-        let active = sessions
-            .get(session_id)
-            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-        Ok(active.trace.export_rollout_audit()?)
+        self.with_session(session_id, |a| Ok(a.trace.export_rollout_audit()?))
     }
 
     /// Returns live cache economics and compaction attribution metrics for a session.
     pub fn cache_economics(&self, session_id: &str) -> Result<CacheEconomicsSummary, SomaError> {
-        validate_session_id(session_id)?;
-        let (_, _) = self.ensure_loaded(session_id)?;
-        let sessions = self.sessions.read();
-        let active = sessions
-            .get(session_id)
-            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-        Ok(active.cut_usage.summary())
+        self.with_session(session_id, |a| Ok(a.cut_usage.summary()))
     }
 
     /// Returns per-call token/cost history and aggregated breakdown for `session_id`.
     pub fn usage_calls(&self, session_id: &str) -> Result<UsageCallsResponse, SomaError> {
-        validate_session_id(session_id)?;
-        let (_, _) = self.ensure_loaded(session_id)?;
-        let sessions = self.sessions.read();
-        let active = sessions
-            .get(session_id)
-            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-        Ok(UsageCallsResponse {
-            session_id: session_id.to_string(),
-            calls: active.budget.call_history().to_vec(),
-            breakdown: active.budget.usage_breakdown(),
+        self.with_session(session_id, |a| {
+            Ok(UsageCallsResponse {
+                session_id: session_id.to_string(),
+                calls: a.budget.call_history().to_vec(),
+                breakdown: a.budget.usage_breakdown(),
+            })
         })
     }
 
     /// Lists staged line-level diff annotations for a session.
     pub fn list_annotations(&self, session_id: &str) -> Result<Vec<DiffAnnotation>, SomaError> {
-        validate_session_id(session_id)?;
-        let (_, _) = self.ensure_loaded(session_id)?;
-        let sessions = self.sessions.read();
-        let active = sessions
-            .get(session_id)
-            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-        Ok(active.staged_annotations.clone())
+        self.with_session(session_id, |a| Ok(a.staged_annotations.clone()))
     }
 
     /// Stages a new line-level diff annotation for review feedback.
@@ -999,20 +939,14 @@ impl SessionBridge {
         if !session_path.exists() {
             return Err(SomaError::SessionNotFound(session_id.to_string()));
         }
-        let ledger = SessionLedger::open_replay(&session_path)?;
+        let ledger = open_replay_with_tail_recovery(&session_path)?;
         let trace_path = self.trace_path(session_id);
         let trace = if trace_path.exists() {
             JsonlTraceSink::open_replay(&trace_path)?
         } else {
             JsonlTraceSink::create_new(&trace_path, session_id)?
         };
-        let mut budget = BudgetLedger::new(self.config.budget_limits.clone())
-            .map_err(|err| SomaError::Budget(err.to_string()))?;
-        if let Some(limit) = *self.hard_cost_usd_limit.read() {
-            budget
-                .set_hard_cost_usd_limit(Some(limit))
-                .map_err(|err| SomaError::Budget(err.to_string()))?;
-        }
+        let (mut budget, shadow, spine_log) = self.open_session_stores(session_id)?;
         let mut cut_usage = CutUsageTracker::new();
         let mut replayed_todos: Vec<TodoItem> = Vec::new();
         for rec in ledger.records() {
@@ -1036,46 +970,21 @@ impl SessionBridge {
                 _ => {}
             }
         }
-        let shadow =
-            ShadowVault::open(&self.config.data_dir, session_id, DEFAULT_SHADOW_MAX_BYTES).ok();
-        let spine_log =
-            JsonlSpineDecisionsLog::open_or_create(self.spine_log_path(session_id), session_id)?;
 
         let mut sessions = self.sessions.write();
         if let Some(existing) = sessions.get(session_id) {
             return Ok((existing.detail(), false));
         }
-        let active = ActiveSession {
+        let active = build_active_session(
             ledger,
             trace,
             budget,
             shadow,
-            cut_state: CutRuntimeState::default(),
             spine_log,
             cut_usage,
-            view_mode: ViewMode::Studio,
-            permission_mode: PermissionMode::SafeAuto,
-            model_tier: axon_gateway::ModelTier::Executor,
-            attached_clients: BTreeMap::new(),
-            pending_approvals: BTreeMap::new(),
-            pending_plan_review: None,
-            pending_hook_contexts: Vec::new(),
-            last_plan_id: None,
-            calibrator: PrefixUsageCalibrator::default(),
-            last_model_id: String::new(),
-            compaction_lock: Arc::new(CompactionLock::default()),
-            compaction_breaker: CompactionCircuitBreaker::default(),
-            staged_annotations: Vec::new(),
-            trajectory_events: Vec::new(),
-            todos: replayed_todos,
-            pending_question: None,
-            plan_state: PlanSessionState::Idle,
-            session_grants: Vec::new(),
-            activated_tools: BTreeSet::new(),
-            last_race_report: None,
-            consecutive_tool_failures_by_name: BTreeMap::new(),
-            initial_workspace_files_snapshot: None,
-        };
+            String::new(),
+            replayed_todos,
+        );
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);
         Ok((detail, true))
@@ -1429,6 +1338,38 @@ impl SessionBridge {
     pub(super) fn emit(&self, event: BridgeEvent) {
         let _ = self.events.send(event);
     }
+
+    fn with_session<T>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&ActiveSession) -> Result<T, SomaError>,
+    ) -> Result<T, SomaError> {
+        validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        f(active)
+    }
+
+    fn open_session_stores(
+        &self,
+        session_id: &str,
+    ) -> Result<(BudgetLedger, Option<ShadowVault>, JsonlSpineDecisionsLog), SomaError> {
+        let mut budget = BudgetLedger::new(self.config.budget_limits.clone())
+            .map_err(|err| SomaError::Budget(err.to_string()))?;
+        if let Some(limit) = *self.hard_cost_usd_limit.read() {
+            budget
+                .set_hard_cost_usd_limit(Some(limit))
+                .map_err(|err| SomaError::Budget(err.to_string()))?;
+        }
+        let shadow =
+            ShadowVault::open(&self.config.data_dir, session_id, DEFAULT_SHADOW_MAX_BYTES).ok();
+        let spine_log =
+            JsonlSpineDecisionsLog::open_or_create(self.spine_log_path(session_id), session_id)?;
+        Ok((budget, shadow, spine_log))
+    }
 }
 
 /// Validates a session identifier against path traversal and empty values.
@@ -1443,6 +1384,61 @@ pub fn validate_session_id(session_id: &str) -> Result<(), SomaError> {
         )));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_active_session(
+    ledger: SessionLedger,
+    trace: JsonlTraceSink,
+    budget: BudgetLedger,
+    shadow: Option<ShadowVault>,
+    spine_log: JsonlSpineDecisionsLog,
+    cut_usage: CutUsageTracker,
+    last_model_id: String,
+    todos: Vec<TodoItem>,
+) -> ActiveSession {
+    ActiveSession {
+        ledger,
+        trace,
+        budget,
+        shadow,
+        cut_state: CutRuntimeState::default(),
+        spine_log,
+        cut_usage,
+        view_mode: ViewMode::Studio,
+        permission_mode: PermissionMode::SafeAuto,
+        model_tier: axon_gateway::ModelTier::Executor,
+        attached_clients: BTreeMap::new(),
+        pending_approvals: BTreeMap::new(),
+        pending_plan_review: None,
+        pending_hook_contexts: Vec::new(),
+        last_plan_id: None,
+        calibrator: PrefixUsageCalibrator::default(),
+        last_model_id,
+        compaction_lock: Arc::new(CompactionLock::default()),
+        compaction_breaker: CompactionCircuitBreaker::default(),
+        staged_annotations: Vec::new(),
+        trajectory_events: Vec::new(),
+        todos,
+        pending_question: None,
+        plan_state: PlanSessionState::Idle,
+        session_grants: Vec::new(),
+        activated_tools: BTreeSet::new(),
+        last_race_report: None,
+        consecutive_tool_failures_by_name: BTreeMap::new(),
+        initial_workspace_files_snapshot: None,
+    }
+}
+
+fn open_replay_with_tail_recovery(path: &std::path::Path) -> Result<SessionLedger, SomaError> {
+    match SessionLedger::open_replay(path) {
+        Ok(ledger) => Ok(ledger),
+        Err(axon_session::SessionError::TruncatedTailLine { .. }) => {
+            SessionLedger::recover_truncated_tail(path)?;
+            Ok(SessionLedger::open_replay(path)?)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(super) fn require_non_empty(label: &str, value: &str) -> Result<(), SomaError> {

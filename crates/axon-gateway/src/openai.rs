@@ -154,6 +154,7 @@ struct OpenAiAccum {
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
+    saw_done: bool,
     usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingOpenAiToolCall>,
 }
@@ -328,45 +329,33 @@ impl GatewayClient {
                     }
                     None => timeout(deadline, body_stream.frame()).await,
                 };
-                let frame_res = match next_frame {
-                    Ok(Some(res)) => res,
+                let frame_err = match next_frame {
+                    Ok(Some(Ok(frame))) => {
+                        if let Ok(data) = frame.into_data() {
+                            for sse in decoder.feed(&data)? {
+                                apply_openai_sse_data(
+                                    &sse.data,
+                                    &mut acc,
+                                    &mut emitted_any_delta,
+                                    &mut on_event,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
                     Ok(None) => break,
-                    Err(_) => {
-                        let err =
-                            GatewayError::Transport("timed out reading OpenAI SSE frame".into());
-                        if !emitted_any_delta && attempt + 1 < max_attempts {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                            sleep_with_cancel(delay, cancel).await?;
-                            retry_stream = true;
-                            break;
-                        }
-                        return Err(err);
+                    Ok(Some(Err(err))) => {
+                        GatewayError::Transport(format!("OpenAI SSE read error: {err}"))
                     }
+                    Err(_) => GatewayError::Transport("timed out reading OpenAI SSE frame".into()),
                 };
-                let frame = match frame_res {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        let gw_err =
-                            GatewayError::Transport(format!("OpenAI SSE read error: {err}"));
-                        if !emitted_any_delta && attempt + 1 < max_attempts {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                            sleep_with_cancel(delay, cancel).await?;
-                            retry_stream = true;
-                            break;
-                        }
-                        return Err(gw_err);
-                    }
-                };
-                if let Ok(data) = frame.into_data() {
-                    for sse in decoder.feed(&data)? {
-                        apply_openai_sse_data(
-                            &sse.data,
-                            &mut acc,
-                            &mut emitted_any_delta,
-                            &mut on_event,
-                        )?;
-                    }
+                if !emitted_any_delta && attempt + 1 < max_attempts {
+                    let delay = self.retry_policy.backoff_delay(attempt, seed, None);
+                    sleep_with_cancel(delay, cancel).await?;
+                    retry_stream = true;
+                    break;
                 }
+                return Err(frame_err);
             }
 
             if retry_stream {
@@ -375,6 +364,11 @@ impl GatewayClient {
 
             if let Some(sse) = decoder.finish()? {
                 apply_openai_sse_data(&sse.data, &mut acc, &mut emitted_any_delta, &mut on_event)?;
+            }
+            if !acc.saw_done && acc.finish_reason.is_none() {
+                return Err(GatewayError::Transport(
+                    "OpenAI SSE stream ended prematurely without [DONE] or finish_reason".into(),
+                ));
             }
 
             let usage = acc.usage.finalize(
@@ -504,48 +498,36 @@ impl GatewayClient {
                     }
                     None => timeout(deadline, body_stream.frame()).await,
                 };
-                let frame_res = match next_frame {
-                    Ok(Some(res)) => res,
+                let frame_err = match next_frame {
+                    Ok(Some(Ok(frame))) => {
+                        if let Ok(data) = frame.into_data() {
+                            for sse in decoder.feed(&data)? {
+                                apply_openai_responses_sse_event(
+                                    sse.event.as_deref(),
+                                    &sse.data,
+                                    &mut acc,
+                                    &mut emitted_any_delta,
+                                    &mut on_event,
+                                )?;
+                            }
+                        }
+                        continue;
+                    }
                     Ok(None) => break,
-                    Err(_) => {
-                        let err = GatewayError::Transport(
-                            "timed out reading OpenAI Responses SSE frame".into(),
-                        );
-                        if !emitted_any_delta && attempt + 1 < max_attempts {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                            sleep_with_cancel(delay, cancel).await?;
-                            retry_stream = true;
-                            break;
-                        }
-                        return Err(err);
+                    Ok(Some(Err(err))) => {
+                        GatewayError::Transport(format!("OpenAI Responses SSE read error: {err}"))
                     }
+                    Err(_) => GatewayError::Transport(
+                        "timed out reading OpenAI Responses SSE frame".into(),
+                    ),
                 };
-                let frame = match frame_res {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        let gw_err = GatewayError::Transport(format!(
-                            "OpenAI Responses SSE read error: {err}"
-                        ));
-                        if !emitted_any_delta && attempt + 1 < max_attempts {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                            sleep_with_cancel(delay, cancel).await?;
-                            retry_stream = true;
-                            break;
-                        }
-                        return Err(gw_err);
-                    }
-                };
-                if let Ok(data) = frame.into_data() {
-                    for sse in decoder.feed(&data)? {
-                        apply_openai_responses_sse_event(
-                            sse.event.as_deref(),
-                            &sse.data,
-                            &mut acc,
-                            &mut emitted_any_delta,
-                            &mut on_event,
-                        )?;
-                    }
+                if !emitted_any_delta && attempt + 1 < max_attempts {
+                    let delay = self.retry_policy.backoff_delay(attempt, seed, None);
+                    sleep_with_cancel(delay, cancel).await?;
+                    retry_stream = true;
+                    break;
                 }
+                return Err(frame_err);
             }
 
             if retry_stream {
@@ -829,7 +811,11 @@ where
     F: FnMut(OpenAiStreamDelta<'_>),
 {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed == "[DONE]" {
+        acc.saw_done = true;
         return Ok(());
     }
     let chunk: Value = serde_json::from_str(trimmed)
