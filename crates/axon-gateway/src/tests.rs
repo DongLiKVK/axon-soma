@@ -1145,11 +1145,18 @@ async fn anthropic_messages_headers_cache_control_cap_and_role_coalescing() {
     );
     assert_eq!(markers, 4);
 
-    // System blocks contain System + Developer.
+    // Tools tail holds tier-1 cache_control breakpoint.
+    let tools = payload["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["cache_control"]["type"], "ephemeral");
+
+    // System blocks contain System + Developer; tier-2 breakpoint on system tail.
     let system = payload["system"].as_array().expect("system array");
     assert_eq!(system.len(), 2);
     assert_eq!(system[0]["text"], "System rule 1");
+    assert!(system[0].get("cache_control").is_none());
     assert_eq!(system[1]["text"], "Developer rule 2");
+    assert_eq!(system[1]["cache_control"]["type"], "ephemeral");
 
     // Messages must strictly alternate user -> assistant -> user.
     let messages = payload["messages"].as_array().expect("messages array");
@@ -1158,13 +1165,13 @@ async fn anthropic_messages_headers_cache_control_cap_and_role_coalescing() {
     assert_eq!(messages[1]["role"], "assistant");
     assert_eq!(messages[2]["role"], "user");
 
-    // First user message coalesced mem-1 + user-1.
+    // First user message coalesced mem-1 + user-1 (earlier than tail breakpoints).
     let u0 = messages[0]["content"].as_array().expect("u0 content");
     assert_eq!(u0.len(), 2);
     assert_eq!(u0[0]["text"], "Memory context");
     assert_eq!(u0[1]["text"], "Inspect Cargo.toml");
-    assert_eq!(u0[0]["cache_control"]["type"], "ephemeral");
-    assert_eq!(u0[1]["cache_control"]["type"], "ephemeral");
+    assert!(u0[0].get("cache_control").is_none());
+    assert!(u0[1].get("cache_control").is_none());
 
     // Assistant message has text + paired tool_use only (dangling stripped); cache_control on last block.
     let a1 = messages[1]["content"].as_array().expect("a1 content");

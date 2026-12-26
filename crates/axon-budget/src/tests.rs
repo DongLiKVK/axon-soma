@@ -797,3 +797,385 @@ fn call_usage_record_and_breakdown_serde_roundtrip() {
         serde_json::from_str(&encoded_breakdown).expect("deserialize breakdown");
     assert_eq!(decoded_breakdown, breakdown);
 }
+
+#[test]
+fn pricing_catalog_builtin_covers_vendors_snapshots_and_unknown_models() {
+    let catalog = ModelPricingCatalog::builtin();
+    assert!(!catalog.is_empty());
+
+    // Exact matches across all four vendor families
+    assert!(catalog.lookup("claude-sonnet-4-5").is_some());
+    assert!(catalog.lookup("claude-opus-4-6").is_some());
+    assert!(catalog.lookup("gpt-5").is_some());
+    assert!(catalog.lookup("gpt-4o-mini").is_some());
+    assert!(catalog.lookup("gemini-2.5-pro").is_some());
+    assert!(catalog.lookup("gemini-2.5-flash").is_some());
+    assert!(catalog.lookup("deepseek-chat").is_some());
+    assert!(catalog.lookup("deepseek-reasoner").is_some());
+
+    // Case/namespace normalization and versioned snapshot matching
+    assert_eq!(
+        catalog.lookup("anthropic/claude-sonnet-4-5-20250929"),
+        catalog.lookup("claude-sonnet-4-5")
+    );
+    assert_eq!(
+        catalog.lookup("models/gemini-2.5-pro-001"),
+        catalog.lookup("gemini-2.5-pro")
+    );
+    assert_eq!(
+        catalog.lookup("GPT-4.1-mini-2025-04-14"),
+        catalog.lookup("gpt-4.1-mini")
+    );
+    assert_eq!(
+        catalog.lookup("gemini-2.5-flash-preview-05-20"),
+        catalog.lookup("gemini-2.5-flash")
+    );
+
+    // Unknown or custom-suffixed models MUST return None (no fabricated rates)
+    assert!(catalog.lookup("unknown-model-2026").is_none());
+    assert!(
+        catalog
+            .lookup("claude-sonnet-4-5-custom-internal")
+            .is_none()
+    );
+    assert!(catalog.lookup("   ").is_none());
+}
+
+#[test]
+fn pricing_catalog_json_overrides_flat_wrapped_and_validation() {
+    let flat_json = r#"{
+        "custom-local-llm": {
+            "input_per_1m": 0.5,
+            "cached_input_per_1m": 0.1,
+            "cache_write_per_1m": 0.6,
+            "output_per_1m": 1.5
+        }
+    }"#;
+    let catalog = ModelPricingCatalog::from_builtin_with_json_overrides(flat_json)
+        .expect("flat overrides ok");
+    let custom = catalog
+        .lookup("CUSTOM-LOCAL-LLM")
+        .expect("custom model present");
+    assert!((custom.output_per_1m - 1.5).abs() < 1e-12);
+
+    let wrapped_json = r#"{
+        "models": {
+            "gpt-5": {
+                "input_per_1m": 9.0,
+                "cached_input_per_1m": 0.9,
+                "cache_write_per_1m": 9.0,
+                "output_per_1m": 18.0
+            }
+        }
+    }"#;
+    let mut wrapped_cat = ModelPricingCatalog::builtin();
+    let count = wrapped_cat
+        .apply_json_overrides(wrapped_json)
+        .expect("wrapped overrides ok");
+    assert_eq!(count, 1);
+    assert!((wrapped_cat.lookup("gpt-5").unwrap().input_per_1m - 9.0).abs() < 1e-12);
+
+    // Reject negative price and empty model ID
+    let bad_price = r#"{"bad-m":{"input_per_1m":-1.0,"cached_input_per_1m":0.0,"cache_write_per_1m":0.0,"output_per_1m":1.0}}"#;
+    assert!(matches!(
+        ModelPricingCatalog::from_builtin_with_json_overrides(bad_price),
+        Err(PricingError::InvalidPrice { .. })
+    ));
+    let empty_id = r#"{"  ":{"input_per_1m":1.0,"cached_input_per_1m":0.0,"cache_write_per_1m":0.0,"output_per_1m":1.0}}"#;
+    assert!(matches!(
+        ModelPricingCatalog::from_builtin_with_json_overrides(empty_id),
+        Err(PricingError::EmptyModelId)
+    ));
+    assert!(matches!(
+        ModelPricingCatalog::from_builtin_with_json_overrides("not json"),
+        Err(PricingError::MalformedJson(_))
+    ));
+}
+
+#[test]
+fn compute_effective_billed_tokens_handles_cache_and_missing_fields() {
+    // OpenAI / Gemini style: total input includes cached tokens
+    let openai = compute_effective_billed_tokens(Some(1_000), Some(750), None, Some(200));
+    assert_eq!(openai.uncached_input_tokens, 250);
+    assert_eq!(openai.cached_input_tokens, 750);
+    assert_eq!(openai.cache_write_tokens, 0);
+    assert_eq!(openai.output_tokens, 200);
+    assert_eq!(openai.total_input_tokens, 1_000);
+    assert_eq!(openai.effective_total_tokens, 1_200);
+
+    // Anthropic style: total input includes uncached + cache_read + cache_creation
+    let anthropic = compute_effective_billed_tokens(Some(1_500), Some(1_000), Some(300), Some(100));
+    assert_eq!(anthropic.uncached_input_tokens, 200);
+    assert_eq!(anthropic.cached_input_tokens, 1_000);
+    assert_eq!(anthropic.cache_write_tokens, 300);
+    assert_eq!(anthropic.output_tokens, 100);
+    assert_eq!(anthropic.effective_total_tokens, 1_600);
+
+    // Missing total_input infers from cached + cache_write without underflow
+    let inferred = compute_effective_billed_tokens(None, Some(400), Some(100), Some(50));
+    assert_eq!(inferred.total_input_tokens, 500);
+    assert_eq!(inferred.uncached_input_tokens, 0);
+    assert_eq!(inferred.effective_total_tokens, 550);
+
+    // Receipt with only uncached + cached + output
+    let r = ProviderUsageReceipt {
+        total_input_tokens: None,
+        cached_input_tokens: Some(300),
+        uncached_input_tokens: Some(200),
+        cache_creation_input_tokens: Some(100),
+        output_tokens: Some(40),
+        provenance: RealProviderReceipt,
+        raw_source: Some("anthropic_messages:prod".to_string()),
+    };
+    let from_r = EffectiveBilledTokens::from_receipt(&r);
+    assert_eq!(from_r.total_input_tokens, 600);
+    assert_eq!(from_r.uncached_input_tokens, 200);
+    assert_eq!(from_r.effective_total_tokens, 640);
+}
+
+#[test]
+fn pricing_enforces_provenance_iron_law_strictly() {
+    let catalog = ModelPricingCatalog::builtin();
+
+    let real_rec = sample_call_record(
+        "real-1",
+        "claude-sonnet-4-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(1_000_000),
+        Some(500_000),
+        Some(100_000),
+        None,
+    );
+    let mut real_with_write = real_rec.clone();
+    real_with_write.cache_creation_tokens = Some(200_000);
+    // uncached = 300k * $3 = $0.90
+    // cached = 500k * $0.30 = $0.15
+    // write = 200k * $3.75 = $0.75
+    // output = 100k * $15 = $1.50
+    // total = $3.30
+    let cost = catalog
+        .estimate_call_cost_usd(&real_with_write)
+        .expect("real known model priced");
+    assert!((cost - 3.30).abs() < 1e-9, "unexpected cost: {cost}");
+
+    // Mock and Estimated ALWAYS return None
+    let mut sim_rec = real_with_write.clone();
+    sim_rec.provenance = SimulatedMockServer;
+    assert_eq!(catalog.estimate_call_cost_usd(&sim_rec), None);
+
+    let mut est_rec = real_with_write.clone();
+    est_rec.provenance = EstimatedUnavailable;
+    assert_eq!(catalog.estimate_call_cost_usd(&est_rec), None);
+
+    // Unknown model returns None
+    let mut unknown_rec = real_with_write.clone();
+    unknown_rec.model_id = "unlisted-model-x".to_string();
+    assert_eq!(catalog.estimate_call_cost_usd(&unknown_rec), None);
+
+    // All-None token fields return None
+    let mut empty_tokens = sample_call_record(
+        "empty-1",
+        "claude-sonnet-4-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        None,
+        None,
+        None,
+        None,
+    );
+    empty_tokens.cache_creation_tokens = None;
+    assert_eq!(catalog.estimate_call_cost_usd(&empty_tokens), None);
+
+    // Spoofed raw_source on ProviderUsageReceipt returns None
+    let spoofed = ProviderUsageReceipt {
+        total_input_tokens: Some(1_000),
+        cached_input_tokens: Some(0),
+        uncached_input_tokens: Some(1_000),
+        cache_creation_input_tokens: None,
+        output_tokens: Some(100),
+        provenance: RealProviderReceipt,
+        raw_source: Some("openai_compat:mock-proxy".to_string()),
+    };
+    assert_eq!(catalog.estimate_receipt_cost_usd("gpt-5", &spoofed), None);
+}
+
+#[test]
+fn record_call_usage_priced_populates_cost_and_breakdown() {
+    let catalog = ModelPricingCatalog::builtin();
+    let mut ledger = unlimited();
+
+    let real = sample_call_record(
+        "p-real",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(1_000_000),
+        Some(800_000),
+        Some(100_000),
+        None,
+    );
+    let outcome_real = ledger
+        .record_call_usage_priced(real, &catalog)
+        .expect("priced real ok");
+    // uncached = 200k * $1.25 = $0.25; cached = 800k * $0.125 = $0.10; output = 100k * $10 = $1.00
+    assert!((outcome_real.computed_cost_usd.unwrap() - 1.35).abs() < 1e-9);
+    assert!((outcome_real.cumulative_real_cost_usd - 1.35).abs() < 1e-9);
+    assert!(!outcome_real.hard_cost_limit_tripped);
+
+    // Simulated record with pre-filled fake cost MUST have estimated_cost_usd scrubbed to None
+    let sim = sample_call_record(
+        "p-sim",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        SimulatedMockServer,
+        Some(1_000_000),
+        Some(0),
+        Some(100_000),
+        Some(999.0),
+    );
+    let outcome_sim = ledger
+        .record_call_usage_priced(sim, &catalog)
+        .expect("sim ok");
+    assert_eq!(outcome_sim.computed_cost_usd, None);
+    assert!((outcome_sim.cumulative_real_cost_usd - 1.35).abs() < 1e-9);
+    assert_eq!(ledger.call_history()[1].estimated_cost_usd, None);
+
+    let breakdown = ledger.usage_breakdown();
+    assert!((breakdown.total_estimated_cost_usd.unwrap() - 1.35).abs() < 1e-9);
+}
+
+#[test]
+fn hard_cost_usd_limit_trips_atomically_for_real_and_ignores_mock() {
+    let catalog = ModelPricingCatalog::builtin();
+    let mut ledger = unlimited()
+        .with_hard_cost_usd_limit(2.00)
+        .expect("valid usd limit");
+
+    let real_1 = sample_call_record(
+        "hc-1",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        RealProviderReceipt,
+        Some(1_000_000),
+        Some(800_000),
+        Some(100_000),
+        None,
+    );
+    let out1 = ledger
+        .record_call_usage_priced(real_1.clone(), &catalog)
+        .expect("first real call within limit");
+    assert!((out1.cumulative_real_cost_usd - 1.35).abs() < 1e-9);
+    assert!(!out1.hard_cost_limit_tripped);
+
+    // Simulated call with huge tokens must NEVER trip the hard USD limit
+    let sim_huge = sample_call_record(
+        "hc-sim",
+        "claude-opus-4-1",
+        CallUsagePurpose::Turn,
+        SimulatedMockServer,
+        Some(10_000_000),
+        Some(0),
+        Some(1_000_000),
+        Some(500.0),
+    );
+    let out_sim = ledger
+        .record_call_usage_priced(sim_huge, &catalog)
+        .expect("mock must never trip limit");
+    assert_eq!(out_sim.computed_cost_usd, None);
+    assert!(!out_sim.hard_cost_limit_tripped);
+
+    // Second real call ($1.35 + $1.35 = $2.70 > $2.00) rejected atomically
+    let history_len_before = ledger.call_history().len();
+    let err = ledger
+        .record_call_usage_priced(real_1, &catalog)
+        .expect_err("must trip hard cost limit");
+    assert!(matches!(
+        err,
+        BudgetError::HardCostLimitExceeded {
+            attempted_total_micros: 2_700_000,
+            hard_limit_micros: 2_000_000,
+        }
+    ));
+    assert_eq!(ledger.call_history().len(), history_len_before);
+    assert!((ledger.cumulative_real_cost_usd() - 1.35).abs() < 1e-9);
+}
+
+#[test]
+fn budget_limits_usd_helpers_and_cache_pricing_table_bridge() {
+    let limits = BudgetLimits::default()
+        .with_soft_cost_usd_limit(0.50)
+        .expect("soft usd")
+        .with_hard_cost_usd_limit(1.25)
+        .expect("hard usd");
+    assert_eq!(limits.soft_cost_micros_limit, Some(500_000));
+    assert_eq!(limits.hard_cost_micros_limit, Some(1_250_000));
+    assert!((limits.hard_cost_usd_limit().unwrap() - 1.25).abs() < 1e-12);
+
+    assert!(matches!(
+        BudgetLimits::default().with_hard_cost_usd_limit(-0.01),
+        Err(BudgetError::InvalidLimits(_))
+    ));
+    assert!(matches!(
+        BudgetLimits::default().with_hard_cost_usd_limit(f64::NAN),
+        Err(BudgetError::InvalidLimits(_))
+    ));
+
+    let catalog = ModelPricingCatalog::builtin();
+    let table = catalog.to_cache_pricing_table();
+    assert!(table.contains_key("claude-sonnet-4-5"));
+    assert_eq!(
+        table["claude-sonnet-4-5"].cached_input_price_per_million_usd,
+        0.30
+    );
+}
+
+#[test]
+fn cumulative_real_cost_persists_across_fifo_call_history_eviction() {
+    let catalog = ModelPricingCatalog::builtin();
+    let mut ledger = unlimited()
+        .with_hard_cost_usd_limit(2.50)
+        .expect("valid limit");
+    ledger.set_max_call_history(1);
+
+    let call = |id: &str| {
+        sample_call_record(
+            id,
+            "gpt-5",
+            CallUsagePurpose::Turn,
+            RealProviderReceipt,
+            Some(1_000_000),
+            Some(800_000),
+            Some(100_000),
+            None,
+        )
+    };
+
+    // Call 1: $1.35 retained
+    ledger
+        .record_call_usage_priced(call("ev-1"), &catalog)
+        .expect("call 1 ok");
+    // Call 2 (sim): evicts call 1 from call_history, but cumulative real cost stays $1.35
+    let sim = sample_call_record(
+        "ev-sim",
+        "gpt-5",
+        CallUsagePurpose::Turn,
+        SimulatedMockServer,
+        Some(100),
+        Some(0),
+        Some(10),
+        None,
+    );
+    ledger
+        .record_call_usage_priced(sim, &catalog)
+        .expect("sim ok");
+    assert_eq!(ledger.call_history().len(), 1);
+    assert_eq!(ledger.call_history()[0].call_id, "ev-sim");
+    assert!((ledger.cumulative_real_cost_usd() - 1.35).abs() < 1e-9);
+
+    // Call 3: $1.35 + $1.35 = $2.70 > $2.50 must still trip even after call 1 was evicted!
+    assert!(matches!(
+        ledger.record_call_usage_priced(call("ev-3"), &catalog),
+        Err(BudgetError::HardCostLimitExceeded { .. })
+    ));
+}

@@ -17,9 +17,9 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::hardening::{
-    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, parse_nested_u64,
-    parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
-    validate_inline_image_attachments,
+    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
+    parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
+    sort_tools_deterministically, validate_inline_image_attachments,
 };
 use crate::{
     CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, ProviderAuth, SseDecoder,
@@ -127,7 +127,9 @@ struct AnthropicMessage {
 struct AnthropicToolDef<'a> {
     name: &'a str,
     description: &'a str,
-    input_schema: &'a Value,
+    input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Serialize)]
@@ -439,12 +441,7 @@ fn build_anthropic_messages_payload(
     let breakpoint_plan = plan_cache_breakpoints(&canonical_all, &policy, None).map_err(|err| {
         GatewayError::InvalidConfig(format!("cache breakpoint plan failed: {err}"))
     })?;
-    let planned_indices: HashSet<usize> = breakpoint_plan
-        .breakpoints
-        .iter()
-        .map(|bp| bp.segment_index)
-        .take(MAX_CACHE_BREAKPOINTS)
-        .collect();
+    let stable_count = breakpoint_plan.stable_prefix_segments;
 
     let tool_output_ids: HashSet<&str> = canonical_all
         .iter()
@@ -456,23 +453,24 @@ fn build_anthropic_messages_payload(
     let mut emitted_tool_use_ids: HashSet<String> = HashSet::new();
     let mut system: Vec<AnthropicSystemBlock> = Vec::new();
     let mut messages: Vec<AnthropicMessage> = Vec::new();
-    let mut placed_markers: usize = 0;
+    let mut last_cacheable_system_idx: Option<usize> = None;
+    let mut cacheable_msg_targets: Vec<(usize, usize)> = Vec::new();
 
     for (idx, seg) in canonical_all.iter().enumerate() {
-        let want_bp = planned_indices.contains(&idx) && placed_markers < MAX_CACHE_BREAKPOINTS;
+        let is_stable = idx < stable_count;
 
         match seg.kind {
             SegmentKind::System | SegmentKind::Developer => {
                 if !seg.content.is_empty() {
-                    let cache_control = want_bp.then(|| {
-                        placed_markers += 1;
-                        CacheControl::ephemeral()
-                    });
+                    let sys_idx = system.len();
                     system.push(AnthropicSystemBlock {
                         kind: "text",
                         text: seg.content.clone(),
-                        cache_control,
+                        cache_control: None,
                     });
+                    if is_stable {
+                        last_cacheable_system_idx = Some(sys_idx);
+                    }
                 }
             }
             SegmentKind::AssistantMessage => {
@@ -488,6 +486,7 @@ fn build_anthropic_messages_payload(
                         let input = serde_json::from_str::<Value>(&tc.arguments_json)
                             .ok()
                             .filter(Value::is_object)
+                            .map(|v| canonicalize_json_value(&v))
                             .unwrap_or_else(|| json!({}));
                         emitted_tool_use_ids.insert(tc.call_id.clone());
                         blocks.push(AnthropicContentBlock::ToolUse {
@@ -499,43 +498,52 @@ fn build_anthropic_messages_payload(
                     }
                 }
                 if !blocks.is_empty() {
-                    if want_bp && let Some(last) = blocks.last_mut() {
-                        last.set_cache_control(CacheControl::ephemeral());
-                        placed_markers += 1;
-                    }
                     push_or_merge_message(&mut messages, "assistant", blocks);
+                    if is_stable
+                        && let Some(last_msg) = messages.last()
+                        && !last_msg.content.is_empty()
+                    {
+                        cacheable_msg_targets
+                            .push((messages.len() - 1, last_msg.content.len() - 1));
+                    }
                 }
             }
             SegmentKind::ToolOutput => {
                 if let Some(cid) = seg.tool_call_id.as_deref()
                     && emitted_tool_use_ids.contains(cid)
                 {
-                    let cache_control = want_bp.then(|| {
-                        placed_markers += 1;
-                        CacheControl::ephemeral()
-                    });
                     push_or_merge_message(
                         &mut messages,
                         "user",
                         vec![AnthropicContentBlock::ToolResult {
                             tool_use_id: cid.to_string(),
                             content: seg.content.clone(),
-                            cache_control,
+                            cache_control: None,
                         }],
                     );
+                    if is_stable
+                        && let Some(last_msg) = messages.last()
+                        && !last_msg.content.is_empty()
+                    {
+                        cacheable_msg_targets
+                            .push((messages.len() - 1, last_msg.content.len() - 1));
+                    }
                 } else if !seg.content.is_empty() {
-                    let cache_control = want_bp.then(|| {
-                        placed_markers += 1;
-                        CacheControl::ephemeral()
-                    });
                     push_or_merge_message(
                         &mut messages,
                         "user",
                         vec![AnthropicContentBlock::Text {
                             text: seg.content.clone(),
-                            cache_control,
+                            cache_control: None,
                         }],
                     );
+                    if is_stable
+                        && let Some(last_msg) = messages.last()
+                        && !last_msg.content.is_empty()
+                    {
+                        cacheable_msg_targets
+                            .push((messages.len() - 1, last_msg.content.len() - 1));
+                    }
                 }
             }
             SegmentKind::UserMessage
@@ -562,21 +570,17 @@ fn build_anthropic_messages_payload(
                     }
                 }
                 if !blocks.is_empty() {
-                    if want_bp && let Some(last) = blocks.last_mut() {
-                        last.set_cache_control(CacheControl::ephemeral());
-                        placed_markers += 1;
-                    }
                     push_or_merge_message(&mut messages, "user", blocks);
+                    if is_stable
+                        && let Some(last_msg) = messages.last()
+                        && !last_msg.content.is_empty()
+                    {
+                        cacheable_msg_targets
+                            .push((messages.len() - 1, last_msg.content.len() - 1));
+                    }
                 }
             }
         }
-    }
-
-    if !req.plan.stable_prefix_segments.is_empty()
-        && placed_markers == 0
-        && let Some(last_sys) = system.last_mut()
-    {
-        last_sys.cache_control = Some(CacheControl::ephemeral());
     }
 
     if messages.is_empty() {
@@ -589,16 +593,62 @@ fn build_anthropic_messages_payload(
         });
     }
 
-    let tools = req
-        .plan
-        .active_tools
-        .iter()
+    let mut tools: Vec<AnthropicToolDef<'_>> = sort_tools_deterministically(&req.plan.active_tools)
+        .into_iter()
         .map(|s| AnthropicToolDef {
             name: &s.name,
             description: &s.description,
-            input_schema: &s.input_schema,
+            input_schema: canonicalize_json_value(&s.input_schema),
+            cache_control: None,
         })
         .collect();
+
+    // Strengthened 3-tier Anthropic breakpoint strategy (strictly <= 4 markers total):
+    // 1. Tools definition tail
+    // 2. System prompt tail
+    // 3. Most recent stable message history blocks (remaining budget)
+    let mut placed_markers: usize = 0;
+    if placed_markers < MAX_CACHE_BREAKPOINTS
+        && let Some(last_tool) = tools.last_mut()
+    {
+        last_tool.cache_control = Some(CacheControl::ephemeral());
+        placed_markers += 1;
+    }
+    if placed_markers < MAX_CACHE_BREAKPOINTS
+        && let Some(sys_idx) = last_cacheable_system_idx
+        && let Some(sys_block) = system.get_mut(sys_idx)
+    {
+        sys_block.cache_control = Some(CacheControl::ephemeral());
+        placed_markers += 1;
+    }
+    let remaining = MAX_CACHE_BREAKPOINTS.saturating_sub(placed_markers);
+    if remaining > 0 {
+        let mut unique_targets: Vec<(usize, usize)> = Vec::new();
+        for target in cacheable_msg_targets.into_iter().rev() {
+            if !unique_targets.contains(&target) {
+                unique_targets.push(target);
+                if unique_targets.len() == remaining {
+                    break;
+                }
+            }
+        }
+        unique_targets.reverse();
+        for (msg_idx, block_idx) in unique_targets {
+            if let Some(msg) = messages.get_mut(msg_idx)
+                && let Some(block) = msg.content.get_mut(block_idx)
+            {
+                block.set_cache_control(CacheControl::ephemeral());
+                placed_markers += 1;
+            }
+        }
+    }
+
+    if !req.plan.stable_prefix_segments.is_empty()
+        && placed_markers == 0
+        && let Some(last_sys) = system.last_mut()
+    {
+        last_sys.cache_control = Some(CacheControl::ephemeral());
+    }
 
     let mut max_tokens = req.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let thinking = req

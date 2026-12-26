@@ -1,5 +1,6 @@
 use axon_protocol::{
-    MAX_INLINE_IMAGE_BYTES, PromptPlan, ProviderUsageReceipt, UsageProvenance, base64_decode,
+    MAX_INLINE_IMAGE_BYTES, PromptPlan, ProviderUsageReceipt, ToolSchema, UsageProvenance,
+    base64_decode,
 };
 use serde_json::{Map, Value, json};
 
@@ -265,4 +266,37 @@ pub fn extract_reasoning_tokens(receipt: &ProviderUsageReceipt) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()
+}
+
+/// Recursively canonicalizes JSON objects so all keys are emitted in lexicographical order.
+pub(crate) fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = Map::with_capacity(map.len());
+            for key in keys {
+                sorted.insert(key.clone(), canonicalize_json_value(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Returns tool schema references sorted deterministically by `(name, description, canonical_schema)`.
+pub(crate) fn sort_tools_deterministically(schemas: &[ToolSchema]) -> Vec<&ToolSchema> {
+    let mut keyed: Vec<(&ToolSchema, Value, String)> = schemas
+        .iter()
+        .map(|s| {
+            let canon = canonicalize_json_value(&s.input_schema);
+            let canon_str = serde_json::to_string(&canon).unwrap_or_default();
+            (s, canon, canon_str)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        (&a.0.name, &a.0.description, &a.2).cmp(&(&b.0.name, &b.0.description, &b.2))
+    });
+    keyed.into_iter().map(|(s, _, _)| s).collect()
 }

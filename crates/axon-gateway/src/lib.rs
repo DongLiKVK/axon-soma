@@ -4,17 +4,22 @@
 //! and 6-probe prompt-cache capability discovery.
 
 mod anthropic;
+mod gemini;
 mod hardening;
 mod openai;
+mod router;
 mod transport;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_hardening;
+#[cfg(test)]
+mod tests_router_cache;
 
 pub use hardening::extract_reasoning_tokens;
-pub use openai::OpenAiStreamDelta;
+pub use openai::{OpenAiStreamDelta, derive_prompt_cache_key};
+pub use router::*;
 pub use rustls;
 pub use tokio_rustls;
 pub use transport::*;

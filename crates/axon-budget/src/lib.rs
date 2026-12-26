@@ -9,8 +9,10 @@ use axon_protocol::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod pricing;
 mod reconcile;
 
+pub use pricing::*;
 pub use reconcile::*;
 
 /// Default maximum number of per-call usage records retained in [`BudgetLedger`].
@@ -129,6 +131,33 @@ impl BudgetLimits {
         }
         Ok(())
     }
+
+    /// Returns a copy of these limits with `hard_cost_micros_limit` set from a USD amount.
+    pub fn with_hard_cost_usd_limit(mut self, limit_usd: f64) -> Result<Self, BudgetError> {
+        let micros = usd_to_micros(limit_usd).ok_or(BudgetError::InvalidLimits(
+            "hard cost USD limit must be finite and non-negative",
+        ))?;
+        self.hard_cost_micros_limit = Some(micros);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Returns a copy of these limits with `soft_cost_micros_limit` set from a USD amount.
+    pub fn with_soft_cost_usd_limit(mut self, limit_usd: f64) -> Result<Self, BudgetError> {
+        let micros = usd_to_micros(limit_usd).ok_or(BudgetError::InvalidLimits(
+            "soft cost USD limit must be finite and non-negative",
+        ))?;
+        self.soft_cost_micros_limit = Some(micros);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Returns the configured hard cost limit converted to USD, if any.
+    #[must_use]
+    pub fn hard_cost_usd_limit(&self) -> Option<f64> {
+        self.hard_cost_micros_limit
+            .map(|micros| micros as f64 / 1_000_000.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -239,6 +268,8 @@ pub struct BudgetLedger {
     estimated: ProvenanceBucket,
     call_history: Vec<CallUsageRecord>,
     max_call_history: usize,
+    cumulative_real_cost_usd: f64,
+    hard_cost_usd_limit: Option<f64>,
 }
 
 impl BudgetLedger {
@@ -251,6 +282,103 @@ impl BudgetLedger {
             estimated: ProvenanceBucket::default(),
             call_history: Vec::new(),
             max_call_history: DEFAULT_MAX_CALL_HISTORY,
+            cumulative_real_cost_usd: 0.0,
+            hard_cost_usd_limit: None,
+        })
+    }
+
+    /// Configures an explicit hard cost circuit-breaker limit in USD for priced real calls.
+    pub fn with_hard_cost_usd_limit(mut self, limit_usd: f64) -> Result<Self, BudgetError> {
+        self.set_hard_cost_usd_limit(Some(limit_usd))?;
+        Ok(self)
+    }
+
+    /// Updates or clears the explicit hard cost circuit-breaker limit in USD.
+    pub fn set_hard_cost_usd_limit(&mut self, limit_usd: Option<f64>) -> Result<(), BudgetError> {
+        if let Some(limit) = limit_usd
+            && (!limit.is_finite() || limit < 0.0)
+        {
+            return Err(BudgetError::InvalidLimits(
+                "hard cost USD limit must be finite and non-negative",
+            ));
+        }
+        self.hard_cost_usd_limit = limit_usd;
+        Ok(())
+    }
+
+    /// Returns the active hard cost limit in USD, preferring any explicit USD override over
+    /// `limits.hard_cost_micros_limit`.
+    #[must_use]
+    pub fn hard_cost_usd_limit(&self) -> Option<f64> {
+        self.hard_cost_usd_limit
+            .or_else(|| self.limits.hard_cost_usd_limit())
+    }
+
+    /// Returns cumulative USD cost accrued from priced `RealProviderReceipt` calls.
+    ///
+    /// Persists even after older entries are evicted from the bounded `call_history` FIFO.
+    #[must_use]
+    pub fn cumulative_real_cost_usd(&self) -> f64 {
+        self.cumulative_real_cost_usd
+    }
+
+    /// Returns `true` when cumulative real cost has reached or exceeded the active hard USD limit.
+    #[must_use]
+    pub fn is_hard_cost_limit_reached(&self) -> bool {
+        self.hard_cost_usd_limit().is_some_and(|limit| {
+            if limit == 0.0 {
+                self.cumulative_real_cost_usd > 0.0
+            } else {
+                self.cumulative_real_cost_usd >= limit - 1e-12
+            }
+        })
+    }
+
+    /// Computes honest call pricing from `catalog`, enforces any hard USD limit atomically
+    /// for real provider receipts, updates cumulative real cost, and appends the record to
+    /// `call_history`.
+    ///
+    /// Provenance iron law: non-real records (`SimulatedMockServer`, `EstimatedUnavailable`)
+    /// always have `estimated_cost_usd` forced to `None` and never trip cost circuit breakers.
+    pub fn record_call_usage_priced(
+        &mut self,
+        mut rec: CallUsageRecord,
+        catalog: &ModelPricingCatalog,
+    ) -> Result<PricedCallOutcome, BudgetError> {
+        let effective_tokens = EffectiveBilledTokens::from_call_record(&rec);
+        let computed_cost_usd = catalog.estimate_call_cost_usd(&rec);
+        let active_limit = self.hard_cost_usd_limit();
+
+        if rec.provenance == UsageProvenance::RealProviderReceipt {
+            rec.estimated_cost_usd = computed_cost_usd;
+            if let (Some(cost), Some(limit_usd)) = (computed_cost_usd, active_limit) {
+                let attempted = self.cumulative_real_cost_usd + cost;
+                if attempted > limit_usd + 1e-12 {
+                    let hard_limit_micros = usd_to_micros(limit_usd).unwrap_or(u64::MAX);
+                    let attempted_total_micros = usd_to_micros_ceil(attempted)
+                        .unwrap_or(u64::MAX)
+                        .max(hard_limit_micros.saturating_add(1));
+                    return Err(BudgetError::HardCostLimitExceeded {
+                        attempted_total_micros,
+                        hard_limit_micros,
+                    });
+                }
+            }
+            if let Some(cost) = computed_cost_usd {
+                self.cumulative_real_cost_usd += cost;
+            }
+        } else {
+            rec.estimated_cost_usd = None;
+        }
+
+        self.record_call_usage(rec);
+
+        Ok(PricedCallOutcome {
+            effective_tokens,
+            computed_cost_usd,
+            cumulative_real_cost_usd: self.cumulative_real_cost_usd,
+            hard_cost_limit_tripped: self.is_hard_cost_limit_reached(),
+            hard_cost_usd_limit: active_limit,
         })
     }
 

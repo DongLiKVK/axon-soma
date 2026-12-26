@@ -311,3 +311,182 @@ fn segment_digest_hashes_optional_tool_metadata_with_domain_separation() {
     assert_ne!(fp_id.prefix_sha256, fp_name.prefix_sha256);
     assert_ne!(fp_output.prefix_sha256, fp_id.prefix_sha256);
 }
+
+#[test]
+fn diagnose_prefix_drift_pinpoints_mutated_segment_and_blast_radius() {
+    let prev = [
+        mk_seg("sys-0", "0123456789", true),
+        mk_seg("dev-1", "abcdefghij", true),
+        mk_seg("mem-2", "klmnopqrst", true),
+    ];
+    let curr = [
+        mk_seg("sys-0", "0123456789", true),
+        mk_seg("dev-1", "MUTATED!!!", true),
+        mk_seg("mem-2", "klmnopqrst", true),
+    ];
+
+    let report = diagnose_prefix_drift(&prev, &curr);
+    assert!(!report.prefix_identical);
+    assert!(!report.append_only_preserved);
+    assert!(!report.cache_preserved);
+    assert_eq!(report.shared_prefix_segments, 1);
+    assert_eq!(report.shared_prefix_bytes, 10);
+    assert_eq!(report.previous_prefix_bytes, 30);
+    assert_eq!(report.current_prefix_bytes, 30);
+    assert_eq!(report.invalidated_prefix_bytes, 20);
+    assert!((report.retained_prefix_ratio - (10.0 / 30.0)).abs() < 1e-9);
+
+    let first = report
+        .first_invalidation
+        .as_ref()
+        .expect("expected first_invalidation");
+    assert_eq!(first.segment_index, 1);
+    assert_eq!(first.previous_segment_id.as_deref(), Some("dev-1"));
+    assert_eq!(first.changed_fields, vec![DriftFieldKind::Content]);
+    assert_eq!(first.invalidated_bytes_from_here, 20);
+    assert_eq!(report.all_drifts.len(), 1);
+
+    let diag = report.format_diagnostic();
+    assert!(diag.contains("segment_index=1"));
+    assert!(diag.contains("segment_id='dev-1'"));
+    assert!(diag.contains("content"));
+    assert!(diag.contains("20 invalidated bytes"));
+}
+
+#[test]
+fn diagnose_prefix_drift_distinguishes_identical_and_append_only_tail() {
+    let prev = [mk_seg("s0", "alpha", true), mk_seg("s1", "beta", true)];
+
+    let identical = diagnose_prefix_drift(&prev, &prev);
+    assert!(identical.prefix_identical);
+    assert!(identical.append_only_preserved);
+    assert!(identical.cache_preserved);
+    assert_eq!(identical.invalidated_prefix_bytes, 0);
+    assert_eq!(identical.retained_prefix_ratio, 1.0);
+    assert!(identical.first_invalidation.is_none());
+    assert!(identical.all_drifts.is_empty());
+    assert!(identical.format_diagnostic().contains("identical"));
+
+    let extended = [
+        prev[0].clone(),
+        prev[1].clone(),
+        mk_seg("s2", "gamma", false),
+    ];
+    let append_report = diagnose_prefix_drift(&prev, &extended);
+    assert!(!append_report.prefix_identical);
+    assert!(append_report.append_only_preserved);
+    assert!(append_report.cache_preserved);
+    assert_eq!(append_report.shared_prefix_segments, 2);
+    assert_eq!(append_report.invalidated_prefix_bytes, 0);
+    assert_eq!(append_report.retained_prefix_ratio, 1.0);
+    assert_eq!(append_report.all_drifts.len(), 1);
+    assert_eq!(
+        append_report.all_drifts[0].changed_fields,
+        vec![DriftFieldKind::SegmentAddedAtTail]
+    );
+    assert_eq!(append_report.all_drifts[0].invalidated_bytes_from_here, 0);
+    assert!(append_report.format_diagnostic().contains("append-only"));
+}
+
+#[test]
+fn diagnose_prefix_drift_detects_tool_metadata_changes() {
+    use axon_protocol::ToolCallMeta;
+
+    let base = mk_seg("asst-1", "calling tool", true);
+    let mut with_tool_calls = base.clone();
+    with_tool_calls.tool_calls = vec![ToolCallMeta {
+        call_id: "c1".to_string(),
+        tool_name: "read_file".to_string(),
+        arguments_json: "{}".to_string(),
+    }];
+    let r_calls = diagnose_prefix_drift(std::slice::from_ref(&base), &[with_tool_calls]);
+    assert!(!r_calls.cache_preserved);
+    assert_eq!(
+        r_calls.first_invalidation.unwrap().changed_fields,
+        vec![DriftFieldKind::ToolCalls]
+    );
+
+    let mut with_call_id = base.clone();
+    with_call_id.tool_call_id = Some("c1".to_string());
+    let r_id = diagnose_prefix_drift(std::slice::from_ref(&base), &[with_call_id]);
+    assert_eq!(
+        r_id.first_invalidation.unwrap().changed_fields,
+        vec![DriftFieldKind::ToolCallId]
+    );
+
+    let mut with_tool_name = base.clone();
+    with_tool_name.tool_name = Some("read_file".to_string());
+    let r_name = diagnose_prefix_drift(&[base], &[with_tool_name]);
+    assert_eq!(
+        r_name.first_invalidation.unwrap().changed_fields,
+        vec![DriftFieldKind::ToolName]
+    );
+}
+
+#[test]
+fn diagnose_prefix_drift_reports_multi_field_mutation_and_truncation() {
+    let prev = [
+        mk_seg("s0", "aaaa", true),
+        mk_seg("s1", "bbbbbb", true),
+        mk_seg("s2", "cccccccc", true),
+    ];
+    let mut mutated = mk_seg("s1-renamed", "XXXXXX", false);
+    mutated.kind = SegmentKind::Developer;
+    mutated.trust_tier = TrustTier::Agent;
+    mutated.attachments.push(mk_att("att-1", b"z"));
+
+    let curr = [prev[0].clone(), mutated];
+    let report = diagnose_prefix_drift(&prev, &curr);
+    assert!(!report.cache_preserved);
+    assert_eq!(report.all_drifts.len(), 2);
+
+    let d0 = &report.all_drifts[0];
+    assert_eq!(d0.segment_index, 1);
+    assert_eq!(
+        d0.changed_fields,
+        vec![
+            DriftFieldKind::SegmentId,
+            DriftFieldKind::SegmentKind,
+            DriftFieldKind::TrustTier,
+            DriftFieldKind::Cacheable,
+            DriftFieldKind::Content,
+            DriftFieldKind::Attachments,
+        ]
+    );
+    assert_eq!(d0.invalidated_bytes_from_here, 14);
+
+    let d1 = &report.all_drifts[1];
+    assert_eq!(d1.segment_index, 2);
+    assert_eq!(d1.changed_fields, vec![DriftFieldKind::PrefixTruncated]);
+    assert_eq!(d1.invalidated_bytes_from_here, 8);
+}
+
+#[test]
+fn diagnose_turn_prefix_drift_annotates_turns_and_roundtrips_json() {
+    let prev = [
+        mk_seg("s0", "sys", true),
+        mk_seg("s1", "old-1", true),
+        mk_seg("s2", "old-2", true),
+    ];
+    let curr = [
+        mk_seg("s0", "sys", true),
+        mk_seg("s1", "new-1", true),
+        mk_seg("s2", "new-2", true),
+    ];
+
+    let report = diagnose_turn_prefix_drift(4, &prev, 5, &curr);
+    assert_eq!(report.previous_turn, Some(4));
+    assert_eq!(report.current_turn, Some(5));
+    assert_eq!(report.all_drifts.len(), 2);
+    assert!(report.format_diagnostic().contains("turn 4 -> 5"));
+
+    let encoded = serde_json::to_string(&report).expect("serialize drift report");
+    let mut decoded: PrefixDriftReport =
+        serde_json::from_str(&encoded).expect("deserialize drift report");
+    assert!(
+        (decoded.retained_prefix_ratio - report.retained_prefix_ratio).abs() < 1e-12,
+        "retained_prefix_ratio drifted across JSON roundtrip"
+    );
+    decoded.retained_prefix_ratio = report.retained_prefix_ratio;
+    assert_eq!(decoded, report);
+}

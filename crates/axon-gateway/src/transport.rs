@@ -384,6 +384,7 @@ pub struct GatewayClient {
     tls_config: Arc<ClientConfig>,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) max_sse_frame_bytes: usize,
+    pub(crate) prompt_cache_key_enabled: bool,
 }
 
 impl GatewayClient {
@@ -397,7 +398,22 @@ impl GatewayClient {
             tls_config,
             retry_policy: RetryPolicy::default(),
             max_sse_frame_bytes: DEFAULT_MAX_SSE_FRAME_BYTES,
+            prompt_cache_key_enabled: true,
         })
+    }
+
+    /// Enables or disables deterministic `prompt_cache_key` derivation on OpenAI Chat and
+    /// Responses requests.
+    #[must_use]
+    pub fn with_prompt_cache_key_enabled(mut self, enabled: bool) -> Self {
+        self.prompt_cache_key_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` when deterministic `prompt_cache_key` emission is enabled.
+    #[must_use]
+    pub const fn prompt_cache_key_enabled(&self) -> bool {
+        self.prompt_cache_key_enabled
     }
 
     /// Configures a custom [`RetryPolicy`] for transient failures.

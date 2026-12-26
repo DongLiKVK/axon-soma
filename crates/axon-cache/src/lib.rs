@@ -77,6 +77,10 @@ fn frame(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+mod drift;
+
+pub use drift::*;
+
 fn segment_digest(seg: &CanonicalSegment) -> String {
     let mut hash = Sha256::new();
     hash.update(b"axon-cache/segment/v1\0");
