@@ -1,0 +1,309 @@
+//! Strict environment allowlist and credential-stripping sanitization.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::Command;
+
+use crate::sandbox::SandboxProfile;
+
+const SENSITIVE_ENV_PREFIXES: &[&str] = &[
+    "AXON_",
+    "SOMA_INTERNAL_",
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_CLOUD_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "DEEPSEEK_",
+    "GITHUB_",
+    "GH_",
+    "GITLAB_",
+    "STRIPE_",
+    "SLACK_",
+    "DISCORD_",
+    "NPM_",
+    "PYPI_",
+    "DOCKER_",
+    "KUBE",
+    "SSH_",
+    "GPG_",
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "NODE_OPTIONS",
+    "PERL5",
+    "RUBYOPT",
+    "CLASSPATH",
+    "BASH_ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "PS4",
+];
+
+const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_TOKEN",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PWD",
+    "_PRIVATE_KEY",
+    "_ACCESS_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_AUTH",
+    "_COOKIE",
+    "_SESSION",
+    "_CERT",
+    "_DSN",
+    "_CONNECTION_STRING",
+    "_KEY",
+];
+
+const SENSITIVE_ENV_EXACT: &[&str] = &[
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGO_URI",
+    "COOKIE",
+    "AUTHORIZATION",
+    "BEARER",
+    "HF_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "NUGET_API_KEY",
+    "PGPASSWORD",
+    "MYSQL_PWD",
+    "HISTFILE",
+    "NETRC",
+    "ENV",
+];
+
+#[cfg(windows)]
+const STRICT_ALLOWLIST_KEYS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "NO_COLOR",
+];
+
+#[cfg(windows)]
+const STANDARD_EXTRA_ALLOWLIST_KEYS: &[&str] = &[
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "CARGO_TERM_COLOR",
+];
+
+#[cfg(not(windows))]
+const STRICT_ALLOWLIST_KEYS: &[&str] = &[
+    "PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "NO_COLOR", "SHELL",
+];
+
+#[cfg(not(windows))]
+const STANDARD_EXTRA_ALLOWLIST_KEYS: &[&str] = &[
+    "USER",
+    "LOGNAME",
+    "HOME",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "XDG_CACHE_HOME",
+    "CARGO_TERM_COLOR",
+];
+
+/// Returns `true` if `key` matches any known secret, credential, or loader-hijack variable.
+#[must_use]
+pub fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SENSITIVE_ENV_EXACT.iter().any(|exact| upper == *exact)
+        || SENSITIVE_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || SENSITIVE_ENV_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
+
+/// Returns `true` if `key` is explicitly allowlisted for `profile` on the current OS.
+#[must_use]
+pub fn is_allowlisted_env_key(key: &str, profile: SandboxProfile) -> bool {
+    let upper = key.to_ascii_uppercase();
+    match profile {
+        SandboxProfile::Off => true,
+        SandboxProfile::WorkspaceStrict => STRICT_ALLOWLIST_KEYS.contains(&upper.as_str()),
+        SandboxProfile::WorkspaceStandard => {
+            STRICT_ALLOWLIST_KEYS.contains(&upper.as_str())
+                || STANDARD_EXTRA_ALLOWLIST_KEYS.contains(&upper.as_str())
+        }
+    }
+}
+
+/// Filters an iterator of string environment pairs according to `profile`.
+///
+/// - `WorkspaceStandard` / `WorkspaceStrict`: strict allowlist AND `!is_sensitive_env_key`.
+/// - `WorkspaceStrict` on Unix: overrides `HOME` to `workspace_root` when provided.
+/// - `Off`: strips sensitive keys while passing through all other variables.
+#[must_use]
+pub fn collect_sanitized_env<I, K, V>(
+    source: I,
+    profile: SandboxProfile,
+    workspace_root: Option<&Path>,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    let mut out = BTreeMap::new();
+    for (raw_k, raw_v) in source {
+        let key = raw_k.as_ref();
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            continue;
+        }
+        if is_sensitive_env_key(key) {
+            continue;
+        }
+        if profile != SandboxProfile::Off && !is_allowlisted_env_key(key, profile) {
+            continue;
+        }
+        out.insert(key.to_string(), raw_v.as_ref().to_string());
+    }
+
+    #[cfg(not(windows))]
+    if profile == SandboxProfile::WorkspaceStrict
+        && let Some(ws) = workspace_root
+    {
+        out.insert("HOME".to_string(), ws.to_string_lossy().into_owned());
+    }
+    #[cfg(windows)]
+    let _ = workspace_root;
+
+    out
+}
+
+/// Filters an iterator of `OsStr` environment pairs according to `profile`.
+#[must_use]
+pub fn collect_sanitized_env_os<I, K, V>(
+    source: I,
+    profile: SandboxProfile,
+    workspace_root: Option<&Path>,
+) -> BTreeMap<OsString, OsString>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let mut out = BTreeMap::new();
+    for (raw_k, raw_v) in source {
+        let k_os = raw_k.as_ref();
+        let key = k_os.to_string_lossy();
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            continue;
+        }
+        if is_sensitive_env_key(&key) {
+            continue;
+        }
+        if profile != SandboxProfile::Off && !is_allowlisted_env_key(&key, profile) {
+            continue;
+        }
+        out.insert(k_os.to_os_string(), raw_v.as_ref().to_os_string());
+    }
+
+    #[cfg(not(windows))]
+    if profile == SandboxProfile::WorkspaceStrict
+        && let Some(ws) = workspace_root
+    {
+        out.insert(OsString::from("HOME"), ws.as_os_str().to_os_string());
+    }
+    #[cfg(windows)]
+    let _ = workspace_root;
+
+    out
+}
+
+/// Clears `cmd`'s environment and populates it strictly from the current process environment
+/// filtered through `profile`.
+pub fn apply_sandboxed_env(cmd: &mut Command, profile: SandboxProfile, workspace_root: &Path) {
+    apply_sandboxed_env_from_iter(cmd, std::env::vars_os(), profile, workspace_root);
+}
+
+/// Clears `cmd`'s environment and populates it strictly from `source` filtered through `profile`.
+///
+/// Accepting an explicit iterator allows deterministic secret-injection testing without mutating
+/// global process state (`std::env::set_var` is `unsafe` in Rust 2024).
+pub fn apply_sandboxed_env_from_iter<I, K, V>(
+    cmd: &mut Command,
+    source: I,
+    profile: SandboxProfile,
+    workspace_root: &Path,
+) where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let filtered = collect_sanitized_env_os(source, profile, Some(workspace_root));
+    cmd.env_clear();
+    for (k, v) in filtered {
+        cmd.env(k, v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitive_keys_are_detected_case_insensitively() {
+        for key in [
+            "OPENAI_API_KEY",
+            "openai_api_key",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "CUSTOM_SECRET",
+            "DATABASE_URL",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "AXON_INTERNAL_KEY",
+        ] {
+            assert!(is_sensitive_env_key(key), "expected sensitive: {key}");
+        }
+        for key in ["PATH", "LANG", "TERM", "LC_ALL"] {
+            assert!(!is_sensitive_env_key(key), "expected safe: {key}");
+        }
+    }
+
+    #[test]
+    fn allowlist_drops_unlisted_and_sensitive_vars() {
+        let ws = Path::new("/tmp/ws");
+        let vars = vec![
+            ("PATH", "/usr/bin"),
+            ("LANG", "C.UTF-8"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("MY_PRIVATE_VAR", "leak"),
+        ];
+        let strict = collect_sanitized_env(vars, SandboxProfile::WorkspaceStrict, Some(ws));
+        assert!(strict.contains_key("PATH"));
+        assert!(strict.contains_key("LANG"));
+        assert!(!strict.contains_key("OPENAI_API_KEY"));
+        assert!(!strict.contains_key("MY_PRIVATE_VAR"));
+    }
+}
