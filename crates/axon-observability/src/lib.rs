@@ -2,11 +2,13 @@
 
 //! L1 vendor-neutral JSONL trace and rollout audit sink.
 
+mod audit_reconcile;
 mod sink;
 
 #[cfg(test)]
 mod tests;
 
+pub use audit_reconcile::*;
 pub use sink::*;
 
 use std::collections::BTreeMap;

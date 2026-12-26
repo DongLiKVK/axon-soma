@@ -9,6 +9,10 @@ use axon_protocol::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod reconcile;
+
+pub use reconcile::*;
+
 /// Default maximum number of per-call usage records retained in [`BudgetLedger`].
 pub const DEFAULT_MAX_CALL_HISTORY: usize = 500;
 
@@ -263,6 +267,16 @@ impl BudgetLedger {
     #[must_use]
     pub fn call_history(&self) -> &[CallUsageRecord] {
         &self.call_history
+    }
+
+    /// Reconciles recorded per-call usage against an external vendor billing export.
+    #[must_use]
+    pub fn reconcile_external_bill(
+        &self,
+        rows: &[ExternalBillRow],
+        config: &ReconcileConfig,
+    ) -> BillReconciliationReport {
+        reconcile_call_usage(&self.call_history, rows, config)
     }
 
     /// Sets the maximum number of retained call history records (clamped to `>= 1`),
