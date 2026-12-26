@@ -1,6 +1,18 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use tokio::sync::mpsc;
+
+use crate::commands::{
+    execute_command, execute_perm_command, expand_at_file_refs, parse_perm_command,
+    refresh_workspace_files_cache,
+};
+use crate::runner::{attach_existing_session, now_ms};
+use crate::{
+    AppState, ApprovalKeyAction, BridgeHttpClient, CtrlCAction, EscAction, FeedKind,
+    KEYBOARD_SHORTCUTS_CHEATSHEET, PlanReviewKeyAction, RewindPickerState, SidebarPanel,
+    SlashCommand, render, route_approval_key, route_plan_review_key,
+};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
@@ -14,18 +26,6 @@ use soma_core::{
     ApprovalScope, BridgeEvent, ResolveApprovalRequest, ResolvePlanReviewRequest,
     RewindSessionRequest, SubmitTurnRequest,
 };
-use soma_tui::{
-    AppState, ApprovalKeyAction, BridgeHttpClient, CtrlCAction, EscAction, FeedKind,
-    KEYBOARD_SHORTCUTS_CHEATSHEET, PlanReviewKeyAction, RewindPickerState, SidebarPanel,
-    SlashCommand, render, route_approval_key, route_plan_review_key,
-};
-use tokio::sync::mpsc;
-
-use crate::commands::{
-    execute_command, execute_perm_command, expand_at_file_refs, parse_perm_command,
-    refresh_workspace_files_cache,
-};
-use crate::{attach_existing_session, now_ms};
 
 struct TerminalGuard;
 
@@ -644,7 +644,7 @@ async fn handle_key_event(
             return dispatch_submitted_input(client, state, raw, act_tx).await;
         }
         (_, KeyCode::Tab) => {
-            if soma_tui::extract_trailing_at_fragment(state.composer.text()).is_some() {
+            if crate::extract_trailing_at_fragment(state.composer.text()).is_some() {
                 if state.workspace_files_cache.is_none() {
                     refresh_workspace_files_cache(client, state).await;
                 }

@@ -22,6 +22,8 @@ exclude = ["packaging/tauri"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+homepage = "https://axonsoma.com"
+repository = "https://github.com/DongLiKVK/axon-soma"
 license-file = "LICENSE"
 
 [workspace.lints.rust]

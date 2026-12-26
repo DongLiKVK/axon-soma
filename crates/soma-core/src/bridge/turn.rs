@@ -658,10 +658,7 @@ impl SessionBridge {
                                 | GatewayApiFormat::GeminiNative
                         )
                     })) {
-                let mut names: Vec<String> =
-                    self.ops.all_schemas().into_iter().map(|s| s.name).collect();
-                names.extend(self.mcp.all_schemas().into_iter().map(|s| s.name));
-                names
+                self.resolve_tool_names_for_mode(&active.activated_tools)
             } else {
                 requested_tool_names
             };

@@ -54,7 +54,7 @@ jobs:
     needs: ci-gate
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 45
     defaults:
       run:
@@ -153,12 +153,12 @@ jobs:
             cargo tauri build --bundles nsis,msi
           }
 
-      - name: Build standalone soma-tui.exe
-        run: cargo build --release --locked -p soma-tui
+      - name: Build standalone soma, soma-core, and soma-tui binaries
+        run: cargo build --release --locked -p soma-core -p soma-tui
 
-      - name: Collect release artifacts and SHA256SUMS.txt
+      - name: Collect Windows release artifacts
         run: |
-          $dist = Join-Path $PWD "dist-release"
+          $dist = Join-Path $PWD "dist-windows"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
           $nsisFiles = Get-ChildItem -Path "packaging/tauri/target/release/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue
@@ -172,23 +172,167 @@ jobs:
           Copy-Item -Path $nsisFiles.FullName -Destination $dist -Force
           Copy-Item -Path $msiFiles.FullName  -Destination $dist -Force
 
+          $cliZip = Join-Path $dist "axon-soma-cli-$($env:APP_VERSION)-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path @(
+            "target/release/soma.exe",
+            "target/release/soma-core.exe",
+            "target/release/soma-tui.exe",
+            "LICENSE",
+            "docs/RELEASE-INSTALL.md"
+          ) -DestinationPath $cliZip -Force
+
           $tuiZip = Join-Path $dist "axon-soma-tui-$($env:APP_VERSION)-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path @("target/release/soma-tui.exe", "LICENSE", "docs/RELEASE-INSTALL.md") -DestinationPath $tuiZip -Force
 
-          $sums = @()
-          foreach ($f in (Get-ChildItem -Path $dist -File | Sort-Object Name)) {
-            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            $sums += "$hash  $($f.Name)"
-          }
-          Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Value ($sums -join "`n") -Encoding utf8
           Get-ChildItem -Path $dist -File | Format-Table Name, Length
-          Get-Content -Path (Join-Path $dist "SHA256SUMS.txt")
 
-      - name: Upload workflow artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: axon-soma-windows-${{ env.APP_VERSION }}
-          path: dist-release/*
+          name: dist-windows
+          path: dist-windows/*
+          if-no-files-found: error
+
+  release-linux:
+    needs: ci-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          VERSION="$(python3 -c "import json, pathlib; print(json.loads(pathlib.Path('packaging/tauri/tauri.conf.json').read_text(encoding='utf-8'))['version'])")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${INPUT_VERSION_OVERRIDE}" ]]; then
+            VERSION="${INPUT_VERSION_OVERRIDE}"
+          fi
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Build Linux x86_64 CLI binaries
+        run: cargo build --release --locked -p soma-core -p soma-tui
+
+      - name: Package Linux tar.gz
+        run: |
+          mkdir -p dist-linux stage-linux
+          cp target/release/soma target/release/soma-core target/release/soma-tui LICENSE docs/RELEASE-INSTALL.md stage-linux/
+          tar -czf "dist-linux/axon-soma-cli-${APP_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C stage-linux .
+          rm -rf stage-linux
+          ls -lh dist-linux/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist-linux/*
+          if-no-files-found: error
+
+  release-macos:
+    needs: ci-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          VERSION="$(python3 -c "import json, pathlib; print(json.loads(pathlib.Path('packaging/tauri/tauri.conf.json').read_text(encoding='utf-8'))['version'])")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${INPUT_VERSION_OVERRIDE}" ]]; then
+            VERSION="${INPUT_VERSION_OVERRIDE}"
+          fi
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Build macOS CLI binaries (${{ matrix.target }})
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p soma-core -p soma-tui
+
+      - name: Package macOS tar.gz (${{ matrix.target }})
+        run: |
+          mkdir -p dist-macos stage-macos
+          cp "target/${{ matrix.target }}/release/soma" \
+             "target/${{ matrix.target }}/release/soma-core" \
+             "target/${{ matrix.target }}/release/soma-tui" \
+             LICENSE docs/RELEASE-INSTALL.md stage-macos/
+          tar -czf "dist-macos/axon-soma-cli-${APP_VERSION}-${{ matrix.target }}.tar.gz" -C stage-macos .
+          rm -rf stage-macos
+          ls -lh dist-macos/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.target }}
+          path: dist-macos/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [release-windows, release-linux, release-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        env:
+          INPUT_VERSION_OVERRIDE: ${{ inputs.version_override }}
+        run: |
+          VERSION="$(python3 -c "import json, pathlib; print(json.loads(pathlib.Path('packaging/tauri/tauri.conf.json').read_text(encoding='utf-8'))['version'])")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "${INPUT_VERSION_OVERRIDE}" ]]; then
+            VERSION="${INPUT_VERSION_OVERRIDE}"
+          fi
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-staging
+
+      - name: Assemble unified release directory and SHA256SUMS.txt
+        run: |
+          mkdir -p dist-all
+          find dist-staging -type f -exec cp {} dist-all/ \;
+          cp packaging/install.ps1 dist-all/install.ps1
+          cp packaging/install.sh dist-all/install.sh
+          chmod 0755 dist-all/install.sh
+          (
+            cd dist-all
+            LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+          ls -lh dist-all/
+          cat dist-all/SHA256SUMS.txt
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-soma-all-${{ env.APP_VERSION }}
+          path: dist-all/*
           if-no-files-found: error
 
       - name: Create Draft GitHub Release (tag pushes only)
@@ -196,42 +340,37 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          $signingBanner = if ($env:SIGNING_STATUS -eq "signed") {
-            "> **代码签名状态**：已使用 Windows Authenticode 证书签名（SHA-256 时间戳）。"
-          } else {
-            "> **未签名测试包（Unsigned Pre-release Build）**：本版本未配置 Windows 代码签名证书，安装时 Windows SmartScreen 可能提示未知发布者；请先核对下方 ``SHA256SUMS.txt``。"
-          }
-          $fileList = (Get-ChildItem -Path "dist-release" -File | Sort-Object Name | ForEach-Object { "- ``$($_.Name)`` ($($_.Length) bytes)" }) -join "`n"
-          $notes = @"
-          ## Axon Soma $tag
+          TAG="${GITHUB_REF_NAME}"
+          NOTES="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## Axon Soma ${TAG}"
+            echo ""
+            echo "Website: https://axonsoma.com"
+            echo ""
+            echo "### One-Line Install"
+            echo ""
+            echo "**Windows (PowerShell):**"
+            echo '```powershell'
+            echo "irm https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.ps1 | iex"
+            echo '```'
+            echo ""
+            echo "**macOS / Linux:**"
+            echo '```bash'
+            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.sh | bash"
+            echo '```'
+            echo ""
+            echo "### Artifacts"
+            (cd dist-all && LC_ALL=C ls -1 | sort | while read -r f; do
+              sz="$(wc -c < "${f}" | tr -d ' ')"
+              echo "- \`${f}\` (${sz} bytes)"
+            done)
+            echo ""
+            echo "Verify SHA-256 digests against \`SHA256SUMS.txt\` before installing."
+            echo "See [docs/RELEASE-INSTALL.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/RELEASE-INSTALL.md) for quick start instructions."
+          } > "${NOTES}"
 
-          $signingBanner
-
-          ### 产物清单
-          $fileList
-
-          ### 校验与安装
-          1. 在 PowerShell 中校验哈希：
-             ``````powershell
-             Get-FileHash .\<安装包文件名> -Algorithm SHA256
-             Get-Content .\SHA256SUMS.txt
-             ``````
-          2. 安装 NSIS ``.exe``（推荐，当前用户目录免管理员）或 ``.msi``，或解压独立终端 ``soma-tui.exe``。
-          3. 上手指南见仓库 [docs/RELEASE-INSTALL.md](https://github.com/$($env:GITHUB_REPOSITORY)/blob/$tag/docs/RELEASE-INSTALL.md)。
-          "@
-          Set-Content -Path $notesPath -Value $notes -Encoding utf8
-
-          $ghArgs = @(
-            "release", "create", $tag,
-            "--draft",
-            "--title", "Axon Soma $tag",
-            "--notes-file", $notesPath
-          )
-          if ($env:SIGNING_STATUS -ne "signed" -or $tag -match "-") {
-            $ghArgs += "--prerelease"
-          }
-          $assets = (Get-ChildItem -Path "dist-release" -File).FullName
-          $ghArgs += $assets
-          & gh @ghArgs
+          GH_ARGS=(release create "${TAG}" --draft --title "Axon Soma ${TAG}" --notes-file "${NOTES}")
+          if [[ "${TAG}" == *-* ]]; then
+            GH_ARGS+=(--prerelease)
+          fi
+          gh "${GH_ARGS[@]}" dist-all/*

@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose an improvement to Axon Soma CLI, TUI, Desktop, tools, or migration.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow or pain point are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal behavior, CLI flag, or UI flow.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - "CLI & Onboarding"
+        - "Progressive Tools / MCP / LSP"
+        - "Claude Code Migration"
+        - "Sandbox & Approvals"
+        - "TUI / Desktop Workbench"
+        - "Docs & Installers"

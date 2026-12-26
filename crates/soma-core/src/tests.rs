@@ -2516,6 +2516,7 @@ async fn mcp_stdio_readonly_auto_tool_loop_and_offload() {
         })
         .unwrap();
 
+    bridge.set_tool_loading_mode(crate::ToolLoadingMode::Full);
     let out = bridge
         .submit_turn(
             "mcp-ro-s",

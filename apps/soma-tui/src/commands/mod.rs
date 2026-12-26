@@ -3,13 +3,12 @@ mod session;
 mod tools;
 mod workspace;
 
-use soma_core::{InvokeToolRequest, PermissionMode};
-use soma_tui::{
+use crate::runner::now_ms;
+use crate::{
     AppState, BridgeHttpClient, FeedKind, MAX_AT_REF_BYTES, MAX_AT_REFS_PER_TURN, SlashCommand,
     parse_at_file_refs, truncate_utf8_bytes,
 };
-
-use crate::now_ms;
+use soma_core::{InvokeToolRequest, PermissionMode};
 
 pub(crate) async fn refresh_workspace_files_cache(client: &BridgeHttpClient, state: &mut AppState) {
     let session_id = state

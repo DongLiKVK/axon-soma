@@ -1,16 +1,15 @@
 use std::path::Path;
 
+use super::expand_at_file_refs;
+use crate::runner::now_ms;
+use crate::{
+    AppState, BridgeHttpClient, FeedKind, SidebarPanel, SlashCommand, prepare_image_attachment,
+    usage_provenance_badge,
+};
 use soma_core::{
     AttachClientRequest, ConfigureGatewayRequest, CreateSessionRequest, ForkSessionRequest,
     GatewayApiFormat, RewindSessionRequest, SubmitTurnRequest, ViewMode,
 };
-use soma_tui::{
-    AppState, BridgeHttpClient, FeedKind, SidebarPanel, SlashCommand, prepare_image_attachment,
-    usage_provenance_badge,
-};
-
-use super::expand_at_file_refs;
-use crate::now_ms;
 
 pub(super) async fn execute(
     client: &BridgeHttpClient,

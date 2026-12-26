@@ -1,0 +1,29 @@
+name: Benchmark / Model Request
+description: Request support for a model provider or propose a new task for eval_suite_v1.
+title: "[Benchmark/Model]: "
+labels: ["benchmark"]
+body:
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request Type
+      options:
+        - "Add new model/provider preset"
+        - "Add new benchmark task to eval_suite_v1"
+        - "Report HarnessTax / head-to-head result"
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Provider / Model / Task Name
+      placeholder: "e.g. deepseek-reasoner / rust-lifetime-fix"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & Verification Notes
+      description: Do NOT paste API keys. Include wire protocol, pricing reference, or reproducible command.
+    validations:
+      required: true

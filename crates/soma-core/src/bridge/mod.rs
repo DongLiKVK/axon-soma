@@ -15,7 +15,7 @@ pub use memory_evolve::*;
 pub use session_ops::validate_session_id;
 pub use swarm_engine::*;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,8 +50,8 @@ use crate::{
     ExtensionRegistry, GatewayApiFormat, GatewayStatusView, LocalWorkspaceOps, LspConfigV1,
     LspManager, MAX_ALLOWED_AUTO_TOOL_ROUNDS, McpRuntime, PendingToolApproval, PendingUserQuestion,
     PermissionMode, PlanSessionState, SandboxProfile, SessionDetail, SessionSummary,
-    SkillIndexEntry, SomaConfigV1, SomaError, TodoItem, UploadAttachmentRequest, ViewMode,
-    WorkspacePermissionRules,
+    SkillIndexEntry, SomaConfigV1, SomaError, TodoItem, ToolLoadingMode, UploadAttachmentRequest,
+    ViewMode, WorkspacePermissionRules,
 };
 
 pub(super) const BROADCAST_CAPACITY: usize = 128;
@@ -75,7 +75,8 @@ Follow these rules on every task:\n\
 - Use `context_recall` to search or read offloaded/folded Shadow archives (`ingress:*`, `cut:*`, `fold:*`, `fold:index`), and call `compact_context` when prompted by `<live_compact_notice>`.\n\
 - Use `delegate_subagent`, `wait_subagent`, `review_subagent_diff`, and `subagent_status` to delegate isolated tasks (prefers `axon-rs :4771` `free_pool` when available; seamlessly falls back to in-process isolated subagents; `writer` requires `owned_files` and runs in an isolated git worktree).\n\
 - Prefer `glob_files`, `git_status`, and `git_diff` over `run_command` for file discovery and git review; use `lsp_diagnostics`, `lsp_definition`, and `lsp_references` when available.\n\
-- Track multi-step work with `todo_write`, clarify ambiguous requirements with `ask_user`, and use `enter_plan_mode` / `submit_plan` before risky multi-file edits.";
+- Track multi-step work with `todo_write`, clarify ambiguous requirements with `ask_user`, and use `enter_plan_mode` / `submit_plan` before risky multi-file edits.\n\
+- In progressive tool mode, call `load_tools` to activate extended tools (LSP, git, plan, subagents, background processes, `web_fetch`, `write_file`, `load_skill`, context, or MCP) on demand.";
 
 /// Configuration for opening a [`SessionBridge`].
 #[derive(Debug, Clone)]
@@ -114,6 +115,7 @@ pub(super) struct ActiveSession {
     pub(super) pending_question: Option<PendingUserQuestion>,
     pub(super) plan_state: PlanSessionState,
     pub(super) session_grants: Vec<approvals::SessionApprovalGrant>,
+    pub(super) activated_tools: BTreeSet<String>,
 }
 
 impl ActiveSession {
@@ -290,6 +292,7 @@ pub struct SessionBridge {
     pub(super) subagent_jobs: Arc<RwLock<BTreeMap<String, TrackedSubagentJob>>>,
     pub(super) subagent_notify: Arc<tokio::sync::Notify>,
     pub(super) owned_files_allowlist: RwLock<Option<Vec<String>>>,
+    pub(super) tool_loading_mode: RwLock<ToolLoadingMode>,
 }
 
 impl Drop for SessionBridge {
@@ -525,6 +528,7 @@ impl SessionBridge {
             subagent_jobs: Arc::new(RwLock::new(BTreeMap::new())),
             subagent_notify: Arc::new(tokio::sync::Notify::new()),
             owned_files_allowlist: RwLock::new(None),
+            tool_loading_mode: RwLock::new(resolved_cfg.config.tool_loading_mode),
         };
         bridge.reconcile_mcp_runtime();
         Ok(bridge)
@@ -758,7 +762,79 @@ impl SessionBridge {
         Ok(())
     }
 
+    /// Returns the configured tool schema loading mode (`progressive` or `full`).
+    #[must_use]
+    pub fn tool_loading_mode(&self) -> ToolLoadingMode {
+        *self.tool_loading_mode.read()
+    }
+
+    /// Updates the runtime tool schema loading mode (`progressive` or `full`).
+    pub fn set_tool_loading_mode(&self, mode: ToolLoadingMode) {
+        *self.tool_loading_mode.write() = mode;
+    }
+
+    /// Returns the sorted list of extended tools dynamically activated in `session_id`.
+    pub fn session_activated_tools(&self, session_id: &str) -> Result<Vec<String>, SomaError> {
+        session_ops::validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(active.activated_tools.iter().cloned().collect())
+    }
+
+    /// Computes the deterministic ordered tool name list exposed to the model for `session_id`.
+    pub fn effective_tool_names_for_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, SomaError> {
+        session_ops::validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let activated = {
+            let sessions = self.sessions.read();
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            active.activated_tools.clone()
+        };
+        Ok(self.resolve_tool_names_for_mode(&activated))
+    }
+
+    pub(super) fn resolve_tool_names_for_mode(&self, activated: &BTreeSet<String>) -> Vec<String> {
+        let mode = *self.tool_loading_mode.read();
+        let mut all_registered = BTreeSet::new();
+        for schema in self.ops.all_schemas() {
+            all_registered.insert(schema.name);
+        }
+        for schema in self.mcp.all_schemas() {
+            all_registered.insert(schema.name);
+        }
+
+        match mode {
+            ToolLoadingMode::Full => all_registered.into_iter().collect(),
+            ToolLoadingMode::Progressive => {
+                let mut out =
+                    Vec::with_capacity(crate::PROGRESSIVE_CORE_TOOLS.len() + activated.len());
+                let mut seen = BTreeSet::new();
+                for &core_name in crate::PROGRESSIVE_CORE_TOOLS {
+                    if all_registered.contains(core_name) && seen.insert(core_name.to_string()) {
+                        out.push(core_name.to_string());
+                    }
+                }
+                // `activated` is a BTreeSet, so appended extended tools are always sorted deterministically.
+                for name in activated {
+                    if all_registered.contains(name.as_str()) && seen.insert(name.clone()) {
+                        out.push(name.clone());
+                    }
+                }
+                out
+            }
+        }
+    }
+
     fn apply_w2b_runtime_config(&self, config: &SomaConfigV1) {
+        *self.tool_loading_mode.write() = config.tool_loading_mode;
         *self.auto_memory_recall.write() = crate::AutoMemoryRecallConfig {
             enabled: config.auto_memory_recall,
             max_hits: config

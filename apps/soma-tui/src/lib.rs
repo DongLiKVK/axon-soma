@@ -4,10 +4,13 @@
 
 mod app;
 mod client;
+mod commands;
 mod composer;
 mod diff;
+mod event_loop;
 mod palette;
 mod refs;
+mod runner;
 mod ui;
 mod ux;
 
@@ -20,6 +23,7 @@ pub use composer::*;
 pub use diff::*;
 pub use palette::*;
 pub use refs::*;
+pub use runner::{TuiLaunchOptions, run_tui};
 pub use ui::*;
 pub use ux::*;
 

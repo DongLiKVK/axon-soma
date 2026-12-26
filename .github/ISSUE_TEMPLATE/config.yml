@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Axon Soma Website & Docs
+    url: https://axonsoma.com
+    about: Product overview, quick start guides, and release updates.
+  - name: Release Downloads & Installers
+    url: https://github.com/DongLiKVK/axon-soma/releases
+    about: Download signed/checksummed installers for Windows, macOS, and Linux.

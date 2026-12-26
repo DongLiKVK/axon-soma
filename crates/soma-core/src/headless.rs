@@ -1095,6 +1095,7 @@ where
     if let Some(rounds) = effective_max_rounds {
         bridge.set_max_auto_tool_rounds(rounds);
     }
+    bridge.set_tool_loading_mode(resolved.config.tool_loading_mode);
 
     // Apply --allowed-tools / --disallowed-tools strictly through WorkspacePermissionRules.
     let allowed_set: Vec<String> = args

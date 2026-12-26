@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
+default-run = "soma-tui"
+
+[[bin]]
+name = "soma-tui"
+path = "src/main.rs"
+
+[[bin]]
+name = "soma"
+path = "src/bin/soma.rs"
 
 [lints]
 workspace = true

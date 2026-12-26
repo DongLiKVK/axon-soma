@@ -581,6 +581,7 @@ impl SessionBridge {
             "compact_context" => {
                 Some(self.exec_compact_context(session_id, &call.arguments, timestamp_ms))
             }
+            "load_tools" => Some(self.exec_load_tools(session_id, &call.arguments)),
             "todo_write" => Some(self.exec_todo_write(session_id, &call.arguments)),
             "ask_user" => Some(self.exec_ask_user(session_id, call, timestamp_ms)),
             "enter_plan_mode" => Some(self.exec_enter_plan_mode(session_id, &call.arguments)),
@@ -604,6 +605,135 @@ impl SessionBridge {
             }
             _ => None,
         }
+    }
+
+    fn exec_load_tools(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let ops_view = BridgeOpsView {
+            workspace: self.ops.as_ref(),
+            mcp: self.mcp.as_ref(),
+        };
+        let requested_names: Vec<String> = args
+            .get("names")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let query = args
+            .get("query")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let list_all = args
+            .get("list_all")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || (requested_names.is_empty() && query.is_none());
+
+        let mut candidates = std::collections::BTreeSet::new();
+        for name in &requested_names {
+            candidates.insert(name.clone());
+        }
+        let mut matched_entries = Vec::new();
+        if let Some(q) = query {
+            let found = ops_view
+                .search_tools(q)
+                .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
+            for entry in found {
+                candidates.insert(entry.name.clone());
+                matched_entries.push(entry);
+            }
+        }
+
+        let mut newly_activated = Vec::new();
+        let mut already_active = Vec::new();
+        let mut unknown_names = Vec::new();
+        let mut valid_to_activate = std::collections::BTreeSet::new();
+        for name in candidates {
+            match ops_view.load_schemas(std::slice::from_ref(&name)) {
+                Ok(_) => {
+                    if crate::PROGRESSIVE_CORE_TOOLS.contains(&name.as_str()) {
+                        already_active.push(name);
+                    } else {
+                        valid_to_activate.insert(name);
+                    }
+                }
+                Err(_) => {
+                    unknown_names.push(name);
+                }
+            }
+        }
+
+        let active_extended_tools: Vec<String> = {
+            let mut sessions = self.sessions.write();
+            let active = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            for name in valid_to_activate {
+                if active.activated_tools.insert(name.clone()) {
+                    newly_activated.push(name);
+                } else {
+                    already_active.push(name);
+                }
+            }
+            active.activated_tools.iter().cloned().collect()
+        };
+
+        let catalog_entries: Vec<ToolDirectoryEntry> = if list_all {
+            let all = ops_view
+                .list_directory()
+                .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
+            all.into_iter()
+                .filter(|entry| {
+                    !crate::PROGRESSIVE_CORE_TOOLS.contains(&entry.name.as_str())
+                        && !active_extended_tools.iter().any(|a| a == &entry.name)
+                })
+                .collect()
+        } else {
+            let mut by_name = std::collections::BTreeMap::new();
+            for entry in matched_entries {
+                by_name.insert(entry.name.clone(), entry);
+            }
+            by_name.into_values().collect()
+        };
+        let catalog: Vec<serde_json::Value> = catalog_entries
+            .into_iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "name": entry.name,
+                    "access_mode": entry.access_mode,
+                    "summary": entry.summary,
+                })
+            })
+            .collect();
+
+        let preview = serde_json::to_string_pretty(&serde_json::json!({
+            "newly_activated": newly_activated,
+            "already_active": already_active,
+            "active_extended_tools": active_extended_tools,
+            "unknown_names": unknown_names,
+            "catalog": catalog,
+        }))
+        .unwrap_or_default();
+
+        Ok(ToolExecutionOutput {
+            ok: true,
+            output_preview: preview,
+            offloaded_handle: None,
+            unified_diff: None,
+            error: None,
+            duration_ms: 0,
+            sandbox_probe: None,
+        })
     }
 
     fn exec_todo_write(
@@ -1271,6 +1401,7 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
         tool_name,
         "context_recall"
             | "compact_context"
+            | "load_tools"
             | "todo_write"
             | "ask_user"
             | "lsp_diagnostics"

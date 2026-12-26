@@ -1,12 +1,11 @@
-use axon_memory::{MemoryQuery, MemoryScope};
-use axon_protocol::TrustTier;
-use soma_core::{ResolvePlanReviewRequest, SetModelTierRequest, WriteMemoryRequest};
-use soma_tui::{
+use crate::runner::now_ms;
+use crate::{
     AppState, BridgeHttpClient, FeedKind, KEYBOARD_SHORTCUTS_CHEATSHEET, SlashCommand,
     append_autonomy_doctor_lines, format_doctor_report_v3, format_setup_guide, model_tier_label,
 };
-
-use crate::now_ms;
+use axon_memory::{MemoryQuery, MemoryScope};
+use axon_protocol::TrustTier;
+use soma_core::{ResolvePlanReviewRequest, SetModelTierRequest, WriteMemoryRequest};
 
 pub(super) async fn execute(
     client: &BridgeHttpClient,

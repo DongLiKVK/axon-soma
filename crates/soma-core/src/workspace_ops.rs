@@ -1066,6 +1066,19 @@ pub fn build_unified_diff(path: &str, old_text: &str, new_text: &str) -> String 
     build_multi_hunk_unified_diff(path, old_text, new_text, 3)
 }
 
+/// Core built-in tools plus `load_tools` loaded on Round 1 under progressive tool loading.
+pub const PROGRESSIVE_CORE_TOOLS: &[&str] = &[
+    "list_files",
+    "read_file",
+    "list_symbols",
+    "glob_files",
+    "search_text",
+    "edit_file",
+    "multi_replace",
+    "run_command",
+    "load_tools",
+];
+
 fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirectoryEntry>) {
     let specs = vec![
         (
@@ -1717,6 +1730,27 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 "subagent".to_string(),
                 "diff".to_string(),
                 "review".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "load_tools".to_string(),
+                description: "Discover and activate extended built-in or MCP tools (LSP, git, plan, subagents, bg, web_fetch, write_file, load_skill, context) on demand.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "names": { "type": "array", "items": { "type": "string" } },
+                        "query": { "type": "string" },
+                        "list_all": { "type": "boolean" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "tools".to_string(),
+                "schema".to_string(),
+                "discovery".to_string(),
             ],
         ),
     ];

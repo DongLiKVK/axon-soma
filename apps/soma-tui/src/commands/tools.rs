@@ -1,7 +1,6 @@
+use crate::runner::now_ms;
+use crate::{AppState, BridgeHttpClient, FeedKind, SlashCommand};
 use soma_core::{ApprovalScope, InvokeToolRequest, ResolveApprovalRequest};
-use soma_tui::{AppState, BridgeHttpClient, FeedKind, SlashCommand};
-
-use crate::now_ms;
 
 pub(super) async fn execute(
     client: &BridgeHttpClient,

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,6 +112,7 @@ impl SessionBridge {
             pending_question: None,
             plan_state: PlanSessionState::Idle,
             session_grants: Vec::new(),
+            activated_tools: BTreeSet::new(),
         };
         let summary = active.summary();
         let model_id = summary.model_id.clone();
@@ -603,7 +604,7 @@ impl SessionBridge {
         if new_path.exists() || self.sessions.read().contains_key(&req.new_session_id) {
             return Err(SomaError::SessionAlreadyExists(req.new_session_id));
         }
-        let (forked_ledger, view_mode, permission_mode, model_id) = {
+        let (forked_ledger, view_mode, permission_mode, model_id, activated_tools) = {
             let sessions = self.sessions.read();
             let active = sessions
                 .get(session_id)
@@ -613,7 +614,13 @@ impl SessionBridge {
                     .ledger
                     .fork_up_to_turn(req.target_turn, &req.new_session_id, new_path)?;
             let model_id = forked.snapshot().model_id.clone();
-            (forked, active.view_mode, active.permission_mode, model_id)
+            (
+                forked,
+                active.view_mode,
+                active.permission_mode,
+                model_id,
+                active.activated_tools.clone(),
+            )
         };
         let trace = JsonlTraceSink::create_new(
             self.traces_dir
@@ -664,6 +671,7 @@ impl SessionBridge {
             pending_question: None,
             plan_state: PlanSessionState::Idle,
             session_grants: Vec::new(),
+            activated_tools,
         };
         let summary = active.summary();
         self.sessions.write().insert(req.new_session_id, active);
@@ -1057,6 +1065,7 @@ impl SessionBridge {
             pending_question: None,
             plan_state: PlanSessionState::Idle,
             session_grants: Vec::new(),
+            activated_tools: BTreeSet::new(),
         };
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);

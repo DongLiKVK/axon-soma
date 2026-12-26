@@ -1,8 +1,41 @@
 # Axon Soma
 
-Pure-Rust, same-core dual-surface client for **AXON** — combining a native terminal UI (`ratatui`) and a high-craft Tauri desktop workbench (with in-window **Studio ↔ Geek TUI** view switching) over one shared local session bridge (`soma-core`).
+Pure-Rust, same-core dual-surface client for **AXON** — combining a unified `soma` CLI, a native terminal UI (`ratatui`), and a high-craft Tauri desktop workbench (with in-window **Studio ↔ Geek TUI** view switching) over one shared local session bridge (`soma-core`).
+
+Website: https://axonsoma.com · Issues: https://github.com/DongLiKVK/axon-soma/issues
 
 > Always use the full product name **Axon Soma** (repository `axon-soma`) to avoid collision with unrelated `soma` projects.
+
+## One-Line Install
+
+**Windows (PowerShell, no admin required):**
+
+```powershell
+irm https://github.com/DongLiKVK/axon-soma/releases/latest/download/install.ps1 | iex
+```
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://github.com/DongLiKVK/axon-soma/releases/latest/download/install.sh | bash
+```
+
+Both installers verify `SHA256SUMS.txt` before extracting and support `SOMA_VERSION` and `SOMA_MIRROR_URL`. See [docs/RELEASE-INSTALL.md](docs/RELEASE-INSTALL.md) for details and desktop `.exe`/`.msi` installers.
+
+## Unified `soma` CLI
+
+```bash
+soma                          # Launch native embedded TUI (-c, -r [id], --workspace)
+soma -p "summarize src/"      # Headless CI/pipe execution (all soma-core run flags supported)
+git diff | soma -p "review"   # Pipe stdin into headless review
+soma doctor [--json]          # Offline-safe sandbox, gateway, tiers, LSP, :4771, skills/MCP report
+soma migrate --from-claude    # Read-only preview of Claude Code migration (add --apply to write)
+soma daemon                   # Start loopback :4780 local session bridge (alias: serve)
+soma desktop                  # Launch sibling soma-desktop workbench if installed
+soma version [--json]         # Version, protocol version, and LicenseRef-MITNC-1.1
+```
+
+Progressive tool schema loading (`tool_loading_mode = "progressive"`, default) sends only the 8 core workspace tools + `load_tools` on Round 1 and activates LSP/git/plan/subagent/background/MCP tools on demand, cutting first-round tool schema bytes significantly while preserving KV-Cache prefix stability. Override via `.soma/config.json` or `SOMA_TOOL_LOADING_MODE=full`.
 
 ## License
 
@@ -37,7 +70,9 @@ All crates enforce `#![forbid(unsafe_code)]`, `missing_debug_implementations = "
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
-cargo run --locked -p soma-core -- version
+cargo run --locked --offline --bin soma -- version
+cargo run --locked --offline --bin soma -- doctor
+cargo run --locked --offline -p soma-core -- version
 cargo run --locked -p soma-core -- engine-status
 cargo run --locked -p soma-tui -- --embedded --check
 cargo run --locked -p soma-tui -- --embedded

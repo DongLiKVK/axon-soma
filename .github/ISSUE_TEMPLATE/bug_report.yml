@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, incorrect behavior, sandbox error, or CLI/TUI/Desktop issue.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **Axon Soma** (https://axonsoma.com).
+        Please run `soma doctor` and remove any personal tokens or private paths before submitting.
+  - type: input
+    id: version
+    attributes:
+      label: Axon Soma Version
+      description: Output of `soma version`
+      placeholder: "axon-soma v0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Affected Surface
+      options:
+        - "soma CLI (headless -p / run)"
+        - "soma TUI"
+        - "soma-desktop"
+        - "soma daemon / bridge"
+        - "soma migrate --from-claude"
+        - "Installer (install.ps1 / install.sh)"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS & Architecture
+      placeholder: "Windows 11 x86_64 / macOS 15 arm64 / Ubuntu 24.04 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `...`
+        2. Observe `...`
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Sanitized `soma doctor` Output (optional)
+      render: text

@@ -3,7 +3,9 @@
 //! Loopback-only local session bridge daemon and hot-handoff runtime for **Axon Soma**.
 
 mod bridge;
+pub mod cli_router;
 pub mod config;
+pub mod doctor;
 mod engine;
 mod extensions;
 pub mod headless;
@@ -13,6 +15,7 @@ pub mod lsp;
 pub mod lsp_client;
 pub mod mcp_http;
 mod mcp_runtime;
+pub mod migrate;
 pub mod plan_mode;
 pub mod process_manager;
 pub mod sandbox;
@@ -35,10 +38,13 @@ pub use axon_session::{
     WorkspaceCheckpointStore,
 };
 pub use bridge::*;
+pub use cli_router::*;
 pub use config::{
     ConfigSourceReport, LspConfigV1, LspServerOverride, PersistedGatewayConfig, ResolvedConfig,
-    RoutingTiersConfigV1, SomaConfigV1, TierRouteSpecV1, UsdLimit, build_tier_router_from_config,
+    RoutingTiersConfigV1, SomaConfigV1, TierRouteSpecV1, ToolLoadingMode, UsdLimit,
+    build_tier_router_from_config,
 };
+pub use doctor::*;
 pub use engine::*;
 pub use extensions::*;
 pub use hooks_runtime::*;
@@ -46,6 +52,7 @@ pub use lsp::{LspDiagnosticItem, LspServerProbe, LspStatusOverview};
 pub use lsp_client::*;
 pub use mcp_http::McpHttpConfig;
 pub use mcp_runtime::*;
+pub use migrate::*;
 pub use plan_mode::*;
 pub use process_manager::{BackgroundProcessInfo, BackgroundProcessStatus};
 pub use sandbox::{SandboxProbeReport, SandboxProfile};

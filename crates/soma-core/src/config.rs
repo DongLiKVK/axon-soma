@@ -205,6 +205,38 @@ pub struct PersistedGatewayConfig {
     pub thinking_budget_tokens: Option<u64>,
 }
 
+/// Tool schema loading strategy controlling Round 1 prompt overhead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolLoadingMode {
+    /// Load only the 8 core workspace tools plus `load_tools` on Round 1; activate others on demand.
+    #[default]
+    Progressive,
+    /// Load every built-in and MCP tool schema on Round 1.
+    Full,
+}
+
+impl ToolLoadingMode {
+    /// Parses a tool loading mode name (`"progressive"` or `"full"`).
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "progressive" => Some(Self::Progressive),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire/config string for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Progressive => "progressive",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Persistent Soma configuration schema (version 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SomaConfigV1 {
@@ -214,6 +246,8 @@ pub struct SomaConfigV1 {
     pub gateway: Option<PersistedGatewayConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub tool_loading_mode: ToolLoadingMode,
     #[serde(default = "default_sandbox_profile")]
     pub sandbox_profile: String,
     #[serde(default = "default_sandbox_fail_closed")]
@@ -248,6 +282,7 @@ impl Default for SomaConfigV1 {
             version: SOMA_CONFIG_VERSION,
             gateway: None,
             default_permission_mode: None,
+            tool_loading_mode: ToolLoadingMode::default(),
             sandbox_profile: DEFAULT_SANDBOX_PROFILE.to_string(),
             sandbox_fail_closed: true,
             sandbox_endpoint_url: None,
@@ -292,6 +327,8 @@ struct PartialSomaConfigV1 {
     gateway: Option<PersistedGatewayConfig>,
     #[serde(default)]
     default_permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    tool_loading_mode: Option<ToolLoadingMode>,
     #[serde(default)]
     sandbox_profile: Option<String>,
     #[serde(default)]
@@ -698,6 +735,10 @@ fn apply_file_layer(
         config.default_permission_mode = Some(mode);
     }
 
+    if let Some(tool_loading_mode) = layer.tool_loading_mode {
+        config.tool_loading_mode = tool_loading_mode;
+    }
+
     if let Some(profile) = layer
         .sandbox_profile
         .map(|p| p.trim().to_string())
@@ -841,6 +882,18 @@ where
         report
             .env_overrides_applied
             .push("SOMA_PERMISSION_MODE".to_string());
+    }
+
+    if let Some(raw_tool_mode) = lookup_non_empty(env_lookup, "SOMA_TOOL_LOADING_MODE") {
+        let mode = ToolLoadingMode::parse_str(&raw_tool_mode).ok_or_else(|| {
+            SomaError::InvalidRequest(format!(
+                "invalid SOMA_TOOL_LOADING_MODE '{raw_tool_mode}': expected one of progressive, full"
+            ))
+        })?;
+        config.tool_loading_mode = mode;
+        report
+            .env_overrides_applied
+            .push("SOMA_TOOL_LOADING_MODE".to_string());
     }
 
     if let Some(profile) = lookup_non_empty(env_lookup, "SOMA_SANDBOX_PROFILE") {
