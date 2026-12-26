@@ -221,6 +221,30 @@ async fn serves_embedded_ui_assets() {
     assert!(ct.contains("image/svg+xml"));
     assert!(String::from_utf8_lossy(&svg).contains("<svg"));
 
+    let (st, ct, ico) = send_http(addr, Method::GET, "/favicon.ico", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("image/x-icon"));
+    assert!(ico.starts_with(&[0x00, 0x00, 0x01, 0x00]));
+    assert!(ico.len() >= 6);
+    assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 9);
+
+    let (st, ct, png128) = send_http(addr, Method::GET, "/icon-128.png", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("image/png"));
+    assert!(png128.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let (st, ct, png256) = send_http(addr, Method::GET, "/icon-256.png", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("image/png"));
+    assert!(png256.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let (st, ct, manifest) = send_http(addr, Method::GET, "/manifest.webmanifest", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("application/manifest+json"));
+    let manifest_text = String::from_utf8_lossy(&manifest);
+    assert!(manifest_text.contains("/icon-128.png"));
+    assert!(manifest_text.contains("/icon-256.png"));
+
     handle.shutdown();
 }
 
@@ -587,6 +611,20 @@ fn app_window_spec_builds_expected_args() {
     assert!(
         std::path::Path::new(dir_part).is_absolute(),
         "expected absolute --user-data-dir, got: {dir_part}"
+    );
+}
+
+#[test]
+fn write_app_icon_file_writes_embedded_ico() {
+    let tmp = TempDir::new().expect("tempdir");
+    let icon_path = crate::write_app_icon_file(tmp.path()).expect("write icon");
+    assert_eq!(icon_path, tmp.path().join("axon-soma-app.ico"));
+    let written = std::fs::read(&icon_path).expect("read icon");
+    assert_eq!(written, crate::assets::app_icon_ico());
+    assert_eq!(u16::from_le_bytes([written[4], written[5]]), 9);
+    assert_eq!(
+        crate::windows_icon_watcher_path(tmp.path()),
+        tmp.path().join(crate::WINDOWS_ICON_WATCHER_EXE_NAME)
     );
 }
 

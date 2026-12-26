@@ -1,0 +1,193 @@
+#[cfg(windows)]
+pub(super) const WINDOWS_ICON_WATCHER_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$icoPath = $env:SOMA_ICON_PATH
+$profileDir = $env:SOMA_ICON_PROFILE
+$childPid = 0
+[void][int]::TryParse($env:SOMA_ICON_CHILD_PID, [ref]$childPid)
+$parentPid = 0
+[void][int]::TryParse($env:SOMA_ICON_PARENT_PID, [ref]$parentPid)
+if ([string]::IsNullOrWhiteSpace($icoPath) -or -not (Test-Path -LiteralPath $icoPath)) { exit 0 }
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SomaWinIcon {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+    [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    public static void TryEnablePerMonitorDpiV2() {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+    }
+
+    public static List<IntPtr> FindAppWindows(HashSet<uint> targetPids) {
+        var found = new List<IntPtr>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            if (GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (!targetPids.Contains(pid)) return true;
+            var sb = new StringBuilder(64);
+            if (GetClassNameW(hWnd, sb, sb.Capacity) > 0 && sb.ToString() == "Chrome_WidgetWin_1") {
+                found.Add(hWnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    public static uint SafeDpi(IntPtr hWnd) {
+        try {
+            uint d = GetDpiForWindow(hWnd);
+            return d > 0 ? d : 96u;
+        } catch { return 96u; }
+    }
+
+    public static int MetricForDpi(int nIndex, uint dpi) {
+        try {
+            int v = GetSystemMetricsForDpi(nIndex, dpi);
+            if (v > 0) return v;
+        } catch {}
+        return GetSystemMetrics(nIndex);
+    }
+
+    public static IntPtr GetIcon(IntPtr hWnd, int kind) {
+        IntPtr res;
+        SendMessageTimeoutW(hWnd, 0x007F, new IntPtr(kind), IntPtr.Zero, 2, 500, out res);
+        return res;
+    }
+
+    public static void SetIcon(IntPtr hWnd, int kind, IntPtr hIcon) {
+        IntPtr res;
+        SendMessageTimeoutW(hWnd, 0x0080, new IntPtr(kind), hIcon, 2, 1000, out res);
+    }
+}
+"@ | Out-Null
+
+[SomaWinIcon]::TryEnablePerMonitorDpiV2()
+
+function Test-AlivePid([int]$procId) {
+    if ($procId -le 0) { return $false }
+    return $null -ne (Get-Process -Id $procId -ErrorAction SilentlyContinue)
+}
+
+function Normalize-PathToken([string]$s) {
+    if ([string]::IsNullOrEmpty($s)) { return '' }
+    return $s.Replace('/', '\').Replace('"', '').TrimEnd('\').ToLowerInvariant()
+}
+
+$profileNeedle = Normalize-PathToken $profileDir
+
+function Get-TargetPids {
+    $set = New-Object 'System.Collections.Generic.HashSet[uint32]'
+    if ($childPid -gt 0) { [void]$set.Add([uint32]$childPid) }
+    if ($profileNeedle.Length -gt 0) {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue
+        foreach ($p in $procs) {
+            $cmd = Normalize-PathToken $p.CommandLine
+            if ($cmd.Contains("--user-data-dir=$profileNeedle")) {
+                [void]$set.Add([uint32]$p.ProcessId)
+            }
+        }
+    }
+    return $set
+}
+
+$iconCache = @{}
+$windowState = @{}
+$matched = New-Object 'System.Collections.Generic.HashSet[IntPtr]'
+
+function Get-DpiIcons([uint32]$dpi) {
+    if ($iconCache.ContainsKey($dpi)) { return $iconCache[$dpi] }
+    $bigSz = [SomaWinIcon]::MetricForDpi(11, $dpi)
+    $smallSz = [SomaWinIcon]::MetricForDpi(49, $dpi)
+    if ($bigSz -le 0) { $bigSz = 32 }
+    if ($smallSz -le 0) { $smallSz = 16 }
+    $hBig = [SomaWinIcon]::LoadImageW([IntPtr]::Zero, $icoPath, 1, $bigSz, $bigSz, 0x0010)
+    $hSmall = [SomaWinIcon]::LoadImageW([IntPtr]::Zero, $icoPath, 1, $smallSz, $smallSz, 0x0010)
+    $entry = @{ Big = $hBig; Small = $hSmall }
+    $iconCache[$dpi] = $entry
+    return $entry
+}
+
+function Apply-Icons([IntPtr]$hwnd) {
+    $dpi = [SomaWinIcon]::SafeDpi($hwnd)
+    $icons = Get-DpiIcons $dpi
+    if ($icons.Big -ne [IntPtr]::Zero) { [SomaWinIcon]::SetIcon($hwnd, 1, $icons.Big) }
+    if ($icons.Small -ne [IntPtr]::Zero) { [SomaWinIcon]::SetIcon($hwnd, 0, $icons.Small) }
+    $windowState[$hwnd] = @{
+        Dpi = $dpi
+        Big = [SomaWinIcon]::GetIcon($hwnd, 1)
+        Small = [SomaWinIcon]::GetIcon($hwnd, 0)
+    }
+}
+
+try {
+    $discoverStart = Get-Date
+    while (((Get-Date) - $discoverStart).TotalSeconds -lt 15) {
+        if (-not (Test-AlivePid $parentPid) -and $matched.Count -eq 0) { exit 0 }
+        $pids = Get-TargetPids
+        $wins = [SomaWinIcon]::FindAppWindows($pids)
+        foreach ($w in $wins) {
+            if ($matched.Add($w)) { Apply-Icons $w }
+        }
+        if ($matched.Count -gt 0) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($matched.Count -eq 0) { exit 0 }
+
+    $watchStart = Get-Date
+    while ($true) {
+        $alive = New-Object 'System.Collections.Generic.List[IntPtr]'
+        foreach ($w in @($matched)) {
+            if ([SomaWinIcon]::IsWindow($w)) {
+                $alive.Add($w)
+            } else {
+                [void]$matched.Remove($w)
+                $windowState.Remove($w)
+            }
+        }
+        if ($alive.Count -eq 0) { break }
+
+        foreach ($w in $alive) {
+            $dpi = [SomaWinIcon]::SafeDpi($w)
+            $st = $windowState[$w]
+            $curBig = [SomaWinIcon]::GetIcon($w, 1)
+            $curSmall = [SomaWinIcon]::GetIcon($w, 0)
+            if ($null -eq $st -or $st.Dpi -ne $dpi -or $curBig -ne $st.Big -or $curSmall -ne $st.Small) {
+                Apply-Icons $w
+            }
+        }
+
+        if (((Get-Date) - $watchStart).TotalSeconds -lt 5) {
+            Start-Sleep -Milliseconds 250
+        } else {
+            Start-Sleep -Milliseconds 1500
+        }
+    }
+} finally {
+    if ($matched.Count -eq 0) {
+        foreach ($entry in $iconCache.Values) {
+            if ($entry.Big -ne [IntPtr]::Zero) { [void][SomaWinIcon]::DestroyIcon($entry.Big) }
+            if ($entry.Small -ne [IntPtr]::Zero) { [void][SomaWinIcon]::DestroyIcon($entry.Small) }
+        }
+    }
+}
+"#;

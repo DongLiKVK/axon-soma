@@ -24,37 +24,88 @@ PNG_TARGETS: dict[str, int] = {
     "icon.png": 512,
 }
 
-ICO_FRAMES: tuple[int, ...] = (16, 32, 48, 256)
+ICO_FRAMES: tuple[int, ...] = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 
 # Gradient stops from apps/soma-desktop/ui/favicon.svg:
-# x1=12%, y1=8% -> x2=88%, y2=92%
-# 0% #8ab4f8, 55% #6b9bf2, 100% #9aa7f5
-GRAD_P0 = (0.12 * 64.0, 0.08 * 64.0)
-GRAD_P1 = (0.88 * 64.0, 0.92 * 64.0)
+# x1=12%, y1=6% -> x2=88%, y2=94%
+# 0% #7bb5ff, 52% #5b8ff2, 100% #436fe4
+GRAD_P0 = (0.12 * 64.0, 0.06 * 64.0)
+GRAD_P1 = (0.88 * 64.0, 0.94 * 64.0)
 GRAD_DX = GRAD_P1[0] - GRAD_P0[0]
 GRAD_DY = GRAD_P1[1] - GRAD_P0[1]
 GRAD_LEN_SQ = GRAD_DX * GRAD_DX + GRAD_DY * GRAD_DY
 
-STOP_0 = (0x8A, 0xB4, 0xF8)
-STOP_1 = (0x6B, 0x9B, 0xF2)
-STOP_2 = (0x9A, 0xA7, 0xF5)
+STOP_0 = (0x7B, 0xB5, 0xFF)
+STOP_1 = (0x5B, 0x8F, 0xF2)
+STOP_2 = (0x43, 0x6F, 0xE4)
 
-# Vector primitives in 64x64 viewBox coordinates.
-ROUND_RX = 18.0
-STROKE_HALF = 2.6 * 0.5
-SPOKES = (
-    ((32.0, 22.0), (32.0, 14.0)),
-    ((40.6, 37.0), (48.0, 41.5)),
-    ((23.4, 37.0), (16.0, 41.5)),
+SHEEN_CX = 0.28 * 64.0
+SHEEN_CY = 0.18 * 64.0
+SHEEN_R = 0.72 * 64.0
+SHEEN_MAX_ALPHA = 0.20
+
+# Vector primitives in 64x64 viewBox coordinates (Concept #4: Minimalist Neuron).
+ROUND_RX = 16.5
+RING_CENTER = (26.7, 36.8)
+RING_RADIUS = 7.7
+RING_STROKE_HALF = 4.0 * 0.5
+DENDRITE_HALF = 2.9 * 0.5
+DENDRITES = (
+    ((21.6, 30.7), (16.5, 23.5)),
+    ((33.3, 41.1), (40.5, 45.3)),
 )
-RING_CENTER = (32.0, 32.0)
-RING_RADIUS = 9.5
+AXON_HALF = 3.6 * 0.5
+AXON_CTRL = (
+    (32.8, 31.5),
+    (38.4, 27.2),
+    (39.5, 19.7),
+    (47.5, 15.5),
+)
 NODES = (
-    (32.0, 32.0, 3.4),
-    (32.0, 13.0, 2.8),
-    (49.0, 42.0, 2.8),
-    (15.0, 42.0, 2.8),
+    (26.7, 36.8, 3.1),
+    (15.5, 21.9, 2.4),
+    (42.1, 46.4, 2.4),
+    (49.6, 14.4, 3.7),
 )
+
+
+def _cubic_bezier_segments(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    steps: int = 24,
+) -> tuple[tuple[tuple[float, float], tuple[float, float]], ...]:
+    pts: list[tuple[float, float]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        x = (
+            mt * mt * mt * p0[0]
+            + 3.0 * mt * mt * t * p1[0]
+            + 3.0 * mt * t * t * p2[0]
+            + t * t * t * p3[0]
+        )
+        y = (
+            mt * mt * mt * p0[1]
+            + 3.0 * mt * mt * t * p1[1]
+            + 3.0 * mt * t * t * p2[1]
+            + t * t * t * p3[1]
+        )
+        pts.append((x, y))
+    return tuple((pts[i], pts[i + 1]) for i in range(steps))
+
+
+AXON_SEGMENTS = _cubic_bezier_segments(*AXON_CTRL, steps=24)
+# Precompute bounding box for fast rejection inside the 4x4 supersampling loop.
+AXON_MIN_X = min(min(a[0], b[0]) for a, b in AXON_SEGMENTS) - AXON_HALF
+AXON_MAX_X = max(max(a[0], b[0]) for a, b in AXON_SEGMENTS) + AXON_HALF
+AXON_MIN_Y = min(min(a[1], b[1]) for a, b in AXON_SEGMENTS) - AXON_HALF
+AXON_MAX_Y = max(max(a[1], b[1]) for a, b in AXON_SEGMENTS) + AXON_HALF
+GLYPH_MIN_X = min(min(nx - nr for nx, _ny, nr in NODES), RING_CENTER[0] - RING_RADIUS - RING_STROKE_HALF)
+GLYPH_MAX_X = max(max(nx + nr for nx, _ny, nr in NODES), RING_CENTER[0] + RING_RADIUS + RING_STROKE_HALF)
+GLYPH_MIN_Y = min(min(ny - nr for _nx, ny, nr in NODES), RING_CENTER[1] - RING_RADIUS - RING_STROKE_HALF)
+GLYPH_MAX_Y = max(max(ny + nr for _nx, ny, nr in NODES), RING_CENTER[1] + RING_RADIUS + RING_STROKE_HALF)
 
 
 def _clamp01(v: float) -> float:
@@ -75,9 +126,18 @@ def _lerp_color(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) ->
 
 def _gradient_rgb(x: float, y: float) -> tuple[float, float, float]:
     t = _clamp01(((x - GRAD_P0[0]) * GRAD_DX + (y - GRAD_P0[1]) * GRAD_DY) / GRAD_LEN_SQ)
-    if t <= 0.55:
-        return _lerp_color(STOP_0, STOP_1, t / 0.55)
-    return _lerp_color(STOP_1, STOP_2, (t - 0.55) / 0.45)
+    if t <= 0.52:
+        r, g, b = _lerp_color(STOP_0, STOP_1, t / 0.52)
+    else:
+        r, g, b = _lerp_color(STOP_1, STOP_2, (t - 0.52) / 0.48)
+    d = math.hypot(x - SHEEN_CX, y - SHEEN_CY)
+    if d < SHEEN_R:
+        sheen = SHEEN_MAX_ALPHA * (1.0 - d / SHEEN_R)
+        inv = 1.0 - sheen
+        r = r * inv + 255.0 * sheen
+        g = g * inv + 255.0 * sheen
+        b = b * inv + 255.0 * sheen
+    return (r, g, b)
 
 
 def _in_rounded_rect(x: float, y: float) -> bool:
@@ -104,24 +164,34 @@ def _dist_to_segment(px: float, py: float, ax: float, ay: float, bx: float, by: 
 
 
 def _is_white_glyph(x: float, y: float) -> bool:
-    for (ax, ay), (bx, by) in SPOKES:
-        if _dist_to_segment(x, y, ax, ay, bx, by) <= STROKE_HALF:
-            return True
+    if x < GLYPH_MIN_X or x > GLYPH_MAX_X or y < GLYPH_MIN_Y or y > GLYPH_MAX_Y:
+        return False
 
     ring_dist = abs(math.hypot(x - RING_CENTER[0], y - RING_CENTER[1]) - RING_RADIUS)
-    if ring_dist <= STROKE_HALF:
+    if ring_dist <= RING_STROKE_HALF:
         return True
 
     for nx, ny, nr in NODES:
-        if math.hypot(x - nx, y - ny) <= nr:
+        dx = x - nx
+        dy = y - ny
+        if dx * dx + dy * dy <= nr * nr:
             return True
+
+    for (ax, ay), (bx, by) in DENDRITES:
+        if _dist_to_segment(x, y, ax, ay, bx, by) <= DENDRITE_HALF:
+            return True
+
+    if AXON_MIN_X <= x <= AXON_MAX_X and AXON_MIN_Y <= y <= AXON_MAX_Y:
+        for (ax, ay), (bx, by) in AXON_SEGMENTS:
+            if _dist_to_segment(x, y, ax, ay, bx, by) <= AXON_HALF:
+                return True
 
     return False
 
 
 def _render_rgba(size: int) -> bytes:
-    """Render an RGBA bitmap at `size x size` with 4x4 supersampling."""
-    samples = 4
+    """Render an RGBA bitmap at `size x size` with supersampled anti-aliasing."""
+    samples = 6 if size <= 64 else 4
     inv_samples = 1.0 / (samples * samples)
     scale = 64.0 / size
     offsets = tuple((i + 0.5) / samples for i in range(samples))
