@@ -792,6 +792,37 @@ pub async fn route_bridge_request(
             Ok(projection) => json_response(StatusCode::OK, &projection),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "engine", "healthy-slots"]) => {
+            let (role, task_profile) = parse_healthy_slots_query(&query_str);
+            let resp = bridge
+                .healthy_slots(role.as_deref(), task_profile.as_deref())
+                .await;
+            json_response(StatusCode::OK, &resp)
+        }
+        (Method::POST, ["v1", "sessions", id, "plan", "validate-dag"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::ValidatePlanDagRequest>(req).await {
+                Ok(body) => match bridge.validate_session_plan_dag(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "race"]) => match bridge.latest_race_report(id) {
+            Ok(report) => json_response(StatusCode::OK, &report),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "race"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::RaceWorktreeRequest>(req).await {
+                Ok(body) => match bridge.race_worktree_candidates(&id, body).await {
+                    Ok(report) => json_response(StatusCode::OK, &report),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "workspace", "diff"]) => match bridge.workspace_diff() {
             Ok(diff) => json_response(StatusCode::OK, &diff),
             Err(err) => error_response(err),
@@ -904,6 +935,25 @@ fn parse_records_query(query: &str) -> (Option<u64>, usize) {
         }
     }
     (before_seq, limit)
+}
+
+fn parse_healthy_slots_query(query: &str) -> (Option<String>, Option<String>) {
+    let mut role = None;
+    let mut task_profile = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k {
+                "role" => role = Some(val.to_string()),
+                "task_profile" => task_profile = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (role, task_profile)
 }
 
 async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {

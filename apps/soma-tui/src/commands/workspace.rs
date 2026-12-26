@@ -1,5 +1,8 @@
 use crate::runner::now_ms;
-use crate::{AppState, BridgeHttpClient, FeedKind, SlashCommand, parse_engine_jobs};
+use crate::{
+    AppState, BridgeHttpClient, FeedKind, SlashCommand, format_best_of_n_race_report,
+    format_healthy_slots_report, parse_engine_jobs,
+};
 use soma_core::AxonDispatchParams;
 
 pub(super) async fn execute(
@@ -236,6 +239,49 @@ pub(super) async fn execute(
             }
             Err(err) => state.push_feed(FeedKind::Error, "SWARM ERROR", err.to_string()),
         },
+        SlashCommand::Slots => match client.healthy_slots().await {
+            Ok(resp) => {
+                let body = format_healthy_slots_report(&resp);
+                let title = if resp.standalone_mode || !resp.online {
+                    "HEALTHY SLOTS · STANDALONE"
+                } else {
+                    "HEALTHY SLOTS"
+                };
+                state.status_line = if resp.standalone_mode {
+                    "Slots: standalone_mode (:4771 offline)".to_string()
+                } else {
+                    let wr_n = resp.writer.as_ref().map_or(0, |w| w.healthy_slots.len());
+                    let ex_n = resp.writer.as_ref().map_or(0, |w| w.exclude_slots.len());
+                    format!("Slots: {wr_n} healthy writer(s), {ex_n} excluded")
+                };
+                state.healthy_slots = Some(resp);
+                state.push_feed(FeedKind::Engine, title, body);
+            }
+            Err(err) => state.push_feed(FeedKind::Error, "SLOTS ERROR", err.to_string()),
+        },
+        SlashCommand::Race => {
+            let fetched = match client.latest_race_report(session_id).await {
+                Ok(Some(rep)) => {
+                    state.last_race_report = Some(rep.clone());
+                    Some(rep)
+                }
+                Ok(None) => state.last_race_report.clone(),
+                Err(err) => {
+                    if let Some(cached) = state.last_race_report.clone() {
+                        Some(cached)
+                    } else {
+                        state.push_feed(FeedKind::Error, "RACE ERROR", err.to_string());
+                        return;
+                    }
+                }
+            };
+            let body = format_best_of_n_race_report(fetched.as_ref());
+            let diff = fetched
+                .as_ref()
+                .and_then(|r| r.winner_unified_diff.clone())
+                .filter(|d| !d.is_empty());
+            state.push_feed_with_diff(FeedKind::Plan, "BEST-OF-N RACE", body, diff);
+        }
         _ => {}
     }
 }

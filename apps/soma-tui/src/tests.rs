@@ -2246,3 +2246,231 @@ fn doctor_autonomy_lines_and_new_bridge_events() {
     assert!(state.feed.iter().any(|e| e.body.contains("c1 -> promoted")));
     assert!(state.feed.iter().any(|e| e.body.contains("autonomy ok")));
 }
+
+#[test]
+fn w4a_slots_and_race_commands_formatters_and_events() {
+    assert_eq!(SlashCommand::parse("/slots"), Some(SlashCommand::Slots));
+    assert_eq!(SlashCommand::parse("/race"), Some(SlashCommand::Race));
+
+    let catalog = crate::builtin_slash_catalog();
+    assert!(catalog.iter().any(|c| c.command == "/slots"));
+    assert!(catalog.iter().any(|c| c.command == "/race"));
+
+    // Standalone healthy-slots formatting
+    let offline = soma_core::HealthySlotsResponse {
+        online: false,
+        standalone_mode: true,
+        mode: "standalone_mode".to_string(),
+        reason: Some("engine offline".to_string()),
+        writer: None,
+        readonly: None,
+        selected: None,
+        local_coprocessor: None,
+        local_coprocessor_enabled: false,
+        captured_at_ms: 100,
+    };
+    let offline_txt = crate::format_healthy_slots_report(&offline);
+    assert!(offline_txt.contains("standalone_mode"));
+    assert!(offline_txt.contains("engine offline"));
+
+    // Online healthy-slots formatting with exclusions + LAN coprocessor
+    let online = soma_core::HealthySlotsResponse {
+        online: true,
+        standalone_mode: false,
+        mode: "pool_connected".to_string(),
+        reason: None,
+        writer: Some(soma_core::SlotHealthRoutingDecision {
+            role: "writer".to_string(),
+            task_profile: None,
+            healthy_slots: vec![soma_core::ScoredSlotCandidate {
+                slot_id: "w-good".to_string(),
+                role_tier: "free_writer".to_string(),
+                score: 92.5,
+                degraded: false,
+                circuit_state: None,
+                profile: None,
+                reason: "healthy".to_string(),
+            }],
+            exclude_slots: vec!["w-bad".to_string()],
+            exclusions: vec![soma_core::ExcludedSlotRecommendation {
+                slot_id: "w-bad".to_string(),
+                reason: "circuit state Open".to_string(),
+            }],
+            all_degraded_fallback: false,
+            fallback_slots: Vec::new(),
+            diagnostic: "selected 1 healthy writer slot(s)".to_string(),
+        }),
+        readonly: None,
+        selected: None,
+        local_coprocessor: Some(soma_core::LocalCoprocessorSelection {
+            slot_id: "lan-qwen35-9b".to_string(),
+            is_lan_or_local: true,
+            p95_ms: Some(140),
+            success_rate: Some(0.98),
+            reason: "selected healthy LAN readonly coprocessor".to_string(),
+        }),
+        local_coprocessor_enabled: true,
+        captured_at_ms: 200,
+    };
+    let online_txt = crate::format_healthy_slots_report(&online);
+    assert!(online_txt.contains("w-good"));
+    assert!(online_txt.contains("w-bad"));
+    assert!(online_txt.contains("circuit state Open"));
+    assert!(online_txt.contains("lan-qwen35-9b"));
+    assert!(online_txt.contains("LAN/local"));
+
+    // Empty race report formatting
+    let empty_race = crate::format_best_of_n_race_report(None);
+    assert!(empty_race.contains("no Best-of-N race"));
+
+    // Populated Best-of-N race formatting + SSE event handling
+    let winner = soma_core::WorktreeCandidateEvaluation {
+        candidate_id: "cand-min".to_string(),
+        worktree_path: "/tmp/wt-min".to_string(),
+        branch: Some("cand/min".to_string()),
+        slot_id: Some("slot-a".to_string()),
+        model_id: Some("model-a".to_string()),
+        boundary_clean: true,
+        owned_files_violations: Vec::new(),
+        verify_ran: true,
+        verify_ok: true,
+        timed_out: false,
+        exit_code: Some(0),
+        added_lines: 1,
+        removed_lines: 1,
+        total_changed_lines: 2,
+        changed_files: vec!["src/lib.rs".to_string()],
+        untracked_files: Vec::new(),
+        verify_duration_ms: 120,
+        total_duration_ms: 220,
+        verify_output_preview: "ok".to_string(),
+        elimination_reason: None,
+        diff_preview: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-1\n+42\n".to_string(),
+        diff_truncated: false,
+    };
+    let loser = soma_core::WorktreeCandidateEvaluation {
+        candidate_id: "cand-fail".to_string(),
+        worktree_path: "/tmp/wt-fail".to_string(),
+        branch: Some("cand/fail".to_string()),
+        slot_id: Some("slot-b".to_string()),
+        model_id: Some("model-b".to_string()),
+        boundary_clean: true,
+        owned_files_violations: Vec::new(),
+        verify_ran: true,
+        verify_ok: false,
+        timed_out: false,
+        exit_code: Some(1),
+        added_lines: 5,
+        removed_lines: 2,
+        total_changed_lines: 7,
+        changed_files: vec!["src/lib.rs".to_string()],
+        untracked_files: Vec::new(),
+        verify_duration_ms: 80,
+        total_duration_ms: 180,
+        verify_output_preview: "failed".to_string(),
+        elimination_reason: Some("verify command failed (exit_code=1)".to_string()),
+        diff_preview: String::new(),
+        diff_truncated: false,
+    };
+    let report = soma_core::BestOfNSelectionReport {
+        verify_command: "cargo test".to_string(),
+        timeout_ms: 10_000,
+        evaluated_count: 2,
+        auto_merged: false,
+        winner: Some(winner.clone()),
+        winner_unified_diff: Some(winner.diff_preview.clone()),
+        eliminated: vec![loser.clone()],
+        all_candidates: vec![winner, loser],
+    };
+    let race_txt = crate::format_best_of_n_race_report(Some(&report));
+    assert!(race_txt.contains("cand-min"));
+    assert!(race_txt.contains("2 lines"));
+    assert!(race_txt.contains("exit_code=0"));
+    assert!(race_txt.contains("cand-fail"));
+    assert!(race_txt.contains("verify command failed (exit_code=1)"));
+    assert!(race_txt.contains("/apply /tmp/wt-min src/lib.rs --confirm"));
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-w4a");
+    state.apply_bridge_event(BridgeEvent::BestOfNRaceCompleted {
+        session_id: "s1".to_string(),
+        report: report.clone(),
+    });
+    assert_eq!(state.last_race_report, Some(report));
+    assert!(state.feed.iter().any(|e| {
+        e.title == "BEST-OF-N RACE COMPLETED"
+            && e.body.contains("cand-min")
+            && e.diff.as_deref().is_some_and(|d| d.contains("+42"))
+    }));
+
+    state.apply_bridge_event(BridgeEvent::CoprocessorSummaryReady {
+        session_id: "s1".to_string(),
+        call_id: "call_1".to_string(),
+        tool_name: "run_command".to_string(),
+        archive_ref: "ingress:call_1".to_string(),
+        slot_id: "lan-gemma4-e4b".to_string(),
+        summary: "3 warnings, 0 errors".to_string(),
+    });
+    assert!(state.feed.iter().any(|e| {
+        e.title.contains("lan-gemma4-e4b") && e.body.contains("3 warnings, 0 errors")
+    }));
+}
+
+#[tokio::test]
+async fn w4a_tui_http_client_healthy_slots_and_race_roundtrip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .expect("open bridge")
+    .into_shared();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "tui-w4a".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .expect("create session");
+    let handle = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .expect("start server");
+
+    let client = BridgeHttpClient::new(&handle.base_url()).expect("client");
+    let slots = client.healthy_slots().await.expect("healthy_slots");
+    assert!(slots.standalone_mode);
+    assert!(!slots.online);
+
+    let latest = client
+        .latest_race_report("tui-w4a")
+        .await
+        .expect("latest_race");
+    assert!(latest.is_none());
+
+    let dag_res = client
+        .validate_plan_dag(
+            "tui-w4a",
+            &soma_core::ValidatePlanDagRequest {
+                slices: vec![soma_core::PlanParallelSlice {
+                    slice_id: "s1".to_string(),
+                    title: "Edit lib".to_string(),
+                    owned_files: vec!["src/lib.rs".to_string()],
+                    depends_on: Vec::new(),
+                }],
+            },
+        )
+        .await
+        .expect("validate dag");
+    assert!(dag_res.valid);
+
+    handle.shutdown();
+}

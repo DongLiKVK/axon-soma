@@ -260,6 +260,9 @@ impl AxonEngineClient {
         if !params.exclude_slots.is_empty() {
             args["excludeSlots"] = serde_json::json!(params.exclude_slots);
         }
+        if let Some(slot_id) = params.slot_id.filter(|s| !s.trim().is_empty()) {
+            args["slotId"] = serde_json::Value::String(slot_id);
+        }
         self.call_mcp_tool("axon_dispatch", args).await
     }
 

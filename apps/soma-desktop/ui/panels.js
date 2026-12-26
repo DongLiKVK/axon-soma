@@ -150,8 +150,261 @@
       if (ov.swarm) {
         renderSwarmProjection(ov.swarm);
       }
+      refreshHealthySlots();
+      refreshLatestRace();
     } catch {
       applyStandalone();
+      refreshHealthySlots();
+      refreshLatestRace();
+    }
+  }
+
+  async function refreshHealthySlots() {
+    try {
+      const data = await API.getHealthySlots("writer", "");
+      renderHealthySlots(data);
+    } catch {
+      renderHealthySlots({
+        online: false,
+        standalone_mode: true,
+        mode: "standalone_mode",
+        reason: "单机模式（:4771 离线）",
+        local_coprocessor_enabled: false,
+      });
+    }
+  }
+
+  function renderHealthySlots(data) {
+    state.healthySlots = data || null;
+    const modeBadge = $("healthy-slots-mode-badge");
+    const onlineEl = $("healthy-slots-online");
+    const degradedEl = $("healthy-slots-degraded");
+    const cpEl = $("healthy-slots-coprocessor");
+    const list = $("healthy-slots-detail-list");
+
+    const isOnline = Boolean(data && data.online && !data.standalone_mode);
+    if (!isOnline) {
+      if (modeBadge) {
+        modeBadge.className = "badge badge-subtle";
+        modeBadge.textContent = "standalone";
+      }
+      if (onlineEl) onlineEl.textContent = "0";
+      if (degradedEl) degradedEl.textContent = "0";
+      if (cpEl) cpEl.textContent = "单机模式";
+      if (list) {
+        list.replaceChildren(
+          el("div", {
+            className: "empty-hint",
+            text: (data && data.reason) || "单机模式 · 未检测到 :4771，不影响本地对话与工具执行。",
+          })
+        );
+      }
+      return;
+    }
+
+    const w = data.writer || {};
+    const r = data.readonly || {};
+    const healthyCount =
+      (Array.isArray(w.healthy_slots) ? w.healthy_slots.length : 0) +
+      (Array.isArray(r.healthy_slots) ? r.healthy_slots.length : 0);
+    const exclW = Array.isArray(w.exclusions) ? w.exclusions : [];
+    const exclR = Array.isArray(r.exclusions) ? r.exclusions : [];
+    const degradedTotal = exclW.length + exclR.length;
+    const cp = data.local_coprocessor || null;
+
+    if (modeBadge) {
+      modeBadge.className = w.all_degraded_fallback ? "badge badge-amber" : "badge badge-emerald";
+      modeBadge.textContent = w.all_degraded_fallback ? "degraded" : "online";
+    }
+    if (onlineEl) onlineEl.textContent = String(healthyCount);
+    if (degradedEl) degradedEl.textContent = String(degradedTotal);
+    if (cpEl) {
+      cpEl.textContent = cp
+        ? `${cp.slot_id}${cp.is_lan_or_local ? " (LAN)" : ""}`
+        : data.local_coprocessor_enabled
+          ? "未就绪"
+          : "已关闭";
+    }
+    if (!list) return;
+    list.replaceChildren();
+    if (w.all_degraded_fallback && w.diagnostic) {
+      list.appendChild(el("div", { className: "ext-diag", text: w.diagnostic }));
+    }
+    const allHealthy = [
+      ...(Array.isArray(w.healthy_slots) ? w.healthy_slots.map((s) => ({ ...s, role: "W" })) : []),
+      ...(Array.isArray(r.healthy_slots) ? r.healthy_slots.map((s) => ({ ...s, role: "R" })) : []),
+    ];
+    for (const s of allHealthy.slice(0, 6)) {
+      const p95 = s.profile && typeof s.profile.p95_ms === "number" ? ` · ${s.profile.p95_ms}ms` : "";
+      list.appendChild(
+        el("span", {
+          className: "badge badge-emerald mono",
+          text: `${s.role}:${s.slot_id}${p95}`,
+          title: s.reason || "",
+        })
+      );
+    }
+    for (const ex of [...exclW, ...exclR].slice(0, 6)) {
+      list.appendChild(
+        el("span", {
+          className: "badge badge-amber mono",
+          text: `✕ ${ex.slot_id}`,
+          title: ex.reason || "degraded",
+        })
+      );
+    }
+    if (!allHealthy.length && !degradedTotal) {
+      list.appendChild(el("div", { className: "empty-hint", text: "暂未上报槽位健康画像。" }));
+    }
+  }
+
+  async function refreshLatestRace() {
+    if (!state.activeSessionId) return;
+    try {
+      const report = await API.getLatestRace(state.activeSessionId);
+      renderRaceReport(report);
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function renderRaceReport(report) {
+    state.latestRaceReport = report || null;
+    state.raceApplyPreviewed = false;
+    const badge = $("race-status-badge");
+    const grid = $("race-candidates-grid");
+    const diffBox = $("race-winner-diff-box");
+    const actions = $("race-apply-actions");
+    const confirmBtn = $("btn-race-confirm-apply");
+    const resultBox = $("race-apply-result-box");
+
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (resultBox) {
+      resultBox.classList.add("is-hidden");
+      resultBox.textContent = "";
+    }
+
+    if (!report) {
+      if (badge) {
+        badge.className = "badge badge-subtle";
+        badge.textContent = "idle";
+      }
+      if (grid) {
+        grid.replaceChildren(
+          el("div", { className: "empty-hint", text: "当前会话尚无 Best-of-N 竞速记录。" })
+        );
+      }
+      if (diffBox) diffBox.textContent = "暂无获胜 Diff。";
+      if (actions) actions.classList.add("is-hidden");
+      return;
+    }
+
+    const winner = report.winner || null;
+    const eliminated = Array.isArray(report.eliminated) ? report.eliminated : [];
+    if (badge) {
+      badge.className = winner ? "badge badge-emerald" : "badge badge-rose";
+      badge.textContent = winner ? `winner: ${winner.candidate_id}` : "no winner";
+    }
+
+    if (grid) {
+      grid.replaceChildren();
+      const cards = [];
+      if (winner) cards.push({ item: winner, isWinner: true });
+      for (const e of eliminated) cards.push({ item: e, isWinner: false });
+      for (const entry of cards) {
+        const c = entry.item;
+        const cls = entry.isWinner
+          ? "race-candidate-card is-winner"
+          : "race-candidate-card is-eliminated";
+        const tagCls = entry.isWinner ? "badge-emerald" : "badge-rose";
+        const tagText = entry.isWinner ? "获胜" : "淘汰";
+        const exitLabel = c.exit_code === null || c.exit_code === undefined ? "none" : String(c.exit_code);
+        const body = [
+          el("div", { className: "card-head-inline" }, [
+            el("span", { className: "mono", text: c.candidate_id || "cand" }),
+            el("span", { className: `badge ${tagCls}`, text: tagText }),
+          ]),
+          el("div", {
+            className: "mono race-candidate-meta",
+            text: `+${c.added_lines ?? 0} -${c.removed_lines ?? 0} (${c.total_changed_lines ?? 0} 行) · exit=${exitLabel} · ${c.total_duration_ms ?? 0}ms`,
+          }),
+        ];
+        if (c.slot_id) {
+          body.push(el("div", { className: "mono race-candidate-meta", text: `slot: ${c.slot_id}` }));
+        }
+        if (!entry.isWinner && c.elimination_reason) {
+          body.push(
+            el("div", { className: "ext-diag", text: `淘汰原因: ${c.elimination_reason}` })
+          );
+        }
+        grid.appendChild(el("article", { className: cls }, body));
+      }
+    }
+
+    if (diffBox) {
+      diffBox.textContent =
+        (report.winner_unified_diff && report.winner_unified_diff.trim()) ||
+        (winner && winner.diff_preview) ||
+        "无可用 Unified Diff。";
+    }
+    if (actions) {
+      actions.classList.toggle("is-hidden", !winner);
+    }
+  }
+
+  function winnerOwnedFiles(winner) {
+    if (!winner) return [];
+    const changed = Array.isArray(winner.changed_files) ? winner.changed_files : [];
+    const untracked = Array.isArray(winner.untracked_files) ? winner.untracked_files : [];
+    return Array.from(new Set([...changed, ...untracked]));
+  }
+
+  async function previewRaceWinnerApply() {
+    const winner = state.latestRaceReport && state.latestRaceReport.winner;
+    if (!winner) return;
+    const files = winnerOwnedFiles(winner);
+    const resultBox = $("race-apply-result-box");
+    const confirmBtn = $("btn-race-confirm-apply");
+    try {
+      const res = await API.applyWorktree({
+        worktree_path: winner.worktree_path,
+        owned_files: files,
+        confirmed: false,
+      });
+      state.raceApplyPreviewed = true;
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (resultBox) {
+        resultBox.classList.remove("is-hidden");
+        resultBox.textContent = `[${res.status}] ${res.message}\n${res.diff_preview || ""}`;
+      }
+      showToast("已生成合入预览，请核对后点击确认合入");
+    } catch (err) {
+      showToast(`预览合入失败: ${err.message}`, true);
+    }
+  }
+
+  async function confirmRaceWinnerApply() {
+    const winner = state.latestRaceReport && state.latestRaceReport.winner;
+    if (!winner || !state.raceApplyPreviewed) return;
+    const files = winnerOwnedFiles(winner);
+    const resultBox = $("race-apply-result-box");
+    const confirmBtn = $("btn-race-confirm-apply");
+    if (confirmBtn) confirmBtn.disabled = true;
+    try {
+      const res = await API.applyWorktree({
+        worktree_path: winner.worktree_path,
+        owned_files: files,
+        confirmed: true,
+      });
+      if (resultBox) {
+        resultBox.classList.remove("is-hidden");
+        resultBox.textContent = `[${res.status}] ${res.message}`;
+      }
+      showToast(`已显式合入获胜候选 ${winner.candidate_id}`);
+      state.raceApplyPreviewed = false;
+    } catch (err) {
+      if (confirmBtn) confirmBtn.disabled = false;
+      showToast(`确认合入失败: ${err.message}`, true);
     }
   }
 
@@ -1236,6 +1489,12 @@
     setDrawerView,
     setInspectorOpen,
     refreshEngine,
+    refreshHealthySlots,
+    renderHealthySlots,
+    refreshLatestRace,
+    renderRaceReport,
+    previewRaceWinnerApply,
+    confirmRaceWinnerApply,
     refreshLspStatus,
     refreshModelTier,
     refreshEvolvedCandidates,

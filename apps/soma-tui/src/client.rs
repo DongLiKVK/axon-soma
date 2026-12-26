@@ -14,18 +14,20 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use soma_core::{
     AddDiffAnnotationRequest, ApplyWorktreeRequest, AttachClientRequest, AttachmentDetailView,
-    AttachmentMetaView, AxonDispatchParams, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent,
-    ConfigResponseView, ConfigureGatewayRequest, CreateSessionRequest, CustomCommandEntry,
-    DiffAnnotation, ExtensionRecordView, ExtensionsOverview, FeedAnnotationsRequest,
-    FeedAnnotationsResponse, ForkSessionRequest, GatewayStatusView, GitCommitRequest,
-    InvokeToolRequest, InvokeToolResponse, LspStatusOverview, ModelTierView, PendingToolApproval,
-    PermissionMode, PlanReviewItem, PrDraftRequest, PrDraftResponse, ResolveApprovalRequest,
+    AttachmentMetaView, AxonDispatchParams, AxonEngineStatus, BackgroundProcessInfo,
+    BestOfNSelectionReport, BridgeEvent, ConfigResponseView, ConfigureGatewayRequest,
+    CreateSessionRequest, CustomCommandEntry, DiffAnnotation, ExtensionRecordView,
+    ExtensionsOverview, FeedAnnotationsRequest, FeedAnnotationsResponse, ForkSessionRequest,
+    GatewayStatusView, GitCommitRequest, HealthySlotsResponse, InvokeToolRequest,
+    InvokeToolResponse, LspStatusOverview, ModelTierView, PendingToolApproval, PermissionMode,
+    PlanReviewItem, PrDraftRequest, PrDraftResponse, RaceWorktreeRequest, ResolveApprovalRequest,
     ResolvePlanReviewRequest, RewindSessionRequest, RewindSessionResponse, RolloutPage,
     SessionDetail, SessionReflectionReport, SessionSummary, SetModelTierRequest, SkillIndexEntry,
     SomaConfigV1, SubmitTurnRequest, SwarmProjection, SwitchPermissionModeRequest,
     SwitchViewModeRequest, ToggleExtensionRequest, ToolsOverview, TurnOutcome,
-    UploadAttachmentRequest, UsageCallsResponse, ViewMode, WorkspaceActionResponse,
-    WorkspaceCheckpoint, WorkspaceGitStatus, WorkspacePermissionRules, WriteMemoryRequest,
+    UploadAttachmentRequest, UsageCallsResponse, ValidatePlanDagRequest, ValidatePlanDagResponse,
+    ViewMode, WorkspaceActionResponse, WorkspaceCheckpoint, WorkspaceGitStatus,
+    WorkspacePermissionRules, WriteMemoryRequest,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -419,6 +421,36 @@ impl BridgeHttpClient {
 
     pub async fn swarm_projection(&self) -> Result<SwarmProjection, TuiError> {
         self.get_json("/v1/engine/swarm").await
+    }
+
+    pub async fn healthy_slots(&self) -> Result<HealthySlotsResponse, TuiError> {
+        self.get_json("/v1/engine/healthy-slots").await
+    }
+
+    pub async fn validate_plan_dag(
+        &self,
+        session_id: &str,
+        req: &ValidatePlanDagRequest,
+    ) -> Result<ValidatePlanDagResponse, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/plan/validate-dag"), req)
+            .await
+    }
+
+    pub async fn run_race(
+        &self,
+        session_id: &str,
+        req: &RaceWorktreeRequest,
+    ) -> Result<BestOfNSelectionReport, TuiError> {
+        self.post_json(&format!("/v1/sessions/{session_id}/race"), req)
+            .await
+    }
+
+    pub async fn latest_race_report(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BestOfNSelectionReport>, TuiError> {
+        self.get_json(&format!("/v1/sessions/{session_id}/race"))
+            .await
     }
 
     pub async fn lsp_status(&self) -> Result<LspStatusOverview, TuiError> {

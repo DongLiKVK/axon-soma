@@ -174,7 +174,9 @@ pub(crate) async fn execute_command(
         | SlashCommand::Dispatch(_)
         | SlashCommand::EngineRefresh
         | SlashCommand::JobsRefresh
-        | SlashCommand::SwarmRefresh) => {
+        | SlashCommand::SwarmRefresh
+        | SlashCommand::Slots
+        | SlashCommand::Race) => {
             workspace::execute(client, state, &session_id, cmd).await;
             false
         }

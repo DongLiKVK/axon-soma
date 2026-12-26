@@ -560,7 +560,9 @@ impl LocalWorkspaceOps {
             | "lsp_definition"
             | "lsp_references"
             | "enter_plan_mode"
-            | "submit_plan") => (
+            | "submit_plan"
+            | "plan_validate_dag"
+            | "race_worktree_candidates") => (
                 false,
                 String::new(),
                 None,
@@ -1730,6 +1732,95 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 "subagent".to_string(),
                 "diff".to_string(),
                 "review".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "plan_validate_dag".to_string(),
+                description: "Validate a parallel plan execution DAG of slices (owned_files exclusivity, missing deps, cycles, traversal) and return deterministic parallel waves.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["slices"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "slices": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "required": ["slice_id", "title", "owned_files"],
+                                "properties": {
+                                    "slice_id": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "owned_files": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    },
+                                    "depends_on": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "plan".to_string(),
+                "dag".to_string(),
+                "parallel".to_string(),
+                "validate".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "race_worktree_candidates".to_string(),
+                description: "Evaluate 2..=3 isolated git worktree candidates against owned_files boundaries and a sandboxed verify_command, returning a BestOfNSelectionReport (never auto-merges).".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["candidates", "verify_command"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "candidates": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 3,
+                            "items": {
+                                "type": "object",
+                                "required": ["candidate_id", "worktree_path"],
+                                "properties": {
+                                    "candidate_id": { "type": "string" },
+                                    "worktree_path": { "type": "string" },
+                                    "branch": { "type": "string" },
+                                    "owned_files": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    },
+                                    "generation_duration_ms": { "type": "integer" },
+                                    "slot_id": { "type": "string" },
+                                    "model_id": { "type": "string" }
+                                }
+                            }
+                        },
+                        "verify_command": { "type": "string" },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 600000
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec![
+                "race".to_string(),
+                "worktree".to_string(),
+                "best_of_n".to_string(),
+                "subagent".to_string(),
             ],
         ),
         (

@@ -672,6 +672,54 @@
             <pre class="code-box" id="dispatch-result-box">尚未派发任务。</pre>
           </div>
 
+          <div class="inspector-card healthy-slots-bar" id="healthy-slots-bar">
+            <div class="card-head-inline">
+              <h3>Healthy Slots</h3>
+              <div class="ext-badges">
+                <span class="badge badge-subtle" id="healthy-slots-mode-badge">standalone</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-healthy-slots">刷新</button>
+              </div>
+            </div>
+            <div class="healthy-slots-strip">
+              <div class="metric-card">
+                <span class="metric-label">在线健康槽</span>
+                <span class="metric-value mono" id="healthy-slots-online">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">退化 / 排除</span>
+                <span class="metric-value mono" id="healthy-slots-degraded">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">协处理器</span>
+                <span class="metric-value mono truncate" id="healthy-slots-coprocessor">单机</span>
+              </div>
+            </div>
+            <div class="healthy-slots-chips" id="healthy-slots-detail-list">
+              <div class="empty-hint">单机模式 · 未检测到 :4771，不影响本地对话与工具执行。</div>
+            </div>
+          </div>
+
+          <div class="inspector-card" id="race-review-card">
+            <div class="card-head-inline">
+              <h3>Best-of-N Race 审查台</h3>
+              <div class="ext-badges">
+                <span class="badge badge-subtle" id="race-status-badge">idle</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-race">刷新</button>
+              </div>
+            </div>
+            <div class="honesty-note">自动对比候选的验证命令退出码、owned_files 边界与改动行数；绝不自动合入主工作区。</div>
+            <div class="race-candidates-grid" id="race-candidates-grid">
+              <div class="empty-hint">当前会话尚无 Best-of-N 竞速记录。</div>
+            </div>
+            <div class="subhead">获胜候选 Unified Diff</div>
+            <pre class="code-box" id="race-winner-diff-box">暂无获胜 Diff。</pre>
+            <div class="race-apply-bar is-hidden" id="race-apply-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-race-preview-apply">预览合入</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-race-confirm-apply" disabled>确认合入获胜者</button>
+            </div>
+            <pre class="code-box is-hidden" id="race-apply-result-box"></pre>
+          </div>
+
           <div class="inspector-card" id="swarm-projection-card">
             <div class="card-head-inline">
               <h3>并发 Swarm 投影</h3>

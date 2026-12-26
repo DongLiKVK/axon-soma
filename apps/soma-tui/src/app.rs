@@ -6,12 +6,13 @@ use axon_observability::PrefillHeartbeat;
 use axon_protocol::{UsageProvenance, base64_encode};
 use soma_core::skills_discovery::expand_custom_command;
 use soma_core::{
-    ApprovalScope, AttachmentMetaView, AxonEngineStatus, BackgroundProcessInfo, BridgeEvent,
-    CallUsageRecord, ConfigResponseView, CustomCommandEntry, DiffAnnotation, ExtensionHealth,
-    ExtensionRecordView, ExtensionsOverview, GatewayStatusView, LspStatusOverview,
-    McpRuntimeStatus, ModelTier, ModelTierView, PendingToolApproval, PlanReviewItem,
-    PlanReviewStatus, SessionDetail, SessionSummary, SkillIndexEntry, SwarmProjection,
-    ToolsOverview, UploadAttachmentRequest, UsageBreakdown, UsageCallsResponse, ViewMode,
+    ApprovalScope, AttachmentMetaView, AxonEngineStatus, BackgroundProcessInfo,
+    BestOfNSelectionReport, BridgeEvent, CallUsageRecord, ConfigResponseView, CustomCommandEntry,
+    DiffAnnotation, ExtensionHealth, ExtensionRecordView, ExtensionsOverview, GatewayStatusView,
+    HealthySlotsResponse, LspStatusOverview, McpRuntimeStatus, ModelTier, ModelTierView,
+    PendingToolApproval, PlanReviewItem, PlanReviewStatus, SessionDetail, SessionSummary,
+    SkillIndexEntry, SwarmProjection, ToolsOverview, UploadAttachmentRequest, UsageBreakdown,
+    UsageCallsResponse, ViewMode,
 };
 
 use crate::{
@@ -291,6 +292,8 @@ pub enum SlashCommand {
     },
     PrDraft(Option<String>),
     SwarmRefresh,
+    Slots,
+    Race,
     Rewind {
         target: Option<String>,
         preview: bool,
@@ -435,6 +438,8 @@ impl SlashCommand {
                 Some(rest.to_string())
             })),
             "/swarm" => Some(Self::SwarmRefresh),
+            "/slots" => Some(Self::Slots),
+            "/race" => Some(Self::Race),
             "/rewind" => Some(parse_rewind_slash(rest)),
             "/fork" if !rest.is_empty() => Some(Self::Fork(rest.to_string())),
             "/usage" => Some(Self::Usage),
@@ -476,6 +481,8 @@ pub struct AppState {
     pub engine_status: Option<AxonEngineStatus>,
     pub engine_jobs: Vec<EngineJobSummary>,
     pub swarm_projection: Option<SwarmProjection>,
+    pub healthy_slots: Option<HealthySlotsResponse>,
+    pub last_race_report: Option<BestOfNSelectionReport>,
     pub staged_annotations: Vec<DiffAnnotation>,
     pub gateway_status: Option<GatewayStatusView>,
     pub pending_approvals: Vec<PendingToolApproval>,
@@ -526,6 +533,8 @@ impl AppState {
             engine_status: None,
             engine_jobs: Vec::new(),
             swarm_projection: None,
+            healthy_slots: None,
+            last_race_report: None,
             staged_annotations: Vec::new(),
             gateway_status: None,
             pending_approvals: Vec::new(),
@@ -1656,6 +1665,34 @@ impl AppState {
                     format!("{plan_id}: {action:?}"),
                 );
             }
+            BridgeEvent::BestOfNRaceCompleted { report, .. } => {
+                let winner_label = report
+                    .winner
+                    .as_ref()
+                    .map_or("none", |w| w.candidate_id.as_str());
+                self.status_line = format!(
+                    "Race completed: winner={winner_label} ({} evaluated, auto_merged=false)",
+                    report.evaluated_count
+                );
+                let body = format_best_of_n_race_report(Some(&report));
+                let diff = report.winner_unified_diff.clone();
+                self.last_race_report = Some(report);
+                self.push_feed_with_diff(FeedKind::Plan, "BEST-OF-N RACE COMPLETED", body, diff);
+            }
+            BridgeEvent::CoprocessorSummaryReady {
+                tool_name,
+                archive_ref,
+                slot_id,
+                summary,
+                ..
+            } => {
+                self.status_line = format!("Coprocessor ({slot_id}) summarized {tool_name}");
+                self.push_feed(
+                    FeedKind::Engine,
+                    format!("COPROCESSOR · {slot_id}"),
+                    format!("[{tool_name} · {archive_ref}]\n{summary}"),
+                );
+            }
         }
     }
 
@@ -2217,4 +2254,163 @@ fn parse_bg_slash(rest: &str) -> Option<SlashCommand> {
     } else {
         None
     }
+}
+
+/// Formats a [`HealthySlotsResponse`] into a concise multi-line report for `/slots`.
+#[must_use]
+pub fn format_healthy_slots_report(resp: &HealthySlotsResponse) -> String {
+    let cp_toggle = if resp.local_coprocessor_enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    if resp.standalone_mode || !resp.online {
+        let reason = resp
+            .reason
+            .as_deref()
+            .unwrap_or(":4771 offline or not configured");
+        return format!(
+            "Mode: standalone_mode ({reason})\nCoprocessor: {cp_toggle} (none — offline)"
+        );
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!("Mode: {} (online=true)", resp.mode));
+
+    let format_decision =
+        |label: &str, dec: &soma_core::SlotHealthRoutingDecision| -> Vec<String> {
+            let mut out = Vec::new();
+            let healthy = if dec.healthy_slots.is_empty() {
+                "(none)".to_string()
+            } else {
+                dec.healthy_slots
+                    .iter()
+                    .map(|s| {
+                        let p95 = s
+                            .profile
+                            .as_ref()
+                            .map_or_else(|| "n/a".to_string(), |p| format!("{}ms", p.p95_ms));
+                        format!("{} (score={:.1}, p95={p95})", s.slot_id, s.score)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            out.push(format!("{label} healthy: {healthy}"));
+            if dec.all_degraded_fallback {
+                out.push(format!("{label} fallback: {}", dec.diagnostic));
+            }
+            if !dec.exclusions.is_empty() {
+                let excl = dec
+                    .exclusions
+                    .iter()
+                    .map(|e| format!("{} [{}]", e.slot_id, e.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let active_excl = if dec.exclude_slots.is_empty() {
+                    "none (non-deadlocking fallback)".to_string()
+                } else {
+                    dec.exclude_slots.join(", ")
+                };
+                out.push(format!("{label} exclude_slots: {active_excl}"));
+                out.push(format!("{label} bad-slot reasons: {excl}"));
+            } else {
+                out.push(format!("{label} exclude_slots: (none)"));
+            }
+            out
+        };
+
+    if let Some(ref w) = resp.writer {
+        lines.extend(format_decision("Writer", w));
+    }
+    if let Some(ref r) = resp.readonly {
+        lines.extend(format_decision("Readonly", r));
+    }
+
+    match &resp.local_coprocessor {
+        Some(cp) => {
+            let locality = if cp.is_lan_or_local {
+                "LAN/local"
+            } else {
+                "non-LAN"
+            };
+            let p95 = cp
+                .p95_ms
+                .map_or_else(|| "unknown".to_string(), |ms| format!("{ms}ms"));
+            lines.push(format!(
+                "Coprocessor ({cp_toggle}): {} [{locality}, p95={p95}] — {}",
+                cp.slot_id, cp.reason
+            ));
+        }
+        None => {
+            lines.push(format!(
+                "Coprocessor ({cp_toggle}): (no healthy readonly slot available)"
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Formats the latest [`BestOfNSelectionReport`] into a concise review report for `/race`.
+#[must_use]
+pub fn format_best_of_n_race_report(report: Option<&BestOfNSelectionReport>) -> String {
+    let Some(r) = report else {
+        return "(no Best-of-N race recorded in this session yet)\nRun POST /v1/sessions/{id}/race or invoke race_worktree_candidates first.".to_string();
+    };
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Verify: {} (timeout={}ms) | evaluated={} | auto_merged={}",
+        r.verify_command, r.timeout_ms, r.evaluated_count, r.auto_merged
+    ));
+
+    if let Some(ref w) = r.winner {
+        let code = w
+            .exit_code
+            .map_or_else(|| "none".to_string(), |c| c.to_string());
+        let slot = w.slot_id.as_deref().unwrap_or("-");
+        lines.push(format!(
+            "Winner: {} | +{} -{} ({} lines) | exit_code={code} | {}ms | slot={slot}",
+            w.candidate_id,
+            w.added_lines,
+            w.removed_lines,
+            w.total_changed_lines,
+            w.total_duration_ms
+        ));
+        lines.push(format!("  worktree: {}", w.worktree_path));
+        let files_arg = if w.changed_files.is_empty() && w.untracked_files.is_empty() {
+            "<owned_files...>".to_string()
+        } else {
+            w.changed_files
+                .iter()
+                .chain(w.untracked_files.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        lines.push(format!(
+            "Apply hint: /apply {} {} --confirm (manual confirmation required; never auto-merged)",
+            w.worktree_path, files_arg
+        ));
+    } else {
+        lines.push("Winner: (none — all candidates failed or violated boundaries)".to_string());
+    }
+
+    if r.eliminated.is_empty() {
+        lines.push("Eliminated: (none)".to_string());
+    } else {
+        lines.push(format!("Eliminated ({}):", r.eliminated.len()));
+        for e in &r.eliminated {
+            let code = e
+                .exit_code
+                .map_or_else(|| "none".to_string(), |c| c.to_string());
+            let reason = e.elimination_reason.as_deref().unwrap_or("eliminated");
+            lines.push(format!(
+                "  - {} | {} lines | exit_code={code} | reason: {reason}",
+                e.candidate_id, e.total_changed_lines
+            ));
+        }
+    }
+
+    lines.join("\n")
 }

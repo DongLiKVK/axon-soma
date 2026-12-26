@@ -38,6 +38,27 @@
     getEngineStatus: () => requestJson("GET", "/v1/engine/status"),
     getEngineJobs: () => requestJson("GET", "/v1/engine/jobs"),
     getSwarmProjection: () => requestJson("GET", "/v1/engine/swarm"),
+    getHealthySlots: (role, taskProfile) => {
+      const params = new URLSearchParams();
+      if (role) params.set("role", String(role));
+      if (taskProfile) params.set("task_profile", String(taskProfile));
+      const qs = params.toString();
+      return requestJson("GET", `/v1/engine/healthy-slots${qs ? `?${qs}` : ""}`);
+    },
+    validatePlanDag: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/plan/validate-dag`,
+        payload
+      ),
+    runSessionRace: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/race`,
+        payload
+      ),
+    getLatestRace: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/race`),
 
     getGateway: () => requestJson("GET", "/v1/gateway"),
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),

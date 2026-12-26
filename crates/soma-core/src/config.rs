@@ -274,6 +274,8 @@ pub struct SomaConfigV1 {
     pub auto_memory_max_bytes: usize,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_tiers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub local_coprocessor_enabled: bool,
 }
 
 impl Default for SomaConfigV1 {
@@ -296,6 +298,7 @@ impl Default for SomaConfigV1 {
             auto_memory_max_hits: DEFAULT_AUTO_MEMORY_MAX_HITS,
             auto_memory_max_bytes: DEFAULT_AUTO_MEMORY_MAX_BYTES,
             model_tiers: std::collections::BTreeMap::new(),
+            local_coprocessor_enabled: false,
         }
     }
 }
@@ -355,6 +358,8 @@ struct PartialSomaConfigV1 {
     auto_memory_max_bytes: Option<usize>,
     #[serde(default)]
     model_tiers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    local_coprocessor_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -815,6 +820,10 @@ fn apply_file_layer(
         }
     }
 
+    if let Some(enabled) = layer.local_coprocessor_enabled {
+        config.local_coprocessor_enabled = enabled;
+    }
+
     report.loaded_files.push(path.display().to_string());
     Ok(())
 }
@@ -955,6 +964,22 @@ where
         report
             .env_overrides_applied
             .push("SOMA_MAX_TOOL_ROUNDS".to_string());
+    }
+
+    if let Some(raw_cp) = lookup_non_empty(env_lookup, "SOMA_LOCAL_COPROCESSOR") {
+        let parsed = match raw_cp.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(SomaError::InvalidRequest(format!(
+                    "invalid SOMA_LOCAL_COPROCESSOR '{raw_cp}': expected true/false/1/0"
+                )));
+            }
+        };
+        config.local_coprocessor_enabled = parsed;
+        report
+            .env_overrides_applied
+            .push("SOMA_LOCAL_COPROCESSOR".to_string());
     }
 
     Ok(())

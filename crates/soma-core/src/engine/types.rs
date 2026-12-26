@@ -538,6 +538,8 @@ pub struct AxonDispatchParams {
     pub verify_command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
 }
 
 impl Default for AxonDispatchParams {
@@ -556,6 +558,7 @@ impl Default for AxonDispatchParams {
             context_symbols: Vec::new(),
             verify_command: None,
             exclude_slots: Vec::new(),
+            slot_id: None,
         }
     }
 }

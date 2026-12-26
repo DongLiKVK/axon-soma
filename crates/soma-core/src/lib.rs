@@ -515,6 +515,18 @@ pub enum BridgeEvent {
         action: PlanDecisionAction,
         plan_state: PlanSessionState,
     },
+    BestOfNRaceCompleted {
+        session_id: String,
+        report: BestOfNSelectionReport,
+    },
+    CoprocessorSummaryReady {
+        session_id: String,
+        call_id: String,
+        tool_name: String,
+        archive_ref: String,
+        slot_id: String,
+        summary: String,
+    },
 }
 
 impl BridgeEvent {
@@ -562,7 +574,9 @@ impl BridgeEvent {
             | Self::TodoUpdated { session_id, .. }
             | Self::AskUserRequested { session_id, .. }
             | Self::PlanReadyForReview { session_id, .. }
-            | Self::PlanDecisionApplied { session_id, .. } => session_id,
+            | Self::PlanDecisionApplied { session_id, .. }
+            | Self::BestOfNRaceCompleted { session_id, .. }
+            | Self::CoprocessorSummaryReady { session_id, .. } => session_id,
         }
     }
 }
@@ -1111,4 +1125,67 @@ pub fn format_annotations_for_agent(
         lines.push(format!("Additional instruction: {extra}"));
     }
     lines.join("\n")
+}
+
+fn default_race_timeout_ms() -> u64 {
+    30_000
+}
+
+/// Response returned by `GET /v1/engine/healthy-slots`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthySlotsResponse {
+    pub online: bool,
+    pub standalone_mode: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<SlotHealthRoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly: Option<SlotHealthRoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<SlotHealthRoutingDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_coprocessor: Option<LocalCoprocessorSelection>,
+    pub local_coprocessor_enabled: bool,
+    pub captured_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/plan/validate-dag`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatePlanDagRequest {
+    pub slices: Vec<PlanParallelSlice>,
+}
+
+/// Response payload for `POST /v1/sessions/{id}/plan/validate-dag`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatePlanDagResponse {
+    pub ok: bool,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag: Option<ValidatedPlanDag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PlanDagError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Request payload for `POST /v1/sessions/{id}/race`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaceWorktreeRequest {
+    pub candidates: Vec<WorktreeCandidateInput>,
+    pub verify_command: String,
+    #[serde(default = "default_race_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Optional zero-cost LAN/local coprocessor summary hint recorded after large tool archival.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoprocessorSummaryHint {
+    pub call_id: String,
+    pub tool_name: String,
+    pub archive_ref: String,
+    pub slot_id: String,
+    pub summary: String,
+    pub created_at_ms: u64,
 }

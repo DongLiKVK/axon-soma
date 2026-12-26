@@ -116,6 +116,7 @@ pub(super) struct ActiveSession {
     pub(super) plan_state: PlanSessionState,
     pub(super) session_grants: Vec<approvals::SessionApprovalGrant>,
     pub(super) activated_tools: BTreeSet<String>,
+    pub(super) last_race_report: Option<BestOfNSelectionReport>,
 }
 
 impl ActiveSession {
@@ -293,6 +294,9 @@ pub struct SessionBridge {
     pub(super) subagent_notify: Arc<tokio::sync::Notify>,
     pub(super) owned_files_allowlist: RwLock<Option<Vec<String>>>,
     pub(super) tool_loading_mode: RwLock<ToolLoadingMode>,
+    pub(super) local_coprocessor_enabled: RwLock<bool>,
+    pub(super) local_coprocessor_timeout_ms: RwLock<u64>,
+    pub(super) coprocessor_hints: Arc<RwLock<BTreeMap<String, Vec<crate::CoprocessorSummaryHint>>>>,
 }
 
 impl Drop for SessionBridge {
@@ -529,6 +533,9 @@ impl SessionBridge {
             subagent_notify: Arc::new(tokio::sync::Notify::new()),
             owned_files_allowlist: RwLock::new(None),
             tool_loading_mode: RwLock::new(resolved_cfg.config.tool_loading_mode),
+            local_coprocessor_enabled: RwLock::new(resolved_cfg.config.local_coprocessor_enabled),
+            local_coprocessor_timeout_ms: RwLock::new(4_000),
+            coprocessor_hints: Arc::new(RwLock::new(BTreeMap::new())),
         };
         bridge.reconcile_mcp_runtime();
         Ok(bridge)
@@ -773,6 +780,51 @@ impl SessionBridge {
         *self.tool_loading_mode.write() = mode;
     }
 
+    /// Returns whether the optional zero-cost LAN/local coprocessor pre-summary hook is enabled.
+    #[must_use]
+    pub fn local_coprocessor_enabled(&self) -> bool {
+        *self.local_coprocessor_enabled.read()
+    }
+
+    /// Enables or disables the optional zero-cost LAN/local coprocessor pre-summary hook.
+    pub fn set_local_coprocessor_enabled(&self, enabled: bool) {
+        *self.local_coprocessor_enabled.write() = enabled;
+    }
+
+    /// Sets the timeout (in milliseconds) for optional LAN/local coprocessor pre-summarization.
+    pub fn set_local_coprocessor_timeout_ms(&self, timeout_ms: u64) {
+        *self.local_coprocessor_timeout_ms.write() = timeout_ms.clamp(50, 30_000);
+    }
+
+    /// Returns the most recent Best-of-N worktree race report for `session_id`, if any.
+    pub fn latest_race_report(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BestOfNSelectionReport>, SomaError> {
+        session_ops::validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        let sessions = self.sessions.read();
+        let active = sessions
+            .get(session_id)
+            .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+        Ok(active.last_race_report.clone())
+    }
+
+    /// Returns async LAN/local coprocessor summary hints recorded for `session_id`.
+    pub fn coprocessor_summary_hints(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::CoprocessorSummaryHint>, SomaError> {
+        session_ops::validate_session_id(session_id)?;
+        let (_, _) = self.ensure_loaded(session_id)?;
+        Ok(self
+            .coprocessor_hints
+            .read()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Returns the sorted list of extended tools dynamically activated in `session_id`.
     pub fn session_activated_tools(&self, session_id: &str) -> Result<Vec<String>, SomaError> {
         session_ops::validate_session_id(session_id)?;
@@ -835,6 +887,7 @@ impl SessionBridge {
 
     fn apply_w2b_runtime_config(&self, config: &SomaConfigV1) {
         *self.tool_loading_mode.write() = config.tool_loading_mode;
+        *self.local_coprocessor_enabled.write() = config.local_coprocessor_enabled;
         *self.auto_memory_recall.write() = crate::AutoMemoryRecallConfig {
             enabled: config.auto_memory_recall,
             max_hits: config

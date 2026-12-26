@@ -264,6 +264,16 @@ pub const fn builtin_slash_catalog() -> &'static [BuiltinSlashSpec] {
             needs_arg: false,
         },
         BuiltinSlashSpec {
+            command: "/slots",
+            description: "Inspect healthy slots, exclusions & LAN coprocessor",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
+            command: "/race",
+            description: "Show latest Best-of-N worktree race report & apply hint",
+            needs_arg: false,
+        },
+        BuiltinSlashSpec {
             command: "/dispatch",
             description: "Dispatch task to :4771 <prompt>",
             needs_arg: true,

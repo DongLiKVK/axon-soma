@@ -405,6 +405,31 @@
       case "swarm_projected":
         UI.renderSwarmProjection(ev.projection);
         break;
+      case "best_of_n_race_completed":
+        if (ev.report) {
+          if (typeof UI.renderRaceReport === "function") UI.renderRaceReport(ev.report);
+          const wId = ev.report.winner ? ev.report.winner.candidate_id : "none";
+          UI.appendFeed(
+            "plan",
+            `BEST-OF-N RACE · winner=${wId}`,
+            `evaluated=${ev.report.evaluated_count} · auto_merged=${ev.report.auto_merged}`,
+            [`session=${ev.session_id}`],
+            false,
+            true
+          );
+          showToast(`Best-of-N 竞速完成：winner=${wId}`);
+        }
+        break;
+      case "coprocessor_summary_ready":
+        UI.appendFeed(
+          "dispatch",
+          `COPROCESSOR · ${ev.slot_id}`,
+          `[${ev.tool_name} · ${ev.archive_ref}]\n${ev.summary || ""}`,
+          [`session=${ev.session_id}`],
+          false,
+          true
+        );
+        break;
       case "call_usage_recorded":
         if (ev.record) {
           state.usageCallsCache.push(ev.record);
@@ -592,6 +617,29 @@
           await UI.refreshEngine();
           UI.appendFeed("system", "ENGINE REFRESHED", $("engine-label").textContent);
           break;
+        case "/slots": {
+          const hs = await API.getHealthySlots("writer", "");
+          if (typeof UI.renderHealthySlots === "function") UI.renderHealthySlots(hs);
+          const summary = hs.standalone_mode
+            ? `standalone_mode (${hs.reason || ":4771 offline"})`
+            : `online | writer_healthy=${(hs.writer && hs.writer.healthy_slots ? hs.writer.healthy_slots.length : 0)} | excluded=${(hs.writer && hs.writer.exclude_slots ? hs.writer.exclude_slots.length : 0)} | coprocessor=${hs.local_coprocessor ? hs.local_coprocessor.slot_id : "none"}`;
+          UI.appendFeed("dispatch", "HEALTHY SLOTS", summary, [], false);
+          break;
+        }
+        case "/race": {
+          const rep = await API.getLatestRace(state.activeSessionId);
+          if (typeof UI.renderRaceReport === "function") UI.renderRaceReport(rep);
+          if (!rep) {
+            UI.appendFeed("system", "BEST-OF-N RACE", "(no race recorded in this session yet)", [], false);
+          } else {
+            const w = rep.winner;
+            const text = w
+              ? `winner=${w.candidate_id} (${w.total_changed_lines} lines, exit=${w.exit_code}) · eliminated=${(rep.eliminated || []).length} · auto_merged=${rep.auto_merged}`
+              : `no winner · eliminated=${(rep.eliminated || []).length} · auto_merged=${rep.auto_merged}`;
+            UI.appendFeed("plan", "BEST-OF-N RACE", text, [], false);
+          }
+          break;
+        }
         case "/mode":
           if (!rest) throw new Error("用法: /mode <studio|geek_tui|native_tui>");
           await UI.switchViewModeRemote(rest);

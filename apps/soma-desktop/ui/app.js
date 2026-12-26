@@ -92,6 +92,7 @@
     }
     UI.refreshLspStatus();
     UI.refreshModelTier();
+    if (typeof UI.refreshLatestRace === "function") UI.refreshLatestRace();
     API.getPlanReview(sessionId)
       .then((plan) => {
         if (plan && plan.status === "pending") {
@@ -424,6 +425,22 @@
       e.stopPropagation();
       UI.refreshEngine();
     });
+    const refreshSlotsBtn = $("btn-refresh-healthy-slots");
+    if (refreshSlotsBtn) {
+      refreshSlotsBtn.addEventListener("click", () => UI.refreshHealthySlots());
+    }
+    const refreshRaceBtn = $("btn-refresh-race");
+    if (refreshRaceBtn) {
+      refreshRaceBtn.addEventListener("click", () => UI.refreshLatestRace());
+    }
+    const racePreviewBtn = $("btn-race-preview-apply");
+    if (racePreviewBtn) {
+      racePreviewBtn.addEventListener("click", () => UI.previewRaceWinnerApply());
+    }
+    const raceConfirmBtn = $("btn-race-confirm-apply");
+    if (raceConfirmBtn) {
+      raceConfirmBtn.addEventListener("click", () => UI.confirmRaceWinnerApply());
+    }
     $("btn-load-older").addEventListener("click", UI.loadOlderRecords);
     $("tool-name-select").addEventListener("change", UI.syncToolFormFields);
     UI.syncToolFormFields();

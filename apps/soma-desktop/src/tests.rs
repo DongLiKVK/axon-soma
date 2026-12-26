@@ -1942,3 +1942,171 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn w4a_healthy_slots_and_race_review_pure_dom_e2e() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read styles.css");
+
+    let node_available = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    let mut combined_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let file = ui_dir.join(path.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&file).expect("read js asset");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(!content.contains(cdn), "{path} references CDN {cdn}");
+        }
+        if node_available {
+            let check = std::process::Command::new("node")
+                .arg("--check")
+                .arg(&file)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check failed for {path}: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+    }
+
+    for marker in [
+        "id=\"healthy-slots-bar\"",
+        "id=\"healthy-slots-mode-badge\"",
+        "id=\"btn-refresh-healthy-slots\"",
+        "id=\"healthy-slots-online\"",
+        "id=\"healthy-slots-degraded\"",
+        "id=\"healthy-slots-coprocessor\"",
+        "id=\"healthy-slots-detail-list\"",
+        "id=\"race-review-card\"",
+        "id=\"race-status-badge\"",
+        "id=\"btn-refresh-race\"",
+        "id=\"race-candidates-grid\"",
+        "id=\"race-winner-diff-box\"",
+        "id=\"race-apply-actions\"",
+        "id=\"btn-race-preview-apply\"",
+        "id=\"btn-race-confirm-apply\"",
+        "id=\"race-apply-result-box\"",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing W4-A marker: {marker}"
+        );
+    }
+
+    for marker in [
+        "getHealthySlots",
+        "validatePlanDag",
+        "runSessionRace",
+        "getLatestRace",
+        "refreshHealthySlots",
+        "renderHealthySlots",
+        "refreshLatestRace",
+        "renderRaceReport",
+        "previewRaceWinnerApply",
+        "confirmRaceWinnerApply",
+        "best_of_n_race_completed",
+        "coprocessor_summary_ready",
+    ] {
+        assert!(
+            combined_js.contains(marker),
+            "split JS missing W4-A marker: {marker}"
+        );
+    }
+
+    for marker in [
+        ".healthy-slots-bar",
+        ".healthy-slots-strip",
+        ".race-candidates-grid",
+        ".race-candidate-card.is-winner",
+        ".race-candidate-card.is-eliminated",
+        ".race-apply-bar",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing W4-A class: {marker}"
+        );
+    }
+
+    // Live embedded desktop server roundtrip: offline standalone healthy-slots (200),
+    // plan/validate-dag, and empty race state (200 null).
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let (st, _, hs_bytes) = send_http(addr, Method::GET, "/v1/engine/healthy-slots", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let hs: serde_json::Value = serde_json::from_slice(&hs_bytes).expect("parse healthy slots");
+    assert_eq!(hs["standalone_mode"], true);
+    assert_eq!(hs["online"], false);
+
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions",
+        Some(serde_json::json!({
+            "session_id": "w4a-desk",
+            "model_id": "axon-default",
+            "provider_id": "axon-local",
+            "timestamp_ms": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, dag_bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/w4a-desk/plan/validate-dag",
+        Some(serde_json::json!({
+            "slices": [
+                { "slice_id": "a", "title": "UI", "owned_files": ["ui/a.js"], "depends_on": [] },
+                { "slice_id": "b", "title": "API", "owned_files": ["src/b.rs"], "depends_on": ["a"] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let dag: serde_json::Value = serde_json::from_slice(&dag_bytes).expect("parse dag");
+    assert_eq!(dag["valid"], true);
+    assert_eq!(dag["dag"]["waves"].as_array().map(Vec::len), Some(2));
+
+    let (st, _, race_bytes) =
+        send_http(addr, Method::GET, "/v1/sessions/w4a-desk/race", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(String::from_utf8_lossy(&race_bytes).trim(), "null");
+
+    handle.shutdown();
+}

@@ -565,6 +565,37 @@ impl SessionBridge {
                     Err(err) => Err(SomaError::Io(format!("LSP tool join failed: {err}"))),
                 }
             }
+            "race_worktree_candidates" => match parse_race_worktree_request(&call.arguments) {
+                Ok(req) => match self.race_worktree_candidates(session_id, req).await {
+                    Ok(report) => Ok(ToolExecutionOutput {
+                        ok: true,
+                        output_preview: serde_json::to_string_pretty(&report).unwrap_or_default(),
+                        offloaded_handle: None,
+                        unified_diff: report.winner_unified_diff.clone(),
+                        error: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
+                    }),
+                    Err(err) => Ok(ToolExecutionOutput {
+                        ok: false,
+                        output_preview: String::new(),
+                        offloaded_handle: None,
+                        unified_diff: None,
+                        error: Some(err.to_string()),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        sandbox_probe: None,
+                    }),
+                },
+                Err(err) => Ok(ToolExecutionOutput {
+                    ok: false,
+                    output_preview: String::new(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some(err.to_string()),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                }),
+            },
             _ => return None,
         };
         Some(out)
@@ -586,6 +617,10 @@ impl SessionBridge {
             "ask_user" => Some(self.exec_ask_user(session_id, call, timestamp_ms)),
             "enter_plan_mode" => Some(self.exec_enter_plan_mode(session_id, &call.arguments)),
             "submit_plan" => Some(self.exec_submit_plan(session_id, &call.arguments)),
+            "plan_validate_dag" => Some(self.exec_plan_validate_dag(&call.arguments)),
+            "race_worktree_candidates" => {
+                Some(self.exec_race_worktree_candidates_sync(session_id, &call.arguments))
+            }
             "lsp_diagnostics" | "lsp_definition" | "lsp_references" => Some(
                 exec_lsp_tool_blocking(self.lsp.as_ref(), &call.tool_name, &call.arguments),
             ),
@@ -1082,6 +1117,123 @@ impl SessionBridge {
         })
     }
 
+    fn exec_plan_validate_dag(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let started = Instant::now();
+        let raw_slices = match args.get("slices") {
+            Some(val) => val.clone(),
+            None => {
+                return Ok(ToolExecutionOutput {
+                    ok: false,
+                    output_preview: String::new(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some("plan_validate_dag requires 'slices' array".to_string()),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                });
+            }
+        };
+        let slices: Vec<crate::PlanParallelSlice> = match serde_json::from_value(raw_slices) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(ToolExecutionOutput {
+                    ok: false,
+                    output_preview: String::new(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some(format!("invalid 'slices' payload: {err}")),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                });
+            }
+        };
+        let output = match crate::validate_plan_dag(&slices) {
+            Ok(dag) => {
+                let body = crate::ValidatePlanDagResponse {
+                    ok: true,
+                    valid: true,
+                    dag: Some(dag),
+                    error: None,
+                    message: None,
+                };
+                ToolExecutionOutput {
+                    ok: true,
+                    output_preview: serde_json::to_string_pretty(&body).unwrap_or_default(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let body = crate::ValidatePlanDagResponse {
+                    ok: false,
+                    valid: false,
+                    dag: None,
+                    error: Some(err),
+                    message: Some(msg.clone()),
+                };
+                ToolExecutionOutput {
+                    ok: false,
+                    output_preview: serde_json::to_string_pretty(&body).unwrap_or_default(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some(msg),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                }
+            }
+        };
+        Ok(output)
+    }
+
+    fn exec_race_worktree_candidates_sync(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolExecutionOutput, SomaError> {
+        let started = Instant::now();
+        let req = match parse_race_worktree_request(args) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(ToolExecutionOutput {
+                    ok: false,
+                    output_preview: String::new(),
+                    offloaded_handle: None,
+                    unified_diff: None,
+                    error: Some(err.to_string()),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    sandbox_probe: None,
+                });
+            }
+        };
+        match self.race_worktree_candidates_blocking(session_id, req) {
+            Ok(report) => Ok(ToolExecutionOutput {
+                ok: true,
+                output_preview: serde_json::to_string_pretty(&report).unwrap_or_default(),
+                offloaded_handle: None,
+                unified_diff: report.winner_unified_diff.clone(),
+                error: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                sandbox_probe: None,
+            }),
+            Err(err) => Ok(ToolExecutionOutput {
+                ok: false,
+                output_preview: String::new(),
+                offloaded_handle: None,
+                unified_diff: None,
+                error: Some(err.to_string()),
+                duration_ms: started.elapsed().as_millis() as u64,
+                sandbox_probe: None,
+            }),
+        }
+    }
+
     pub(super) fn record_tool_execution(
         &self,
         session_id: &str,
@@ -1090,6 +1242,7 @@ impl SessionBridge {
         exec: ToolExecutionOutput,
         timestamp_ms: u64,
     ) -> Result<InvokeToolResponse, SomaError> {
+        let mut coprocessor_trigger: Option<(String, String)> = None;
         let (result, preview_or_err) = {
             let mut sessions = self.sessions.write();
             let active = sessions
@@ -1101,6 +1254,13 @@ impl SessionBridge {
             } else {
                 let policy = IngressPolicy::default();
                 let raw_tokens = (exec.output_preview.chars().count() as u64).div_ceil(4);
+                let raw_for_cp = if let Some(ref handle) = exec.offloaded_handle {
+                    self.ops
+                        .preview(handle, 8_192)
+                        .unwrap_or_else(|_| exec.output_preview.clone())
+                } else {
+                    exec.output_preview.clone()
+                };
                 let outcome = offload_tool_output(
                     active.shadow.as_ref(),
                     &call.call_id,
@@ -1134,6 +1294,16 @@ impl SessionBridge {
                         shadow_ref: outcome.shadow_ref.clone(),
                         reason,
                     })?;
+                }
+                if self.local_coprocessor_enabled() && self.engine.is_some() {
+                    let archive_ref = outcome.shadow_ref.clone().or_else(|| {
+                        exec.offloaded_handle
+                            .as_ref()
+                            .map(|h| format!("handle:{}", h.id))
+                    });
+                    if let Some(aref) = archive_ref {
+                        coprocessor_trigger = Some((aref, raw_for_cp));
+                    }
                 }
                 outcome.content
             };
@@ -1187,6 +1357,33 @@ impl SessionBridge {
             unified_diff: exec.unified_diff.clone(),
             sandbox_probe: exec.sandbox_probe.clone(),
         });
+        if let Some((archive_ref, raw_text)) = coprocessor_trigger
+            && let Some(engine) = self.engine.clone()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let events = self.events.clone();
+            let hints_store = Arc::clone(&self.coprocessor_hints);
+            let timeout_ms = *self.local_coprocessor_timeout_ms.read();
+            let sid = session_id.to_string();
+            let cid = call.call_id.clone();
+            let tname = call.tool_name.clone();
+            tokio::spawn(async move {
+                let _ = super::swarm_engine::run_coprocessor_presummary(
+                    engine,
+                    events,
+                    hints_store,
+                    timeout_ms,
+                    super::swarm_engine::CoprocessorPresummaryTask {
+                        session_id: sid,
+                        call_id: cid,
+                        tool_name: tname,
+                        archive_ref,
+                        raw_text,
+                    },
+                )
+                .await;
+            });
+        }
         let _ = self.run_session_hooks(
             session_id,
             HookEventV1::PostToolUse,
@@ -1409,6 +1606,8 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
             | "lsp_references"
             | "enter_plan_mode"
             | "submit_plan"
+            | "plan_validate_dag"
+            | "race_worktree_candidates"
             | "delegate_subagent"
             | "subagent_status"
             | "wait_subagent"
@@ -1419,6 +1618,14 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
             | "background_command_status"
             | "stop_background_command"
     )
+}
+
+fn parse_race_worktree_request(
+    args: &serde_json::Value,
+) -> Result<crate::RaceWorktreeRequest, SomaError> {
+    serde_json::from_value(args.clone()).map_err(|err| {
+        SomaError::InvalidRequest(format!("invalid race_worktree_candidates arguments: {err}"))
+    })
 }
 
 fn extract_edited_rel_paths(args: &serde_json::Value) -> Vec<String> {

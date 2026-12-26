@@ -4062,3 +4062,71 @@ html[data-mode="studio"][data-empty="false"] .composer-meta-strip {
     align-items: flex-start;
   }
 }
+
+/* W4-A Healthy Slots Status Bar & Best-of-N Race Review Panel */
+.healthy-slots-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.healthy-slots-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.healthy-slots-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.race-candidates-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.race-candidate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  min-width: 0;
+}
+
+.race-candidate-card.is-winner {
+  border-color: color-mix(in srgb, var(--ok) 60%, var(--border));
+  background: color-mix(in srgb, var(--ok-soft) 55%, var(--bg-rail));
+}
+
+.race-candidate-card.is-eliminated {
+  border-color: color-mix(in srgb, var(--err) 40%, var(--border));
+  opacity: 0.92;
+}
+
+.race-candidate-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.race-apply-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .healthy-slots-strip,
+  .race-candidates-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
