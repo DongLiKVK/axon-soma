@@ -24,6 +24,9 @@ use crate::SomaError;
 /// Active Windows command shell backend selected by [`detect_windows_shell`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowsShellBackend {
+    Niubash {
+        niu_exe: PathBuf,
+    },
     GitBash {
         bash_exe: PathBuf,
         usr_bin: Option<PathBuf>,
@@ -32,6 +35,31 @@ pub enum WindowsShellBackend {
 }
 
 static AUTO_WINDOWS_SHELL: OnceLock<WindowsShellBackend> = OnceLock::new();
+
+/// Lightweight self-check verifying that `path` is a working Niubash (`niu.exe`) executable.
+#[must_use]
+pub fn probe_niubash_binary(path: &Path) -> bool {
+    let has_exe = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if !has_exe || !path.is_file() {
+        return false;
+    }
+    Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .to_ascii_lowercase()
+                    .contains("niubash")
+        })
+}
 
 /// Returns `true` when `path` points to a disallowed WSL or Windows Store `bash.exe` stub
 /// (`System32\bash.exe`, `SysWOW64\bash.exe`, or `WindowsApps\bash.exe`), including when
@@ -119,22 +147,93 @@ fn trim_wrapping_quotes_str(s: &str) -> &str {
 
 /// Resolves the Windows shell backend deterministically using an injected environment lookup.
 ///
-/// Honors `SOMA_WINDOWS_SHELL` (`auto`/`bash`/`cmd`), explicit path overrides
-/// (`SOMA_WINDOWS_BASH`, `CLAUDE_CODE_GIT_BASH_PATH`), `git.exe`-relative discovery on `PATH`,
-/// standard install paths derived from `ProgramFiles`, `ProgramFiles(x86)`, and `LOCALAPPDATA`,
-/// and strictly excludes WSL / WindowsApps `bash.exe` stubs.
+/// Honors `SOMA_WINDOWS_SHELL` (`auto`/`niubash`/`bash`/`cmd`), explicit path overrides
+/// (`SOMA_WINDOWS_NIUBASH`, `SOMA_WINDOWS_BASH`, `CLAUDE_CODE_GIT_BASH_PATH`), `PATH` discovery,
+/// sibling/user install directories, and strictly excludes WSL / WindowsApps `bash.exe` stubs.
 #[must_use]
 pub fn resolve_windows_shell_with_env<F>(get_env: F) -> WindowsShellBackend
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    if let Some(mode_os) = get_env("SOMA_WINDOWS_SHELL")
-        && mode_os.to_string_lossy().trim().eq_ignore_ascii_case("cmd")
-    {
+    resolve_windows_shell_with_env_and_probe(get_env, probe_niubash_binary)
+}
+
+/// Resolves the Windows shell backend using injected environment lookup and Niubash self-check
+/// predicate (three-tier order: `Niubash` -> `GitBash` -> `CmdExe`).
+#[must_use]
+pub fn resolve_windows_shell_with_env_and_probe<F, P>(
+    get_env: F,
+    verify_niubash: P,
+) -> WindowsShellBackend
+where
+    F: Fn(&str) -> Option<OsString>,
+    P: Fn(&Path) -> bool,
+{
+    let mode = get_env("SOMA_WINDOWS_SHELL")
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if mode == "cmd" {
         return WindowsShellBackend::CmdExe;
     }
 
-    // Priority 1: Explicit override variables.
+    // Tier 1: Pure-Rust Niubash (skipped only when SOMA_WINDOWS_SHELL=bash).
+    if mode != "bash" {
+        let mut niu_candidates: Vec<PathBuf> = Vec::new();
+        if let Some(val) = get_env("SOMA_WINDOWS_NIUBASH") {
+            let s = val.to_string_lossy();
+            let cleaned = trim_wrapping_quotes_str(&s);
+            if !cleaned.is_empty() {
+                niu_candidates.push(PathBuf::from(cleaned));
+            }
+        }
+        if let Some(path_var) = get_env("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                niu_candidates.push(dir.join("niu.exe"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            niu_candidates.push(exe_dir.join("niubash").join("niu.exe"));
+        }
+        if let Some(local) = get_env("LOCALAPPDATA") {
+            let s = local.to_string_lossy();
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                niu_candidates.push(
+                    Path::new(trimmed)
+                        .join("Programs")
+                        .join("niubash")
+                        .join("niu.exe"),
+                );
+            }
+        }
+        if let Some(profile) = get_env("USERPROFILE") {
+            let s = profile.to_string_lossy();
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                niu_candidates.push(
+                    Path::new(trimmed)
+                        .join(".dsh")
+                        .join("profiles")
+                        .join("desktop")
+                        .join("node_modules")
+                        .join("dsh-ops")
+                        .join("runtime")
+                        .join("win32-x64")
+                        .join("niubash")
+                        .join("niu.exe"),
+                );
+            }
+        }
+        for cand in niu_candidates {
+            if cand.is_file() && verify_niubash(&cand) {
+                return WindowsShellBackend::Niubash { niu_exe: cand };
+            }
+        }
+    }
+
+    // Tier 2: Git Bash (strictly excluding System32/SysWOW64/WindowsApps stubs).
     for key in ["SOMA_WINDOWS_BASH", "CLAUDE_CODE_GIT_BASH_PATH"] {
         if let Some(val) = get_env(key) {
             let s = val.to_string_lossy();
@@ -147,7 +246,6 @@ where
         }
     }
 
-    // Priority 2: Derive Git install root from `git.exe` in `PATH`.
     if let Some(path_var) = get_env("PATH") {
         for dir in std::env::split_paths(&path_var) {
             if !dir.join("git.exe").is_file() {
@@ -169,7 +267,6 @@ where
         }
     }
 
-    // Priority 3: Standard Git for Windows install directories from env vars.
     let fixed_bases = [
         ("ProgramFiles", Path::new("Git")),
         ("ProgramFiles(x86)", Path::new("Git")),
@@ -194,20 +291,26 @@ where
         }
     }
 
-    // Priority 4: Graceful fallback to cmd.exe.
+    // Tier 3: Graceful fallback to cmd.exe.
     WindowsShellBackend::CmdExe
 }
 
 /// Detects the active Windows shell backend for the current process environment.
 #[must_use]
 pub fn detect_windows_shell() -> WindowsShellBackend {
-    if let Some(mode_os) = std::env::var_os("SOMA_WINDOWS_SHELL")
-        && mode_os.to_string_lossy().trim().eq_ignore_ascii_case("cmd")
-    {
+    let mode = std::env::var_os("SOMA_WINDOWS_SHELL")
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if mode == "cmd" {
         return WindowsShellBackend::CmdExe;
     }
 
-    let has_explicit_override = ["SOMA_WINDOWS_BASH", "CLAUDE_CODE_GIT_BASH_PATH"]
+    let has_explicit_override = matches!(mode.as_str(), "bash" | "niubash")
+        || [
+            "SOMA_WINDOWS_NIUBASH",
+            "SOMA_WINDOWS_BASH",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+        ]
         .iter()
         .any(|key| {
             std::env::var_os(key).is_some_and(|v| {
@@ -592,6 +695,12 @@ pub fn build_sandboxed_command(
             #[cfg(target_os = "windows")]
             {
                 match &win_shell {
+                    WindowsShellBackend::Niubash { niu_exe } => {
+                        let mut niu = Command::new(niu_exe);
+                        niu.args(["--noprofile", "--norc", "-c", command])
+                            .current_dir(workspace_root);
+                        niu
+                    }
                     WindowsShellBackend::GitBash { bash_exe, .. } => {
                         let mut bash = Command::new(bash_exe);
                         bash.args(["--noprofile", "--norc", "-c", command])
@@ -786,6 +895,15 @@ fn wrap_platform_command_prepared(
         use std::os::windows::process::CommandExt;
 
         let _ = (profile, report);
+        if let WindowsShellBackend::Niubash { niu_exe } = windows_shell {
+            let mut niu = Command::new(niu_exe);
+            niu.args(["--noprofile", "--norc", "-c", command])
+                .current_dir(workspace_root);
+            return Ok(SandboxedCommand {
+                command: niu,
+                cleanup_guard: None,
+            });
+        }
         if let WindowsShellBackend::GitBash { bash_exe, .. } = windows_shell {
             let mut bash = Command::new(bash_exe);
             bash.args(["--noprofile", "--norc", "-c", command])

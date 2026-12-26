@@ -820,6 +820,15 @@ fn extract_write_path(arguments: &serde_json::Value) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+fn is_protected_remove_path(path: Option<&str>) -> bool {
+    let Some(raw) = path else {
+        return false;
+    };
+    raw.replace('\\', "/")
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".soma"))
+}
+
 impl RuleBasedExecutorPolicy {
     /// Stores project-level workspace rules while preserving legacy `allow_tools`/`deny_tools`.
     pub fn apply_workspace_rules(&mut self, rules: WorkspacePermissionRules) {
@@ -869,6 +878,14 @@ impl RuleBasedExecutorPolicy {
                 match_denied_command(cmd, &self.workspace_rules.deny_command_prefixes)
         {
             return ExecDecision::Deny { reason };
+        }
+
+        if call.tool_name == "remove_file"
+            && is_protected_remove_path(extract_write_path(&call.arguments))
+        {
+            return ExecDecision::Deny {
+                reason: "remove_file cannot delete protected .git or .soma paths".to_string(),
+            };
         }
 
         if is_mutating_file_tool(call)
@@ -951,7 +968,7 @@ impl RuleBasedExecutorPolicy {
         if mode == PermissionMode::AutoEdit
             && matches!(
                 call.tool_name.as_str(),
-                "edit_file" | "write_file" | "multi_replace"
+                "edit_file" | "write_file" | "multi_replace" | "remove_file"
             )
         {
             return ExecDecision::Allow {

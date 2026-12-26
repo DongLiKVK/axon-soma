@@ -94,6 +94,9 @@ pub fn build_harness_system_prompt_for_shell(
     };
     let os_name = std::env::consts::OS;
     let shell_line = match windows_shell {
+        Some(crate::sandbox::WindowsShellBackend::Niubash { .. }) => {
+            "bash (niubash on Windows) — standard POSIX syntax (ls, cat, tail, <<'EOF', single quotes) works; native Windows tools (python, node, cargo, rustc) are in PATH"
+        }
         Some(crate::sandbox::WindowsShellBackend::GitBash { .. }) => {
             "bash (Git Bash on Windows) — standard POSIX syntax (ls, cat, tail, <<'EOF', single quotes) works; native Windows tools (python, node, cargo, rustc) are in PATH"
         }

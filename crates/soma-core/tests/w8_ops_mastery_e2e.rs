@@ -1,0 +1,1137 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axon_budget::BudgetLimits;
+use axon_gateway::{GatewayConfig, ProviderAuth};
+use axon_ops_adapter::{PermissionMode, RuleBasedExecutorPolicy};
+use axon_protocol::{ExecDecision, ToolAccessMode, ToolCallRequest, UsageProvenance};
+use http::header::CONTENT_TYPE;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use soma_core::config::ToolLoadingMode;
+use soma_core::sandbox::{
+    SandboxProfile, SandboxViolationKind, WindowsShellBackend,
+    build_sandboxed_command_with_env_and_shell, detect_windows_shell,
+    is_disallowed_windows_bash_path, probe_niubash_binary,
+    resolve_windows_shell_with_env_and_probe, validate_command_policy,
+};
+use soma_core::{
+    BridgeConfig, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest, GatewayApiFormat,
+    InvokeToolRequest, LocalWorkspaceOps, PROGRESSIVE_CORE_TOOLS, READ_FILE_INLINE_BUDGET,
+    SessionBridge, SubmitTurnRequest, WorkspaceCheckpointStore, WorkspacePermissionRules,
+    build_harness_system_prompt_for_shell,
+};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+
+type CapturedRequests = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn make_env_map(pairs: &[(&str, &str)]) -> BTreeMap<String, OsString> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), OsString::from(*v)))
+        .collect()
+}
+
+fn env_lookup(map: &BTreeMap<String, OsString>) -> impl Fn(&str) -> Option<OsString> + '_ {
+    move |key: &str| {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    }
+}
+
+fn make_tool_call(
+    id: &str,
+    name: &str,
+    args: Value,
+    access_mode: ToolAccessMode,
+) -> ToolCallRequest {
+    ToolCallRequest {
+        call_id: id.to_string(),
+        tool_name: name.to_string(),
+        arguments: args,
+        access_mode,
+        timeout_ms: None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_with_shell(
+    ws: &Path,
+    command: &str,
+    profile: SandboxProfile,
+    env_source: Vec<(OsString, OsString)>,
+    shell: &WindowsShellBackend,
+) -> std::process::Output {
+    let (mut cmd, _report) =
+        build_sandboxed_command_with_env_and_shell(ws, command, profile, env_source, shell)
+            .expect("build command with explicit shell");
+    cmd.output().expect("execute command with explicit shell")
+}
+
+async fn spawn_mock_openai(
+    replies: Vec<String>,
+) -> (String, CapturedRequests, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+    let replies = Arc::new(replies);
+    let idx = Arc::new(AtomicUsize::new(0));
+
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cap = Arc::clone(&cap_srv);
+            let reps = Arc::clone(&replies);
+            let i = Arc::clone(&idx);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let cap_in = Arc::clone(&cap);
+                    let reps_in = Arc::clone(&reps);
+                    let idx_in = Arc::clone(&i);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        cap_in.lock().push((path, val));
+                        let k = idx_in.fetch_add(1, Ordering::SeqCst);
+                        let body = reps_in.get(k).cloned().unwrap_or_else(|| {
+                            "data: {\"model\":\"mock-model\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_string()
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    (format!("http://{addr}/v1"), captured, task)
+}
+
+async fn spawn_mock_anthropic(
+    reply_text: &'static str,
+) -> (String, CapturedRequests, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let cap = Arc::clone(&cap_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let cap_in = Arc::clone(&cap);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        cap_in.lock().push((path, val));
+                        let sse = format!(
+                            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_w8\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"mock-model\",\"content\":[],\"usage\":{{\"input_tokens\":100,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}}}}\n\n\
+                             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+                             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{reply_text}\"}}}}\n\n\
+                             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+                             event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":5}}}}\n\n\
+                             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                        );
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/event-stream")
+                                .body(Full::new(Bytes::from(sse)))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), captured, task)
+}
+
+fn multi_tool_call_sse(calls: &[(&str, &str, Value)]) -> String {
+    let mut deltas = Vec::new();
+    for (idx, (call_id, name, args)) in calls.iter().enumerate() {
+        let args_str = serde_json::to_string(args).expect("args");
+        let escaped = serde_json::to_string(&args_str).expect("escaped");
+        deltas.push(format!(
+            "{{\"index\":{idx},\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{escaped}}}}}"
+        ));
+    }
+    format!(
+        "data: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}\n\ndata: [DONE]\n\n",
+        deltas.join(",")
+    )
+}
+
+fn stop_sse(text: &str) -> String {
+    format!(
+        "data: {{\"model\":\"mock-model\",\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":120,\"completion_tokens\":8}}}}\n\ndata: [DONE]\n\n"
+    )
+}
+
+fn open_bridge(data_dir: &Path, ws: &Path, endpoint: &str) -> SessionBridge {
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: data_dir.to_path_buf(),
+        workspace_root: Some(ws.to_path_buf()),
+        gateway: Some(GatewayConfig {
+            provider_id: "mock".to_string(),
+            endpoint_url: endpoint.to_string(),
+            default_model: "mock-model".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 5_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        }),
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .expect("open bridge");
+    bridge.set_tool_loading_mode(ToolLoadingMode::Progressive);
+    bridge
+}
+
+fn create_sess(bridge: &SessionBridge, id: &str) {
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: id.to_string(),
+            model_id: "mock-model".to_string(),
+            provider_id: "mock".to_string(),
+            timestamp_ms: 1_000,
+        })
+        .expect("create session");
+}
+
+// ============================================================================
+// 1. Three-tier shell detection (Niubash -> GitBash -> CmdExe) & live proof
+// ============================================================================
+
+#[test]
+fn w8_01_three_tier_shell_detection_and_niubash_live() {
+    assert!(is_disallowed_windows_bash_path(Path::new(
+        r"C:\Windows\System32\bash.exe"
+    )));
+    assert!(is_disallowed_windows_bash_path(Path::new(
+        r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps\bash.exe"
+    )));
+
+    let fake_root = tempdir().expect("fake root");
+    let niu_override = fake_root.path().join("override").join("niu.exe");
+    let niu_path_dir = fake_root.path().join("bin_niu");
+    let niu_in_path = niu_path_dir.join("niu.exe");
+    let local_app = fake_root.path().join("local");
+    let niu_local = local_app.join("Programs").join("niubash").join("niu.exe");
+    let user_prof = fake_root.path().join("home");
+    let niu_dsh = user_prof
+        .join(".dsh")
+        .join("profiles")
+        .join("desktop")
+        .join("node_modules")
+        .join("dsh-ops")
+        .join("runtime")
+        .join("win32-x64")
+        .join("niubash")
+        .join("niu.exe");
+    let git_root = fake_root.path().join("Git");
+    let git_bin_bash = git_root.join("bin").join("bash.exe");
+    let git_usr_bin = git_root.join("usr").join("bin");
+
+    for p in [
+        &niu_override,
+        &niu_in_path,
+        &niu_local,
+        &niu_dsh,
+        &git_bin_bash,
+    ] {
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(p, b"mock").expect("write");
+    }
+    fs::create_dir_all(&git_usr_bin).expect("mkdir usr/bin");
+
+    // Corrupted fake niu.exe must fail real probe_niubash_binary.
+    assert!(!probe_niubash_binary(&niu_override));
+
+    // Explicit override wins over PATH, LOCALAPPDATA, USERPROFILE, and GitBash.
+    let env_all = make_env_map(&[
+        ("SOMA_WINDOWS_NIUBASH", &niu_override.to_string_lossy()),
+        ("PATH", &niu_path_dir.to_string_lossy()),
+        ("LOCALAPPDATA", &local_app.to_string_lossy()),
+        ("USERPROFILE", &user_prof.to_string_lossy()),
+        ("SOMA_WINDOWS_BASH", &git_bin_bash.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_all), |_| true),
+        WindowsShellBackend::Niubash {
+            niu_exe: niu_override.clone(),
+        }
+    );
+
+    // PATH niu.exe wins when override absent.
+    let env_path = make_env_map(&[
+        ("PATH", &niu_path_dir.to_string_lossy()),
+        ("LOCALAPPDATA", &local_app.to_string_lossy()),
+        ("USERPROFILE", &user_prof.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_path), |_| true),
+        WindowsShellBackend::Niubash {
+            niu_exe: niu_in_path,
+        }
+    );
+
+    // LOCALAPPDATA niu.exe wins over USERPROFILE dsh-ops niu.exe.
+    let env_local = make_env_map(&[
+        ("LOCALAPPDATA", &local_app.to_string_lossy()),
+        ("USERPROFILE", &user_prof.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_local), |_| true),
+        WindowsShellBackend::Niubash { niu_exe: niu_local }
+    );
+
+    // USERPROFILE dsh-ops runtime niu.exe discovered when present.
+    let env_dsh = make_env_map(&[("USERPROFILE", &user_prof.to_string_lossy())]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_dsh), |_| true),
+        WindowsShellBackend::Niubash { niu_exe: niu_dsh }
+    );
+
+    // When niubash probe fails, falls back cleanly to GitBash (ignoring WSL stub).
+    let env_fb = make_env_map(&[
+        ("SOMA_WINDOWS_NIUBASH", &niu_override.to_string_lossy()),
+        ("SOMA_WINDOWS_BASH", &git_bin_bash.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_fb), |_| false),
+        WindowsShellBackend::GitBash {
+            bash_exe: git_bin_bash.clone(),
+            usr_bin: Some(git_usr_bin.clone()),
+        }
+    );
+
+    // SOMA_WINDOWS_SHELL=bash skips Niubash and selects GitBash.
+    let env_bash = make_env_map(&[
+        ("SOMA_WINDOWS_SHELL", "bash"),
+        ("SOMA_WINDOWS_NIUBASH", &niu_override.to_string_lossy()),
+        ("SOMA_WINDOWS_BASH", &git_bin_bash.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_bash), |_| true),
+        WindowsShellBackend::GitBash {
+            bash_exe: git_bin_bash,
+            usr_bin: Some(git_usr_bin),
+        }
+    );
+
+    // SOMA_WINDOWS_SHELL=cmd forces CmdExe.
+    let env_cmd = make_env_map(&[
+        ("SOMA_WINDOWS_SHELL", "cmd"),
+        ("SOMA_WINDOWS_NIUBASH", &niu_override.to_string_lossy()),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_cmd), |_| true),
+        WindowsShellBackend::CmdExe
+    );
+
+    // WSL stub with failing niubash falls back to CmdExe.
+    let env_wsl = make_env_map(&[
+        ("SOMA_WINDOWS_NIUBASH", &niu_override.to_string_lossy()),
+        ("SOMA_WINDOWS_BASH", r"C:\Windows\System32\bash.exe"),
+    ]);
+    assert_eq!(
+        resolve_windows_shell_with_env_and_probe(env_lookup(&env_wsl), |_| false),
+        WindowsShellBackend::CmdExe
+    );
+
+    // Live host check.
+    let detected = detect_windows_shell();
+    eprintln!("W8 detected WindowsShellBackend: {detected:?}");
+
+    #[cfg(target_os = "windows")]
+    if let WindowsShellBackend::Niubash { ref niu_exe } = detected {
+        assert!(probe_niubash_binary(niu_exe));
+        let ws = tempdir().expect("ws");
+        let space_ws = ws.path().join("space ws");
+        fs::create_dir_all(&space_ws).expect("mkdir");
+        let mut env_pairs: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                let s = k.to_string_lossy();
+                !s.eq_ignore_ascii_case("DEEPSEEK_API_KEY")
+                    && !s.eq_ignore_ascii_case("OPENAI_API_KEY")
+                    && !s.eq_ignore_ascii_case("AWS_SECRET_ACCESS_KEY")
+            })
+            .collect();
+        env_pairs.push(("DEEPSEEK_API_KEY".into(), "sk-w8-ds-canary".into()));
+        env_pairs.push(("OPENAI_API_KEY".into(), "sk-w8-oai-canary".into()));
+        env_pairs.push(("AWS_SECRET_ACCESS_KEY".into(), "aws-w8-canary".into()));
+
+        // Single-quoted pipe intact.
+        let py_out = run_with_shell(
+            &space_ws,
+            r#"python -c "print('a|b', 1+1)""#,
+            SandboxProfile::WorkspaceStandard,
+            env_pairs.clone(),
+            &detected,
+        );
+        assert!(
+            py_out.status.success() && String::from_utf8_lossy(&py_out.stdout).contains("a|b 2"),
+            "niubash pipe failed: out={} err={}",
+            String::from_utf8_lossy(&py_out.stdout),
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+
+        // Heredoc + ls/cat/tail + /C untouched + exit code 7.
+        let hd_out = run_with_shell(
+            &space_ws,
+            "cat <<'EOF' > hd.txt\nfirst\nsecond|pipe\nEOF\nls && cat hd.txt && tail -n 1 hd.txt && echo /C",
+            SandboxProfile::WorkspaceStandard,
+            env_pairs.clone(),
+            &detected,
+        );
+        let hd_stdout = String::from_utf8_lossy(&hd_out.stdout);
+        assert!(
+            hd_out.status.success()
+                && hd_stdout.contains("hd.txt")
+                && hd_stdout.contains("second|pipe")
+                && hd_stdout.contains("/C"),
+            "niubash heredoc/ls/cat/tail//C failed: {hd_stdout}"
+        );
+
+        let ex7 = run_with_shell(
+            &space_ws,
+            "pwd; exit 7",
+            SandboxProfile::WorkspaceStandard,
+            env_pairs.clone(),
+            &detected,
+        );
+        assert_eq!(ex7.status.code(), Some(7));
+
+        // Zero secret leak in env output.
+        let env_out = run_with_shell(
+            &space_ws,
+            "env",
+            SandboxProfile::WorkspaceStandard,
+            env_pairs.clone(),
+            &detected,
+        );
+        let env_stdout = String::from_utf8_lossy(&env_out.stdout);
+        for canary in [
+            "DEEPSEEK_API_KEY",
+            "sk-w8-ds-canary",
+            "OPENAI_API_KEY",
+            "sk-w8-oai-canary",
+            "AWS_SECRET_ACCESS_KEY",
+            "aws-w8-canary",
+        ] {
+            assert!(!env_stdout.contains(canary), "secret leaked: {canary}");
+        }
+
+        // Guardrails enforced prior to niubash spawn.
+        assert_eq!(
+            validate_command_policy(
+                &space_ws,
+                "powershell -EncodedCommand ZQBjAGgAbwAgAGgAaQA=",
+                SandboxProfile::WorkspaceStandard,
+            )
+            .unwrap_err()
+            .kind,
+            SandboxViolationKind::PowerShellEncodedCommand
+        );
+        assert_eq!(
+            validate_command_policy(
+                &space_ws,
+                "cat ../secret.txt",
+                SandboxProfile::WorkspaceStandard,
+            )
+            .unwrap_err()
+            .kind,
+            SandboxViolationKind::PathTraversal
+        );
+        assert_eq!(
+            validate_command_policy(
+                &space_ws,
+                "cat ~/.ssh/id_rsa",
+                SandboxProfile::WorkspaceStandard,
+            )
+            .unwrap_err()
+            .kind,
+            SandboxViolationKind::CredentialStoreAccess
+        );
+        assert_eq!(
+            validate_command_policy(
+                &space_ws,
+                "curl https://example.com",
+                SandboxProfile::WorkspaceStrict,
+            )
+            .unwrap_err()
+            .kind,
+            SandboxViolationKind::RestrictedNetworkCommand
+        );
+
+        // Native cargo --version when host toolchain dirs exist.
+        if let Some(hh) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+            && PathBuf::from(&hh).join(".rustup").is_dir()
+            && PathBuf::from(&hh).join(".cargo").is_dir()
+        {
+            let cargo_out = run_with_shell(
+                &space_ws,
+                "cargo --version",
+                SandboxProfile::WorkspaceStandard,
+                env_pairs,
+                &detected,
+            );
+            assert!(
+                cargo_out.status.success()
+                    && String::from_utf8_lossy(&cargo_out.stdout).contains("cargo "),
+                "niubash cargo --version failed: out={} err={}",
+                String::from_utf8_lossy(&cargo_out.stdout),
+                String::from_utf8_lossy(&cargo_out.stderr)
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 2. read_file single-file compat + multi-path batch + fail-closed security
+// ============================================================================
+
+#[test]
+fn w8_02_read_file_single_and_multi_path_batch_security() {
+    let ws = tempdir().expect("ws");
+    let outside = tempdir().expect("outside");
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "TOP_SECRET").expect("write secret");
+    fs::write(ws.path().join("a.txt"), "alpha_1\nalpha_2\n").expect("write a");
+    fs::write(ws.path().join("b.txt"), "beta_1\n").expect("write b");
+
+    let ops = LocalWorkspaceOps::new(ws.path().to_path_buf()).expect("ops");
+
+    // 1. Single-file compatibility.
+    let single = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "s1",
+                "read_file",
+                json!({ "path": "a.txt", "start_line": 2, "end_line": 2 }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("single");
+    assert!(single.ok && single.output_preview.contains("L2: alpha_2"));
+
+    // 2. Multi-path batch with one missing file.
+    let batch = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b1",
+                "read_file",
+                json!({ "paths": ["a.txt", "b.txt", "missing.txt"] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("batch");
+    assert!(batch.ok, "batch failed: {:?}", batch.error);
+    assert!(
+        batch
+            .output_preview
+            .contains("=== a.txt (lines 1..=2 of 2) ===")
+    );
+    assert!(batch.output_preview.contains("L1: alpha_1"));
+    assert!(
+        batch
+            .output_preview
+            .contains("=== b.txt (lines 1..=1 of 1) ===")
+    );
+    assert!(batch.output_preview.contains("L1: beta_1"));
+    assert!(batch.output_preview.contains("=== missing.txt ==="));
+    assert!(batch.output_preview.contains("[error: path not found]"));
+
+    // 3. Any out-of-workspace / traversal path rejects the ENTIRE batch.
+    let trav = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-trav",
+                "read_file",
+                json!({ "paths": ["a.txt", "../secret.txt"] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("trav");
+    assert!(!trav.ok, "traversal in batch must fail entire call");
+    assert!(!trav.output_preview.contains("alpha_1"));
+
+    let abs_out = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-abs",
+                "read_file",
+                json!({ "paths": ["a.txt", secret.to_string_lossy()] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("abs_out");
+    assert!(
+        !abs_out.ok,
+        "external abs path in batch must fail entire call"
+    );
+    assert!(!abs_out.output_preview.contains("TOP_SECRET"));
+
+    // 4. Empty paths and >16 paths rejected.
+    let empty = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-empty",
+                "read_file",
+                json!({ "paths": [] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("empty");
+    assert!(!empty.ok);
+
+    let too_many: Vec<String> = (0..17).map(|i| format!("f{i}.txt")).collect();
+    let over = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-over",
+                "read_file",
+                json!({ "paths": too_many }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("over");
+    assert!(!over.ok);
+
+    // 5. Large batch truncates on line boundary within READ_FILE_INLINE_BUDGET.
+    let big_content = (1..=350)
+        .map(|i| format!("row_{i:03}_abcdefghijklmnopqrstuvwxyz_END"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(ws.path().join("big1.txt"), format!("{big_content}\n")).expect("big1");
+    fs::write(ws.path().join("big2.txt"), format!("{big_content}\n")).expect("big2");
+    let big = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-big",
+                "read_file",
+                json!({ "paths": ["big1.txt", "big2.txt"] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("big");
+    assert!(big.ok);
+    assert!(big.offloaded_handle.is_some());
+    assert!(big.output_preview.len() <= READ_FILE_INLINE_BUDGET);
+}
+
+// ============================================================================
+// 3. remove_file extended discovery, checkpoint rewind, and strict boundaries
+// ============================================================================
+
+#[test]
+fn w8_03_remove_file_extended_discovery_checkpoint_and_guards() {
+    assert!(!PROGRESSIVE_CORE_TOOLS.contains(&"remove_file"));
+
+    let data_dir = tempdir().expect("data");
+    let ws = tempdir().expect("ws");
+    let outside = tempdir().expect("outside");
+    let ext_file = outside.path().join("outside.txt");
+    fs::write(&ext_file, "keep").expect("write outside");
+    fs::create_dir_all(ws.path().join("subdir")).expect("mkdir sub");
+    fs::create_dir_all(ws.path().join(".git")).expect("mkdir .git");
+    fs::create_dir_all(ws.path().join(".soma")).expect("mkdir .soma");
+    fs::write(ws.path().join(".git/config"), "[core]\n").expect("write .git/config");
+    fs::write(ws.path().join(".soma/config.json"), "{}\n").expect("write .soma/config.json");
+    let tmp_file = ws.path().join("tmp_verify.py");
+    fs::write(&tmp_file, "print('temp')\n").expect("write tmp");
+
+    let bridge = open_bridge(data_dir.path(), ws.path(), "http://127.0.0.1:9/v1");
+    create_sess(&bridge, "w8-rm");
+    bridge
+        .set_permission_mode("w8-rm", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+
+    // 1. Discover remove_file via load_tools.
+    let loaded = bridge
+        .invoke_tool(
+            "w8-rm",
+            InvokeToolRequest {
+                tool_name: "load_tools".to_string(),
+                arguments: json!({ "query": "remove" }),
+                timestamp_ms: 1_001,
+            },
+        )
+        .expect("load_tools");
+    let loaded_preview = loaded.result.expect("res").output["preview"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        loaded_preview.contains("remove_file"),
+        "expected remove_file in load_tools(query=remove): {loaded_preview}"
+    );
+
+    // 2. Delete regular file via invoke_tool and verify checkpoint restores it.
+    let rm_resp = bridge
+        .invoke_tool(
+            "w8-rm",
+            InvokeToolRequest {
+                tool_name: "invoke_tool".to_string(),
+                arguments: json!({ "name": "remove_file", "arguments": { "path": "tmp_verify.py" } }),
+                timestamp_ms: 1_002,
+            },
+        )
+        .expect("invoke remove_file");
+    let rm_res = rm_resp.result.expect("rm result");
+    assert!(rm_res.ok, "remove_file failed: {rm_res:?}");
+    assert!(!tmp_file.exists(), "tmp_verify.py must be deleted");
+
+    let store = WorkspaceCheckpointStore::new(data_dir.path(), "w8-rm").expect("cp store");
+    let cps = store.list_checkpoints().expect("list cps");
+    assert!(
+        !cps.is_empty(),
+        "checkpoint must be captured before remove_file"
+    );
+    let cp_id = &cps.last().expect("last cp").checkpoint_id;
+    let restored = store.restore_checkpoint(ws.path(), cp_id).expect("restore");
+    assert!(restored.restored_files.iter().any(|p| p == "tmp_verify.py"));
+    assert_eq!(
+        fs::read_to_string(&tmp_file).expect("read restored"),
+        "print('temp')\n"
+    );
+
+    // 3. Refuse directories, .git, .soma, outside paths.
+    for bad_path in [
+        "subdir".to_string(),
+        ".git/config".to_string(),
+        ".soma/config.json".to_string(),
+        "../outside.txt".to_string(),
+        ext_file.to_string_lossy().into_owned(),
+    ] {
+        let denied_or_failed = match bridge.invoke_tool(
+            "w8-rm",
+            InvokeToolRequest {
+                tool_name: "invoke_tool".to_string(),
+                arguments: json!({ "name": "remove_file", "arguments": { "path": bad_path } }),
+                timestamp_ms: 1_003,
+            },
+        ) {
+            Err(_) => true,
+            Ok(resp) => resp.status != "executed" || resp.result.as_ref().is_some_and(|r| !r.ok),
+        };
+        assert!(denied_or_failed, "remove_file must refuse '{bad_path}'");
+    }
+
+    // 4. Policy matrix check.
+    let mut policy = RuleBasedExecutorPolicy::default();
+    policy.apply_workspace_rules(WorkspacePermissionRules {
+        deny_write_globs: vec!["*.env".to_string()],
+        ..WorkspacePermissionRules::default()
+    });
+    let normal_rm = make_tool_call(
+        "p1",
+        "remove_file",
+        json!({ "path": "tmp_verify.py" }),
+        ToolAccessMode::Mutating,
+    );
+    let env_rm = make_tool_call(
+        "p2",
+        "remove_file",
+        json!({ "path": "secret.env" }),
+        ToolAccessMode::Mutating,
+    );
+    let git_rm = make_tool_call(
+        "p3",
+        "remove_file",
+        json!({ "path": ".git/HEAD" }),
+        ToolAccessMode::Mutating,
+    );
+    assert!(matches!(
+        policy.evaluate_with_mode(&normal_rm, PermissionMode::AutoEdit),
+        ExecDecision::Allow { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_with_mode(&env_rm, PermissionMode::AutoEdit),
+        ExecDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_with_mode(&git_rm, PermissionMode::AutoEdit),
+        ExecDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_with_mode(&normal_rm, PermissionMode::SafeAuto),
+        ExecDecision::PromptUser { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_with_mode(&normal_rm, PermissionMode::AskAll),
+        ExecDecision::PromptUser { .. }
+    ));
+    assert!(matches!(
+        policy.evaluate_with_mode(&normal_rm, PermissionMode::PlanOnly),
+        ExecDecision::Deny { .. }
+    ));
+}
+
+// ============================================================================
+// 4. Visible-history [Hint] / [Budget] dedupe & zero KV prefix drift
+// ============================================================================
+
+#[tokio::test]
+async fn w8_04_visible_hint_and_budget_dedupe_zero_kv_drift() {
+    let (url, captured, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "f1",
+            "run_command",
+            json!({ "command": "python -m unittest soma_missing_w8_1" }),
+        )]),
+        multi_tool_call_sse(&[(
+            "f2",
+            "run_command",
+            json!({ "command": "python -m unittest soma_missing_w8_2" }),
+        )]),
+        multi_tool_call_sse(&[
+            ("l1", "list_files", json!({ "max_entries": 1 })),
+            (
+                "f3",
+                "run_command",
+                json!({ "command": "python -m unittest soma_missing_w8_3" }),
+            ),
+        ]),
+        stop_sse("done"),
+    ])
+    .await;
+
+    let data_dir = tempdir().expect("data");
+    let ws = tempdir().expect("ws");
+    fs::write(ws.path().join("hello.txt"), "hi").expect("write");
+    let bridge = open_bridge(data_dir.path(), ws.path(), &url);
+    create_sess(&bridge, "w8-dedupe");
+    bridge
+        .set_permission_mode("w8-dedupe", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let mut rx = bridge.subscribe();
+
+    let out = bridge
+        .submit_turn(
+            "w8-dedupe",
+            SubmitTurnRequest {
+                content: "run".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(5),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("turn");
+    assert_eq!(out.output_text.as_deref(), Some("done"));
+
+    let mut prefix_shas = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BridgeEvent::PromptPlanned {
+            session_id,
+            prefix_sha256,
+            ..
+        } = ev
+            && session_id == "w8-dedupe"
+        {
+            prefix_shas.push(prefix_sha256);
+        }
+    }
+    assert_eq!(prefix_shas.len(), 4);
+    for sha in &prefix_shas[1..] {
+        assert_eq!(sha, &prefix_shas[0], "prefix_sha256 drifted across rounds");
+    }
+
+    let reqs = captured.lock();
+    assert_eq!(reqs.len(), 4);
+    // Round 0->1 (1st failure): 0 [Hint].
+    let r1_str = serde_json::to_string(&reqs[1].1["messages"]).expect("r1");
+    assert!(!r1_str.contains("[Hint]"));
+    // Round 1->2 (2nd failure): 1 [Hint].
+    let r2_str = serde_json::to_string(&reqs[2].1["messages"]).expect("r2");
+    assert_eq!(r2_str.matches("[Hint]").count(), 1);
+    // Round 2->3 (3rd failure + multi-tool at remaining=2): STILL 1 [Hint] (deduped!), 1 [Budget].
+    let r3_str = serde_json::to_string(&reqs[3].1["messages"]).expect("r3");
+    assert_eq!(
+        r3_str.matches("[Hint]").count(),
+        1,
+        "duplicate [Hint] was not deduped in visible history: {r3_str}"
+    );
+    assert_eq!(
+        r3_str.matches("[Budget] 2 tool round(s) remaining").count(),
+        1,
+        "[Budget] must appear only once on the final tool call: {r3_str}"
+    );
+
+    srv.abort();
+}
+
+// ============================================================================
+// 5. search_text long-line centered window & match_byte
+// ============================================================================
+
+#[test]
+fn w8_05_search_text_long_line_centered_window_and_match_byte() {
+    let ws = tempdir().expect("ws");
+    let prefix_utf8 = format!("{}{}", "中".repeat(60), "x".repeat(420)); // 60*3 + 420 = 600 bytes
+    let needle = "TARGET_NEEDLE_TOKEN";
+    let long_line = format!("{prefix_utf8}{needle}{}", "y".repeat(400));
+    let expected_byte = prefix_utf8.len();
+    fs::write(ws.path().join("min.js"), format!("{long_line}\n")).expect("write min.js");
+    fs::write(
+        ws.path().join("short.txt"),
+        "short line has TARGET_NEEDLE_TOKEN here\n",
+    )
+    .expect("write short.txt");
+
+    let ops = LocalWorkspaceOps::new(ws.path().to_path_buf()).expect("ops");
+
+    // Case-sensitive substring.
+    let res = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "st-1",
+                "search_text",
+                json!({ "query": needle, "case_sensitive": true, "path": "min.js" }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("search");
+    assert!(res.ok);
+    assert!(
+        res.output_preview.contains(needle),
+        "centered window must expose needle: {}",
+        res.output_preview
+    );
+    assert!(
+        res.output_preview
+            .contains(&format!("[clipped; match_byte={expected_byte}]")),
+        "missing exact match_byte marker: {}",
+        res.output_preview
+    );
+    assert!(
+        res.output_preview.len() < 400,
+        "clipped long line unexpectedly large: {}",
+        res.output_preview.len()
+    );
+
+    // Case-insensitive substring.
+    let res_ci = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "st-2",
+                "search_text",
+                json!({ "query": "target_needle_token", "case_sensitive": false, "path": "min.js" }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("search ci");
+    assert!(
+        res_ci.ok
+            && res_ci.output_preview.contains(needle)
+            && res_ci
+                .output_preview
+                .contains(&format!("[clipped; match_byte={expected_byte}]"))
+    );
+
+    // Regex search.
+    let res_re = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "st-3",
+                "search_text",
+                json!({ "query": "TARGET_[A-Z]+_TOKEN", "is_regex": true, "path": "min.js" }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("search re");
+    assert!(
+        res_re.ok
+            && res_re.output_preview.contains(needle)
+            && res_re
+                .output_preview
+                .contains(&format!("[clipped; match_byte={expected_byte}]"))
+    );
+
+    // Short line stays unclipped.
+    let res_short = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "st-4",
+                "search_text",
+                json!({ "query": needle, "path": "short.txt" }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("search short");
+    assert!(res_short.ok && !res_short.output_preview.contains("[clipped;"));
+}
+
+// ============================================================================
+// 6. Dynamic shell prompt & <= 3,600 B core 11 schema budget (zero remove_file)
+// ============================================================================
+
+#[tokio::test]
+async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
+    let ws = tempdir().expect("ws");
+
+    let niu_prompt = build_harness_system_prompt_for_shell(
+        ws.path(),
+        Some(&WindowsShellBackend::Niubash {
+            niu_exe: PathBuf::from(r"C:\niubash\niu.exe"),
+        }),
+    );
+    assert!(niu_prompt.contains("bash (niubash on Windows)"));
+
+    let bash_prompt = build_harness_system_prompt_for_shell(
+        ws.path(),
+        Some(&WindowsShellBackend::GitBash {
+            bash_exe: PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
+            usr_bin: Some(PathBuf::from(r"C:\Program Files\Git\usr\bin")),
+        }),
+    );
+    assert!(bash_prompt.contains("bash (Git Bash on Windows)"));
+
+    let cmd_prompt =
+        build_harness_system_prompt_for_shell(ws.path(), Some(&WindowsShellBackend::CmdExe));
+    assert!(cmd_prompt.contains("cmd.exe (/D /S /C)"));
+
+    // OpenAI wire format.
+    let (oai_url, oai_cap, oai_srv) = spawn_mock_openai(vec![stop_sse("ok")]).await;
+    let data_dir = tempdir().expect("data");
+    let bridge = open_bridge(data_dir.path(), ws.path(), &oai_url);
+    create_sess(&bridge, "w8-oai");
+    let _ = bridge
+        .submit_turn(
+            "w8-oai",
+            SubmitTurnRequest {
+                content: "hi".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(1),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("oai turn");
+    let oai_tools_bytes = {
+        let reqs = oai_cap.lock();
+        let tools = reqs[0].1["tools"].as_array().expect("oai tools");
+        assert_eq!(tools.len(), 11);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"remove_file"));
+        serde_json::to_vec(&reqs[0].1["tools"]).expect("ser").len()
+    };
+    oai_srv.abort();
+
+    // Anthropic wire format.
+    let (anth_url, anth_cap, anth_srv) = spawn_mock_anthropic("ok").await;
+    bridge
+        .configure_gateway(ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("mock".to_string()),
+            endpoint_url: Some(anth_url),
+            default_model: Some("mock-model".to_string()),
+            api_format: GatewayApiFormat::AnthropicMessages,
+            api_key: None,
+            api_key_env: None,
+            timeout_ms: Some(5_000),
+            expected_provenance: Some(UsageProvenance::SimulatedMockServer),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        })
+        .expect("anth cfg");
+    create_sess(&bridge, "w8-anth");
+    let _ = bridge
+        .submit_turn(
+            "w8-anth",
+            SubmitTurnRequest {
+                content: "hi".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(1),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("anth turn");
+    let anth_tools_bytes = {
+        let reqs = anth_cap.lock();
+        let tools = reqs[0].1["tools"].as_array().expect("anth tools");
+        assert_eq!(tools.len(), 11);
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(!names.contains(&"remove_file"));
+        serde_json::to_vec(&reqs[0].1["tools"]).expect("ser").len()
+    };
+    anth_srv.abort();
+
+    eprintln!(
+        "W8 budget proof: openai_tools={oai_tools_bytes} B, anthropic_tools={anth_tools_bytes} B"
+    );
+    assert!(
+        oai_tools_bytes <= 3_600,
+        "OpenAI core tools schema exceeded 3,600 B: {oai_tools_bytes} B"
+    );
+    assert!(
+        anth_tools_bytes <= 3_550,
+        "Anthropic core tools schema exceeded 3,550 B: {anth_tools_bytes} B"
+    );
+}

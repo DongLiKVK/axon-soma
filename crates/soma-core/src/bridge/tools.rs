@@ -9,7 +9,7 @@ use axon_ops_adapter::{
     CapabilityProbe, ExecutorPolicy, LoadedToolSchema, OpsCapabilities, OpsError, ResultHandle,
     ResultStore, SchemaLoader, ToolDirectory, ToolDirectoryEntry,
 };
-use axon_protocol::{ExecDecision, ToolAccessMode, ToolCallRequest, ToolCallResult};
+use axon_protocol::{ExecDecision, SegmentKind, ToolAccessMode, ToolCallRequest, ToolCallResult};
 use axon_session::RolloutEvent;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -136,6 +136,48 @@ impl SessionBridge {
         )))
     }
 
+    fn capture_file_checkpoint_before_mutation(
+        &self,
+        session_id: &str,
+        turn_index: u64,
+        call: &ToolCallRequest,
+        timestamp_ms: u64,
+    ) {
+        if !matches!(
+            call.tool_name.as_str(),
+            "edit_file" | "write_file" | "remove_file"
+        ) {
+            return;
+        }
+        let Some(raw_path) = call
+            .arguments
+            .get("path")
+            .or_else(|| call.arguments.get("file_path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let ws_root = self.ops.workspace_root();
+        let rel_path = crate::workspace_ops::normalize_workspace_rel_for_policy(&ws_root, raw_path);
+        if let Ok(store) = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)
+            && let Ok(cp) = store.capture_before_write(
+                &ws_root,
+                turn_index,
+                &format!("{} {}", call.tool_name, rel_path),
+                &[rel_path],
+                timestamp_ms,
+            )
+        {
+            self.emit(BridgeEvent::CheckpointCreated {
+                session_id: session_id.to_string(),
+                checkpoint_id: cp.checkpoint_id,
+                turn_index: cp.turn_index,
+            });
+        }
+    }
+
     pub(super) fn process_tool_call(
         &self,
         session_id: &str,
@@ -160,6 +202,12 @@ impl SessionBridge {
                         None,
                     );
                 }
+                self.capture_file_checkpoint_before_mutation(
+                    session_id,
+                    turn_index,
+                    &call,
+                    timestamp_ms,
+                );
                 let budget = crate::inline_budget_for_tool(&call.tool_name);
                 let (exec, degraded) = execute_tool_call_blocking_with_hooks(
                     self.ops.as_ref(),
@@ -345,35 +393,8 @@ impl SessionBridge {
                 budget_hint,
             );
         }
-        // Capture a content-addressed checkpoint before edit_file / write_file mutates disk.
-        if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
-            && let Some(raw_path) = call
-                .arguments
-                .get("path")
-                .or_else(|| call.arguments.get("file_path"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            let ws_root = self.ops.workspace_root();
-            let rel_path =
-                crate::workspace_ops::normalize_workspace_rel_for_policy(&ws_root, raw_path);
-            if let Ok(store) = WorkspaceCheckpointStore::new(&self.config.data_dir, session_id)
-                && let Ok(cp) = store.capture_before_write(
-                    &ws_root,
-                    turn_index,
-                    &format!("{} {}", call.tool_name, rel_path),
-                    &[rel_path],
-                    timestamp_ms,
-                )
-            {
-                self.emit(BridgeEvent::CheckpointCreated {
-                    session_id: session_id.to_string(),
-                    checkpoint_id: cp.checkpoint_id,
-                    turn_index: cp.turn_index,
-                });
-            }
-        }
+        // Capture a content-addressed checkpoint before edit_file / write_file / remove_file mutates disk.
+        self.capture_file_checkpoint_before_mutation(session_id, turn_index, &call, timestamp_ms);
         let ops = Arc::clone(&self.ops);
         let mcp = Arc::clone(&self.mcp);
         let call_clone = call.clone();
@@ -1413,14 +1434,20 @@ impl SessionBridge {
                     .entry(call.tool_name.clone())
                     .or_insert(0);
                 *streak += 1;
-                if let Some(hint) = super::repeat_failure_recovery_hint(&call.tool_name, *streak) {
+                if let Some(hint) = super::repeat_failure_recovery_hint(&call.tool_name, *streak)
+                    && !final_preview.contains(hint)
+                    && !recent_visible_tool_results_contain(active, hint, 2)
+                {
                     if !final_preview.is_empty() && !final_preview.ends_with('\n') {
                         final_preview.push('\n');
                     }
                     final_preview.push_str(hint);
                 }
             }
-            if let Some(hint) = budget_hint {
+            if let Some(hint) = budget_hint
+                && !final_preview.contains(hint)
+                && !recent_visible_tool_results_contain(active, hint, 1)
+            {
                 if !final_preview.is_empty() && !final_preview.ends_with('\n') {
                     final_preview.push('\n');
                 }
@@ -1874,4 +1901,29 @@ fn exec_lsp_tool_blocking(
         duration_ms: started.elapsed().as_millis() as u64,
         sandbox_probe: None,
     })
+}
+
+/// Returns `true` if any visible `ToolOutput` fragment within the last `max_preceding_rounds`
+/// assistant rounds contains `needle` (respects compaction and never mutates history).
+fn recent_visible_tool_results_contain(
+    active: &ActiveSession,
+    needle: &str,
+    max_preceding_rounds: usize,
+) -> bool {
+    let mut assistant_turns_seen = 0usize;
+    for frag in active.history_fragments().iter().rev() {
+        match frag.kind {
+            SegmentKind::AssistantMessage => {
+                assistant_turns_seen += 1;
+                if assistant_turns_seen > max_preceding_rounds {
+                    break;
+                }
+            }
+            SegmentKind::ToolOutput if frag.content.contains(needle) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }

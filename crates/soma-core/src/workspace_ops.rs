@@ -325,7 +325,26 @@ impl LocalWorkspaceOps {
     pub fn precheck_tool_arguments(&self, call: &ToolCallRequest) -> Result<(), SomaError> {
         let root = self.workspace_root();
         match call.tool_name.as_str() {
-            "read_file" | "list_symbols" | "edit_file" | "write_file" => {
+            "read_file" => {
+                if let Some(rel) = call
+                    .arguments
+                    .get("path")
+                    .or_else(|| call.arguments.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    resolve_safe_path(&root, rel, false)?;
+                }
+                if let Some(arr) = call.arguments.get("paths").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(rel) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            resolve_safe_path(&root, rel, true)?;
+                        }
+                    }
+                }
+            }
+            "list_symbols" | "edit_file" | "write_file" | "remove_file" => {
                 if let Some(rel) = call
                     .arguments
                     .get("path")
@@ -430,8 +449,10 @@ impl LocalWorkspaceOps {
         let policy = self.policy.read();
         if call.tool_name != "multi_replace" {
             let normalized_call;
-            let call_ref = if matches!(call.tool_name.as_str(), "edit_file" | "write_file")
-                && let Some(obj) = call.arguments.as_object()
+            let call_ref = if matches!(
+                call.tool_name.as_str(),
+                "edit_file" | "write_file" | "remove_file"
+            ) && let Some(obj) = call.arguments.as_object()
             {
                 let mut cloned_obj = obj.clone();
                 let mut changed = false;
@@ -679,6 +700,10 @@ impl LocalWorkspaceOps {
                 Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "write_file" => match exec_write_file(&root, &call.arguments) {
+                Ok((summary, diff)) => (true, summary, Some(diff), None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string()), None),
+            },
+            "remove_file" => match exec_remove_file(&root, &call.arguments) {
                 Ok((summary, diff)) => (true, summary, Some(diff), None, None),
                 Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
@@ -1296,7 +1321,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "list_files".to_string(),
-                description: "List workspace file paths.".to_string(),
+                description: "List workspace files.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1312,13 +1337,13 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "read_file".to_string(),
-                description: "Read UTF-8 file by line range or symbol.".to_string(),
+                description: "Read file(s) by path/paths, line range, or symbol.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
-                    "required": ["path"],
                     "properties": {
                         "path": { "type": "string" },
+                        "paths": { "type": "array", "items": { "type": "string" } },
                         "start_line": { "type": "integer" },
                         "end_line": { "type": "integer" },
                         "symbol": { "type": "string" }
@@ -1331,7 +1356,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "list_symbols".to_string(),
-                description: "List code symbols with line spans.".to_string(),
+                description: "List code symbols.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1350,7 +1375,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "search_text".to_string(),
-                description: "Search text or regex in workspace files.".to_string(),
+                description: "Search text/regex in workspace.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1372,7 +1397,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "edit_file".to_string(),
-                description: "Exact-match edit in an existing file; supports replace_all, expected_occurrences, start_line/end_line.".to_string(),
+                description: "Exact-match edit in existing file.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1394,7 +1419,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "multi_replace".to_string(),
-                description: "Atomic multi-hunk edits in one file (path+edits) or multiple files (files:[{path,edits}]).".to_string(),
+                description: "Atomic multi-hunk edit in one or many files.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1445,7 +1470,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "write_file".to_string(),
-                description: "Create or overwrite a UTF-8 file.".to_string(),
+                description: "Write UTF-8 file.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1461,8 +1486,24 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         ),
         (
             ToolSchema {
+                name: "remove_file".to_string(),
+                description: "Remove a single regular file inside the workspace (refuses directories, symlinks, .git, and .soma).".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["fs".to_string(), "write".to_string(), "delete".to_string(), "remove".to_string()],
+        ),
+        (
+            ToolSchema {
                 name: "run_command".to_string(),
-                description: "Run a shell command in workspace root.".to_string(),
+                description: "Run shell command in workspace.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -2004,7 +2045,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "invoke_tool".to_string(),
-                description: "Call an extended/MCP tool by name (discover via load_tools).".to_string(),
+                description: "Call extended/MCP tool by name.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -2025,7 +2066,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "load_tools".to_string(),
-                description: "Discover extended/MCP tool schemas (LSP, git, plan, subagent, bg, web_fetch, skill, context).".to_string(),
+                description: "Discover extended/MCP tools (git, remove, LSP).".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -2274,9 +2315,156 @@ fn collect_files(
     }
 }
 
+const MAX_READ_FILE_BATCH_PATHS: usize = 16;
+
 fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
-    let rel = require_string_arg(args, "path")?;
-    let target = resolve_safe_path(root, &rel, false)?;
+    if let Some(paths_val) = args.get("paths").filter(|v| !v.is_null()) {
+        return exec_read_file_batch(root, paths_val, args);
+    }
+    let rel = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            SomaError::InvalidRequest("read_file requires 'path' or non-empty 'paths'".to_string())
+        })?;
+    exec_read_single_file(root, &rel, args)
+}
+
+fn exec_read_file_batch(root: &Path, paths_val: &Value, args: &Value) -> Result<String, SomaError> {
+    let arr = paths_val.as_array().ok_or_else(|| {
+        SomaError::InvalidRequest("read_file 'paths' must be an array of strings".to_string())
+    })?;
+    if arr.is_empty() {
+        return Err(SomaError::InvalidRequest(
+            "read_file 'paths' must not be empty".to_string(),
+        ));
+    }
+    if arr.len() > MAX_READ_FILE_BATCH_PATHS {
+        return Err(SomaError::InvalidRequest(format!(
+            "read_file 'paths' accepts at most {MAX_READ_FILE_BATCH_PATHS} paths, got {}",
+            arr.len()
+        )));
+    }
+
+    // Fail-closed security pre-pass: any out-of-workspace/escape path rejects the entire batch.
+    let mut validated = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SomaError::InvalidRequest(format!(
+                    "read_file 'paths[{idx}]' must be a non-empty string"
+                ))
+            })?;
+        let candidate = resolve_safe_path(root, raw, true)?;
+        validated.push((raw.to_string(), candidate));
+    }
+
+    let start_arg = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).max(1));
+    let end_arg = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+
+    let mut sections = Vec::with_capacity(validated.len());
+    for (raw, candidate) in validated {
+        let display_rel = normalize_workspace_rel_for_policy(root, &raw);
+        if !candidate.exists() {
+            sections.push(format!("=== {display_rel} ===\n[error: path not found]"));
+            continue;
+        }
+        let target = resolve_safe_path(root, &raw, false)?;
+        if !target.is_file() {
+            sections.push(format!(
+                "=== {display_rel} ===\n[error: path is a directory]"
+            ));
+            continue;
+        }
+        let text = match fs::read_to_string(&target) {
+            Ok(t) => t,
+            Err(err) => {
+                sections.push(format!(
+                    "=== {display_rel} ===\n[error: read failed: {err}]"
+                ));
+                continue;
+            }
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let total_lines = lines.len();
+        if total_lines == 0 {
+            sections.push(format!("=== {display_rel} (empty file) ==="));
+            continue;
+        }
+        let start_1 = start_arg.unwrap_or(1);
+        if start_1 > total_lines {
+            sections.push(format!(
+                "=== {display_rel} (lines {start_1}..={start_1} out of range; file has {total_lines} lines) ==="
+            ));
+            continue;
+        }
+        let max_end_1 = match end_arg {
+            Some(end_1) if end_1 < start_1 => {
+                sections.push(format!(
+                    "=== {display_rel} (empty range of {total_lines} lines) ==="
+                ));
+                continue;
+            }
+            Some(end_1) => end_1
+                .min(start_1.saturating_add(MAX_READ_FILE_LINES - 1))
+                .min(total_lines),
+            None => start_1
+                .saturating_add(DEFAULT_READ_FILE_MAX_LINES - 1)
+                .min(total_lines),
+        };
+        let mut body_lines = Vec::with_capacity(max_end_1 - start_1 + 1);
+        let mut body_bytes = 0usize;
+        let mut actual_end_1 = start_1.saturating_sub(1);
+        let mut byte_capped = false;
+        for line_no in start_1..=max_end_1 {
+            let formatted = format!("L{line_no}: {}", lines[line_no - 1]);
+            let added_bytes = formatted.len() + usize::from(!body_lines.is_empty());
+            if body_bytes + added_bytes > MAX_READ_FILE_BYTES {
+                if body_lines.is_empty() {
+                    let cut = floor_char_boundary(&formatted, MAX_READ_FILE_BYTES);
+                    body_lines.push(formatted[..cut].to_string());
+                    actual_end_1 = line_no;
+                }
+                byte_capped = true;
+                break;
+            }
+            body_bytes += added_bytes;
+            body_lines.push(formatted);
+            actual_end_1 = line_no;
+        }
+        let mut section =
+            format!("=== {display_rel} (lines {start_1}..={actual_end_1} of {total_lines}) ===");
+        if !body_lines.is_empty() {
+            section.push('\n');
+            section.push_str(&body_lines.join("\n"));
+        }
+        if actual_end_1 < total_lines && (byte_capped || end_arg.is_none()) {
+            section.push_str(&format!(
+                "\n... [{} more lines; pass start_line={} to continue]",
+                total_lines - actual_end_1,
+                actual_end_1 + 1
+            ));
+        }
+        sections.push(section);
+    }
+
+    Ok(sections.join("\n\n"))
+}
+
+fn exec_read_single_file(root: &Path, rel: &str, args: &Value) -> Result<String, SomaError> {
+    let target = resolve_safe_path(root, rel, false)?;
     let text = fs::read_to_string(&target)
         .map_err(|err| SomaError::Io(format!("read '{rel}' failed: {err}")))?;
     let lines: Vec<&str> = text.lines().collect();
@@ -2301,7 +2489,7 @@ fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
         .filter(|s| !s.is_empty())
         && (start_arg.is_none() || end_arg.is_none())
     {
-        let symbols = extract_symbols(&rel, &text);
+        let symbols = extract_symbols(rel, &text);
         let exact: Vec<_> = symbols.iter().filter(|s| s.name == sym_query).collect();
         let matched = if !exact.is_empty() {
             exact
@@ -2725,6 +2913,67 @@ fn read_searchable_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+const MAX_SEARCH_LINE_PREVIEW_BYTES: usize = 240;
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn find_first_match_span(
+    line: &str,
+    query: &str,
+    q_lower: Option<&str>,
+    regex: Option<&SimpleRegex>,
+) -> Option<(usize, usize)> {
+    if let Some(re) = regex {
+        re.find(line).map(|(s, e)| (s, e.saturating_sub(s).max(1)))
+    } else if let Some(ql) = q_lower {
+        line.to_ascii_lowercase()
+            .find(ql)
+            .map(|s| (s, ql.len().max(1)))
+    } else {
+        line.find(query).map(|s| (s, query.len().max(1)))
+    }
+}
+
+fn format_search_line_window(line: &str, match_byte: usize, match_len: usize) -> String {
+    if line.len() <= MAX_SEARCH_LINE_PREVIEW_BYTES {
+        return line.to_string();
+    }
+    let clamped_match = match_byte.min(line.len());
+    let match_end = clamped_match.saturating_add(match_len).min(line.len());
+    if match_end <= MAX_SEARCH_LINE_PREVIEW_BYTES {
+        let end = floor_char_boundary(line, MAX_SEARCH_LINE_PREVIEW_BYTES);
+        return format!("{}... [clipped; match_byte={clamped_match}]", &line[..end]);
+    }
+    let half = MAX_SEARCH_LINE_PREVIEW_BYTES / 2;
+    let mut start = ceil_char_boundary(line, clamped_match.saturating_sub(half));
+    if start > clamped_match {
+        start = floor_char_boundary(line, clamped_match);
+    }
+    let desired_end = start
+        .saturating_add(MAX_SEARCH_LINE_PREVIEW_BYTES)
+        .max(match_end)
+        .min(line.len());
+    let mut end = floor_char_boundary(line, desired_end);
+    if end < match_end {
+        end = ceil_char_boundary(line, match_end);
+    }
+    let prefix = if start > 0 { "..." } else { "" };
+    let suffix = if end < line.len() { "..." } else { "" };
+    format!(
+        "{prefix}{}{suffix} [clipped; match_byte={clamped_match}]",
+        &line[start..end]
+    )
+}
+
 fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
     let query = require_string_arg(args, "query")?;
     if query.is_empty() {
@@ -2815,20 +3064,16 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
         };
         let mut file_hits: Vec<(u8, usize, String)> = Vec::new();
         for (idx, line) in content.lines().enumerate() {
-            let matched = if let Some(re) = &regex {
-                re.is_match(line)
-            } else if let Some(ql) = &q_lower {
-                line.to_ascii_lowercase().contains(ql)
-            } else {
-                line.contains(&query)
-            };
-            if matched {
+            if let Some((match_byte, match_len)) =
+                find_first_match_span(line, &query, q_lower.as_deref(), regex.as_ref())
+            {
                 let score = if prioritize_definitions {
                     score_search_match(&rel_file, line, &query, regex.as_ref())
                 } else {
                     1
                 };
-                file_hits.push((score, idx + 1, line.to_string()));
+                let preview_line = format_search_line_window(line, match_byte, match_len);
+                file_hits.push((score, idx + 1, preview_line));
             }
         }
         if file_hits.is_empty() {
@@ -3102,6 +3347,89 @@ fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaEr
     let diff = build_unified_diff(&rel, &old_text, &content);
     let summary = format!("Wrote {} bytes to {rel}", content.len());
     Ok((summary, diff))
+}
+
+fn is_protected_remove_rel_path(rel_norm: &str) -> bool {
+    rel_norm
+        .replace('\\', "/")
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".soma"))
+}
+
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn exec_remove_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {
+    let rel = require_string_arg(args, "path")?;
+    let rel_norm = normalize_workspace_rel_for_policy(root, &rel);
+    if is_protected_remove_rel_path(&rel) || is_protected_remove_rel_path(&rel_norm) {
+        return Err(SomaError::InvalidRequest(format!(
+            "remove_file refuses to delete protected path '{rel}'"
+        )));
+    }
+
+    let canon_root = fs::canonicalize(root).map_err(|err| SomaError::Io(err.to_string()))?;
+    // Inspect uncanonicalized entry inside canon_root first so symlinks/junctions are refused.
+    let direct_path = canon_root.join(&rel_norm);
+    if let Ok(direct_meta) = fs::symlink_metadata(&direct_path) {
+        if is_symlink_or_reparse_meta(&direct_meta) {
+            return Err(SomaError::InvalidRequest(format!(
+                "remove_file refuses to delete symlink or reparse point '{rel_norm}'"
+            )));
+        }
+        if !direct_meta.is_file() {
+            return Err(SomaError::InvalidRequest(format!(
+                "remove_file only deletes regular files, not directory '{rel_norm}'"
+            )));
+        }
+    }
+
+    let canon_target = resolve_safe_path(root, &rel, false)?;
+    let canon_rel = canon_target
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| rel_norm.clone());
+    if is_protected_remove_rel_path(&canon_rel) {
+        return Err(SomaError::InvalidRequest(format!(
+            "remove_file refuses to delete protected path '{canon_rel}'"
+        )));
+    }
+
+    let meta = fs::symlink_metadata(&canon_target)
+        .map_err(|err| SomaError::Io(format!("stat '{rel_norm}' failed: {err}")))?;
+    if is_symlink_or_reparse_meta(&meta) {
+        return Err(SomaError::InvalidRequest(format!(
+            "remove_file refuses to delete symlink or reparse point '{rel_norm}'"
+        )));
+    }
+    if !meta.is_file() {
+        return Err(SomaError::InvalidRequest(format!(
+            "remove_file only deletes regular files, not directory '{rel_norm}'"
+        )));
+    }
+
+    let file_len = meta.len();
+    let old_text = if file_len <= 256 * 1024 {
+        fs::read_to_string(&canon_target).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let diff = build_unified_diff(&canon_rel, &old_text, "");
+    fs::remove_file(&canon_target)
+        .map_err(|err| SomaError::Io(format!("remove '{canon_rel}' failed: {err}")))?;
+    Ok((format!("Removed file {canon_rel} ({file_len} bytes)"), diff))
 }
 
 #[allow(clippy::too_many_arguments)]
