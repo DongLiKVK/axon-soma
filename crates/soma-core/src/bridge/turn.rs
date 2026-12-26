@@ -33,7 +33,7 @@ use super::{
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
-    PlanSessionState, SomaError, SubmitTurnRequest, TurnOutcome,
+    PlanSessionState, SomaError, SubmitTurnRequest, ToolExecutionOutput, TurnOutcome,
 };
 
 impl SessionBridge {
@@ -199,9 +199,21 @@ impl SessionBridge {
                 return Ok(outcome);
             }
 
+            enum PreparedRoundItem {
+                Execute {
+                    call: ToolCallRequest,
+                    wrapper: Option<String>,
+                },
+                Denied {
+                    call: ToolCallRequest,
+                    reason: String,
+                },
+            }
+
             let mut any_pending_approval = false;
-            let mut ready_calls: Vec<(ToolCallRequest, Option<String>)> = Vec::new();
+            let mut round_items: Vec<PreparedRoundItem> = Vec::new();
             for call in tool_calls {
+                let orig_call = call.clone();
                 match self.prepare_tool_call(
                     session_id,
                     outcome.turn_index,
@@ -213,9 +225,18 @@ impl SessionBridge {
                         any_pending_approval = true;
                     }
                     Ok(PreparedToolCall::Execute { call, wrapper }) => {
-                        ready_calls.push((call, wrapper));
+                        round_items.push(PreparedRoundItem::Execute { call, wrapper });
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        let reason = match err {
+                            SomaError::InvalidRequest(msg) => msg,
+                            other => other.to_string(),
+                        };
+                        round_items.push(PreparedRoundItem::Denied {
+                            call: orig_call,
+                            reason,
+                        });
+                    }
                 }
             }
 
@@ -228,7 +249,7 @@ impl SessionBridge {
 
             let mut round_records: Vec<(String, String, bool)> = Vec::new();
             let mut idx = 0usize;
-            while idx < ready_calls.len() {
+            while idx < round_items.len() {
                 if cancel.is_cancelled() {
                     self.emit(BridgeEvent::TurnCancelled {
                         session_id: session_id.to_string(),
@@ -238,21 +259,31 @@ impl SessionBridge {
                     return Ok(outcome);
                 }
 
-                if ready_calls[idx].0.access_mode == ToolAccessMode::ReadOnly
-                    && !is_session_builtin_tool(&ready_calls[idx].0.tool_name)
-                {
+                let is_batchable_readonly = matches!(
+                    &round_items[idx],
+                    PreparedRoundItem::Execute { call, .. }
+                        if call.access_mode == ToolAccessMode::ReadOnly
+                            && !is_session_builtin_tool(&call.tool_name)
+                );
+
+                if is_batchable_readonly {
                     let start = idx;
-                    while idx < ready_calls.len()
-                        && ready_calls[idx].0.access_mode == ToolAccessMode::ReadOnly
-                        && !is_session_builtin_tool(&ready_calls[idx].0.tool_name)
-                    {
-                        idx += 1;
+                    let mut batch: Vec<(ToolCallRequest, Option<String>)> = Vec::new();
+                    while idx < round_items.len() {
+                        if let PreparedRoundItem::Execute { call, wrapper } = &round_items[idx]
+                            && call.access_mode == ToolAccessMode::ReadOnly
+                            && !is_session_builtin_tool(&call.tool_name)
+                        {
+                            batch.push((call.clone(), wrapper.clone()));
+                            idx += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    let batch = &ready_calls[start..idx];
                     if batch.len() == 1 {
                         let (call, wrapper) = &batch[0];
                         let args_hash = tool_args_sha256(&call.arguments);
-                        let is_last_in_round = start + 1 == ready_calls.len();
+                        let is_last_in_round = start + 1 == round_items.len();
                         let hint = is_last_in_round
                             .then_some(round_budget_hint.as_deref())
                             .flatten();
@@ -329,7 +360,7 @@ impl SessionBridge {
                                 }
                                 let ok = exec.ok;
                                 let args_hash = tool_args_sha256(&call.arguments);
-                                let is_last_in_round = start + offset + 1 == ready_calls.len();
+                                let is_last_in_round = start + offset + 1 == round_items.len();
                                 let hint = is_last_in_round
                                     .then_some(round_budget_hint.as_deref())
                                     .flatten();
@@ -347,28 +378,62 @@ impl SessionBridge {
                         }
                     }
                 } else {
-                    let (call, wrapper) = &ready_calls[idx];
-                    idx += 1;
-                    let args_hash = tool_args_sha256(&call.arguments);
-                    let is_last_in_round = idx == ready_calls.len();
-                    let hint = is_last_in_round
-                        .then_some(round_budget_hint.as_deref())
-                        .flatten();
-                    if let Ok(res) = self
-                        .execute_and_record_tool_async_with_wrapper(
-                            session_id,
-                            outcome.turn_index,
-                            call.clone(),
-                            wrapper.as_deref(),
-                            timestamp_ms,
-                            Some(cancel),
-                            turn_deadline,
-                            hint,
-                        )
-                        .await
-                    {
-                        let ok = res.result.as_ref().is_some_and(|r| r.ok);
-                        round_records.push((call.tool_name.clone(), args_hash, ok));
+                    match &round_items[idx] {
+                        PreparedRoundItem::Execute { call, wrapper } => {
+                            let call = call.clone();
+                            let wrapper = wrapper.clone();
+                            idx += 1;
+                            let args_hash = tool_args_sha256(&call.arguments);
+                            let is_last_in_round = idx == round_items.len();
+                            let hint = is_last_in_round
+                                .then_some(round_budget_hint.as_deref())
+                                .flatten();
+                            if let Ok(res) = self
+                                .execute_and_record_tool_async_with_wrapper(
+                                    session_id,
+                                    outcome.turn_index,
+                                    call.clone(),
+                                    wrapper.as_deref(),
+                                    timestamp_ms,
+                                    Some(cancel),
+                                    turn_deadline,
+                                    hint,
+                                )
+                                .await
+                            {
+                                let ok = res.result.as_ref().is_some_and(|r| r.ok);
+                                round_records.push((call.tool_name.clone(), args_hash, ok));
+                            }
+                        }
+                        PreparedRoundItem::Denied { call, reason } => {
+                            let call = call.clone();
+                            let reason = reason.clone();
+                            idx += 1;
+                            let args_hash = tool_args_sha256(&call.arguments);
+                            let is_last_in_round = idx == round_items.len();
+                            let hint = is_last_in_round
+                                .then_some(round_budget_hint.as_deref())
+                                .flatten();
+                            let exec = ToolExecutionOutput {
+                                ok: false,
+                                output_preview: String::new(),
+                                offloaded_handle: None,
+                                unified_diff: None,
+                                error: Some(reason),
+                                duration_ms: 0,
+                                sandbox_probe: None,
+                            };
+                            let _ = self.record_tool_execution_with_wrapper(
+                                session_id,
+                                outcome.turn_index,
+                                &call,
+                                None,
+                                exec,
+                                timestamp_ms,
+                                hint,
+                            )?;
+                            round_records.push((call.tool_name.clone(), args_hash, false));
+                        }
                     }
                 }
             }

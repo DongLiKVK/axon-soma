@@ -1135,3 +1135,106 @@ async fn w8_06_dynamic_shell_prompt_and_3600b_schema_budget() {
         "Anthropic core tools schema exceeded 3,550 B: {anth_tools_bytes} B"
     );
 }
+
+// ============================================================================
+// 7. Policy-denied tool calls return error tool_result instead of silent drop
+// ============================================================================
+
+#[tokio::test]
+async fn w8_07_policy_denied_tool_call_returns_error_result_to_llm() {
+    let (url, captured, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "call_deny_1",
+            "run_command",
+            json!({ "command": "rm -rf /tmp/nonexistent_w81" }),
+        )]),
+        stop_sse("switched away from rm -rf"),
+    ])
+    .await;
+
+    let data_dir = tempdir().expect("data");
+    let ws = tempdir().expect("ws");
+    let bridge = open_bridge(data_dir.path(), ws.path(), &url);
+    create_sess(&bridge, "w81-deny");
+    bridge
+        .set_permission_mode("w81-deny", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let mut rx = bridge.subscribe();
+
+    let out = bridge
+        .submit_turn(
+            "w81-deny",
+            SubmitTurnRequest {
+                content: "cleanup".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(5),
+                timestamp_ms: 1_000,
+            },
+        )
+        .await
+        .expect("turn");
+    assert_eq!(
+        out.output_text.as_deref(),
+        Some("switched away from rm -rf")
+    );
+
+    let mut prefix_shas = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let BridgeEvent::PromptPlanned {
+            session_id,
+            prefix_sha256,
+            ..
+        } = ev
+            && session_id == "w81-deny"
+        {
+            prefix_shas.push(prefix_sha256);
+        }
+    }
+    assert_eq!(prefix_shas.len(), 2);
+    assert_eq!(prefix_shas[0], prefix_shas[1]);
+
+    {
+        let reqs = captured.lock();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].1["tools"], reqs[1].1["tools"]);
+        assert_eq!(reqs[0].1["messages"][0], reqs[1].1["messages"][0]);
+        let r2_msgs = reqs[1].1["messages"].as_array().expect("messages");
+        let tool_msg = r2_msgs
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "call_deny_1")
+            .expect("denied tool call must return a tool message to LLM");
+        let content = tool_msg["content"].as_str().unwrap_or("");
+        assert!(
+            content.contains("status=error") && content.contains("rm -rf"),
+            "unexpected denied tool message content: {content}"
+        );
+    }
+
+    let detail = bridge.resume_session("w81-deny").expect("get session");
+    let call_cnt = detail
+        .records
+        .iter()
+        .filter(|r| matches!(r.event, axon_session::RolloutEvent::ToolCallRecorded { .. }))
+        .count();
+    let res_cnt = detail
+        .records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.event,
+                axon_session::RolloutEvent::ToolResultRecorded { .. }
+            )
+        })
+        .count();
+    assert_eq!(call_cnt, 1);
+    assert_eq!(
+        res_cnt, 1,
+        "denied tool call must not be silently swallowed"
+    );
+
+    srv.abort();
+}
