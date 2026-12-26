@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::SomaError;
-use crate::text_match::{GitIgnoreStack, SimpleRegex, build_multi_hunk_unified_diff, glob_matches};
+use crate::text_match::{
+    CodeSymbol, GitIgnoreStack, ReplaceHunk, SimpleRegex, SymbolKind, apply_multi_replace,
+    build_multi_hunk_unified_diff, detect_symbol_language, extract_symbols, format_symbol_outline,
+    glob_matches, parse_symbol_kind, score_search_match,
+};
 
 const DEFAULT_INLINE_BUDGET: usize = 4_096;
 const DEFAULT_MAX_LIST_ENTRIES: usize = 200;
@@ -25,9 +30,13 @@ const DEFAULT_READ_FILE_MAX_LINES: usize = 250;
 const MAX_READ_FILE_LINES: usize = 1000;
 const MAX_READ_FILE_BYTES: usize = 64 * 1024;
 const DEFAULT_MAX_SEARCH_MATCHES: usize = 100;
+const DEFAULT_MAX_MATCHES_PER_FILE: usize = 20;
 const MAX_SEARCH_MATCHES_LIMIT: usize = 500;
+const MAX_SEARCH_CANDIDATES: usize = 10_000;
 const MAX_SEARCH_FILES: usize = 20_000;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_MAX_SYMBOLS: usize = 200;
+const MAX_SYMBOLS_LIMIT: usize = 1_000;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const DEFAULT_CMD_TIMEOUT_MS: u64 = 15_000;
 const MIN_CMD_TIMEOUT_MS: u64 = 100;
@@ -193,7 +202,114 @@ impl LocalWorkspaceOps {
     /// Evaluates a tool call under the given session permission mode.
     #[must_use]
     pub fn evaluate_with_mode(&self, call: &ToolCallRequest, mode: PermissionMode) -> ExecDecision {
-        self.policy.read().evaluate_with_mode(call, mode)
+        self.evaluate_policy_internal(call, Some(mode))
+    }
+
+    fn evaluate_policy_internal(
+        &self,
+        call: &ToolCallRequest,
+        mode: Option<PermissionMode>,
+    ) -> ExecDecision {
+        let policy = self.policy.read();
+        if call.tool_name != "multi_replace" {
+            return match mode {
+                Some(m) => policy.evaluate_with_mode(call, m),
+                None => policy.evaluate(call),
+            };
+        }
+
+        if let Err(err) = reject_legacy_ops_api(&call.tool_name) {
+            return ExecDecision::Deny {
+                reason: err.to_string(),
+            };
+        }
+
+        let probe_no_path = ToolCallRequest {
+            call_id: call.call_id.clone(),
+            tool_name: call.tool_name.clone(),
+            arguments: Value::Object(serde_json::Map::new()),
+            access_mode: call.access_mode,
+            timeout_ms: call.timeout_ms,
+        };
+        let base_decision = match mode {
+            Some(m) => policy.evaluate_with_mode(&probe_no_path, m),
+            None => policy.evaluate(&probe_no_path),
+        };
+        if matches!(base_decision, ExecDecision::Deny { .. }) {
+            return base_decision;
+        }
+
+        let rules = policy.workspace_rules();
+        let target_paths = extract_multi_replace_paths(&call.arguments);
+        for path in &target_paths {
+            if let Some(glob) = rules
+                .deny_write_globs
+                .iter()
+                .find(|pattern| glob_matches(pattern, path))
+            {
+                return ExecDecision::Deny {
+                    reason: format!("write path '{path}' is denied by workspace glob '{glob}'"),
+                };
+            }
+        }
+
+        if rules.allow_tools.iter().any(|t| t.trim() == call.tool_name) {
+            return ExecDecision::Allow {
+                reason: format!("tool '{}' is explicitly allowed", call.tool_name),
+            };
+        }
+
+        if !target_paths.is_empty()
+            && !rules.allow_write_globs.is_empty()
+            && target_paths.iter().all(|path| {
+                rules
+                    .allow_write_globs
+                    .iter()
+                    .any(|pattern| glob_matches(pattern, path))
+            })
+        {
+            return ExecDecision::Allow {
+                reason: "all multi_replace paths are explicitly allowed by workspace globs"
+                    .to_string(),
+            };
+        }
+
+        if mode == Some(PermissionMode::AutoEdit) && call.access_mode == ToolAccessMode::Mutating {
+            return ExecDecision::Allow {
+                reason: "file edit auto-approved under auto_edit mode".to_string(),
+            };
+        }
+
+        base_decision
+    }
+
+    /// Extracts code symbols from a single workspace file.
+    pub fn index_file_symbols(&self, rel_path: &str) -> Result<Vec<CodeSymbol>, SomaError> {
+        let root = self.workspace_root();
+        let target = resolve_safe_path(&root, rel_path, false)?;
+        if !target.is_file() {
+            return Err(SomaError::InvalidRequest(format!(
+                "symbol index target is not a file: {rel_path}"
+            )));
+        }
+        let content = fs::read_to_string(&target)
+            .map_err(|err| SomaError::Io(format!("read '{rel_path}' failed: {err}")))?;
+        Ok(extract_symbols(rel_path, &content))
+    }
+
+    /// Queries code symbols inside a workspace file or directory with optional name/kind filters.
+    pub fn query_symbols(
+        &self,
+        rel_path: &str,
+        query: Option<&str>,
+        kind: Option<SymbolKind>,
+        max_symbols: usize,
+    ) -> Result<Vec<(String, CodeSymbol)>, SomaError> {
+        let root = self.workspace_root();
+        let cap = max_symbols.clamp(1, MAX_SYMBOLS_LIMIT);
+        let (items, _) =
+            collect_symbols_in_path(&root, rel_path, query, kind, None, None, true, cap)?;
+        Ok(items)
     }
 
     /// Computes a human-reviewable preview (unified diff or command block) prior to execution.
@@ -208,6 +324,15 @@ impl LocalWorkspaceOps {
                     &prepared.new_text,
                     3,
                 )))
+            }
+            "multi_replace" => {
+                let prepared = prepare_multi_replace(&root, &call.arguments)?;
+                let diffs: Vec<String> = prepared
+                    .iter()
+                    .map(|p| build_multi_hunk_unified_diff(&p.rel, &p.old_text, &p.new_text, 3))
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                Ok(Some(diffs.join("\n")))
             }
             "write_file" => {
                 let rel = require_string_arg(&call.arguments, "path")?;
@@ -266,7 +391,15 @@ impl LocalWorkspaceOps {
                 Ok(text) => (true, text, None, None),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
+            "list_symbols" => match exec_list_symbols(&root, &call.arguments) {
+                Ok(text) => (true, text, None, None),
+                Err(err) => (false, String::new(), None, Some(err.to_string())),
+            },
             "edit_file" => match exec_edit_file(&root, &call.arguments) {
+                Ok((summary, diff)) => (true, summary, Some(diff), None),
+                Err(err) => (false, String::new(), None, Some(err.to_string())),
+            },
+            "multi_replace" => match exec_multi_replace(&root, &call.arguments) {
                 Ok((summary, diff)) => (true, summary, Some(diff), None),
                 Err(err) => (false, String::new(), None, Some(err.to_string())),
             },
@@ -599,7 +732,7 @@ impl SchemaLoader for LocalWorkspaceOps {
 
 impl ExecutorPolicy for LocalWorkspaceOps {
     fn evaluate(&self, call: &ToolCallRequest) -> ExecDecision {
-        self.policy.read().evaluate(call)
+        self.evaluate_policy_internal(call, None)
     }
 }
 
@@ -745,7 +878,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "read_file".to_string(),
-                description: "Read a UTF-8 file inside the sandboxed workspace".to_string(),
+                description: "Read a UTF-8 file inside the sandboxed workspace by line range or symbol name".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -753,7 +886,8 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" }
+                        "end_line": { "type": "integer" },
+                        "symbol": { "type": "string" }
                     }
                 }),
                 idempotent: true,
@@ -762,8 +896,29 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         ),
         (
             ToolSchema {
+                name: "list_symbols".to_string(),
+                description: "Extract lightweight code symbols (fn/struct/enum/trait/impl/mod/def/class/interface/type/export) with line spans for precise read_file calls".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "query": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "include_glob": { "type": "string" },
+                        "exclude_glob": { "type": "string" },
+                        "respect_gitignore": { "type": "boolean" },
+                        "max_symbols": { "type": "integer" }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec!["fs".to_string(), "read".to_string(), "symbols".to_string(), "index".to_string()],
+        ),
+        (
+            ToolSchema {
                 name: "search_text".to_string(),
-                description: "Search for a literal substring or regex inside workspace files with optional glob filtering and .gitignore support".to_string(),
+                description: "Search for a literal substring or regex inside workspace files with definition weighting, glob filtering, .gitignore support, and deterministic truncation".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -776,7 +931,9 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                         "include_glob": { "type": "string" },
                         "exclude_glob": { "type": "string" },
                         "respect_gitignore": { "type": "boolean" },
-                        "max_matches": { "type": "integer" }
+                        "max_matches": { "type": "integer" },
+                        "max_matches_per_file": { "type": "integer" },
+                        "prioritize_definitions": { "type": "boolean" }
                     }
                 }),
                 idempotent: true,
@@ -786,7 +943,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "edit_file".to_string(),
-                description: "Apply targeted exact-match string replacement(s) to an existing UTF-8 file inside the workspace (requires approval). Prefer this over write_file for modifying existing files.".to_string(),
+                description: "Apply targeted exact-match string replacement(s) to an existing UTF-8 file inside the workspace (requires approval). Preserves line endings and supports expected_occurrences and line anchors. Prefer this over write_file for modifying existing files.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -796,6 +953,10 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                         "old_str": { "type": "string" },
                         "new_str": { "type": "string" },
                         "replace_all": { "type": "boolean" },
+                        "expected_occurrences": { "type": "integer" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" },
+                        "line_hint": { "type": "integer" },
                         "edits": {
                             "type": "array",
                             "items": {
@@ -803,7 +964,12 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                                 "required": ["old_str", "new_str"],
                                 "properties": {
                                     "old_str": { "type": "string" },
-                                    "new_str": { "type": "string" }
+                                    "new_str": { "type": "string" },
+                                    "replace_all": { "type": "boolean" },
+                                    "expected_occurrences": { "type": "integer" },
+                                    "start_line": { "type": "integer" },
+                                    "end_line": { "type": "integer" },
+                                    "line_hint": { "type": "integer" }
                                 }
                             }
                         }
@@ -812,6 +978,63 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                 idempotent: false,
             },
             vec!["fs".to_string(), "write".to_string(), "edit".to_string()],
+        ),
+        (
+            ToolSchema {
+                name: "multi_replace".to_string(),
+                description: "Atomically apply multiple search-and-replace hunks across one file (path + edits) or multiple files (files: [{path, edits}]) with line anchors, expected_occurrences, line-ending preservation, and all-or-nothing validation (requires approval).".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["old_str", "new_str"],
+                                "properties": {
+                                    "old_str": { "type": "string" },
+                                    "new_str": { "type": "string" },
+                                    "replace_all": { "type": "boolean" },
+                                    "expected_occurrences": { "type": "integer" },
+                                    "start_line": { "type": "integer" },
+                                    "end_line": { "type": "integer" },
+                                    "line_hint": { "type": "integer" }
+                                }
+                            }
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["path", "edits"],
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "edits": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "required": ["old_str", "new_str"],
+                                            "properties": {
+                                                "old_str": { "type": "string" },
+                                                "new_str": { "type": "string" },
+                                                "replace_all": { "type": "boolean" },
+                                                "expected_occurrences": { "type": "integer" },
+                                                "start_line": { "type": "integer" },
+                                                "end_line": { "type": "integer" },
+                                                "line_hint": { "type": "integer" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec!["fs".to_string(), "write".to_string(), "edit".to_string(), "batch".to_string()],
         ),
         (
             ToolSchema {
@@ -1063,11 +1286,50 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
     (tools, directory)
 }
 
+fn extract_multi_replace_paths(args: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(p) = args
+        .get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        paths.push(p.to_string());
+    }
+    if let Some(files) = args.get("files").and_then(Value::as_array) {
+        for item in files {
+            if let Some(p) = item
+                .get("path")
+                .or_else(|| item.get("file_path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    paths
+}
+
 fn require_string_arg(args: &Value, key: &str) -> Result<String, SomaError> {
     args.get(key)
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .ok_or_else(|| SomaError::InvalidRequest(format!("missing string argument '{key}'")))
+}
+
+fn optional_usize_arg(args: &Value, key: &str) -> Result<Option<usize>, SomaError> {
+    let Some(val) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(n) = val.as_u64() else {
+        return Err(SomaError::InvalidRequest(format!(
+            "argument '{key}' must be a non-negative integer"
+        )));
+    };
+    Ok(Some(n as usize))
 }
 
 fn exec_list_files(root: &Path, args: &Value) -> Result<String, SomaError> {
@@ -1080,8 +1342,10 @@ fn exec_list_files(root: &Path, args: &Value) -> Result<String, SomaError> {
         });
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
+    let mut visited = HashSet::new();
+    visited.insert(dir.clone());
     let mut out = Vec::new();
-    collect_files(&canon_root, &dir, max_entries, &mut out);
+    collect_files(&canon_root, &dir, max_entries, &mut visited, &mut out);
     Ok(if out.is_empty() {
         "(empty)".to_string()
     } else {
@@ -1089,7 +1353,13 @@ fn exec_list_files(root: &Path, args: &Value) -> Result<String, SomaError> {
     })
 }
 
-fn collect_files(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
+fn collect_files(
+    canon_root: &Path,
+    dir: &Path,
+    limit: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<String>,
+) {
     if out.len() >= limit {
         return;
     }
@@ -1103,12 +1373,27 @@ fn collect_files(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
             break;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if path.is_dir() {
-            if SKIP_DIRS.contains(&name) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            // Skip dangling symlinks or unreadable entries.
+            continue;
+        };
+        if !canon_entry.starts_with(canon_root) {
+            continue;
+        }
+        let is_dir = if meta.file_type().is_symlink() {
+            canon_entry.is_dir()
+        } else {
+            meta.is_dir()
+        };
+        if is_dir {
+            if SKIP_DIRS.contains(&name) || !visited_dirs.insert(canon_entry.clone()) {
                 continue;
             }
-            collect_files(root, &path, limit, out);
-        } else if let Ok(rel) = path.strip_prefix(root) {
+            collect_files(canon_root, &canon_entry, limit, visited_dirs, out);
+        } else if let Ok(rel) = path.strip_prefix(canon_root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
@@ -1125,14 +1410,82 @@ fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
         return Ok(format!("// {rel} (empty file)"));
     }
 
-    let start_1 = args
+    let mut start_arg = args
         .get("start_line")
         .and_then(Value::as_u64)
-        .map_or(1, |v| (v as usize).max(1));
-    let requested_end_1 = args
+        .map(|v| (v as usize).max(1));
+    let mut end_arg = args
         .get("end_line")
         .and_then(Value::as_u64)
         .map(|v| v as usize);
+
+    if let Some(sym_query) = args
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && (start_arg.is_none() || end_arg.is_none())
+    {
+        let symbols = extract_symbols(&rel, &text);
+        let exact: Vec<_> = symbols.iter().filter(|s| s.name == sym_query).collect();
+        let matched = if !exact.is_empty() {
+            exact
+        } else {
+            let needle = sym_query.to_ascii_lowercase();
+            symbols
+                .iter()
+                .filter(|s| s.name.to_ascii_lowercase().contains(&needle))
+                .collect()
+        };
+        match matched.len() {
+            1 => {
+                start_arg = Some(matched[0].start_line.max(1));
+                end_arg = Some(matched[0].end_line.max(matched[0].start_line));
+            }
+            0 => {
+                let sample: Vec<String> = symbols
+                    .iter()
+                    .take(20)
+                    .map(|s| format!("{} (L{}..L{})", s.name, s.start_line, s.end_line))
+                    .collect();
+                let hint = if sample.is_empty() {
+                    "no symbols indexed for this file".to_string()
+                } else {
+                    format!("available symbols: {}", sample.join(", "))
+                };
+                return Err(SomaError::InvalidRequest(format!(
+                    "symbol '{sym_query}' not found in '{rel}'; {hint}"
+                )));
+            }
+            count => {
+                let list: Vec<String> = matched
+                    .iter()
+                    .take(20)
+                    .map(|s| {
+                        let owner = s
+                            .container
+                            .as_deref()
+                            .map(|c| format!(" [{c}]"))
+                            .unwrap_or_default();
+                        format!(
+                            "{} {}{owner} (L{}..L{})",
+                            s.kind.as_str(),
+                            s.name,
+                            s.start_line,
+                            s.end_line
+                        )
+                    })
+                    .collect();
+                return Err(SomaError::InvalidRequest(format!(
+                    "symbol '{sym_query}' matched {count} entries in '{rel}'; pass start_line/end_line: {}",
+                    list.join(", ")
+                )));
+            }
+        }
+    }
+
+    let start_1 = start_arg.unwrap_or(1);
+    let requested_end_1 = end_arg;
 
     if start_1 > total_lines {
         return Ok(format!(
@@ -1198,10 +1551,11 @@ fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
 }
 
 fn collect_search_files(
-    root: &Path,
+    canon_root: &Path,
     dir: &Path,
     limit: usize,
     mut gitignore: Option<&mut GitIgnoreStack>,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
     if out.len() >= limit {
@@ -1217,13 +1571,26 @@ fn collect_search_files(
             break;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let is_dir = path.is_dir();
-        let Ok(rel_path) = path.strip_prefix(root) else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let Ok(canon_entry) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_entry.starts_with(canon_root) {
+            continue;
+        }
+        let is_dir = if meta.file_type().is_symlink() {
+            canon_entry.is_dir()
+        } else {
+            meta.is_dir()
+        };
+        let Ok(rel_path) = path.strip_prefix(canon_root) else {
             continue;
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         if is_dir {
-            if SKIP_DIRS.contains(&name) {
+            if SKIP_DIRS.contains(&name) || !visited_dirs.insert(canon_entry.clone()) {
                 continue;
             }
             if let Some(ig) = gitignore.as_deref()
@@ -1231,10 +1598,21 @@ fn collect_search_files(
             {
                 continue;
             }
+            let saved_rules = gitignore.as_deref().map(GitIgnoreStack::rule_count);
             if let Some(ig) = gitignore.as_deref_mut() {
-                ig.push_dir(root, &path);
+                ig.push_dir(canon_root, &path);
             }
-            collect_search_files(root, &path, limit, gitignore.as_deref_mut(), out);
+            collect_search_files(
+                canon_root,
+                &canon_entry,
+                limit,
+                gitignore.as_deref_mut(),
+                visited_dirs,
+                out,
+            );
+            if let (Some(ig), Some(saved)) = (gitignore.as_deref_mut(), saved_rules) {
+                ig.truncate_rules(saved);
+            }
         } else {
             if let Some(ig) = gitignore.as_deref()
                 && ig.is_ignored(&rel, false)
@@ -1244,6 +1622,209 @@ fn collect_search_files(
             out.push(rel);
         }
     }
+}
+
+fn collect_symbols_in_path(
+    root: &Path,
+    rel: &str,
+    query: Option<&str>,
+    kind_filter: Option<SymbolKind>,
+    include_glob: Option<&str>,
+    exclude_glob: Option<&str>,
+    respect_gitignore: bool,
+    max_symbols: usize,
+) -> Result<(Vec<(String, CodeSymbol)>, bool), SomaError> {
+    let target = resolve_safe_path(root, rel, false)?;
+    let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
+    let files = gather_target_files(
+        &canon_root,
+        &target,
+        respect_gitignore,
+        include_glob,
+        exclude_glob,
+    );
+
+    let q_lower = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut out = Vec::new();
+    let mut truncated = false;
+
+    for rel_file in files {
+        if detect_symbol_language(&rel_file).is_none() {
+            continue;
+        }
+        let full = canon_root.join(&rel_file);
+        let Ok(canon_file) = fs::canonicalize(&full) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Some(content) = read_searchable_text(&canon_file) else {
+            continue;
+        };
+        for sym in extract_symbols(&rel_file, &content) {
+            if let Some(expected_kind) = kind_filter
+                && sym.kind != expected_kind
+            {
+                continue;
+            }
+            if let Some(ql) = &q_lower
+                && !sym.name.to_ascii_lowercase().contains(ql)
+                && !sym
+                    .container
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(ql))
+            {
+                continue;
+            }
+            if out.len() >= max_symbols {
+                truncated = true;
+                return Ok((out, truncated));
+            }
+            out.push((rel_file.clone(), sym));
+        }
+    }
+
+    Ok((out, truncated))
+}
+
+fn gather_target_files(
+    canon_root: &Path,
+    target: &Path,
+    respect_gitignore: bool,
+    include_glob: Option<&str>,
+    exclude_glob: Option<&str>,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    if target.is_file() {
+        let rel = target
+            .strip_prefix(canon_root)
+            .unwrap_or(target)
+            .to_string_lossy()
+            .replace('\\', "/");
+        files.push(rel);
+    } else if respect_gitignore {
+        let mut gitignore = GitIgnoreStack::load_for_root(canon_root);
+        if let Ok(rel_dir) = target.strip_prefix(canon_root) {
+            let mut cur = canon_root.to_path_buf();
+            for comp in rel_dir.components() {
+                cur.push(comp);
+                if cur != canon_root {
+                    gitignore.push_dir(canon_root, &cur);
+                }
+            }
+        }
+        let mut visited = HashSet::new();
+        visited.insert(target.to_path_buf());
+        collect_search_files(
+            canon_root,
+            target,
+            MAX_SEARCH_FILES,
+            Some(&mut gitignore),
+            &mut visited,
+            &mut files,
+        );
+    } else {
+        let mut visited = HashSet::new();
+        visited.insert(target.to_path_buf());
+        collect_search_files(
+            canon_root,
+            target,
+            MAX_SEARCH_FILES,
+            None,
+            &mut visited,
+            &mut files,
+        );
+    }
+
+    files.retain(|rel_file| {
+        if let Some(pat) = include_glob
+            && !glob_matches(pat, rel_file)
+        {
+            return false;
+        }
+        if let Some(pat) = exclude_glob
+            && glob_matches(pat, rel_file)
+        {
+            return false;
+        }
+        true
+    });
+    files.sort();
+    files
+}
+
+fn exec_list_symbols(root: &Path, args: &Value) -> Result<String, SomaError> {
+    let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let query = args.get("query").and_then(Value::as_str);
+    let kind_filter = match args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            parse_symbol_kind(raw)
+                .ok_or_else(|| SomaError::InvalidRequest(format!("unknown symbol kind '{raw}'")))?,
+        ),
+        None => None,
+    };
+    let include_glob = args
+        .get("include_glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let exclude_glob = args
+        .get("exclude_glob")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let respect_gitignore = args
+        .get("respect_gitignore")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_symbols = args
+        .get("max_symbols")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_MAX_SYMBOLS, |v| {
+            (v as usize).clamp(1, MAX_SYMBOLS_LIMIT)
+        });
+
+    let (items, truncated) = collect_symbols_in_path(
+        root,
+        rel,
+        query,
+        kind_filter,
+        include_glob,
+        exclude_glob,
+        respect_gitignore,
+        max_symbols,
+    )?;
+
+    if items.is_empty() {
+        return Ok("(no symbols)".to_string());
+    }
+
+    let mut grouped: BTreeMap<String, Vec<CodeSymbol>> = BTreeMap::new();
+    for (file, sym) in items {
+        grouped.entry(file).or_default().push(sym);
+    }
+
+    let mut sections = Vec::with_capacity(grouped.len());
+    for (file, syms) in grouped {
+        sections.push(format_symbol_outline(&file, &syms));
+    }
+    let mut out = sections.join("\n\n");
+    if truncated {
+        out.push_str(&format!(
+            "\n... [truncated at max_symbols={max_symbols}; narrow path, query, kind, or include_glob]"
+        ));
+    }
+    Ok(out)
 }
 
 fn read_searchable_text(path: &Path) -> Option<String> {
@@ -1295,6 +1876,17 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
         .map_or(DEFAULT_MAX_SEARCH_MATCHES, |v| {
             (v as usize).clamp(1, MAX_SEARCH_MATCHES_LIMIT)
         });
+    let max_matches_per_file = args
+        .get("max_matches_per_file")
+        .and_then(Value::as_u64)
+        .map_or_else(
+            || DEFAULT_MAX_MATCHES_PER_FILE.min(max_matches),
+            |v| (v as usize).clamp(1, max_matches),
+        );
+    let prioritize_definitions = args
+        .get("prioritize_definitions")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let regex = if is_regex {
         Some(
@@ -1308,51 +1900,33 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
 
     let dir = resolve_safe_path(root, rel, false)?;
     let canon_root = fs::canonicalize(root).map_err(|e| SomaError::Io(e.to_string()))?;
-    let mut files = Vec::new();
-    if dir.is_file() {
-        files.push(
-            dir.strip_prefix(&canon_root)
-                .unwrap_or(&dir)
-                .to_string_lossy()
-                .replace('\\', "/"),
-        );
-    } else if respect_gitignore {
-        let mut gitignore = GitIgnoreStack::load_for_root(&canon_root);
-        if let Ok(rel_dir) = dir.strip_prefix(&canon_root) {
-            let mut cur = canon_root.clone();
-            for comp in rel_dir.components() {
-                cur.push(comp);
-                gitignore.push_dir(&canon_root, &cur);
-            }
-        }
-        collect_search_files(
-            &canon_root,
-            &dir,
-            MAX_SEARCH_FILES,
-            Some(&mut gitignore),
-            &mut files,
-        );
-    } else {
-        collect_search_files(&canon_root, &dir, MAX_SEARCH_FILES, None, &mut files);
-    }
+    let files = gather_target_files(
+        &canon_root,
+        &dir,
+        respect_gitignore,
+        include_glob,
+        exclude_glob,
+    );
 
     let q_lower = (!is_regex && !case_sensitive).then(|| query.to_ascii_lowercase());
-    let mut hits = Vec::new();
+    let mut all_hits: Vec<(u8, String, usize, String)> = Vec::new();
+    let mut total_matches_found = 0usize;
+    let mut files_with_hits = 0usize;
+    let mut truncated_per_file = false;
+    let mut truncated_candidates = false;
+
     for rel_file in files {
-        if let Some(pat) = include_glob
-            && !glob_matches(pat, &rel_file)
-        {
-            continue;
-        }
-        if let Some(pat) = exclude_glob
-            && glob_matches(pat, &rel_file)
-        {
-            continue;
-        }
         let full = canon_root.join(&rel_file);
-        let Some(content) = read_searchable_text(&full) else {
+        let Ok(canon_file) = fs::canonicalize(&full) else {
             continue;
         };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Some(content) = read_searchable_text(&canon_file) else {
+            continue;
+        };
+        let mut file_hits: Vec<(u8, usize, String)> = Vec::new();
         for (idx, line) in content.lines().enumerate() {
             let matched = if let Some(re) = &regex {
                 re.is_match(line)
@@ -1362,18 +1936,66 @@ fn exec_search_text(root: &Path, args: &Value) -> Result<String, SomaError> {
                 line.contains(&query)
             };
             if matched {
-                hits.push(format!("{rel_file}:{}: {line}", idx + 1));
-                if hits.len() >= max_matches {
-                    return Ok(hits.join("\n"));
-                }
+                let score = if prioritize_definitions {
+                    score_search_match(&rel_file, line, &query, regex.as_ref())
+                } else {
+                    1
+                };
+                file_hits.push((score, idx + 1, line.to_string()));
+            }
+        }
+        if file_hits.is_empty() {
+            continue;
+        }
+        files_with_hits += 1;
+        total_matches_found += file_hits.len();
+        if file_hits.len() > max_matches_per_file {
+            truncated_per_file = true;
+            if prioritize_definitions {
+                file_hits.sort_by_key(|(score, line_no, _)| (Reverse(*score), *line_no));
+            }
+            file_hits.truncate(max_matches_per_file);
+        }
+        for (score, line_no, line) in file_hits {
+            if all_hits.len() < MAX_SEARCH_CANDIDATES {
+                all_hits.push((score, rel_file.clone(), line_no, line));
+            } else {
+                truncated_candidates = true;
             }
         }
     }
-    Ok(if hits.is_empty() {
-        "(no matches)".to_string()
+
+    if all_hits.is_empty() {
+        return Ok("(no matches)".to_string());
+    }
+
+    if prioritize_definitions {
+        all_hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
     } else {
-        hits.join("\n")
-    })
+        all_hits.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    }
+
+    let truncated_global = all_hits.len() > max_matches;
+    all_hits.truncate(max_matches);
+    let shown = all_hits.len();
+
+    let mut out = all_hits
+        .into_iter()
+        .map(|(_, rel_file, line_no, line)| format!("{rel_file}:{line_no}: {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if truncated_per_file || truncated_global || truncated_candidates {
+        out.push_str(&format!(
+            "\n... [truncated: showing {shown} of {total_matches_found} matches across {files_with_hits} files (max_matches={max_matches}, max_matches_per_file={max_matches_per_file})]"
+        ));
+    }
+
+    Ok(out)
 }
 
 struct PreparedEdit {
@@ -1384,119 +2006,125 @@ struct PreparedEdit {
     edit_count: usize,
 }
 
-fn prepare_edit_file(root: &Path, args: &Value) -> Result<PreparedEdit, SomaError> {
-    let rel = require_string_arg(args, "path")?;
+fn parse_replace_hunk(item: &Value, context: &str) -> Result<ReplaceHunk, SomaError> {
+    let old_str = require_string_arg(item, "old_str")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let new_str = require_string_arg(item, "new_str")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let start_line = optional_usize_arg(item, "start_line")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let line_hint = optional_usize_arg(item, "line_hint")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let end_line = optional_usize_arg(item, "end_line")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let expected_occurrences = optional_usize_arg(item, "expected_occurrences")
+        .map_err(|err| SomaError::InvalidRequest(format!("{context}: {err}")))?;
+    let replace_all = item
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(ReplaceHunk {
+        old_str,
+        new_str,
+        start_line: start_line.or(line_hint),
+        end_line,
+        expected_occurrences,
+        replace_all,
+    })
+}
+
+fn parse_hunks_array(edits_val: &Value, context: &str) -> Result<Vec<ReplaceHunk>, SomaError> {
+    let Some(edits_arr) = edits_val.as_array() else {
+        return Err(SomaError::InvalidRequest(format!(
+            "{context} 'edits' must be an array"
+        )));
+    };
+    if edits_arr.is_empty() {
+        return Err(SomaError::InvalidRequest(format!(
+            "{context} 'edits' array must not be empty"
+        )));
+    }
+    let mut hunks = Vec::with_capacity(edits_arr.len());
+    for (idx, item) in edits_arr.iter().enumerate() {
+        hunks.push(parse_replace_hunk(item, &format!("{context}edits[{idx}]"))?);
+    }
+    Ok(hunks)
+}
+
+fn prepare_single_file_hunks(
+    root: &Path,
+    rel: String,
+    hunks: &[ReplaceHunk],
+) -> Result<PreparedEdit, SomaError> {
     let target = resolve_safe_path(root, &rel, false)?;
     if !target.is_file() {
         return Err(SomaError::InvalidRequest(format!(
-            "edit_file target is not a file: {rel}"
+            "edit target is not a file: {rel}"
         )));
     }
     let old_text = fs::read_to_string(&target)
         .map_err(|err| SomaError::Io(format!("read '{rel}' failed: {err}")))?;
-
-    if let Some(edits_val) = args.get("edits").filter(|v| !v.is_null()) {
-        let Some(edits_arr) = edits_val.as_array() else {
-            return Err(SomaError::InvalidRequest(
-                "edit_file 'edits' must be an array".to_string(),
-            ));
-        };
-        if edits_arr.is_empty() {
-            return Err(SomaError::InvalidRequest(
-                "edit_file 'edits' array must not be empty".to_string(),
-            ));
-        }
-
-        let mut spans: Vec<(usize, usize, String)> = Vec::with_capacity(edits_arr.len());
-        for (idx, item) in edits_arr.iter().enumerate() {
-            let old_str = require_string_arg(item, "old_str")
-                .map_err(|err| SomaError::InvalidRequest(format!("edits[{idx}]: {err}")))?;
-            let new_str = require_string_arg(item, "new_str")
-                .map_err(|err| SomaError::InvalidRequest(format!("edits[{idx}]: {err}")))?;
-            if old_str.is_empty() {
-                return Err(SomaError::InvalidRequest(format!(
-                    "edits[{idx}]: 'old_str' must not be empty"
-                )));
-            }
-            let matches: Vec<usize> = old_text.match_indices(&old_str).map(|(i, _)| i).collect();
-            match matches.len() {
-                0 => {
-                    return Err(SomaError::InvalidRequest(format!(
-                        "edits[{idx}]: 'old_str' not found in '{rel}'"
-                    )));
-                }
-                1 => {
-                    let start = matches[0];
-                    spans.push((start, start + old_str.len(), new_str));
-                }
-                count => {
-                    return Err(SomaError::InvalidRequest(format!(
-                        "edits[{idx}]: 'old_str' matched {count} times in '{rel}'; batch edits must match uniquely"
-                    )));
-                }
-            }
-        }
-
-        spans.sort_by_key(|(start, _, _)| *start);
-        for pair in spans.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(SomaError::InvalidRequest(format!(
-                    "overlapping edit ranges in '{rel}' at bytes {}..{} and {}..{}",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                )));
-            }
-        }
-
-        let mut new_text = old_text.clone();
-        for (start, end, replacement) in spans.iter().rev() {
-            new_text.replace_range(*start..*end, replacement);
-        }
-
-        return Ok(PreparedEdit {
-            rel,
-            target,
-            old_text,
-            new_text,
-            edit_count: spans.len(),
-        });
-    }
-
-    let old_str = require_string_arg(args, "old_str")?;
-    let new_str = require_string_arg(args, "new_str")?;
-    if old_str.is_empty() {
-        return Err(SomaError::InvalidRequest(
-            "edit_file 'old_str' must not be empty".to_string(),
-        ));
-    }
-    let replace_all = args
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let match_count = old_text.match_indices(&old_str).count();
-    if match_count == 0 {
-        return Err(SomaError::InvalidRequest(format!(
-            "'old_str' not found in '{rel}'"
-        )));
-    }
-    if match_count > 1 && !replace_all {
-        return Err(SomaError::InvalidRequest(format!(
-            "'old_str' matched {match_count} times in '{rel}'; provide more context or set replace_all=true"
-        )));
-    }
-
-    let (new_text, edit_count) = if replace_all {
-        (old_text.replace(&old_str, &new_str), match_count)
-    } else {
-        (old_text.replacen(&old_str, &new_str, 1), 1)
-    };
-
+    let result = apply_multi_replace(&rel, &old_text, hunks).map_err(SomaError::InvalidRequest)?;
     Ok(PreparedEdit {
         rel,
         target,
         old_text,
-        new_text,
-        edit_count,
+        new_text: result.new_text,
+        edit_count: result.applied_replacements,
     })
+}
+
+fn prepare_edit_file(root: &Path, args: &Value) -> Result<PreparedEdit, SomaError> {
+    let rel = require_string_arg(args, "path")?;
+    let hunks = if let Some(edits_val) = args.get("edits").filter(|v| !v.is_null()) {
+        parse_hunks_array(edits_val, "edit_file ")?
+    } else {
+        vec![parse_replace_hunk(args, "edit_file")?]
+    };
+    prepare_single_file_hunks(root, rel, &hunks)
+}
+
+fn prepare_multi_replace(root: &Path, args: &Value) -> Result<Vec<PreparedEdit>, SomaError> {
+    if let Some(files_val) = args.get("files").filter(|v| !v.is_null()) {
+        let Some(files_arr) = files_val.as_array() else {
+            return Err(SomaError::InvalidRequest(
+                "multi_replace 'files' must be an array".to_string(),
+            ));
+        };
+        if files_arr.is_empty() {
+            return Err(SomaError::InvalidRequest(
+                "multi_replace 'files' array must not be empty".to_string(),
+            ));
+        }
+
+        let mut seen_targets = HashSet::new();
+        let mut prepared = Vec::with_capacity(files_arr.len());
+        for (idx, item) in files_arr.iter().enumerate() {
+            let rel = require_string_arg(item, "path")
+                .map_err(|err| SomaError::InvalidRequest(format!("files[{idx}]: {err}")))?;
+            let edits_val = item.get("edits").ok_or_else(|| {
+                SomaError::InvalidRequest(format!("files[{idx}]: missing 'edits' array"))
+            })?;
+            let hunks = parse_hunks_array(edits_val, &format!("files[{idx}]."))?;
+            let edit = prepare_single_file_hunks(root, rel.clone(), &hunks)?;
+            if !seen_targets.insert(edit.target.clone()) {
+                return Err(SomaError::InvalidRequest(format!(
+                    "multi_replace duplicate target file '{rel}' in 'files' batch"
+                )));
+            }
+            prepared.push(edit);
+        }
+        return Ok(prepared);
+    }
+
+    let rel = require_string_arg(args, "path")?;
+    let edits_val = args.get("edits").ok_or_else(|| {
+        SomaError::InvalidRequest(
+            "multi_replace requires either 'files' or 'path' + 'edits'".to_string(),
+        )
+    })?;
+    let hunks = parse_hunks_array(edits_val, "multi_replace ")?;
+    Ok(vec![prepare_single_file_hunks(root, rel, &hunks)?])
 }
 
 fn exec_edit_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {
@@ -1510,6 +2138,28 @@ fn exec_edit_file(root: &Path, args: &Value) -> Result<(String, String), SomaErr
         prepared.edit_count, prepared.rel
     );
     Ok((summary, diff))
+}
+
+fn exec_multi_replace(root: &Path, args: &Value) -> Result<(String, String), SomaError> {
+    // Validate and compute ALL files in memory before touching disk.
+    let prepared = prepare_multi_replace(root, args)?;
+    let mut total_replacements = 0usize;
+    let mut diffs = Vec::with_capacity(prepared.len());
+    let file_count = prepared.len();
+
+    for edit in &prepared {
+        fs::write(&edit.target, edit.new_text.as_bytes())
+            .map_err(|err| SomaError::Io(format!("write '{}' failed: {err}", edit.rel)))?;
+        total_replacements += edit.edit_count;
+        let diff = build_multi_hunk_unified_diff(&edit.rel, &edit.old_text, &edit.new_text, 3);
+        if !diff.is_empty() {
+            diffs.push(diff);
+        }
+    }
+
+    let summary =
+        format!("Applied {total_replacements} replacement(s) across {file_count} file(s)");
+    Ok((summary, diffs.join("\n")))
 }
 
 fn exec_write_file(root: &Path, args: &Value) -> Result<(String, String), SomaError> {

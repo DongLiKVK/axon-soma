@@ -1,9 +1,12 @@
 //! Standalone pure-Rust text matching, globbing, `.gitignore` filtering, and
 //! multi-hunk unified diff utilities.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // 1. Thompson NFA Linear-Time Regex Engine (`SimpleRegex`)
@@ -755,6 +758,17 @@ impl GitIgnoreStack {
         }
     }
 
+    /// Returns the number of active rules currently loaded in the stack.
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Truncates the stack back to a previously recorded [`Self::rule_count`].
+    pub fn truncate_rules(&mut self, len: usize) {
+        self.rules.truncate(len);
+    }
+
     /// Returns `true` if `rel_path` (relative to the repository root) should be ignored.
     #[must_use]
     pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
@@ -1182,6 +1196,1647 @@ fn compute_hunk_header(
 }
 
 // ============================================================================
+// 5. Atomic Multi-Hunk Replacement (`apply_multi_replace`)
+// ============================================================================
+
+const LINE_HINT_TOLERANCE: usize = 5;
+const MAX_CLOSEST_WINDOWS: usize = 5_000;
+const MAX_SNIPPET_LINE_CHARS: usize = 160;
+const MAX_REPORTED_MATCH_LOCATIONS: usize = 12;
+
+/// Detected or requested newline convention for a text file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+
+/// A single atomic search-and-replace hunk within a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceHunk {
+    pub old_str: String,
+    pub new_str: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_occurrences: Option<usize>,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// Outcome of validating and applying a batch of [`ReplaceHunk`] entries in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiReplaceResult {
+    pub new_text: String,
+    pub applied_replacements: usize,
+    pub line_ending: LineEnding,
+}
+
+/// Detects whether `text` predominantly uses `\r\n` (CRLF) or `\n` (LF) line endings.
+#[must_use]
+pub fn detect_line_ending(text: &str) -> LineEnding {
+    let bytes = text.as_bytes();
+    let mut crlf = 0usize;
+    let mut lf_only = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if idx > 0 && bytes[idx - 1] == b'\r' {
+                crlf += 1;
+            } else {
+                lf_only += 1;
+            }
+        }
+    }
+    if crlf > 0 && crlf >= lf_only {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    }
+}
+
+/// Normalizes `\r\n` sequences to `\n`.
+#[must_use]
+pub fn normalize_to_lf(text: &str) -> String {
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Applies the requested [`LineEnding`] uniformly across `text`.
+#[must_use]
+pub fn apply_line_ending(text: &str, ending: LineEnding) -> String {
+    let lf = normalize_to_lf(text);
+    match ending {
+        LineEnding::Lf => lf,
+        LineEnding::CrLf => lf.replace('\n', "\r\n"),
+    }
+}
+
+fn compute_line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn byte_to_line_1(line_starts: &[usize], byte_offset: usize) -> usize {
+    line_starts.partition_point(|&start| start <= byte_offset)
+}
+
+fn truncate_snippet_line(line: &str) -> String {
+    let mut chars = line.chars();
+    let prefix: String = chars.by_ref().take(MAX_SNIPPET_LINE_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn format_line_window(lines: &[&str], start_1: usize, end_1: usize) -> String {
+    if lines.is_empty() {
+        return "(file is empty)".to_string();
+    }
+    let lo = start_1.max(1).min(lines.len());
+    let hi = end_1.max(lo).min(lines.len());
+    let mut out = Vec::with_capacity(hi - lo + 1);
+    for line_no in lo..=hi {
+        out.push(format!(
+            "L{line_no}: {}",
+            truncate_snippet_line(lines[line_no - 1])
+        ));
+    }
+    out.join("\n")
+}
+
+fn format_match_locations(matches: &[(usize, usize, usize, usize)], lines: &[&str]) -> String {
+    let shown = matches.len().min(MAX_REPORTED_MATCH_LOCATIONS);
+    let mut parts = Vec::with_capacity(shown + 1);
+    for &(_, _, start_line, end_line) in &matches[..shown] {
+        let preview = lines
+            .get(start_line.saturating_sub(1))
+            .map(|l| truncate_snippet_line(l.trim()))
+            .unwrap_or_default();
+        if start_line == end_line {
+            parts.push(format!("L{start_line}: {preview}"));
+        } else {
+            parts.push(format!("L{start_line}..L{end_line}: {preview}"));
+        }
+    }
+    if matches.len() > shown {
+        parts.push(format!("... ({} more matches)", matches.len() - shown));
+    }
+    parts.join("\n")
+}
+
+fn tokenize_words(s: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            out.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.insert(cur);
+    }
+    out
+}
+
+fn char_bigrams(s: &str) -> HashSet<(char, char)> {
+    let chars: Vec<char> = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .take(512)
+        .collect();
+    let mut out = HashSet::new();
+    for pair in chars.windows(2) {
+        out.insert((pair[0], pair[1]));
+    }
+    out
+}
+
+fn jaccard_score<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.len() + b.len() - a.intersection(b).count();
+    if union == 0 {
+        0.0
+    } else {
+        inter / (union as f64)
+    }
+}
+
+fn find_closest_snippet(lines: &[&str], target: &str, line_hint: Option<usize>) -> String {
+    if lines.is_empty() {
+        return "(file is empty)".to_string();
+    }
+
+    let target_line_count = target.lines().count().clamp(1, 12);
+    let win_size = target_line_count.min(lines.len());
+    let max_start = lines.len() - win_size;
+    let target_tokens = tokenize_words(target);
+    let target_bigrams = char_bigrams(target);
+
+    let (scan_lo, scan_hi) = if max_start < MAX_CLOSEST_WINDOWS {
+        (0, max_start)
+    } else if let Some(hint) = line_hint {
+        let center = hint.saturating_sub(1).min(max_start);
+        let half = MAX_CLOSEST_WINDOWS / 2;
+        let lo = center.saturating_sub(half);
+        let hi = (lo + MAX_CLOSEST_WINDOWS - 1).min(max_start);
+        (lo, hi)
+    } else {
+        (0, MAX_CLOSEST_WINDOWS - 1)
+    };
+
+    let mut best_start = scan_lo;
+    let mut best_score = -1.0f64;
+
+    for start in scan_lo..=scan_hi {
+        let window_text = lines[start..start + win_size].join("\n");
+        let win_tokens = tokenize_words(&window_text);
+        let win_bigrams = char_bigrams(&window_text);
+        let tok_sim = jaccard_score(&target_tokens, &win_tokens);
+        let bg_sim = jaccard_score(&target_bigrams, &win_bigrams);
+        let prox_bonus = if let Some(hint) = line_hint {
+            let dist = (start + 1).abs_diff(hint) as f64;
+            0.08 / (1.0 + dist * 0.1)
+        } else {
+            0.0
+        };
+        let score = 0.55 * tok_sim + 0.45 * bg_sim + prox_bonus;
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+    }
+
+    let ctx_start_1 = best_start.saturating_sub(1) + 1;
+    let ctx_end_1 = (best_start + win_size + 1).min(lines.len());
+    format_line_window(lines, ctx_start_1, ctx_end_1)
+}
+
+/// Validates and applies a batch of search-and-replace hunks atomically in memory.
+///
+/// Preserves the file's original line-ending convention (`\r\n` or `\n`).
+/// Rejects the entire batch on any missing, ambiguous, count-mismatched, out-of-window,
+/// or overlapping hunk, returning contextual line numbers and closest snippets to aid
+/// single-turn recovery.
+pub fn apply_multi_replace(
+    path: &str,
+    original_text: &str,
+    hunks: &[ReplaceHunk],
+) -> Result<MultiReplaceResult, String> {
+    if hunks.is_empty() {
+        return Err("replacement batch must not be empty".to_string());
+    }
+
+    let line_ending = detect_line_ending(original_text);
+    let lf_text = normalize_to_lf(original_text);
+    let line_starts = compute_line_starts(&lf_text);
+    let lf_lines: Vec<&str> = if lf_text.is_empty() {
+        Vec::new()
+    } else {
+        lf_text.split('\n').collect()
+    };
+
+    let mut resolved_spans: Vec<(usize, usize, String, usize)> = Vec::new();
+
+    for (idx, hunk) in hunks.iter().enumerate() {
+        if hunk.old_str.is_empty() {
+            return Err(format!("hunk[{idx}]: 'old_str' must not be empty"));
+        }
+        if hunk.expected_occurrences == Some(0) {
+            return Err(format!("hunk[{idx}]: 'expected_occurrences' must be >= 1"));
+        }
+        if hunk.start_line == Some(0) {
+            return Err(format!("hunk[{idx}]: 'start_line' must be >= 1"));
+        }
+        if hunk.end_line == Some(0) {
+            return Err(format!("hunk[{idx}]: 'end_line' must be >= 1"));
+        }
+        if let (Some(s), Some(e)) = (hunk.start_line, hunk.end_line)
+            && e < s
+        {
+            return Err(format!(
+                "hunk[{idx}]: 'end_line' ({e}) must be >= 'start_line' ({s})"
+            ));
+        }
+
+        let lf_old = normalize_to_lf(&hunk.old_str);
+        let lf_new = normalize_to_lf(&hunk.new_str);
+
+        let all_matches: Vec<(usize, usize, usize, usize)> = lf_text
+            .match_indices(&lf_old)
+            .map(|(start_byte, _)| {
+                let end_byte = start_byte + lf_old.len();
+                let start_line = byte_to_line_1(&line_starts, start_byte);
+                let end_line =
+                    byte_to_line_1(&line_starts, end_byte.saturating_sub(1).max(start_byte));
+                (start_byte, end_byte, start_line, end_line)
+            })
+            .collect();
+
+        let selected: Vec<(usize, usize, usize, usize)> = match (hunk.start_line, hunk.end_line) {
+            (Some(s), Some(e)) => {
+                let in_win: Vec<_> = all_matches
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, ml_start, ml_end)| ml_start >= s && ml_end <= e)
+                    .collect();
+                if in_win.is_empty() {
+                    let window = format_line_window(&lf_lines, s, e);
+                    let mut msg = format!(
+                        "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
+                    );
+                    if !all_matches.is_empty() {
+                        let _ = write!(
+                            msg,
+                            "\nFound {} occurrence(s) outside window:\n{}",
+                            all_matches.len(),
+                            format_match_locations(&all_matches, &lf_lines)
+                        );
+                    }
+                    let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
+                    return Err(msg);
+                }
+                in_win
+            }
+            (Some(s), None) => {
+                let multi_mode = hunk.expected_occurrences.is_some_and(|n| n > 1)
+                    || (hunk.expected_occurrences.is_none() && hunk.replace_all);
+                if multi_mode {
+                    let from_line: Vec<_> = all_matches
+                        .iter()
+                        .copied()
+                        .filter(|&(_, _, ml_start, _)| ml_start >= s)
+                        .collect();
+                    if from_line.is_empty() {
+                        let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                        let mut msg = format!(
+                            "hunk[{idx}]: 'old_str' not found at or after line L{s} in '{path}'."
+                        );
+                        if !all_matches.is_empty() {
+                            let _ = write!(
+                                msg,
+                                "\nFound {} occurrence(s) earlier in file:\n{}",
+                                all_matches.len(),
+                                format_match_locations(&all_matches, &lf_lines)
+                            );
+                        }
+                        let _ = write!(msg, "\nClosest lines:\n{closest}");
+                        return Err(msg);
+                    }
+                    from_line
+                } else {
+                    let near: Vec<_> = all_matches
+                        .iter()
+                        .copied()
+                        .filter(|&(_, _, ml_start, _)| ml_start.abs_diff(s) <= LINE_HINT_TOLERANCE)
+                        .collect();
+                    if near.is_empty() {
+                        let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                        let mut msg = format!(
+                            "hunk[{idx}]: 'old_str' not found near line L{s} (+/-{LINE_HINT_TOLERANCE}) in '{path}'."
+                        );
+                        if !all_matches.is_empty() {
+                            let _ = write!(
+                                msg,
+                                "\nFound {} occurrence(s) elsewhere:\n{}",
+                                all_matches.len(),
+                                format_match_locations(&all_matches, &lf_lines)
+                            );
+                        }
+                        let _ = write!(msg, "\nClosest lines:\n{closest}");
+                        return Err(msg);
+                    }
+                    if near.len() > 1 {
+                        let exact: Vec<_> = near
+                            .iter()
+                            .copied()
+                            .filter(|&(_, _, ml_start, _)| ml_start == s)
+                            .collect();
+                        if exact.len() == 1 { exact } else { near }
+                    } else {
+                        near
+                    }
+                }
+            }
+            (None, Some(e)) => {
+                let before: Vec<_> = all_matches
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, _, ml_end)| ml_end <= e)
+                    .collect();
+                if before.is_empty() {
+                    let closest = find_closest_snippet(&lf_lines, &lf_old, Some(e));
+                    let mut msg = format!(
+                        "hunk[{idx}]: 'old_str' not found at or before line L{e} in '{path}'."
+                    );
+                    if !all_matches.is_empty() {
+                        let _ = write!(
+                            msg,
+                            "\nFound {} occurrence(s) after line L{e}:\n{}",
+                            all_matches.len(),
+                            format_match_locations(&all_matches, &lf_lines)
+                        );
+                    }
+                    let _ = write!(msg, "\nClosest lines:\n{closest}");
+                    return Err(msg);
+                }
+                before
+            }
+            (None, None) => all_matches,
+        };
+
+        if let Some(expected) = hunk.expected_occurrences {
+            if selected.len() != expected {
+                if selected.is_empty() {
+                    let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
+                    return Err(format!(
+                        "hunk[{idx}]: 'old_str' not found in '{path}' (expected {expected} occurrence(s)).\nClosest lines:\n{closest}"
+                    ));
+                }
+                return Err(format!(
+                    "hunk[{idx}]: expected {expected} occurrence(s) of 'old_str' in '{path}', found {}:\n{}",
+                    selected.len(),
+                    format_match_locations(&selected, &lf_lines)
+                ));
+            }
+        } else if hunk.replace_all {
+            if selected.is_empty() {
+                let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
+                return Err(format!(
+                    "hunk[{idx}]: 'old_str' not found in '{path}'.\nClosest lines:\n{closest}"
+                ));
+            }
+        } else if selected.is_empty() {
+            let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
+            return Err(format!(
+                "hunk[{idx}]: 'old_str' not found in '{path}'.\nClosest lines:\n{closest}"
+            ));
+        } else if selected.len() > 1 {
+            return Err(format!(
+                "hunk[{idx}]: 'old_str' matched {} times in '{path}'; provide more context, start_line/end_line, or expected_occurrences:\n{}",
+                selected.len(),
+                format_match_locations(&selected, &lf_lines)
+            ));
+        }
+
+        for (start_byte, end_byte, _, _) in selected {
+            resolved_spans.push((start_byte, end_byte, lf_new.clone(), idx));
+        }
+    }
+
+    resolved_spans.sort_by_key(|(start, end, _, _)| (*start, *end));
+    for pair in resolved_spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            let l0_start = byte_to_line_1(&line_starts, pair[0].0);
+            let l0_end = byte_to_line_1(&line_starts, pair[0].1.saturating_sub(1).max(pair[0].0));
+            let l1_start = byte_to_line_1(&line_starts, pair[1].0);
+            let l1_end = byte_to_line_1(&line_starts, pair[1].1.saturating_sub(1).max(pair[1].0));
+            return Err(format!(
+                "overlapping edit ranges in '{path}': hunk[{}] (L{l0_start}..=L{l0_end}, bytes {}..{}) overlaps hunk[{}] (L{l1_start}..=L{l1_end}, bytes {}..{})",
+                pair[0].3, pair[0].0, pair[0].1, pair[1].3, pair[1].0, pair[1].1
+            ));
+        }
+    }
+
+    let mut updated_lf = lf_text;
+    for (start, end, replacement, _) in resolved_spans.iter().rev() {
+        updated_lf.replace_range(*start..*end, replacement);
+    }
+
+    let new_text = apply_line_ending(&updated_lf, line_ending);
+    Ok(MultiReplaceResult {
+        new_text,
+        applied_replacements: resolved_spans.len(),
+        line_ending,
+    })
+}
+
+// ============================================================================
+// 6. Lightweight Pure-Rust Symbol Extractor (`extract_symbols`)
+// ============================================================================
+
+/// Supported programming languages for lightweight symbol indexing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolLanguage {
+    Rust,
+    Python,
+    TypeScript,
+    JavaScript,
+}
+
+/// Kind of top-level or nested code symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Module,
+    Class,
+    Interface,
+    TypeAlias,
+    Export,
+}
+
+impl SymbolKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Method => "method",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Trait => "trait",
+            Self::Impl => "impl",
+            Self::Module => "mod",
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::TypeAlias => "type",
+            Self::Export => "export",
+        }
+    }
+}
+
+/// Extracted code symbol with 1-based inclusive line span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub language: SymbolLanguage,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    pub signature: String,
+}
+
+/// Infers a [`SymbolLanguage`] from a file path's extension.
+#[must_use]
+pub fn detect_symbol_language(path: &str) -> Option<SymbolLanguage> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(SymbolLanguage::Rust),
+        "py" | "pyi" => Some(SymbolLanguage::Python),
+        "ts" | "tsx" | "mts" | "cts" => Some(SymbolLanguage::TypeScript),
+        "js" | "jsx" | "mjs" | "cjs" => Some(SymbolLanguage::JavaScript),
+        _ => None,
+    }
+}
+
+/// Parses a user-supplied symbol kind label (including common aliases).
+#[must_use]
+pub fn parse_symbol_kind(raw: &str) -> Option<SymbolKind> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fn" | "function" => Some(SymbolKind::Function),
+        "method" => Some(SymbolKind::Method),
+        "struct" => Some(SymbolKind::Struct),
+        "enum" => Some(SymbolKind::Enum),
+        "trait" => Some(SymbolKind::Trait),
+        "impl" => Some(SymbolKind::Impl),
+        "mod" | "module" => Some(SymbolKind::Module),
+        "class" => Some(SymbolKind::Class),
+        "interface" => Some(SymbolKind::Interface),
+        "type" | "type_alias" | "typealias" => Some(SymbolKind::TypeAlias),
+        "export" => Some(SymbolKind::Export),
+        _ => None,
+    }
+}
+
+/// Extracts code symbols from `content` using the language inferred from `path`.
+#[must_use]
+pub fn extract_symbols(path: &str, content: &str) -> Vec<CodeSymbol> {
+    let Some(lang) = detect_symbol_language(path) else {
+        return Vec::new();
+    };
+    extract_symbols_for_language(lang, content)
+}
+
+/// Extracts code symbols from `content` for an explicit [`SymbolLanguage`].
+#[must_use]
+pub fn extract_symbols_for_language(language: SymbolLanguage, content: &str) -> Vec<CodeSymbol> {
+    match language {
+        SymbolLanguage::Rust => extract_rust_symbols(content),
+        SymbolLanguage::Python => extract_python_symbols(content),
+        SymbolLanguage::TypeScript | SymbolLanguage::JavaScript => {
+            extract_ts_js_symbols(language, content)
+        }
+    }
+}
+
+/// Formats a compact LLM-friendly symbol outline for `path`.
+#[must_use]
+pub fn format_symbol_outline(path: &str, symbols: &[CodeSymbol]) -> String {
+    if symbols.is_empty() {
+        return format!("// {path} (no symbols found)");
+    }
+    let mut out = format!("// {path} ({} symbols)", symbols.len());
+    for sym in symbols {
+        let range = if sym.start_line == sym.end_line {
+            format!("L{}", sym.start_line)
+        } else {
+            format!("L{}..L{}", sym.start_line, sym.end_line)
+        };
+        let kind = sym.kind.as_str();
+        let owner = sym
+            .container
+            .as_deref()
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default();
+        let sig = compact_signature(&sym.signature);
+        let _ = write!(out, "\n{range:<12} {kind:<9} {}{owner} — {sig}", sym.name);
+    }
+    out
+}
+
+fn compact_signature(sig: &str) -> String {
+    let collapsed = sig.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_end_matches('{').trim();
+    if trimmed.chars().count() > 100 {
+        let cut: String = trimmed.chars().take(100).collect();
+        format!("{cut}...")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn take_ident(s: &str) -> Option<(&str, &str)> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_ident_start(first) {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if is_ident_continue(ch) {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((&s[..end], &s[end..]))
+}
+
+fn skip_balanced_group(s: &str, open: char, close: char) -> Option<&str> {
+    if !s.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[idx + ch.len_utf8()..]);
+            }
+        }
+    }
+    None
+}
+
+fn count_braces(line: &str) -> (usize, usize) {
+    let mut open = 0usize;
+    let mut close = 0usize;
+    for ch in line.chars() {
+        if ch == '{' {
+            open += 1;
+        } else if ch == '}' {
+            close += 1;
+        }
+    }
+    (open, close)
+}
+
+#[derive(Debug, Clone)]
+struct OpenBlock {
+    symbol_idx: usize,
+    name: String,
+    kind: SymbolKind,
+    open_depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PendingDecl {
+    symbol_idx: usize,
+    name: String,
+    kind: SymbolKind,
+    awaiting_body: bool,
+}
+
+// ---- Rust extractor ----
+
+fn strip_rust_lines(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut block_comment_depth = 0usize;
+    let mut in_string = false;
+    let mut raw_hashes: Option<usize> = None;
+
+    for raw_line in content.lines() {
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut i = 0usize;
+        let mut cleaned = String::with_capacity(raw_line.len());
+
+        while i < chars.len() {
+            if block_comment_depth > 0 {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    block_comment_depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if let Some(hashes) = raw_hashes {
+                if chars[i] == '"' {
+                    let mut count = 0usize;
+                    while count < hashes
+                        && i + 1 + count < chars.len()
+                        && chars[i + 1 + count] == '#'
+                    {
+                        count += 1;
+                    }
+                    if count == hashes {
+                        raw_hashes = None;
+                        i += 1 + hashes;
+                        cleaned.push(' ');
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            if in_string {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                } else if chars[i] == '"' {
+                    in_string = false;
+                    cleaned.push(' ');
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            // Line comment.
+            if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            // Block comment.
+            if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+            // Raw string literal r"..." / r#"..."# / br#"..."#.
+            if chars[i] == 'r'
+                && (i == 0 || !is_ident_continue(chars[i - 1]) || chars[i - 1] == 'b')
+            {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] == '#' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '"' {
+                    let prev_ok = i == 0
+                        || !is_ident_continue(chars[i - 1])
+                        || (chars[i - 1] == 'b' && (i < 2 || !is_ident_continue(chars[i - 2])));
+                    if prev_ok {
+                        raw_hashes = Some(j - i - 1);
+                        i = j + 1;
+                        cleaned.push(' ');
+                        continue;
+                    }
+                }
+            }
+            // Normal string literal.
+            if chars[i] == '"' {
+                in_string = true;
+                cleaned.push(' ');
+                i += 1;
+                continue;
+            }
+            // Char literal (avoid confusing Rust lifetimes like `'a` or `'static`).
+            if chars[i] == '\'' {
+                if i + 2 < chars.len() && chars[i + 1] == '\\' {
+                    if i + 3 < chars.len() && chars[i + 3] == '\'' {
+                        cleaned.push(' ');
+                        i += 4;
+                        continue;
+                    }
+                    // Handles escaped hex/unicode like '\x27' or '\u{27}' on same line.
+                    let mut j = i + 2;
+                    while j < chars.len() && j <= i + 10 && chars[j] != '\'' {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == '\'' {
+                        cleaned.push(' ');
+                        i = j + 1;
+                        continue;
+                    }
+                } else if i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    cleaned.push(' ');
+                    i += 3;
+                    continue;
+                }
+            }
+
+            cleaned.push(chars[i]);
+            i += 1;
+        }
+
+        out.push(cleaned);
+    }
+
+    out
+}
+
+fn strip_rust_modifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("pub") {
+            let after_boundary = rest.chars().next();
+            if after_boundary.is_none_or(|c| !is_ident_continue(c)) {
+                let rest = rest.trim_start();
+                if let Some(after_paren) = skip_balanced_group(rest, '(', ')') {
+                    s = after_paren;
+                    continue;
+                }
+                s = rest;
+                continue;
+            }
+        }
+        let mut matched = false;
+        for kw in ["default", "async", "const", "unsafe"] {
+            if let Some(rest) = s.strip_prefix(kw)
+                && rest.chars().next().is_some_and(char::is_whitespace)
+            {
+                s = rest;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("extern")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            let rest = rest.trim_start();
+            // After stripping strings, ABI like `"C"` may already be whitespace-collapsed.
+            if let Some(after_quote) = rest.strip_prefix('"')
+                && let Some(end_q) = after_quote.find('"')
+            {
+                s = &after_quote[end_q + 1..];
+                continue;
+            }
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    s.trim_start()
+}
+
+fn normalize_rust_impl_name(after_impl: &str) -> String {
+    let mut s = after_impl.trim_start();
+    if let Some(rest) = skip_balanced_group(s, '<', '>') {
+        s = rest.trim_start();
+    }
+    let head = s
+        .split('{')
+        .next()
+        .unwrap_or(s)
+        .split(" where ")
+        .next()
+        .unwrap_or(s)
+        .trim();
+    // Strip trailing `where` token at line end.
+    let head = head.strip_suffix("where").unwrap_or(head).trim();
+    // Remove generic argument groups `<...>` while keeping `Trait for Type`.
+    let mut out = String::with_capacity(head.len());
+    let mut angle_depth = 0usize;
+    for ch in head.chars() {
+        match ch {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            _ if angle_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapsed.trim().to_string();
+    if collapsed.is_empty() {
+        "impl".to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn parse_rust_decl(cleaned_line: &str, in_impl_or_trait: bool) -> Option<(SymbolKind, String)> {
+    let trimmed = cleaned_line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("use ") {
+        return None;
+    }
+    let s = strip_rust_modifiers(trimmed);
+
+    if let Some(rest) = s.strip_prefix("fn ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        let kind = if in_impl_or_trait {
+            SymbolKind::Method
+        } else {
+            SymbolKind::Function
+        };
+        return Some((kind, name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("struct ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Struct, name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("enum ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Enum, name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("trait ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Trait, name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("mod ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Module, name.to_string()));
+    }
+    if let Some(rest) = s.strip_prefix("impl")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '<')
+    {
+        let name = normalize_rust_impl_name(rest);
+        return Some((SymbolKind::Impl, name));
+    }
+    None
+}
+
+fn extract_rust_symbols(content: &str) -> Vec<CodeSymbol> {
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let cleaned_lines = strip_rust_lines(content);
+    let mut symbols: Vec<CodeSymbol> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut blocks: Vec<OpenBlock> = Vec::new();
+    let mut pending: Option<PendingDecl> = None;
+
+    for (idx, cleaned) in cleaned_lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw_trimmed = raw_lines.get(idx).copied().unwrap_or("").trim();
+        let code_trimmed = cleaned.trim();
+
+        let container_frame = blocks.last();
+        let in_impl_or_trait =
+            container_frame.is_some_and(|b| matches!(b.kind, SymbolKind::Impl | SymbolKind::Trait));
+        let container_name = container_frame.map(|b| b.name.clone());
+
+        let (opens, closes) = count_braces(cleaned);
+
+        // Allow declarations only when not inside a function/method body.
+        let in_fn_body = blocks
+            .iter()
+            .any(|b| matches!(b.kind, SymbolKind::Function | SymbolKind::Method));
+
+        if pending.is_none()
+            && !in_fn_body
+            && let Some((kind, name)) = parse_rust_decl(cleaned, in_impl_or_trait)
+        {
+            let sym_idx = symbols.len();
+            symbols.push(CodeSymbol {
+                name: name.clone(),
+                kind,
+                language: SymbolLanguage::Rust,
+                start_line: line_no,
+                end_line: line_no,
+                container: container_name,
+                signature: raw_trimmed.to_string(),
+            });
+            pending = Some(PendingDecl {
+                symbol_idx: sym_idx,
+                name,
+                kind,
+                awaiting_body: true,
+            });
+        }
+
+        if let Some(p) = pending.take()
+            && p.awaiting_body
+        {
+            if opens > 0 {
+                if opens > closes {
+                    blocks.push(OpenBlock {
+                        symbol_idx: p.symbol_idx,
+                        name: p.name,
+                        kind: p.kind,
+                        open_depth: brace_depth + 1,
+                    });
+                } else {
+                    symbols[p.symbol_idx].end_line = line_no;
+                }
+            } else if code_trimmed.ends_with(';') {
+                symbols[p.symbol_idx].end_line = line_no;
+            } else {
+                pending = Some(p);
+            }
+        }
+
+        // Update brace depth and close any finished blocks.
+        let mut cur_depth = brace_depth;
+        for ch in cleaned.chars() {
+            if ch == '{' {
+                cur_depth += 1;
+            } else if ch == '}' {
+                if let Some(finished) = blocks.pop_if(|top| cur_depth == top.open_depth) {
+                    symbols[finished.symbol_idx].end_line = line_no;
+                }
+                cur_depth = cur_depth.saturating_sub(1);
+            }
+        }
+        brace_depth = cur_depth;
+    }
+
+    let last_line = raw_lines.len().max(1);
+    for open in blocks {
+        symbols[open.symbol_idx].end_line = last_line;
+    }
+    if let Some(p) = pending {
+        symbols[p.symbol_idx].end_line = symbols[p.symbol_idx].start_line;
+    }
+
+    symbols
+}
+
+// ---- Python extractor ----
+
+fn python_indent_width(line: &str) -> usize {
+    let mut width = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+fn parse_python_decl(trimmed: &str) -> Option<(SymbolKind, String)> {
+    if let Some(rest) = trimmed.strip_prefix("async def ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Function, name.to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("def ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Function, name.to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("class ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Class, name.to_string()));
+    }
+    None
+}
+
+fn update_python_triple_quote(line: &str, state: &mut Option<&'static str>) -> bool {
+    let starts_in_doc = state.is_some();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut single_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if let Some(delim) = *state {
+            let db = delim.as_bytes();
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(db) {
+                *state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some(q) = single_quote {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                single_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *state = Some("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *state = Some("'''");
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            single_quote = Some(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    starts_in_doc
+}
+
+fn extract_python_symbols(content: &str) -> Vec<CodeSymbol> {
+    struct PyFrame {
+        symbol_idx: usize,
+        indent: usize,
+        name: String,
+        kind: SymbolKind,
+        last_code_line: usize,
+    }
+
+    let mut symbols: Vec<CodeSymbol> = Vec::new();
+    let mut stack: Vec<PyFrame> = Vec::new();
+    let mut triple_quote: Option<&'static str> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let started_in_doc = update_python_triple_quote(raw_line, &mut triple_quote);
+        let trimmed = raw_line.trim();
+        let is_blank_or_comment = trimmed.is_empty() || trimmed.starts_with('#');
+
+        if started_in_doc {
+            for frame in &mut stack {
+                frame.last_code_line = line_no;
+            }
+            continue;
+        }
+
+        if is_blank_or_comment {
+            continue;
+        }
+
+        let indent = python_indent_width(raw_line);
+        while let Some(top) = stack.last() {
+            if indent <= top.indent {
+                let finished = stack.pop().expect("checked non-empty");
+                symbols[finished.symbol_idx].end_line = finished
+                    .last_code_line
+                    .max(symbols[finished.symbol_idx].start_line);
+            } else {
+                break;
+            }
+        }
+
+        for frame in &mut stack {
+            frame.last_code_line = line_no;
+        }
+
+        if let Some((raw_kind, name)) = parse_python_decl(trimmed) {
+            let parent_class = stack
+                .last()
+                .filter(|f| f.kind == SymbolKind::Class)
+                .map(|f| f.name.clone());
+            let kind = if raw_kind == SymbolKind::Function && parent_class.is_some() {
+                SymbolKind::Method
+            } else {
+                raw_kind
+            };
+            let sym_idx = symbols.len();
+            symbols.push(CodeSymbol {
+                name: name.clone(),
+                kind,
+                language: SymbolLanguage::Python,
+                start_line: line_no,
+                end_line: line_no,
+                container: parent_class,
+                signature: trimmed.to_string(),
+            });
+            stack.push(PyFrame {
+                symbol_idx: sym_idx,
+                indent,
+                name,
+                kind,
+                last_code_line: line_no,
+            });
+        }
+    }
+
+    while let Some(finished) = stack.pop() {
+        symbols[finished.symbol_idx].end_line = finished
+            .last_code_line
+            .max(symbols[finished.symbol_idx].start_line);
+    }
+
+    symbols
+}
+
+// ---- TypeScript / JavaScript extractor ----
+
+fn strip_ts_js_lines(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut quote: Option<char> = None;
+    let mut in_template = false;
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+
+    for raw_line in content.lines() {
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut i = 0usize;
+        let mut cleaned = String::with_capacity(raw_line.len());
+
+        while i < chars.len() {
+            if in_block_comment {
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if let Some(q) = quote {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                } else if chars[i] == q {
+                    quote = None;
+                    cleaned.push(' ');
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if in_template {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                } else if chars[i] == '`' {
+                    in_template = false;
+                    cleaned.push(' ');
+                    i += 1;
+                } else if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '{' {
+                    in_template = false;
+                    template_expr_depths.push(1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if !template_expr_depths.is_empty() {
+                if chars[i] == '{' {
+                    if let Some(d) = template_expr_depths.last_mut() {
+                        *d += 1;
+                    }
+                } else if chars[i] == '}'
+                    && let Some(d) = template_expr_depths.last_mut()
+                {
+                    *d -= 1;
+                    if *d == 0 {
+                        template_expr_depths.pop();
+                        in_template = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' || chars[i] == '\'' {
+                quote = Some(chars[i]);
+                cleaned.push(' ');
+                i += 1;
+                continue;
+            }
+            if chars[i] == '`' {
+                in_template = true;
+                cleaned.push(' ');
+                i += 1;
+                continue;
+            }
+
+            cleaned.push(chars[i]);
+            i += 1;
+        }
+
+        out.push(cleaned);
+    }
+
+    out
+}
+
+fn strip_ts_modifiers(mut s: &str, allow_class_member: bool) -> &str {
+    let base_kws = [
+        "export",
+        "default",
+        "declare",
+        "abstract",
+        "async",
+        "public",
+        "private",
+        "protected",
+        "readonly",
+        "override",
+        "static",
+    ];
+    loop {
+        s = s.trim_start();
+        let mut matched = false;
+        for kw in base_kws {
+            if !allow_class_member
+                && matches!(
+                    kw,
+                    "public" | "private" | "protected" | "readonly" | "override" | "static"
+                )
+            {
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(kw)
+                && rest.chars().next().is_some_and(char::is_whitespace)
+            {
+                s = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    s.trim_start()
+}
+
+fn parse_ts_js_decl(
+    cleaned_line: &str,
+    class_container: Option<&str>,
+) -> Option<(SymbolKind, String)> {
+    let trimmed = cleaned_line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("import ") {
+        return None;
+    }
+
+    if let Some(owner) = class_container {
+        let mut s = strip_ts_modifiers(trimmed, true);
+        if let Some(rest) = s.strip_prefix("get ") {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("set ") {
+            s = rest.trim_start();
+        }
+        let s = s.strip_prefix('*').map_or(s, str::trim_start);
+        if let Some((name, after_name)) = take_ident(s) {
+            let blocked = [
+                "if", "for", "while", "switch", "catch", "return", "new", "else", "do", "try",
+                "super", "throw", "typeof", "await", "delete",
+            ];
+            let after_trim = after_name.trim_start();
+            let after_generic =
+                skip_balanced_group(after_trim, '<', '>').map_or(after_trim, str::trim_start);
+            if !blocked.contains(&name) && after_generic.starts_with('(') {
+                let _ = owner;
+                return Some((SymbolKind::Method, name.to_string()));
+            }
+        }
+        return None;
+    }
+
+    let is_exported = trimmed.starts_with("export ");
+    let is_default_export = trimmed.starts_with("export default ");
+    let s = strip_ts_modifiers(trimmed, false);
+
+    if let Some(rest) = s.strip_prefix("function")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '*')
+    {
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix('*').map_or(rest, str::trim_start);
+        let name = take_ident(rest)
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| "default".to_string());
+        return Some((SymbolKind::Function, name));
+    }
+
+    if let Some(rest) = s.strip_prefix("class ") {
+        let name = take_ident(rest.trim_start())
+            .map(|(n, _)| n.to_string())
+            .unwrap_or_else(|| "default".to_string());
+        return Some((SymbolKind::Class, name));
+    }
+
+    if let Some(rest) = s.strip_prefix("interface ") {
+        let (name, _) = take_ident(rest.trim_start())?;
+        return Some((SymbolKind::Interface, name.to_string()));
+    }
+
+    if let Some(rest) = s.strip_prefix("type ") {
+        let (name, after) = take_ident(rest.trim_start())?;
+        let after_trim = after.trim_start();
+        if after_trim.starts_with('=') || after_trim.starts_with('<') {
+            return Some((SymbolKind::TypeAlias, name.to_string()));
+        }
+    }
+
+    if is_exported {
+        for kw in ["const ", "let ", "var "] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                let (name, _) = take_ident(rest.trim_start())?;
+                return Some((SymbolKind::Export, name.to_string()));
+            }
+        }
+        if is_default_export {
+            let expr = trimmed.trim_start_matches("export default ").trim();
+            if !expr.is_empty() {
+                let name = take_ident(expr)
+                    .map(|(n, _)| n.to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                return Some((SymbolKind::Export, name));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_ts_js_symbols(language: SymbolLanguage, content: &str) -> Vec<CodeSymbol> {
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let cleaned_lines = strip_ts_js_lines(content);
+    let mut symbols: Vec<CodeSymbol> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut blocks: Vec<OpenBlock> = Vec::new();
+    let mut pending: Option<PendingDecl> = None;
+
+    for (idx, cleaned) in cleaned_lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let raw_trimmed = raw_lines.get(idx).copied().unwrap_or("").trim();
+        let code_trimmed = cleaned.trim();
+
+        let top_block = blocks.last();
+        let in_fn_or_method = blocks
+            .iter()
+            .any(|b| matches!(b.kind, SymbolKind::Function | SymbolKind::Method));
+        let class_owner = top_block
+            .filter(|b| b.kind == SymbolKind::Class && brace_depth == b.open_depth)
+            .map(|b| b.name.clone());
+
+        let (opens, closes) = count_braces(cleaned);
+
+        if pending.is_none()
+            && !in_fn_or_method
+            && (brace_depth == 0 || class_owner.is_some())
+            && let Some((kind, name)) = parse_ts_js_decl(cleaned, class_owner.as_deref())
+        {
+            let sym_idx = symbols.len();
+            symbols.push(CodeSymbol {
+                name: name.clone(),
+                kind,
+                language,
+                start_line: line_no,
+                end_line: line_no,
+                container: if kind == SymbolKind::Method {
+                    class_owner
+                } else {
+                    None
+                },
+                signature: raw_trimmed.to_string(),
+            });
+            pending = Some(PendingDecl {
+                symbol_idx: sym_idx,
+                name,
+                kind,
+                awaiting_body: true,
+            });
+        }
+
+        if let Some(p) = pending.take()
+            && p.awaiting_body
+        {
+            if opens > 0 {
+                if opens > closes {
+                    blocks.push(OpenBlock {
+                        symbol_idx: p.symbol_idx,
+                        name: p.name,
+                        kind: p.kind,
+                        open_depth: brace_depth + 1,
+                    });
+                } else {
+                    symbols[p.symbol_idx].end_line = line_no;
+                }
+            } else if code_trimmed.ends_with(';')
+                || (matches!(p.kind, SymbolKind::TypeAlias | SymbolKind::Export)
+                    && !code_trimmed.ends_with('='))
+            {
+                symbols[p.symbol_idx].end_line = line_no;
+            } else {
+                pending = Some(p);
+            }
+        }
+
+        let mut cur_depth = brace_depth;
+        for ch in cleaned.chars() {
+            if ch == '{' {
+                cur_depth += 1;
+            } else if ch == '}' {
+                if let Some(finished) = blocks.pop_if(|top| cur_depth == top.open_depth) {
+                    symbols[finished.symbol_idx].end_line = line_no;
+                }
+                cur_depth = cur_depth.saturating_sub(1);
+            }
+        }
+        brace_depth = cur_depth;
+    }
+
+    let last_line = raw_lines.len().max(1);
+    for open in blocks {
+        symbols[open.symbol_idx].end_line = last_line;
+    }
+    if let Some(p) = pending {
+        symbols[p.symbol_idx].end_line = symbols[p.symbol_idx].start_line;
+    }
+
+    symbols
+}
+
+// ============================================================================
+// 7. Search Definition Weighting (`score_search_match`)
+// ============================================================================
+
+fn extract_line_def_name(rel_path: &str, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    match detect_symbol_language(rel_path) {
+        Some(SymbolLanguage::Rust) => parse_rust_decl(trimmed, false)
+            .map(|(_, name)| name)
+            .or_else(|| {
+                let s = strip_rust_modifiers(trimmed);
+                for kw in ["type ", "const ", "static "] {
+                    if let Some(rest) = s.strip_prefix(kw) {
+                        return take_ident(rest.trim_start()).map(|(n, _)| n.to_string());
+                    }
+                }
+                None
+            }),
+        Some(SymbolLanguage::Python) => parse_python_decl(trimmed).map(|(_, name)| name),
+        Some(SymbolLanguage::TypeScript | SymbolLanguage::JavaScript) => {
+            parse_ts_js_decl(trimmed, None)
+                .or_else(|| parse_ts_js_decl(trimmed, Some("_")))
+                .map(|(_, name)| name)
+        }
+        None => parse_rust_decl(trimmed, false)
+            .or_else(|| parse_python_decl(trimmed))
+            .or_else(|| parse_ts_js_decl(trimmed, None))
+            .map(|(_, name)| name),
+    }
+}
+
+fn is_comment_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("* ")
+        || trimmed == "*"
+        || trimmed.starts_with('#')
+}
+
+/// Scores a single matching line so definitions rank ahead of usages and comments.
+///
+/// - `3`: definition line whose declared symbol name matches `query` / `regex`
+/// - `2`: definition line matched elsewhere on the line
+/// - `1`: normal non-comment code or text match
+/// - `0`: comment line match
+#[must_use]
+pub fn score_search_match(
+    rel_path: &str,
+    line: &str,
+    query: &str,
+    regex: Option<&SimpleRegex>,
+) -> u8 {
+    if is_comment_line(line) {
+        return 0;
+    }
+
+    if let Some(def_name) = extract_line_def_name(rel_path, line) {
+        let name_matches = if let Some(re) = regex {
+            re.is_match(&def_name)
+        } else {
+            def_name
+                .to_ascii_lowercase()
+                .contains(&query.to_ascii_lowercase())
+        };
+        if name_matches {
+            return 3;
+        }
+        return 2;
+    }
+
+    // Check heuristic definition keywords even for nested Rust/TS/JS lines.
+    let trimmed = line.trim();
+    if let Some((_, _)) = parse_rust_decl(trimmed, true) {
+        return 2;
+    }
+
+    1
+}
+
+// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -1475,5 +3130,153 @@ mod tests {
         assert!(large_diff.contains("-old_0\n"));
         assert!(large_diff.contains("+new_699\n"));
         assert!(large_diff.contains(" footer\n"));
+    }
+
+    // ---- 5. apply_multi_replace tests ----
+
+    #[test]
+    fn multi_replace_preserves_crlf_and_handles_line_hints() {
+        let orig = "alpha = 1\r\nvalue = 10\r\nmid = 0\r\nvalue = 10\r\nomega = 9\r\n";
+        let hunks = vec![
+            ReplaceHunk {
+                old_str: "value = 10".to_string(),
+                new_str: "value = 20".to_string(),
+                start_line: Some(2),
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            },
+            ReplaceHunk {
+                old_str: "value = 10".to_string(),
+                new_str: "value = 30".to_string(),
+                start_line: Some(4),
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            },
+        ];
+        let res = apply_multi_replace("cfg.ini", orig, &hunks).unwrap();
+        assert_eq!(res.line_ending, LineEnding::CrLf);
+        assert_eq!(res.applied_replacements, 2);
+        assert_eq!(
+            res.new_text,
+            "alpha = 1\r\nvalue = 20\r\nmid = 0\r\nvalue = 30\r\nomega = 9\r\n"
+        );
+    }
+
+    #[test]
+    fn multi_replace_reports_closest_snippet_on_miss() {
+        let orig = "fn main() {\n    let count = 42;\n    println!(\"{count}\");\n}\n";
+        let err = apply_multi_replace(
+            "main.rs",
+            orig,
+            &[ReplaceHunk {
+                old_str: "let count = 99;".to_string(),
+                new_str: "let count = 100;".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            }],
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"));
+        assert!(err.contains("L2:     let count = 42;"));
+    }
+
+    // ---- 6. extract_symbols tests ----
+
+    #[test]
+    fn symbol_extractor_handles_rust_python_and_ts() {
+        let rs = r##"
+// fn fake_comment() {}
+pub struct Engine<'a> {
+    name: &'a str,
+}
+impl<'a> Engine<'a> {
+    pub unsafe async fn run(&self) -> usize {
+        let s = r#"fn fake_raw() {}"#;
+        let brace = '{';
+        s.len() + usize::from(brace == '{')
+    }
+}
+"##;
+        let rs_syms = extract_symbols("engine.rs", rs);
+        assert!(
+            rs_syms
+                .iter()
+                .any(|s| s.name == "Engine" && s.kind == SymbolKind::Struct)
+        );
+        assert!(rs_syms.iter().any(|s| s.name == "run"
+            && s.kind == SymbolKind::Method
+            && s.container.as_deref() == Some("Engine")));
+        assert!(!rs_syms.iter().any(|s| s.name.contains("fake_")));
+
+        let py = "class Worker:\n    \"\"\"\n    def fake_doc():\n        pass\n    \"\"\"\n    async def start(self):\n        return 1\n\ndef helper():\n    return 2\n";
+        let py_syms = extract_symbols("worker.py", py);
+        assert!(py_syms.iter().any(|s| s.name == "Worker"
+            && s.kind == SymbolKind::Class
+            && s.start_line == 1
+            && s.end_line == 7));
+        assert!(py_syms.iter().any(|s| s.name == "start"
+            && s.kind == SymbolKind::Method
+            && s.container.as_deref() == Some("Worker")));
+        assert!(py_syms.iter().any(|s| s.name == "helper"
+            && s.kind == SymbolKind::Function
+            && s.start_line == 9
+            && s.end_line == 10));
+        assert!(!py_syms.iter().any(|s| s.name == "fake_doc"));
+
+        let ts = "export interface Config {\n  host: string;\n}\nexport type Id = string;\nexport class Client {\n  async fetch(url: string) {\n    const t = `hello {world}`;\n    return t;\n  }\n}\nexport const DEFAULT_PORT = 8080;\n";
+        let ts_syms = extract_symbols("client.ts", ts);
+        assert!(
+            ts_syms
+                .iter()
+                .any(|s| s.name == "Config" && s.kind == SymbolKind::Interface)
+        );
+        assert!(
+            ts_syms
+                .iter()
+                .any(|s| s.name == "Id" && s.kind == SymbolKind::TypeAlias)
+        );
+        assert!(ts_syms.iter().any(|s| s.name == "Client"
+            && s.kind == SymbolKind::Class
+            && s.start_line == 5
+            && s.end_line == 10));
+        assert!(ts_syms.iter().any(|s| s.name == "fetch"
+            && s.kind == SymbolKind::Method
+            && s.container.as_deref() == Some("Client")));
+        assert!(
+            ts_syms
+                .iter()
+                .any(|s| s.name == "DEFAULT_PORT" && s.kind == SymbolKind::Export)
+        );
+    }
+
+    // ---- 7. score_search_match tests ----
+
+    #[test]
+    fn score_search_match_prioritizes_definitions() {
+        assert_eq!(
+            score_search_match("src/lib.rs", "// target_sym comment", "target_sym", None),
+            0
+        );
+        assert_eq!(
+            score_search_match("src/lib.rs", "let x = target_sym();", "target_sym", None),
+            1
+        );
+        assert_eq!(
+            score_search_match(
+                "src/lib.rs",
+                "pub fn other(x: target_sym) {",
+                "target_sym",
+                None
+            ),
+            2
+        );
+        assert_eq!(
+            score_search_match("src/lib.rs", "pub fn target_sym() {", "target_sym", None),
+            3
+        );
     }
 }
