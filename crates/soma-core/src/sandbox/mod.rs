@@ -381,9 +381,15 @@ fn wrap_platform_command(
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
         let _ = (profile, report);
-        let mut cmd_exe = Command::new("cmd");
-        cmd_exe.args(["/C", command]).current_dir(workspace_root);
+        let sanitized = command.trim_end_matches(['\r', '\n']);
+        let mut cmd_exe = Command::new("cmd.exe");
+        cmd_exe
+            .args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{sanitized}\""))
+            .current_dir(workspace_root);
         cmd_exe
     }
 

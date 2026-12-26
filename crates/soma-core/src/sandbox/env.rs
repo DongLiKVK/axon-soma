@@ -99,6 +99,10 @@ const STRICT_ALLOWLIST_KEYS: &[&str] = &[
     "LC_CTYPE",
     "TZ",
     "NO_COLOR",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "GOPATH",
+    "GOROOT",
 ];
 
 #[cfg(windows)]
@@ -108,12 +112,28 @@ const STANDARD_EXTRA_ALLOWLIST_KEYS: &[&str] = &[
     "HOMEPATH",
     "RUSTUP_HOME",
     "CARGO_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
     "CARGO_TERM_COLOR",
 ];
 
 #[cfg(not(windows))]
 const STRICT_ALLOWLIST_KEYS: &[&str] = &[
-    "PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "NO_COLOR", "SHELL",
+    "PATH",
+    "TERM",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "NO_COLOR",
+    "SHELL",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "GOPATH",
+    "GOROOT",
 ];
 
 #[cfg(not(windows))]
@@ -123,6 +143,10 @@ const STANDARD_EXTRA_ALLOWLIST_KEYS: &[&str] = &[
     "HOME",
     "RUSTUP_HOME",
     "CARGO_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
     "XDG_CACHE_HOME",
     "CARGO_TERM_COLOR",
 ];
@@ -173,10 +197,20 @@ where
     V: AsRef<str>,
 {
     let mut out = BTreeMap::new();
+    let mut orig_userprofile: Option<String> = None;
+    let mut orig_home: Option<String> = None;
     for (raw_k, raw_v) in source {
         let key = raw_k.as_ref();
         if key.is_empty() || key.contains('=') || key.contains('\0') {
             continue;
+        }
+        let val = raw_v.as_ref();
+        if !val.trim().is_empty() {
+            if key.eq_ignore_ascii_case("USERPROFILE") {
+                orig_userprofile = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("HOME") {
+                orig_home = Some(val.to_string());
+            }
         }
         if is_sensitive_env_key(key) {
             continue;
@@ -184,7 +218,29 @@ where
         if profile != SandboxProfile::Off && !is_allowlisted_env_key(key, profile) {
             continue;
         }
-        out.insert(key.to_string(), raw_v.as_ref().to_string());
+        out.insert(key.to_string(), val.to_string());
+    }
+
+    let host_home = if cfg!(windows) {
+        orig_userprofile.or(orig_home)
+    } else {
+        orig_home.or(orig_userprofile)
+    };
+    if let Some(home_path) = host_home {
+        for (env_name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            let already_set = out
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(env_name) && !v.trim().is_empty());
+            if !already_set {
+                let candidate = Path::new(&home_path).join(subdir);
+                if candidate.is_dir() {
+                    out.insert(
+                        env_name.to_string(),
+                        candidate.to_string_lossy().into_owned(),
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(not(windows))]
@@ -214,11 +270,21 @@ where
     V: AsRef<OsStr>,
 {
     let mut out = BTreeMap::new();
+    let mut orig_userprofile: Option<OsString> = None;
+    let mut orig_home: Option<OsString> = None;
     for (raw_k, raw_v) in source {
         let k_os = raw_k.as_ref();
         let key = k_os.to_string_lossy();
         if key.is_empty() || key.contains('=') || key.contains('\0') {
             continue;
+        }
+        let v_os = raw_v.as_ref();
+        if !v_os.is_empty() {
+            if key.eq_ignore_ascii_case("USERPROFILE") {
+                orig_userprofile = Some(v_os.to_os_string());
+            } else if key.eq_ignore_ascii_case("HOME") {
+                orig_home = Some(v_os.to_os_string());
+            }
         }
         if is_sensitive_env_key(&key) {
             continue;
@@ -226,7 +292,26 @@ where
         if profile != SandboxProfile::Off && !is_allowlisted_env_key(&key, profile) {
             continue;
         }
-        out.insert(k_os.to_os_string(), raw_v.as_ref().to_os_string());
+        out.insert(k_os.to_os_string(), v_os.to_os_string());
+    }
+
+    let host_home = if cfg!(windows) {
+        orig_userprofile.or(orig_home)
+    } else {
+        orig_home.or(orig_userprofile)
+    };
+    if let Some(home_path) = host_home {
+        for (env_name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            let already_set = out
+                .iter()
+                .any(|(k, v)| k.to_string_lossy().eq_ignore_ascii_case(env_name) && !v.is_empty());
+            if !already_set {
+                let candidate = Path::new(&home_path).join(subdir);
+                if candidate.is_dir() {
+                    out.insert(OsString::from(env_name), candidate.into_os_string());
+                }
+            }
+        }
     }
 
     #[cfg(not(windows))]

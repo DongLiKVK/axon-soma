@@ -35,12 +35,14 @@ ISOLATED_ENV_KEYS = (
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "DEEPSEEK_API_KEY",
     "OPENROUTER_API_KEY",
     "AXON_MCP_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
 )
 
 
@@ -189,8 +191,25 @@ def _build_env(
     env = dict(os.environ)
     if isolate_env:
         for key in list(env.keys()):
-            if key in ISOLATED_ENV_KEYS or key.startswith(ISOLATED_ENV_PREFIXES):
+            upper = key.upper()
+            if upper in ISOLATED_ENV_KEYS or upper.startswith(ISOLATED_ENV_PREFIXES):
                 env.pop(key, None)
+        orig_home = (
+            (env.get("USERPROFILE") or env.get("HOME"))
+            if os.name == "nt"
+            else (env.get("HOME") or env.get("USERPROFILE"))
+        )
+        if orig_home:
+            home_path = Path(orig_home)
+            for env_name, subdir in (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")):
+                already_set = any(
+                    k.upper() == env_name and str(v).strip()
+                    for k, v in env.items()
+                )
+                if not already_set:
+                    candidate = home_path / subdir
+                    if candidate.is_dir():
+                        env[env_name] = str(candidate)
         if isolated_config_dir is not None:
             env["APPDATA"] = str(isolated_config_dir)
             env["USERPROFILE"] = str(isolated_config_dir)

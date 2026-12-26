@@ -133,7 +133,7 @@ const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_SYMBOLS: usize = 200;
 const MAX_SYMBOLS_LIMIT: usize = 1_000;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
-const DEFAULT_CMD_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_CMD_TIMEOUT_MS: u64 = 30_000;
 const MIN_CMD_TIMEOUT_MS: u64 = 100;
 const MAX_CMD_TIMEOUT_MS: u64 = 120_000;
 const MAX_CMD_STREAM_BYTES: usize = 256 * 1024;
@@ -1238,7 +1238,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "list_files".to_string(),
-                description: "List relative file paths inside the sandboxed workspace".to_string(),
+                description: "List workspace file paths.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1254,7 +1254,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "read_file".to_string(),
-                description: "Read a UTF-8 file inside the sandboxed workspace by line range or symbol name".to_string(),
+                description: "Read UTF-8 file by line range or symbol.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1273,7 +1273,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "list_symbols".to_string(),
-                description: "Extract lightweight code symbols (fn/struct/enum/trait/impl/mod/def/class/interface/type/export) with line spans for precise read_file calls".to_string(),
+                description: "List code symbols with line spans.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1282,8 +1282,6 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                         "query": { "type": "string" },
                         "kind": { "type": "string" },
                         "include_glob": { "type": "string" },
-                        "exclude_glob": { "type": "string" },
-                        "respect_gitignore": { "type": "boolean" },
                         "max_symbols": { "type": "integer" }
                     }
                 }),
@@ -1294,7 +1292,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "search_text".to_string(),
-                description: "Search for a literal substring or regex inside workspace files with definition weighting, glob filtering, .gitignore support, and deterministic truncation".to_string(),
+                description: "Search text or regex in workspace files.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1306,10 +1304,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                         "case_sensitive": { "type": "boolean" },
                         "include_glob": { "type": "string" },
                         "exclude_glob": { "type": "string" },
-                        "respect_gitignore": { "type": "boolean" },
-                        "max_matches": { "type": "integer" },
-                        "max_matches_per_file": { "type": "integer" },
-                        "prioritize_definitions": { "type": "boolean" }
+                        "max_matches": { "type": "integer" }
                     }
                 }),
                 idempotent: true,
@@ -1319,7 +1314,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "edit_file".to_string(),
-                description: "Apply targeted exact-match string replacement(s) to an existing UTF-8 file inside the workspace (requires approval). Preserves line endings and supports expected_occurrences and line anchors. Prefer this over write_file for modifying existing files.".to_string(),
+                description: "Exact-match edit in an existing file; supports replace_all, expected_occurrences, start_line/end_line.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1331,24 +1326,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                         "replace_all": { "type": "boolean" },
                         "expected_occurrences": { "type": "integer" },
                         "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" },
-                        "line_hint": { "type": "integer" },
-                        "edits": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "required": ["old_str", "new_str"],
-                                "properties": {
-                                    "old_str": { "type": "string" },
-                                    "new_str": { "type": "string" },
-                                    "replace_all": { "type": "boolean" },
-                                    "expected_occurrences": { "type": "integer" },
-                                    "start_line": { "type": "integer" },
-                                    "end_line": { "type": "integer" },
-                                    "line_hint": { "type": "integer" }
-                                }
-                            }
-                        }
+                        "end_line": { "type": "integer" }
                     }
                 }),
                 idempotent: false,
@@ -1358,7 +1336,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "multi_replace".to_string(),
-                description: "Atomically apply multiple search-and-replace hunks across one file (path + edits) or multiple files (files: [{path, edits}]) with line anchors, expected_occurrences, line-ending preservation, and all-or-nothing validation (requires approval).".to_string(),
+                description: "Atomic multi-hunk edits in one file (path+edits) or multiple files (files:[{path,edits}]).".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1375,8 +1353,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                                     "replace_all": { "type": "boolean" },
                                     "expected_occurrences": { "type": "integer" },
                                     "start_line": { "type": "integer" },
-                                    "end_line": { "type": "integer" },
-                                    "line_hint": { "type": "integer" }
+                                    "end_line": { "type": "integer" }
                                 }
                             }
                         },
@@ -1394,12 +1371,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                                             "required": ["old_str", "new_str"],
                                             "properties": {
                                                 "old_str": { "type": "string" },
-                                                "new_str": { "type": "string" },
-                                                "replace_all": { "type": "boolean" },
-                                                "expected_occurrences": { "type": "integer" },
-                                                "start_line": { "type": "integer" },
-                                                "end_line": { "type": "integer" },
-                                                "line_hint": { "type": "integer" }
+                                                "new_str": { "type": "string" }
                                             }
                                         }
                                     }
@@ -1415,9 +1387,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "write_file".to_string(),
-                description:
-                    "Create a new UTF-8 file or overwrite an entire file inside the workspace (requires approval). Prefer edit_file for targeted edits to existing files."
-                        .to_string(),
+                description: "Create or overwrite a UTF-8 file.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1434,8 +1404,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "run_command".to_string(),
-                description: "Execute a shell command in the workspace root (requires approval)"
-                    .to_string(),
+                description: "Run a shell command in workspace root.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -1647,7 +1616,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "glob_files".to_string(),
-                description: "Match workspace files using a glob pattern (respects .gitignore, sorted by path or mtime desc).".to_string(),
+                description: "Find files by glob pattern.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1655,7 +1624,6 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
                     "properties": {
                         "pattern": { "type": "string" },
                         "path": { "type": "string" },
-                        "respect_gitignore": { "type": "boolean" },
                         "sort_by": { "type": "string", "enum": ["path", "mtime"] },
                         "max_results": { "type": "integer" }
                     }
@@ -1978,7 +1946,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "invoke_tool".to_string(),
-                description: "Invoke an extended built-in or MCP tool by name (discover schemas with load_tools first). Preserves KV cache.".to_string(),
+                description: "Call an extended/MCP tool by name (discover via load_tools).".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -1999,7 +1967,7 @@ fn build_builtin_tools() -> (BTreeMap<String, LoadedToolSchema>, Vec<ToolDirecto
         (
             ToolSchema {
                 name: "load_tools".to_string(),
-                description: "Discover extended built-in/MCP tool schemas (LSP, git, plan, subagents, bg, web_fetch, load_skill, context) on demand; call them via invoke_tool.".to_string(),
+                description: "Discover extended/MCP tool schemas (LSP, git, plan, subagent, bg, web_fetch, skill, context).".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",

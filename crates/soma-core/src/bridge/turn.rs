@@ -589,6 +589,9 @@ impl SessionBridge {
                 None
             };
             let pending_hook_ctxs = std::mem::take(&mut active.pending_hook_contexts);
+            if user_content.is_some() {
+                active.consecutive_tool_failures_by_name.clear();
+            }
 
             let mut seen_ids = HashSet::new();
             let mut fragments = Vec::new();

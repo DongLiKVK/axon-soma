@@ -114,6 +114,7 @@ impl SessionBridge {
             session_grants: Vec::new(),
             activated_tools: BTreeSet::new(),
             last_race_report: None,
+            consecutive_tool_failures_by_name: BTreeMap::new(),
         };
         let summary = active.summary();
         let model_id = summary.model_id.clone();
@@ -674,6 +675,7 @@ impl SessionBridge {
             session_grants: Vec::new(),
             activated_tools,
             last_race_report: None,
+            consecutive_tool_failures_by_name: BTreeMap::new(),
         };
         let summary = active.summary();
         self.sessions.write().insert(req.new_session_id, active);
@@ -1069,6 +1071,7 @@ impl SessionBridge {
             session_grants: Vec::new(),
             activated_tools: BTreeSet::new(),
             last_race_report: None,
+            consecutive_tool_failures_by_name: BTreeMap::new(),
         };
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);

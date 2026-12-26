@@ -1322,7 +1322,7 @@ impl SessionBridge {
                 .get_mut(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
 
-            let final_preview = if call.tool_name == "context_recall" {
+            let mut final_preview = if call.tool_name == "context_recall" {
                 exec.output_preview
             } else {
                 let policy = IngressPolicy::default();
@@ -1380,6 +1380,24 @@ impl SessionBridge {
                 }
                 outcome.content
             };
+
+            if exec.ok {
+                active
+                    .consecutive_tool_failures_by_name
+                    .remove(&call.tool_name);
+            } else {
+                let streak = active
+                    .consecutive_tool_failures_by_name
+                    .entry(call.tool_name.clone())
+                    .or_insert(0);
+                *streak += 1;
+                if let Some(hint) = super::repeat_failure_recovery_hint(&call.tool_name, *streak) {
+                    if !final_preview.is_empty() && !final_preview.ends_with('\n') {
+                        final_preview.push('\n');
+                    }
+                    final_preview.push_str(hint);
+                }
+            }
 
             let mut output_json = if call.tool_name == "todo_write"
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&final_preview)

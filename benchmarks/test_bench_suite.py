@@ -813,5 +813,70 @@ class EvalSuiteV2Tests(unittest.TestCase):
             self.assertFalse(report["overfitting_check"]["soma"]["alert"])
 
 
+class IsolateEnvToolchainTests(unittest.TestCase):
+    def test_build_env_preserves_rust_toolchain_and_strips_secrets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="soma-iso-home-") as td:
+            root = Path(td)
+            fake_home = root / "host_home"
+            rustup_dir = fake_home / ".rustup"
+            cargo_dir = fake_home / ".cargo"
+            iso_cfg = root / "iso_cfg"
+            rustup_dir.mkdir(parents=True)
+            cargo_dir.mkdir(parents=True)
+            iso_cfg.mkdir(parents=True)
+
+            fake_environ = {
+                "PATH": os.environ.get("PATH", ""),
+                "USERPROFILE": str(fake_home),
+                "HOME": str(fake_home),
+                "DEEPSEEK_API_KEY": "sk-ds-secret",
+                "OPENAI_API_KEY": "sk-oai-secret",
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+                "ANTHROPIC_AUTH_TOKEN": "sk-ant-tok",
+                "CARGO_REGISTRY_TOKEN": "cargo-tok",
+                "SOMA_ENDPOINT_URL": "http://127.0.0.1:1234",
+                "AXON_MCP_TOKEN": "axon-tok",
+            }
+            with mock.patch.dict(os.environ, fake_environ, clear=True):
+                built = harbor_soma_adapter._build_env(
+                    extra_env={"USERPROFILE": str(iso_cfg / "override"), "HOME": str(iso_cfg / "override")},
+                    isolate_env=True,
+                    isolated_config_dir=iso_cfg,
+                )
+
+            self.assertEqual(built.get("RUSTUP_HOME"), str(rustup_dir))
+            self.assertEqual(built.get("CARGO_HOME"), str(cargo_dir))
+            self.assertEqual(built.get("USERPROFILE"), str(iso_cfg / "override"))
+            self.assertEqual(built.get("HOME"), str(iso_cfg / "override"))
+            for secret_key in (
+                "DEEPSEEK_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CARGO_REGISTRY_TOKEN",
+                "SOMA_ENDPOINT_URL",
+                "AXON_MCP_TOKEN",
+            ):
+                self.assertNotIn(secret_key, built)
+
+            # Explicit host RUSTUP_HOME / CARGO_HOME are preserved without being overwritten.
+            custom_rustup = root / "custom_rustup"
+            custom_cargo = root / "custom_cargo"
+            custom_environ = dict(fake_environ)
+            custom_environ["RUSTUP_HOME"] = str(custom_rustup)
+            custom_environ["CARGO_HOME"] = str(custom_cargo)
+            with mock.patch.dict(os.environ, custom_environ, clear=True):
+                built_explicit = harbor_soma_adapter._build_env(
+                    extra_env=None,
+                    isolate_env=True,
+                    isolated_config_dir=iso_cfg,
+                )
+            self.assertEqual(built_explicit.get("RUSTUP_HOME"), str(custom_rustup))
+            self.assertEqual(built_explicit.get("CARGO_HOME"), str(custom_cargo))
+            self.assertEqual(built_explicit.get("USERPROFILE"), str(iso_cfg))
+            self.assertEqual(built_explicit.get("HOME"), str(iso_cfg))
+            self.assertNotIn("DEEPSEEK_API_KEY", built_explicit)
+
+
 if __name__ == "__main__":
     unittest.main()
