@@ -177,7 +177,7 @@ pub fn build_harness_system_prompt_with_snapshot(
             "bash (niubash on Windows) — standard POSIX syntax (ls, cat, tail, <<'EOF', single quotes) works; native Windows tools (python, node, cargo, rustc) are in PATH"
         }
         Some(crate::sandbox::WindowsShellBackend::GitBash { .. }) => {
-            "bash (Git Bash on Windows) — standard POSIX syntax (ls, cat, tail, <<'EOF', single quotes) works; native Windows tools (python, node, cargo, rustc) are in PATH"
+            "bash (Git Bash on Windows) — standard POSIX syntax (ls, cat, tail, <<'EOF', single quotes) works; native Windows tools (python, node, cargo, rustc) are in PATH; use relative paths in code"
         }
         Some(crate::sandbox::WindowsShellBackend::CmdExe) => {
             "cmd.exe (/D /S /C) — Windows syntax; no bash heredocs or `which` (use `where`, `python`, `read_file`/`edit_file`)"

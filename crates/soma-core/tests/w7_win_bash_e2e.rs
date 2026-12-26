@@ -529,24 +529,40 @@ fn w7_02_git_bash_posix_capabilities_env_and_guards() {
         String::from_utf8_lossy(&py_ver.stderr)
     );
 
-    // 5. MSYS_NO_PATHCONV=1 injected and secrets stripped from env output.
+    // 5a. Default Git Bash leaves MSYS2 path conversion enabled so native Windows tools resolve
+    //     `/tmp/...` arguments without forcing MSYS_NO_PATHCONV=1.
+    let tmp_conv = run_with_shell(
+        &space_ws,
+        "cat > /tmp/soma_w84_test.py <<'EOF'\nprint('tmp_pathconv_ok')\nEOF\npython /tmp/soma_w84_test.py\nrc=$?\nrm -f /tmp/soma_w84_test.py\nexit $rc",
+        SandboxProfile::WorkspaceStandard,
+        env_pairs.clone(),
+        &shell,
+    );
+    let tmp_stdout = String::from_utf8_lossy(&tmp_conv.stdout);
+    assert!(
+        tmp_conv.status.success() && tmp_stdout.contains("tmp_pathconv_ok"),
+        "expected /tmp path conversion to work with native python: out={tmp_stdout} err={}",
+        String::from_utf8_lossy(&tmp_conv.stderr)
+    );
+
+    // 5b. MSYS_NO_PATHCONV is NOT force-injected by default, and secrets are stripped.
     env_pairs.push(("DEEPSEEK_API_KEY".into(), "sk-w7-ds-canary".into()));
     env_pairs.push(("OPENAI_API_KEY".into(), "sk-w7-oai-canary".into()));
     env_pairs.push((
         "AWS_SECRET_ACCESS_KEY".into(),
         "aws-w7-secret-canary".into(),
     ));
-    let env_dump = run_with_shell(
+    let env_default = run_with_shell(
         &space_ws,
         "env",
         SandboxProfile::WorkspaceStandard,
-        env_pairs,
+        env_pairs.clone(),
         &shell,
     );
-    let env_stdout = String::from_utf8_lossy(&env_dump.stdout);
+    let env_default_stdout = String::from_utf8_lossy(&env_default.stdout);
     assert!(
-        env_dump.status.success() && env_stdout.contains("MSYS_NO_PATHCONV=1"),
-        "expected MSYS_NO_PATHCONV=1 in env output: {env_stdout}"
+        env_default.status.success() && !env_default_stdout.contains("MSYS_NO_PATHCONV=1"),
+        "MSYS_NO_PATHCONV=1 must not be force-injected by default: {env_default_stdout}"
     );
     for canary in [
         "DEEPSEEK_API_KEY",
@@ -557,10 +573,25 @@ fn w7_02_git_bash_posix_capabilities_env_and_guards() {
         "aws-w7-secret-canary",
     ] {
         assert!(
-            !env_stdout.contains(canary),
+            !env_default_stdout.contains(canary),
             "secret canary leaked into Git Bash env: {canary}"
         );
     }
+
+    // 5c. Explicit caller MSYS_NO_PATHCONV=1 remains allowlisted and passes through.
+    env_pairs.push(("MSYS_NO_PATHCONV".into(), "1".into()));
+    let env_explicit = run_with_shell(
+        &space_ws,
+        "env",
+        SandboxProfile::WorkspaceStandard,
+        env_pairs,
+        &shell,
+    );
+    let env_explicit_stdout = String::from_utf8_lossy(&env_explicit.stdout);
+    assert!(
+        env_explicit.status.success() && env_explicit_stdout.contains("MSYS_NO_PATHCONV=1"),
+        "expected explicit MSYS_NO_PATHCONV=1 to pass through allowlist: {env_explicit_stdout}"
+    );
 
     // 6. Safety guardrails remain enforced before Git Bash spawns.
     let enc_err = validate_command_policy(

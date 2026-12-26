@@ -345,7 +345,9 @@ pub fn apply_sandboxed_env(cmd: &mut Command, profile: SandboxProfile, workspace
 }
 
 /// Clears `cmd`'s environment and populates it strictly from the current process environment
-/// filtered through `profile`, applying Git Bash `PATH`/`MSYS_NO_PATHCONV` settings when active.
+/// filtered through `profile`, applying Git Bash `usr/bin` tail-append while preserving default
+/// MSYS2 POSIX-to-Windows path conversion for native tools (allowlisted caller overrides still
+/// pass through).
 pub fn apply_sandboxed_env_for_windows_shell(
     cmd: &mut Command,
     profile: SandboxProfile,
@@ -379,8 +381,10 @@ pub fn apply_sandboxed_env_from_iter<I, K, V>(
 }
 
 /// Clears `cmd`'s environment and populates it strictly from `source` filtered through `profile`,
-/// applying Git Bash `usr/bin` tail-append and `MSYS_NO_PATHCONV=1` when `windows_shell` selects
-/// [`WindowsShellBackend::GitBash`].
+/// applying Git Bash `usr/bin` tail-append when `windows_shell` selects
+/// [`WindowsShellBackend::GitBash`]. Default MSYS2 path conversion is left enabled so native
+/// Windows tools (`python`, `rustc`, `node`) resolve `/tmp/...` and `/c/...` arguments; callers
+/// needing `MSYS_NO_PATHCONV=1` may pass it explicitly via the allowlist.
 pub fn apply_sandboxed_env_from_iter_for_windows_shell<I, K, V>(
     cmd: &mut Command,
     source: I,
@@ -393,18 +397,11 @@ pub fn apply_sandboxed_env_from_iter_for_windows_shell<I, K, V>(
     V: AsRef<OsStr>,
 {
     let mut filtered = collect_sanitized_env_os(source, profile, Some(workspace_root));
-    if let Some(WindowsShellBackend::GitBash { usr_bin, .. }) = windows_shell {
-        let has_no_pathconv = filtered
-            .keys()
-            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("MSYS_NO_PATHCONV"));
-        if !has_no_pathconv {
-            filtered.insert(OsString::from("MSYS_NO_PATHCONV"), OsString::from("1"));
-        }
-        if let Some(usr_bin_dir) = usr_bin
-            && usr_bin_dir.is_dir()
-        {
-            append_dir_to_path_tail(&mut filtered, usr_bin_dir);
-        }
+    if let Some(WindowsShellBackend::GitBash { usr_bin, .. }) = windows_shell
+        && let Some(usr_bin_dir) = usr_bin
+        && usr_bin_dir.is_dir()
+    {
+        append_dir_to_path_tail(&mut filtered, usr_bin_dir);
     }
     cmd.env_clear();
     for (k, v) in filtered {
