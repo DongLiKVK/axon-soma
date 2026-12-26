@@ -216,6 +216,7 @@ pub enum SlashCommand {
     EngineRefresh,
     JobsRefresh,
     GatewayInfo,
+    Setup,
     Doctor,
     ToolsList,
     ListFiles(Option<String>),
@@ -317,6 +318,7 @@ impl SlashCommand {
             "/engine" => Some(Self::EngineRefresh),
             "/jobs" => Some(Self::JobsRefresh),
             "/gateway" => Some(Self::GatewayInfo),
+            "/setup" | "/onboarding" => Some(Self::Setup),
             "/doctor" => Some(Self::Doctor),
             "/tools" => Some(Self::ToolsList),
             "/ls" => Some(Self::ListFiles(if rest.is_empty() {
@@ -1211,6 +1213,45 @@ pub fn prepare_image_attachment(path: &Path) -> Result<UploadAttachmentRequest, 
         media_type: media_type.to_string(),
         data_base64: base64_encode(&bytes),
     })
+}
+
+/// Formats a concise single-screen bilingual (Chinese / English) first-run setup guide
+/// for developers starting `soma-tui` without a configured model API key or `:4771` pool.
+#[must_use]
+pub fn format_setup_guide(
+    gateway: Option<&GatewayStatusView>,
+    engine: Option<&AxonEngineStatus>,
+) -> String {
+    let model_line = match gateway {
+        Some(gw) if gw.configured => format!(
+            "Model / 模型: {} @ {} ({})",
+            gw.provider_id.as_deref().unwrap_or("-"),
+            gw.default_model.as_deref().unwrap_or("-"),
+            gw.endpoint_url.as_deref().unwrap_or("-")
+        ),
+        _ => "Model / 模型: 未配置 / Not configured (Dry-Run preview only)".to_string(),
+    };
+    let pool_line = match engine {
+        Some(st) if st.ok => format!(
+            "Pool / 算力池: 4771 ONLINE ({} free writer / {} readonly)",
+            st.free_writer_idle, st.free_readonly_idle
+        ),
+        _ => "Pool / 算力池: 独立单机模式 / Standalone (4771 optional)".to_string(),
+    };
+    [
+        model_line,
+        pool_line,
+        String::new(),
+        "30 秒连接模型 / Quick 30s Setup:".to_string(),
+        "1) Env var auto-detect (环境变量自动识别，重启即生效):".to_string(),
+        "   OPENAI_API_KEY | ANTHROPIC_API_KEY | DEEPSEEK_API_KEY | GEMINI_API_KEY".to_string(),
+        "   PowerShell: $env:DEEPSEEK_API_KEY=\"your_key\"; .\\soma-tui.exe --embedded".to_string(),
+        "   Bash/Zsh:   export DEEPSEEK_API_KEY=\"your_key\" && ./soma-tui --embedded".to_string(),
+        "2) Ollama / Custom OpenAI-compatible (本地或自定义兼容端点):".to_string(),
+        "   Edit .soma/config.json (api_key_env only, never raw keys) or use Desktop 「30 秒连接模型」.".to_string(),
+        "3) Commands (常用命令): /live <msg> | /gateway | /doctor | /setup | /help".to_string(),
+    ]
+    .join("\n")
 }
 
 /// Formats an expanded Harness v3 `/doctor` report including config source, OS sandbox probe,

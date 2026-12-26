@@ -863,6 +863,7 @@ async fn e2e_v3_usage_calls_ledger_and_route() {
             default_model: Some("ledger-model".to_string()),
             api_format: GatewayApiFormat::OpenaiCompat,
             api_key: None,
+            api_key_env: None,
             timeout_ms: Some(5_000),
             expected_provenance: Some(UsageProvenance::SimulatedMockServer),
             reasoning_effort: None,

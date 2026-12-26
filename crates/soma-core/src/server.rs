@@ -302,6 +302,15 @@ pub async fn route_bridge_request(
             },
             Err(err) => error_response(err),
         },
+        (Method::POST, ["v1", "config", "user"]) => {
+            match read_json::<crate::SomaConfigV1>(req).await {
+                Ok(body) => match bridge.save_user_config(body) {
+                    Ok(view) => json_response(StatusCode::OK, &view),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "permissions", "rules"]) => {
             json_response(StatusCode::OK, &bridge.permission_rules())
         }
@@ -487,6 +496,15 @@ pub async fn route_bridge_request(
             match read_json::<ConfigureGatewayRequest>(req).await {
                 Ok(body) => match bridge.configure_gateway(body) {
                     Ok(status) => json_response(StatusCode::OK, &status),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "gateway", "test"]) => {
+            match read_json::<crate::TestGatewayRequest>(req).await {
+                Ok(body) => match bridge.test_gateway_connection(body).await {
+                    Ok(res) => json_response(StatusCode::OK, &res),
                     Err(err) => error_response(err),
                 },
                 Err(err) => error_response(err),

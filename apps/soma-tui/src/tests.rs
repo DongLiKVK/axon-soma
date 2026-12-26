@@ -1190,3 +1190,32 @@ fn v3_slash_commands_usage_panel_and_custom_expansion() {
         .draw(|frame| crate::ui::render(frame, &state))
         .expect("render usage panel");
 }
+
+#[test]
+fn setup_command_and_bilingual_standalone_guide_render_cleanly() {
+    assert_eq!(SlashCommand::parse("/setup"), Some(SlashCommand::Setup));
+    assert_eq!(
+        SlashCommand::parse("/onboarding"),
+        Some(SlashCommand::Setup)
+    );
+
+    let guide = crate::format_setup_guide(None, None);
+    assert!(guide.contains("未配置"));
+    assert!(guide.contains("Not configured"));
+    assert!(guide.contains("独立单机模式"));
+    assert!(guide.contains("Standalone"));
+    assert!(guide.contains("OPENAI_API_KEY"));
+    assert!(guide.contains("ANTHROPIC_API_KEY"));
+    assert!(guide.contains("DEEPSEEK_API_KEY"));
+    assert!(guide.contains("GEMINI_API_KEY"));
+    assert!(guide.contains("/doctor"));
+
+    let mut state = AppState::new("http://127.0.0.1:4780", "tui-setup");
+    state.push_feed(FeedKind::System, "FIRST-RUN SETUP", guide);
+    let narrow = sample_buffer_text(80, 24, &state);
+    assert!(narrow.contains("STANDALONE"));
+    assert!(narrow.contains("GW: /setup"));
+    let wide = sample_buffer_text(120, 36, &state);
+    assert!(wide.contains("FIRST-RUN SETUP"));
+    assert!(wide.contains("OPENAI_API_KEY"));
+}

@@ -29,6 +29,21 @@ use crate::{
 
 const PROTOCOL_VERSION_HEADER: &str = "x-axon-protocol-version";
 
+/// Result of a single non-retried gateway connectivity and authentication probe.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConnectivityProbeResult {
+    pub ok: bool,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_count: Option<usize>,
+    pub message: String,
+}
+
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+
 /// Retry and exponential backoff policy for transient gateway failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryPolicy {
@@ -722,6 +737,208 @@ impl GatewayClient {
         serde_json::from_slice(&bytes).map_err(|err| {
             GatewayError::Decode(format!("failed to decode ProviderCapabilities: {err}"))
         })
+    }
+
+    /// Performs a single non-retried HTTP/HTTPS connectivity and auth probe against the
+    /// provider's `/models` endpoint without exposing any raw credentials in the returned message.
+    pub async fn probe_connectivity(&self, api_format: &str) -> ConnectivityProbeResult {
+        let started = Instant::now();
+        let format_norm = api_format.trim().to_ascii_lowercase();
+        let base_path = self.base_url.path().trim_end_matches('/');
+
+        let suffix = match format_norm.as_str() {
+            "anthropic_messages" => {
+                if base_path.ends_with("/v1") {
+                    "/models"
+                } else {
+                    "/v1/models"
+                }
+            }
+            "gemini_native" => {
+                if base_path.ends_with("/v1beta") {
+                    "/models"
+                } else {
+                    "/v1beta/models"
+                }
+            }
+            _ => {
+                if base_path.ends_with("/v1") || base_path.ends_with("/openai") {
+                    "/models"
+                } else {
+                    "/v1/models"
+                }
+            }
+        };
+
+        let url = match self.endpoint_url(suffix, None) {
+            Ok(u) => u,
+            Err(err) => {
+                return ConnectivityProbeResult {
+                    ok: false,
+                    reachable: false,
+                    status: None,
+                    latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    model_count: None,
+                    message: format!("端点 URL 无效：{err}"),
+                };
+            }
+        };
+
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let host_header = match format_host_header(&url) {
+            Ok(h) => h,
+            Err(err) => {
+                return ConnectivityProbeResult {
+                    ok: false,
+                    reachable: false,
+                    status: None,
+                    latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    model_count: None,
+                    message: format!("端点主机名无效：{err}"),
+                };
+            }
+        };
+
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(path_and_query)
+            .header(HOST, host_header)
+            .header(ACCEPT, "application/json");
+
+        if let ProviderAuth::Bearer(token) = &self.config.auth {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                let auth_res = match format_norm.as_str() {
+                    "anthropic_messages" => HeaderValue::from_str(trimmed)
+                        .map(|val| (HeaderName::from_static("x-api-key"), val)),
+                    "gemini_native" => HeaderValue::from_str(trimmed)
+                        .map(|val| (HeaderName::from_static("x-goog-api-key"), val)),
+                    _ => HeaderValue::from_str(&format!("Bearer {trimmed}"))
+                        .map(|val| (AUTHORIZATION, val)),
+                };
+                match auth_res {
+                    Ok((hdr, val)) => {
+                        builder = builder.header(hdr, val);
+                    }
+                    Err(_) => {
+                        return ConnectivityProbeResult {
+                            ok: false,
+                            reachable: false,
+                            status: None,
+                            latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX))
+                                as u64,
+                            model_count: None,
+                            message: "API Key 含有非法 HTTP 头字符，请检查后重试".to_string(),
+                        };
+                    }
+                }
+            }
+        }
+
+        if format_norm == "anthropic_messages" {
+            builder = builder.header(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static("2023-06-01"),
+            );
+        }
+
+        let http_req = match builder.body(Full::new(Bytes::new())) {
+            Ok(req) => req,
+            Err(err) => {
+                return ConnectivityProbeResult {
+                    ok: false,
+                    reachable: false,
+                    status: None,
+                    latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    model_count: None,
+                    message: format!("构造探测请求失败：{err}"),
+                };
+            }
+        };
+
+        let (resp, _conn_guard) = match self.execute_http_guarded(http_req).await {
+            Ok(active) => active.into_parts(),
+            Err(err) => {
+                let mut msg = err.to_string();
+                if let ProviderAuth::Bearer(token) = &self.config.auth {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty() {
+                        msg = msg.replace(trimmed, "[REDACTED]");
+                    }
+                }
+                return ConnectivityProbeResult {
+                    ok: false,
+                    reachable: false,
+                    status: None,
+                    latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    model_count: None,
+                    message: format!("无法连接到端点：{msg}"),
+                };
+            }
+        };
+
+        let status = resp.status();
+        let code = status.as_u16();
+        let bytes = self
+            .collect_body_cancellable(resp.into_body(), None, MAX_PROBE_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+        if status.is_success() {
+            let model_count = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|val| {
+                    val.get("data")
+                        .or_else(|| val.get("models"))
+                        .and_then(serde_json::Value::as_array)
+                        .map(Vec::len)
+                });
+            let message = match model_count {
+                Some(n) => format!("连接成功（发现 {n} 个可用模型，{latency_ms}ms）"),
+                None => format!("连接成功（{latency_ms}ms）"),
+            };
+            ConnectivityProbeResult {
+                ok: true,
+                reachable: true,
+                status: Some(code),
+                latency_ms,
+                model_count,
+                message,
+            }
+        } else if matches!(code, 401 | 403) {
+            ConnectivityProbeResult {
+                ok: false,
+                reachable: true,
+                status: Some(code),
+                latency_ms,
+                model_count: None,
+                message: format!("端点可达，但鉴权失败（HTTP {code}），请检查 API Key"),
+            }
+        } else if matches!(code, 404 | 405) {
+            ConnectivityProbeResult {
+                ok: false,
+                reachable: true,
+                status: Some(code),
+                latency_ms,
+                model_count: None,
+                message: format!(
+                    "端点可达（HTTP {code}），该网关可能未开放 /models 接口，可直接保存后发消息验证"
+                ),
+            }
+        } else {
+            ConnectivityProbeResult {
+                ok: false,
+                reachable: true,
+                status: Some(code),
+                latency_ms,
+                model_count: None,
+                message: format!("端点返回 HTTP {code}"),
+            }
+        }
     }
 
     pub(crate) fn endpoint_url(

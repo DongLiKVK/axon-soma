@@ -126,8 +126,8 @@
 
         <div class="rail-bottom">
           <button type="button" class="rail-action geek-only" id="engine-chip" title="查看本地算力池与任务状态">
-            <span class="status-dot" id="engine-dot"></span>
-            <span class="rail-action-label" id="engine-label">算力引擎 · 检测中</span>
+            <span class="status-dot is-standalone" id="engine-dot"></span>
+            <span class="rail-action-label" id="engine-label">独立单机模式（可选接入 Axon 算力池）</span>
           </button>
           <div class="rail-footer-bar studio-only">
             <button type="button" class="rail-mini-btn" id="btn-theme-toggle" title="切换浅色 / 深色" aria-label="Toggle color scheme">
@@ -527,10 +527,14 @@
               <h3>本地算力池 (:4771)</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-engine">刷新</button>
             </div>
+            <div class="standalone-banner" id="engine-standalone-banner">
+              <strong id="engine-standalone-title">独立单机模式（可选接入 Axon 算力池）</strong>
+              <span class="standalone-banner-desc">未检测到本机 :4771 守护进程；普通对话、文件读写与工具审批均可独立正常使用。</span>
+            </div>
             <div class="engine-grid" id="engine-metrics">
               <div class="metric-card">
                 <span class="metric-label">模式 / PID</span>
-                <span class="metric-value mono" id="eng-mode-pid">—</span>
+                <span class="metric-value mono" id="eng-mode-pid">standalone</span>
               </div>
               <div class="metric-card">
                 <span class="metric-label">写入权限</span>
@@ -555,7 +559,7 @@
             </div>
             <div class="subhead">近期任务</div>
             <div class="jobs-list" id="engine-jobs-list">
-              <div class="empty-hint">等待 4771 任务列表…</div>
+              <div class="empty-hint">独立单机模式 · 无需 :4771 即可正常对话与使用工作区工具。</div>
             </div>
           </div>
 
@@ -848,7 +852,7 @@
           <rect x="9" y="9" width="6" height="6"/>
         </svg>
         <span class="popover-item-label">算力池与任务</span>
-        <span class="menu-chevron">›</span>
+        <span class="menu-hint" id="menu-engine-hint">独立单机模式</span>
       </button>
       <button type="button" class="popover-item" id="menu-open-tokens">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -879,38 +883,101 @@
         <span class="popover-item-label">账单与审计</span>
         <span class="menu-chevron">›</span>
       </button>
+      <button type="button" class="popover-item" id="btn-copy-diagnostics" title="自动脱敏 API Key、私网 IP 与用户名，方便提 Issue">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="9" y="9" width="13" height="13" rx="2"/>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+        </svg>
+        <span class="popover-item-label">复制诊断信息（已脱敏）</span>
+      </button>
 
       <div class="popover-meta" id="brand-meta">v0.1.0 · AGPL-3.0-only</div>
     </div>
 
-    <!-- Centered Model Connection Modal Dialog -->
+    <!-- Centered 30s Model Connection Onboarding Wizard Dialog -->
     <dialog id="gateway-dialog" class="soma-dialog" closedby="any" aria-labelledby="gateway-dialog-title">
       <div class="dialog-header">
         <div class="dialog-title-row">
-          <h2 id="gateway-dialog-title">模型连接</h2>
+          <h1 id="gateway-dialog-title">30 秒连接模型</h1>
           <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
         </div>
         <button type="button" class="icon-btn" id="btn-close-gateway-dialog" aria-label="关闭" title="关闭">×</button>
       </div>
       <div class="dialog-body">
-        <form class="dialog-form" id="gateway-config-form">
-          <div class="quick-chips">
-            <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI 兼容</button>
+        <div class="gw-onboarding-banner is-hidden" id="gw-onboarding-banner" role="status">
+          <p class="gw-onboarding-text">尚未连接模型 API Key。选择下方任意服务商预设并填入密钥，即可立即发送你的首条消息；也可以先用离线预览体验流程。</p>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-gw-continue-dryrun">先用离线预览（Dry-Run）</button>
+        </div>
+
+        <form class="dialog-form" id="gateway-config-form" aria-labelledby="gateway-dialog-title">
+          <div class="quick-chips" role="group" aria-label="主流模型预设">
+            <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
             <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
+            <button type="button" class="chip-btn" data-gw-preset="deepseek">DeepSeek</button>
+            <button type="button" class="chip-btn" data-gw-preset="gemini">Gemini</button>
             <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
+            <button type="button" class="chip-btn" data-gw-preset="custom">自定义兼容端点</button>
           </div>
-          <select id="gw-api-format" aria-label="API Format">
-            <option value="openai_compat">openai_compat</option>
-            <option value="anthropic_messages">anthropic_messages</option>
-          </select>
-          <input type="text" id="gw-provider-id" placeholder="名称（如：openai）" required>
-          <input type="text" id="gw-endpoint-url" placeholder="接口地址（如：https://api.openai.com）" required>
-          <input type="text" id="gw-model" placeholder="默认模型（如：gpt-4o-mini）" required>
-          <input type="password" id="gw-api-key" autocomplete="off" placeholder="API Key（仅存内存，不落盘）">
-          <div class="honesty-note">密钥仅保留在当前进程内存中，关闭即清，绝不会写入磁盘。</div>
-          <div class="form-actions">
+
+          <div class="gw-field">
+            <label for="gw-api-format">接口协议</label>
+            <select id="gw-api-format" name="api_format">
+              <option value="openai_compat">openai_compat（OpenAI / DeepSeek / Ollama / 兼容网关）</option>
+              <option value="anthropic_messages">anthropic_messages（Anthropic Claude）</option>
+              <option value="openai_responses">openai_responses（OpenAI Responses）</option>
+              <option value="gemini_native">gemini_native（Google Gemini 原生）</option>
+            </select>
+          </div>
+
+          <div class="form-row-2">
+            <div class="gw-field">
+              <label for="gw-provider-id">服务商标识</label>
+              <input type="text" id="gw-provider-id" name="provider_id" placeholder="如：openai" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+            <div class="gw-field">
+              <label for="gw-model">默认模型</label>
+              <input type="text" id="gw-model" name="default_model" placeholder="如：gpt-4o-mini" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            </div>
+          </div>
+
+          <div class="gw-field">
+            <label for="gw-endpoint-url">接口地址</label>
+            <input type="url" id="gw-endpoint-url" name="endpoint_url" placeholder="https://api.openai.com/v1" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+          </div>
+
+          <div class="gw-field">
+            <label for="gw-api-key">API Key（本地 Ollama 可留空）</label>
+            <div class="gw-key-row">
+              <input type="password" id="gw-api-key" name="api_key" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="填入本次会话使用的 API Key">
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-gw-key" aria-pressed="false" aria-label="显示或隐藏 API Key">显示</button>
+            </div>
+          </div>
+
+          <fieldset class="gw-storage-fieldset">
+            <legend>密钥与配置保存方式</legend>
+            <label class="gw-storage-option" for="gw-storage-memory">
+              <input type="radio" name="gw-storage-mode" id="gw-storage-memory" value="memory" checked>
+              <span>仅内存模式（默认 · 关闭即清，绝不写入磁盘）</span>
+            </label>
+            <label class="gw-storage-option" for="gw-storage-local">
+              <input type="radio" name="gw-storage-mode" id="gw-storage-local" value="local_safe">
+              <span>本地安全保存（持久化端点/模型/环境变量名，原始密钥不落盘）</span>
+            </label>
+          </fieldset>
+
+          <div class="gw-field is-hidden" id="gw-env-row">
+            <label for="gw-api-key-env">环境变量名（下次启动自动读取）</label>
+            <input type="text" id="gw-api-key-env" name="api_key_env" placeholder="如：OPENAI_API_KEY" autocorrect="off" autocapitalize="none" spellcheck="false">
+          </div>
+
+          <div class="gw-test-status is-hidden" id="gw-test-status" role="status" aria-live="polite"></div>
+
+          <div class="form-actions gw-actions">
             <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
-            <button type="submit" class="btn btn-primary btn-sm">保存并启用</button>
+            <div class="gw-actions-right">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-gw-test">测试连通性</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-gw-save">保存并启用</button>
+            </div>
           </div>
         </form>
       </div>

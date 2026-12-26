@@ -5405,3 +5405,114 @@ async fn diff_annotations_feed_delivery_and_swarm_routes_work() {
     server.shutdown();
     engine_task.abort();
 }
+
+#[tokio::test]
+async fn gateway_test_endpoint_and_api_key_env_validation() {
+    use http::header::AUTHORIZATION;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let auth = req
+                        .headers()
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer good-token" {
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(http_body_util::Full::new(Bytes::from(
+                                    r#"{"data":[{"id":"gpt-4o-mini"}]}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    } else {
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::UNAUTHORIZED)
+                                .body(http_body_util::Full::new(Bytes::from("unauthorized")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap()
+    .into_shared();
+    let server = start_bridge_server(
+        bridge,
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.addr();
+
+    // Test 200 OK probe
+    let ok_req = serde_json::json!({
+        "provider_id": "openai",
+        "endpoint_url": format!("http://{mock_addr}"),
+        "default_model": "gpt-4o-mini",
+        "api_format": "openai_compat",
+        "api_key": "good-token"
+    });
+    let (st, ok_bytes) = http_call(addr, Method::POST, "/v1/gateway/test", Some(ok_req)).await;
+    assert_eq!(st, StatusCode::OK);
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["model_count"], 1);
+
+    // Test 401 probe returns HTTP 200 JSON with ok=false
+    let bad_req = serde_json::json!({
+        "provider_id": "openai",
+        "endpoint_url": format!("http://{mock_addr}"),
+        "default_model": "gpt-4o-mini",
+        "api_format": "openai_compat",
+        "api_key": "bad-token"
+    });
+    let (st, bad_bytes) = http_call(addr, Method::POST, "/v1/gateway/test", Some(bad_req)).await;
+    assert_eq!(st, StatusCode::OK);
+    let bad_json: serde_json::Value = serde_json::from_slice(&bad_bytes).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["reachable"], true);
+    assert_eq!(bad_json["status"], 401);
+
+    // Reject raw secret accidentally passed as api_key_env on /v1/gateway
+    let raw_key_env = format!("{}{}", concat!("sk", "-"), "notanenvvarname123");
+    let leak_req = serde_json::json!({
+        "provider_id": "openai",
+        "endpoint_url": format!("http://{mock_addr}"),
+        "default_model": "gpt-4o-mini",
+        "api_format": "openai_compat",
+        "api_key_env": raw_key_env
+    });
+    let (st, _) = http_call(addr, Method::POST, "/v1/gateway", Some(leak_req)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    server.shutdown();
+    mock_task.abort();
+}

@@ -46,8 +46,9 @@ jobs:
       - name: Verify Tauri icon assets and JSON configs
         shell: pwsh
         run: |
-          python -B packaging/tauri/scripts/generate_icons.py --check
-          python -B -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('packaging/tauri/tauri.conf.json', 'packaging/tauri/capabilities/default.json')]; print('JSON configs OK')"
+          $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
+          & $py -B packaging/tauri/scripts/generate_icons.py --check
+          & $py -B -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text(encoding='utf-8')) for p in ('packaging/tauri/tauri.conf.json', 'packaging/tauri/capabilities/default.json')]; print('JSON configs OK')"
 
   release-windows:
     needs: ci-gate
@@ -128,9 +129,14 @@ jobs:
           }
 
           $overridePath = Join-Path $env:RUNNER_TEMP "tauri-override.json"
-          $overrideJson = $override | ConvertTo-Json -Depth 6
-          Set-Content -Path $overridePath -Value $overrideJson -Encoding utf8
-          "TAURI_OVERRIDE_CONFIG=$overridePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($override.Count -gt 0) {
+            $overrideJson = $override | ConvertTo-Json -Depth 6
+            Set-Content -Path $overridePath -Value $overrideJson -Encoding utf8
+            "HAS_TAURI_OVERRIDE=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "TAURI_OVERRIDE_CONFIG=$overridePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            "HAS_TAURI_OVERRIDE=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - name: Verify icon assets before bundling
         run: python -B packaging/tauri/scripts/generate_icons.py --check
@@ -140,7 +146,12 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: cargo tauri build --bundles nsis,msi --config "$env:TAURI_OVERRIDE_CONFIG"
+        run: |
+          if ($env:HAS_TAURI_OVERRIDE -eq "1") {
+            cargo tauri build --bundles nsis,msi --config "$env:TAURI_OVERRIDE_CONFIG"
+          } else {
+            cargo tauri build --bundles nsis,msi
+          }
 
       - name: Build standalone soma-tui.exe
         run: cargo build --release --locked -p soma-tui

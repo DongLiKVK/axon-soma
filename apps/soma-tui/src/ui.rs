@@ -66,13 +66,13 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
             format!("4771 ONLINE · {} free", st.healthy_free_writer_idle),
             OK,
         ),
-        Some(_) => ("4771 DEGRADED".to_string(), WARN),
-        None => ("4771 OFFLINE".to_string(), MUTED),
+        Some(_) => ("STANDALONE".to_string(), WARN),
+        None => ("STANDALONE".to_string(), MUTED),
     };
 
     let (gw_label, gw_color) = match &state.gateway_status {
         Some(gw) if gw.configured => ("GW: live", OK),
-        _ => ("GW: dry-run", MUTED),
+        _ => ("GW: /setup", MUTED),
     };
 
     let mut spans = vec![
@@ -775,7 +775,7 @@ fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(input, chunks[0]);
 
     let hints = Paragraph::new(Line::styled(
-        " Enter:Send Tab:@file !cmd /doctor Ctrl+B:Panel Alt+1-5 Alt+[/] Ctrl+T:Mode Esc:Quit",
+        " Enter:Send Tab:@file !cmd /setup /doctor Ctrl+B:Panel Alt+1-5 Ctrl+T:Mode Esc:Quit",
         Style::default().fg(MUTED),
     ));
     frame.render_widget(hints, chunks[1]);

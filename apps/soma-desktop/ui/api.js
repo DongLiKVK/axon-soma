@@ -29,6 +29,8 @@
 
   window.SomaAPI = {
     getMeta: () => requestJson("GET", "/desktop/meta"),
+    getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
+    getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
     openNativeTui: (sessionId) =>
       requestJson("POST", "/desktop/open-tui", { session_id: sessionId }),
 
@@ -39,10 +41,12 @@
 
     getGateway: () => requestJson("GET", "/v1/gateway"),
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
+    testGateway: (payload) => requestJson("POST", "/v1/gateway/test", payload),
 
     getTools: () => requestJson("GET", "/v1/tools"),
     getConfig: () => requestJson("GET", "/v1/config"),
     saveConfig: (payload) => requestJson("POST", "/v1/config", payload),
+    saveUserConfig: (payload) => requestJson("POST", "/v1/config/user", payload),
     getPermissionRules: () => requestJson("GET", "/v1/permissions/rules"),
     savePermissionRules: (payload) => requestJson("POST", "/v1/permissions/rules", payload),
     listSkills: () => requestJson("GET", "/v1/skills"),

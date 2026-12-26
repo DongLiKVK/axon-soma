@@ -12,7 +12,8 @@ use axon_client_context::{
     AttachmentStore, ContextAssemblyRequest, ContextOrchestrator, FileAttachmentStore,
 };
 use axon_gateway::{
-    CancelToken, GatewayClient, GatewayConfig, GatewayError, OpenAiStreamDelta, ProviderAuth,
+    CancelToken, ConnectivityProbeResult, GatewayClient, GatewayConfig, GatewayError,
+    OpenAiStreamDelta, ProviderAuth, RetryPolicy,
 };
 use axon_live_cut::{
     AtomicCancelSignal, CancelSignal, CompactionCircuitBreaker, CompactionLock, CompactionRequest,
@@ -282,6 +283,28 @@ impl Drop for SessionBridge {
     }
 }
 
+/// Resolves runtime gateway authentication from either an explicit in-memory API key
+/// or a validated environment variable name (`api_key_env`).
+fn resolve_gateway_auth_input(
+    api_key: Option<&str>,
+    api_key_env: Option<&str>,
+) -> Result<ProviderAuth, SomaError> {
+    if let Some(key) = api_key
+        && !key.trim().is_empty()
+    {
+        return Ok(ProviderAuth::Bearer(key.trim().to_string()));
+    }
+    if let Some(env_name) = api_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::config::validate_api_key_env_name(env_name)?;
+        if let Ok(secret) = std::env::var(env_name)
+            && !secret.trim().is_empty()
+        {
+            return Ok(ProviderAuth::Bearer(secret.trim().to_string()));
+        }
+    }
+    Ok(ProviderAuth::None)
+}
+
 impl SessionBridge {
     /// Initializes persistent bridge directories and opens backing stores.
     pub fn open(config: BridgeConfig) -> Result<Self, SomaError> {
@@ -494,10 +517,7 @@ impl SessionBridge {
         let default_model = req
             .default_model
             .ok_or_else(|| SomaError::InvalidRequest("default_model is required".to_string()))?;
-        let auth = match req.api_key {
-            Some(ref key) if !key.trim().is_empty() => ProviderAuth::Bearer(key.trim().to_string()),
-            _ => ProviderAuth::None,
-        };
+        let auth = resolve_gateway_auth_input(req.api_key.as_deref(), req.api_key_env.as_deref())?;
         let cfg = GatewayConfig {
             provider_id,
             endpoint_url,
@@ -518,6 +538,49 @@ impl SessionBridge {
         let view = runtime.status_view();
         *self.gateway.write() = Some(runtime);
         Ok(view)
+    }
+
+    /// Performs a single non-retried connectivity and authentication probe against a candidate
+    /// or currently configured LLM gateway without mutating runtime state or persisting secrets.
+    pub async fn test_gateway_connection(
+        &self,
+        req: crate::TestGatewayRequest,
+    ) -> Result<ConnectivityProbeResult, SomaError> {
+        let current = self.gateway_status();
+        let provider_id = req
+            .provider_id
+            .or(current.provider_id)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "custom".to_string());
+        let endpoint_url = req
+            .endpoint_url
+            .or(current.endpoint_url)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| SomaError::InvalidRequest("endpoint_url is required".to_string()))?;
+        let default_model = req
+            .default_model
+            .or(current.default_model)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+
+        let auth = resolve_gateway_auth_input(req.api_key.as_deref(), req.api_key_env.as_deref())?;
+        let api_format_str = match req.api_format {
+            GatewayApiFormat::OpenaiCompat => "openai_compat",
+            GatewayApiFormat::AnthropicMessages => "anthropic_messages",
+            GatewayApiFormat::OpenaiResponses => "openai_responses",
+            GatewayApiFormat::GeminiNative => "gemini_native",
+            GatewayApiFormat::AxonProtocol => "axon_protocol",
+        };
+        let cfg = GatewayConfig {
+            provider_id,
+            endpoint_url,
+            default_model,
+            auth,
+            timeout_ms: req.timeout_ms.unwrap_or(8_000).clamp(1_000, 15_000),
+            expected_provenance: UsageProvenance::RealProviderReceipt,
+        };
+        let client = GatewayClient::new(cfg)?.with_retry_policy(RetryPolicy::disabled());
+        Ok(client.probe_connectivity(api_format_str).await)
     }
 
     /// Returns a bounded chronological window of rollout records for thin-view UI paging.
@@ -4519,6 +4582,26 @@ impl SessionBridge {
     pub fn save_config(&self, config: SomaConfigV1) -> Result<ConfigResponseView, SomaError> {
         let ws = self.ops.workspace_root();
         let _ = crate::config::save_workspace_config(&ws, &config)?;
+        if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
+            *self.sandbox_profile.write() = profile;
+        }
+        if let Some(rounds) = config.max_auto_tool_rounds {
+            self.set_max_auto_tool_rounds(rounds);
+        }
+        let view = self.config_view();
+        *self.config_report.write() = view.source_report.clone();
+        Ok(view)
+    }
+
+    /// Persists user-level config (`%APPDATA%/axon-soma/config.json` or `~/.config/axon-soma/config.json`)
+    /// after secret-leak guard checks, falling back to workspace config if no user config dir exists.
+    pub fn save_user_config(&self, config: SomaConfigV1) -> Result<ConfigResponseView, SomaError> {
+        if crate::config::default_user_config_path().is_some() {
+            let _ = crate::config::save_user_config(&config)?;
+        } else {
+            let ws = self.ops.workspace_root();
+            let _ = crate::config::save_workspace_config(&ws, &config)?;
+        }
         if let Some(profile) = SandboxProfile::parse_str(&config.sandbox_profile) {
             *self.sandbox_profile.write() = profile;
         }

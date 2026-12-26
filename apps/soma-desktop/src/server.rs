@@ -22,13 +22,15 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::{
-    DesktopBackend, DesktopError, DesktopMeta, DesktopServerConfig, OpenTuiRequest,
-    SOMA_DESKTOP_VERSION, TuiSpawner, assets, detect_app_shell, parse_loopback_http_url,
-    validate_desktop_session_id,
+    DesktopBackend, DesktopError, DesktopMeta, DesktopServerConfig, DiagnosticsResponse,
+    EngineOverviewResponse, OpenTuiRequest, SOMA_DESKTOP_VERSION, STANDALONE_POOL_LABEL,
+    TuiSpawner, assets, detect_app_shell, parse_loopback_http_url, redact_diagnostics_text,
+    redact_endpoint_url, validate_desktop_session_id,
 };
 
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const UPSTREAM_BODY_TIMEOUT_MS: u64 = 90_000;
+const ENGINE_PROBE_TIMEOUT_MS: u64 = 1_200;
 
 #[derive(Debug, Default)]
 struct WindowLifecycle {
@@ -256,6 +258,14 @@ async fn route_desktop_request(
         return json_response(StatusCode::OK, &state.meta());
     }
 
+    if method == Method::GET && path == "/desktop/engine-overview" {
+        return handle_engine_overview(state).await;
+    }
+
+    if method == Method::GET && path == "/desktop/diagnostics" {
+        return handle_diagnostics(state).await;
+    }
+
     if method == Method::POST && path == "/desktop/open-tui" {
         return handle_open_tui(state, req).await;
     }
@@ -272,6 +282,293 @@ async fn route_desktop_request(
         DesktopBackend::Embedded(bridge) => route_bridge_request(Arc::clone(bridge), req).await,
         DesktopBackend::Attached { bridge_url } => proxy_to_bridge(bridge_url, req).await,
     }
+}
+
+async fn handle_engine_overview(state: Arc<DesktopState>) -> Response<BridgeBody> {
+    let overview = collect_engine_overview(&state).await;
+    json_response(StatusCode::OK, &overview)
+}
+
+async fn collect_engine_overview(state: &DesktopState) -> EngineOverviewResponse {
+    let standalone = |engine_configured: bool| EngineOverviewResponse {
+        available: false,
+        mode: "standalone".to_string(),
+        label: STANDALONE_POOL_LABEL.to_string(),
+        engine_configured,
+        status: None,
+        jobs: None,
+        swarm: None,
+    };
+
+    match &state.backend {
+        DesktopBackend::Embedded(bridge) => {
+            if !bridge.has_engine() {
+                return standalone(false);
+            }
+            let status_res = timeout(
+                Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+                bridge.engine_status(),
+            )
+            .await;
+            let Ok(Ok(status)) = status_res else {
+                return standalone(true);
+            };
+            let jobs = timeout(
+                Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+                bridge.engine_jobs(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            let swarm = timeout(
+                Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+                bridge.swarm_projection(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|s| serde_json::to_value(s).ok());
+            EngineOverviewResponse {
+                available: status.ok,
+                mode: if status.ok {
+                    "pool_connected".to_string()
+                } else {
+                    "standalone".to_string()
+                },
+                label: if status.ok {
+                    format!("Axon 算力池在线 · {} 空闲", status.free_readonly_idle)
+                } else {
+                    STANDALONE_POOL_LABEL.to_string()
+                },
+                engine_configured: true,
+                status: serde_json::to_value(status).ok(),
+                jobs,
+                swarm,
+            }
+        }
+        DesktopBackend::Attached { bridge_url } => {
+            if state.engine_url.is_none() {
+                return standalone(false);
+            }
+            let Some(status) = fetch_upstream_json(bridge_url, "/v1/engine/status").await else {
+                return standalone(true);
+            };
+            let ok = status
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if !ok {
+                return standalone(true);
+            }
+            let jobs = fetch_upstream_json(bridge_url, "/v1/engine/jobs").await;
+            let swarm = fetch_upstream_json(bridge_url, "/v1/engine/swarm").await;
+            let free_ro = status
+                .get("freeReadonlyIdle")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            EngineOverviewResponse {
+                available: true,
+                mode: "pool_connected".to_string(),
+                label: format!("Axon 算力池在线 · {free_ro} 空闲"),
+                engine_configured: true,
+                status: Some(status),
+                jobs,
+                swarm,
+            }
+        }
+    }
+}
+
+async fn fetch_upstream_json(base_url: &Url, path: &str) -> Option<serde_json::Value> {
+    let host = base_url.host_str()?.trim_matches(['[', ']']);
+    let port = base_url.port_or_known_default().unwrap_or(80);
+    let host_header = format!("{host}:{port}");
+    let stream = timeout(
+        Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+        TcpStream::connect((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = client_http1::handshake(io).await.ok()?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(HOST, &host_header)
+        .header(ACCEPT, "application/json")
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let resp = timeout(
+        Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+        sender.send_request(req),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = timeout(
+        Duration::from_millis(ENGINE_PROBE_TIMEOUT_MS),
+        resp.into_body().collect(),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .to_bytes();
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn handle_diagnostics(state: Arc<DesktopState>) -> Response<BridgeBody> {
+    let meta = state.meta();
+    let engine_ov = collect_engine_overview(&state).await;
+
+    let (gateway_json, config_json, session_count, extensions_json) = match &state.backend {
+        DesktopBackend::Embedded(bridge) => {
+            let gw = bridge.gateway_status();
+            let cfg = bridge.config_view();
+            let ext_ov = bridge.extensions_overview();
+            let ext_summary: Vec<serde_json::Value> = ext_ov
+                .extensions
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "id": e.id,
+                        "version": e.version,
+                        "enabled": e.enabled,
+                        "health": e.health,
+                    })
+                })
+                .collect();
+            let gw_redacted = serde_json::json!({
+                "configured": gw.configured,
+                "provider_id": gw.provider_id,
+                "api_format": gw.api_format,
+                "default_model": gw.default_model,
+                "endpoint": gw.endpoint_url.as_deref().map(redact_endpoint_url),
+                "has_auth": gw.has_auth,
+            });
+            let loaded_files_redacted: Vec<String> = cfg
+                .source_report
+                .loaded_files
+                .iter()
+                .map(|f| redact_diagnostics_text(f))
+                .collect();
+            let cfg_redacted = serde_json::json!({
+                "sandbox_profile": cfg.config.sandbox_profile,
+                "sandbox_probe": {
+                    "requested": cfg.sandbox_probe.requested,
+                    "active": cfg.sandbox_probe.active,
+                    "backend": cfg.sandbox_probe.backend,
+                    "degraded_reason": cfg.sandbox_probe.degraded_reason.as_deref().map(redact_diagnostics_text),
+                },
+                "source_report": {
+                    "loaded_files": loaded_files_redacted,
+                    "env_overrides_applied": cfg.source_report.env_overrides_applied,
+                    "auto_detected_provider": cfg.source_report.auto_detected_provider,
+                    "has_resolved_auth": cfg.source_report.has_resolved_auth,
+                },
+            });
+            (
+                gw_redacted,
+                cfg_redacted,
+                bridge.active_session_count(),
+                serde_json::Value::Array(ext_summary),
+            )
+        }
+        DesktopBackend::Attached { bridge_url } => {
+            let gw_raw = fetch_upstream_json(bridge_url, "/v1/gateway").await;
+            let gw_redacted = match gw_raw {
+                Some(v) => serde_json::json!({
+                    "configured": v.get("configured").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                    "provider_id": v.get("provider_id"),
+                    "api_format": v.get("api_format"),
+                    "default_model": v.get("default_model"),
+                    "endpoint": v.get("endpoint_url").and_then(serde_json::Value::as_str).map(redact_endpoint_url),
+                    "has_auth": v.get("has_auth").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                }),
+                None => serde_json::json!({ "configured": false }),
+            };
+            let sessions = fetch_upstream_json(bridge_url, "/v1/sessions")
+                .await
+                .and_then(|v| v.as_array().map(Vec::len))
+                .unwrap_or(0);
+            (
+                gw_redacted,
+                serde_json::json!({ "mode": "attached" }),
+                sessions,
+                serde_json::json!([]),
+            )
+        }
+    };
+
+    let diagnostics = serde_json::json!({
+        "app": meta.app,
+        "version": meta.version,
+        "license": meta.license,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "desktop_mode": meta.mode,
+        "shell_kind": meta.shell_kind,
+        "tui_binary_detected": meta.tui_binary_detected,
+        "engine": {
+            "mode": engine_ov.mode,
+            "available": engine_ov.available,
+            "configured": engine_ov.engine_configured,
+        },
+        "gateway": gateway_json,
+        "config": config_json,
+        "active_sessions": session_count,
+        "extensions": extensions_json,
+    });
+
+    let raw_md = format!(
+        "### Axon Soma 诊断信息（已自动脱敏）\n- 版本：`{}` ({})\n- 系统：`{} / {}`\n- 模式：`{}` · Shell：`{}` · TUI 可用：`{}`\n- 算力池：`{}` (configured={})\n- 模型网关：configured=`{}` provider=`{}` format=`{}` model=`{}` endpoint=`{}` has_auth=`{}`\n- 活跃会话数：`{}`\n\n```json\n{}\n```",
+        meta.version,
+        meta.license,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        meta.mode,
+        meta.shell_kind,
+        meta.tui_binary_detected,
+        engine_ov.mode,
+        engine_ov.engine_configured,
+        diagnostics["gateway"]["configured"],
+        diagnostics["gateway"]["provider_id"]
+            .as_str()
+            .unwrap_or("none"),
+        diagnostics["gateway"]["api_format"]
+            .as_str()
+            .unwrap_or("none"),
+        diagnostics["gateway"]["default_model"]
+            .as_str()
+            .unwrap_or("none"),
+        diagnostics["gateway"]["endpoint"]
+            .as_str()
+            .unwrap_or("none"),
+        diagnostics["gateway"]["has_auth"],
+        session_count,
+        serde_json::to_string_pretty(&diagnostics).unwrap_or_else(|_| "{}".to_string()),
+    );
+
+    let report_markdown = redact_diagnostics_text(&raw_md);
+    let sanitized_json_str = redact_diagnostics_text(
+        &serde_json::to_string(&diagnostics).unwrap_or_else(|_| "{}".to_string()),
+    );
+    let sanitized_diagnostics = serde_json::from_str(&sanitized_json_str).unwrap_or(diagnostics);
+
+    json_response(
+        StatusCode::OK,
+        &DiagnosticsResponse {
+            ok: true,
+            report_markdown,
+            diagnostics: sanitized_diagnostics,
+        },
+    )
 }
 
 async fn handle_window_event(

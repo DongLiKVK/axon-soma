@@ -21,8 +21,7 @@ use soma_desktop::{
     DEFAULT_ATTACHED_DESKTOP_PORT, DesktopBackend, DesktopServerConfig, DesktopServerHandle,
     NativeTuiSpawner, TuiSpawner, parse_loopback_http_url, start_desktop_server,
 };
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
-use url::Url;
+use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 const LIFECYCLE_GRACE_PERIOD: Duration = Duration::from_millis(1200);
 const LIFECYCLE_STALE_AFTER: Duration = Duration::from_secs(12);
@@ -214,7 +213,12 @@ fn main() {
             WindowEvent::Destroyed => {
                 if let Some(backend) = window.app_handle().try_state::<BackendGuard>() {
                     backend.server.notify_window_closed(window.label());
-                    if window.app_handle().webview_windows().is_empty() {
+                    let has_other_windows = window
+                        .app_handle()
+                        .webview_windows()
+                        .keys()
+                        .any(|label| label != window.label());
+                    if !has_other_windows {
                         backend.shutdown();
                         window.app_handle().exit(0);
                     }

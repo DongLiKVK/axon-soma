@@ -71,6 +71,9 @@
     activeRoutingHints: [],
     stagedAttachments: [],
     pendingRewindCheckpointId: null,
+    pendingFirstMessage: null,
+    allowDryRunWithoutGateway: false,
+    engineAvailable: false,
     engineTimer: null,
     toastTimer: null,
   };
@@ -472,11 +475,126 @@
     }
   }
 
-  function openGatewayDialog() {
+  function setGatewayTestStatus(level, message) {
+    const box = $("gw-test-status");
+    if (!box) return;
+    if (!message) {
+      box.textContent = "";
+      box.className = "gw-test-status is-hidden";
+      return;
+    }
+    const cls =
+      level === "ok"
+        ? "is-ok"
+        : level === "warn"
+          ? "is-warn"
+          : level === "err"
+            ? "is-err"
+            : "";
+    box.textContent = message;
+    box.className = `gw-test-status${cls ? ` ${cls}` : ""}`;
+  }
+
+  function syncGatewayStorageUi() {
+    const localRadio = $("gw-storage-local");
+    const envRow = $("gw-env-row");
+    const isLocal = Boolean(localRadio && localRadio.checked);
+    if (envRow) envRow.classList.toggle("is-hidden", !isLocal);
+  }
+
+  function openGatewayDialog(opts) {
     closeSettingsPopover();
+    const banner = $("gw-onboarding-banner");
+    const fromFirst = Boolean(opts && opts.fromFirstMessage);
+    if (banner) banner.classList.toggle("is-hidden", !fromFirst);
+    setGatewayTestStatus("", "");
+    syncGatewayStorageUi();
     const dlg = $("gateway-dialog");
     if (dlg && typeof dlg.showModal === "function" && !dlg.open) {
       dlg.showModal();
+      const target = ($("gw-endpoint-url") && !$("gw-endpoint-url").value.trim())
+        ? $("gw-endpoint-url")
+        : $("gw-api-key");
+      if (target && typeof target.focus === "function") target.focus();
+    }
+  }
+
+  function redactClientDiagnostics(text) {
+    let out = String(text || "");
+    const secretPrefixes = [
+      ["sk", "-"],
+      ["sk", "_"],
+      ["AI", "za"],
+      ["gh", "p_"],
+      ["gh", "o_"],
+      ["gh", "u_"],
+      ["gh", "s_"],
+      ["gh", "r_"],
+      ["github_", "pat_"],
+      ["xo", "xb-"],
+      ["AK", "IA"],
+      ["AS", "IA"],
+      ["md", "cg1."],
+      ["tk", "_"],
+    ].map(([a, b]) => `${a}${b}`);
+    for (const prefix of secretPrefixes) {
+      const re = new RegExp(`\\b${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[A-Za-z0-9._+/=-]+`, "gi");
+      out = out.replace(re, "[REDACTED_SECRET]");
+    }
+    out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._+/=-]+/gi, "$1[REDACTED_SECRET]");
+    out = out.replace(
+      /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b/g,
+      "[REDACTED_PRIVATE_IP]"
+    );
+    out = out.replace(/\b(?:fe80|fc00|fd[0-9a-f]{2}):[0-9a-f:]*/gi, "[REDACTED_PRIVATE_IP]");
+    return out;
+  }
+
+  async function copyTextWithFallback(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback below for restricted webview clipboard permissions.
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      ta.remove();
+    }
+    return ok;
+  }
+
+  async function copyDiagnosticsReport() {
+    closeSettingsPopover();
+    try {
+      const data = await API.getDiagnostics();
+      const base = (data && data.report_markdown) || JSON.stringify(data, null, 2);
+      const clientLines = [
+        `- 视口尺寸：\`${window.innerWidth}x${window.innerHeight}\``,
+        `- 外观主题：\`${currentThemeChoice()}\``,
+      ].join("\n");
+      const redacted = redactClientDiagnostics(`${base}\n\n${clientLines}`);
+      const copied = await copyTextWithFallback(redacted);
+      if (copied) {
+        showToast("已复制脱敏诊断信息（可直接粘贴到 GitHub Issue）");
+      } else {
+        showToast("未能自动写入剪贴板，请手动复制", true);
+      }
+    } catch (err) {
+      showToast(`获取诊断信息失败: ${err.message}`, true);
     }
   }
 
@@ -1094,65 +1212,106 @@
   }
 
   async function refreshEngine() {
-    try {
-      const status = await API.getEngineStatus();
-      $("engine-dot").className = `status-dot ${status.ok ? "is-ok" : "is-warn"}`;
-      $("engine-label").textContent = status.ok
-        ? `算力引擎 · ${status.freeReadonlyIdle ?? 0} 空闲`
-        : "算力引擎 · 异常";
-      $("eng-mode-pid").textContent = `${status.mode || "daemon"} · ${status.pid || 0}`;
-      $("eng-writer").textContent = status.writerEnabled ? "enabled" : "disabled";
-      $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
-      $("eng-wr-idle").textContent = String(status.freeWriterIdle ?? 0);
-      $("eng-running").textContent = String(status.runningJobs ?? 0);
-      $("eng-queued").textContent = String(status.queuedJobs ?? 0);
-    } catch {
-      $("engine-dot").className = "status-dot is-err";
-      $("engine-label").textContent = "算力引擎 · 离线";
-      $("eng-mode-pid").textContent = "offline";
-      $("eng-writer").textContent = "—";
-    }
+    const standaloneLabel = "独立单机模式（可选接入 Axon 算力池）";
+    const banner = $("engine-standalone-banner");
+    const menuHint = $("menu-engine-hint");
+    const dot = $("engine-dot");
+    const label = $("engine-label");
+    const jobsContainer = $("engine-jobs-list");
 
-    try {
-      const jobsPayload = await API.getEngineJobs();
-      const jobs = Array.isArray(jobsPayload)
-        ? jobsPayload
-        : [
-            ...(Array.isArray(jobsPayload && jobsPayload.active) ? jobsPayload.active : []),
-            ...(Array.isArray(jobsPayload && jobsPayload.recent) ? jobsPayload.recent : []),
-            ...(Array.isArray(jobsPayload && jobsPayload.jobs) ? jobsPayload.jobs : []),
-          ];
-      const container = $("engine-jobs-list");
-      container.replaceChildren();
-      if (!jobs.length) {
-        container.appendChild(el("div", { className: "empty-hint", text: "当前无近期任务。" }));
-        return;
-      }
-      for (const j of jobs.slice(0, 6)) {
-        const id = j.jobId || j.job_id || j.id || "job";
-        const st = j.status || j.state || "unknown";
-        const badgeClass =
-          st === "completed"
-            ? "badge-emerald"
-            : st === "failed"
-              ? "badge-rose"
-              : st === "running"
-                ? "badge-cyan"
-                : "badge-subtle";
-        container.appendChild(
-          el("div", { className: "job-item" }, [
-            el("span", { className: "mono", text: id.slice(0, 18) }),
-            el("span", { className: `badge ${badgeClass}`, text: st }),
-          ])
+    const applyStandalone = () => {
+      state.engineAvailable = false;
+      if (dot) dot.className = "status-dot is-standalone";
+      if (label) label.textContent = standaloneLabel;
+      if (menuHint) menuHint.textContent = "独立单机模式";
+      if (banner) banner.classList.remove("is-hidden");
+      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "standalone";
+      if ($("eng-writer")) $("eng-writer").textContent = "—";
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = "0";
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = "0";
+      if ($("eng-running")) $("eng-running").textContent = "0";
+      if ($("eng-queued")) $("eng-queued").textContent = "0";
+      if (jobsContainer) {
+        jobsContainer.replaceChildren(
+          el("div", {
+            className: "empty-hint",
+            text: "独立单机模式 · 无需 :4771 即可正常对话与使用工作区工具。",
+          })
         );
       }
-    } catch {
-      $("engine-jobs-list").replaceChildren(
-        el("div", { className: "empty-hint", text: "无法读取任务列表" })
-      );
-    }
+      renderSwarmProjection({
+        workers: [],
+        needs_human_count: 0,
+        stopped_count: 0,
+      });
+    };
 
-    await refreshSwarmProjection();
+    try {
+      const ov = await API.getEngineOverview();
+      if (!ov || !ov.available || !ov.status) {
+        applyStandalone();
+        return;
+      }
+
+      const status = ov.status;
+      state.engineAvailable = true;
+      if (banner) banner.classList.add("is-hidden");
+      if (dot) dot.className = `status-dot ${status.ok ? "is-ok" : "is-standalone"}`;
+      if (label) {
+        label.textContent = ov.label || `算力引擎 · ${status.freeReadonlyIdle ?? 0} 空闲`;
+      }
+      if (menuHint) menuHint.textContent = "算力池在线";
+      if ($("eng-mode-pid")) {
+        $("eng-mode-pid").textContent = `${status.mode || "daemon"} · ${status.pid || 0}`;
+      }
+      if ($("eng-writer")) {
+        $("eng-writer").textContent = status.writerEnabled ? "enabled" : "disabled";
+      }
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = String(status.freeWriterIdle ?? 0);
+      if ($("eng-running")) $("eng-running").textContent = String(status.runningJobs ?? 0);
+      if ($("eng-queued")) $("eng-queued").textContent = String(status.queuedJobs ?? 0);
+
+      if (jobsContainer) {
+        const jobsPayload = ov.jobs;
+        const jobs = Array.isArray(jobsPayload)
+          ? jobsPayload
+          : [
+              ...(Array.isArray(jobsPayload && jobsPayload.active) ? jobsPayload.active : []),
+              ...(Array.isArray(jobsPayload && jobsPayload.recent) ? jobsPayload.recent : []),
+              ...(Array.isArray(jobsPayload && jobsPayload.jobs) ? jobsPayload.jobs : []),
+            ];
+        jobsContainer.replaceChildren();
+        if (!jobs.length) {
+          jobsContainer.appendChild(el("div", { className: "empty-hint", text: "当前无近期任务。" }));
+        } else {
+          for (const j of jobs.slice(0, 6)) {
+            const id = j.jobId || j.job_id || j.id || "job";
+            const st = j.status || j.state || "unknown";
+            const badgeClass =
+              st === "completed"
+                ? "badge-emerald"
+                : st === "failed"
+                  ? "badge-rose"
+                  : st === "running"
+                    ? "badge-cyan"
+                    : "badge-subtle";
+            jobsContainer.appendChild(
+              el("div", { className: "job-item" }, [
+                el("span", { className: "mono", text: id.slice(0, 18) }),
+                el("span", { className: `badge ${badgeClass}`, text: st }),
+              ])
+            );
+          }
+        }
+      }
+
+      if (ov.swarm) {
+        renderSwarmProjection(ov.swarm);
+      }
+    } catch {
+      applyStandalone();
+    }
   }
 
   async function refreshAnnotations() {
@@ -2561,6 +2720,8 @@
     if (menuHarness) menuHarness.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "harness"); });
     const menuAudit = $("menu-open-audit");
     if (menuAudit) menuAudit.addEventListener("click", () => { closeSettingsPopover(); setInspectorOpen(true, "audit"); });
+    const copyDiagBtn = $("btn-copy-diagnostics");
+    if (copyDiagBtn) copyDiagBtn.addEventListener("click", copyDiagnosticsReport);
 
     const attachBtn = $("btn-composer-attach");
     const attachInput = $("composer-attachment-input");
@@ -2673,17 +2834,64 @@
       closeGatewayBtn.addEventListener("click", () => gatewayDialog.close());
     }
     if (gatewayDialog && !("closedBy" in HTMLDialogElement.prototype)) {
-      gatewayDialog.addEventListener("click", (event) => {
-        if (event.target !== gatewayDialog) return;
-        const rect = gatewayDialog.getBoundingClientRect();
-        const inside =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (!inside) gatewayDialog.close();
+      const outsideDialog = (event, dlg) => {
+        const rect = dlg.getBoundingClientRect();
+        return (
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom
+        );
+      };
+      let pressedOutside = false;
+      gatewayDialog.addEventListener("pointerdown", (event) => {
+        pressedOutside = outsideDialog(event, gatewayDialog);
+      });
+      gatewayDialog.addEventListener("pointerup", (event) => {
+        if (pressedOutside && outsideDialog(event, gatewayDialog)) {
+          gatewayDialog.close();
+        }
+        pressedOutside = false;
       });
     }
+
+    const continueDryRunBtn = $("btn-gw-continue-dryrun");
+    if (continueDryRunBtn) {
+      continueDryRunBtn.addEventListener("click", async () => {
+        state.allowDryRunWithoutGateway = true;
+        const pending = state.pendingFirstMessage;
+        state.pendingFirstMessage = null;
+        if (gatewayDialog && gatewayDialog.open) gatewayDialog.close();
+        if (pending) {
+          const studioInput = $("studio-input");
+          if (studioInput && studioInput.value.trim() === pending) {
+            studioInput.value = "";
+          }
+          try {
+            await runDryTurn(pending);
+          } catch (err) {
+            appendFeed("error", "SUBMIT FAILED", err.message);
+            showToast(err.message, true);
+          }
+        }
+      });
+    }
+
+    const toggleKeyBtn = $("btn-toggle-gw-key");
+    if (toggleKeyBtn) {
+      toggleKeyBtn.addEventListener("click", () => {
+        const keyInput = $("gw-api-key");
+        if (!keyInput) return;
+        const reveal = keyInput.type === "password";
+        keyInput.type = reveal ? "text" : "password";
+        toggleKeyBtn.setAttribute("aria-pressed", String(reveal));
+        toggleKeyBtn.textContent = reveal ? "隐藏" : "显示";
+      });
+    }
+
+    document.querySelectorAll('input[name="gw-storage-mode"]').forEach((radio) => {
+      radio.addEventListener("change", syncGatewayStorageUi);
+    });
 
     document.querySelectorAll("[data-studio-intent]").forEach((btn) => {
       btn.addEventListener("click", () => setStudioIntent(btn.dataset.studioIntent));
@@ -2852,21 +3060,45 @@
     const GATEWAY_PRESETS = {
       openai: {
         provider_id: "openai",
-        endpoint_url: "https://api.openai.com",
+        endpoint_url: "https://api.openai.com/v1",
         default_model: "gpt-4o-mini",
         api_format: "openai_compat",
+        env_var: "OPENAI_API_KEY",
       },
       anthropic: {
         provider_id: "anthropic",
         endpoint_url: "https://api.anthropic.com",
         default_model: "claude-sonnet-4-5",
         api_format: "anthropic_messages",
+        env_var: "ANTHROPIC_API_KEY",
+      },
+      deepseek: {
+        provider_id: "deepseek",
+        endpoint_url: "https://api.deepseek.com/v1",
+        default_model: "deepseek-chat",
+        api_format: "openai_compat",
+        env_var: "DEEPSEEK_API_KEY",
+      },
+      gemini: {
+        provider_id: "gemini",
+        endpoint_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        api_format: "openai_compat",
+        env_var: "GEMINI_API_KEY",
       },
       ollama: {
         provider_id: "ollama",
-        endpoint_url: "http://127.0.0.1:11434",
+        endpoint_url: "http://127.0.0.1:11434/v1",
         default_model: "qwen3:8b",
         api_format: "openai_compat",
+        env_var: "",
+      },
+      custom: {
+        provider_id: "custom",
+        endpoint_url: "https://",
+        default_model: "",
+        api_format: "openai_compat",
+        env_var: "CUSTOM_API_KEY",
       },
     };
 
@@ -2878,34 +3110,132 @@
         $("gw-provider-id").value = preset.provider_id;
         $("gw-endpoint-url").value = preset.endpoint_url;
         $("gw-model").value = preset.default_model;
+        if ($("gw-api-key-env") && preset.env_var !== undefined) {
+          $("gw-api-key-env").value = preset.env_var;
+        }
+        setGatewayTestStatus("", "");
+        if (btn.dataset.gwPreset === "custom" && $("gw-endpoint-url")) {
+          $("gw-endpoint-url").focus();
+        }
       });
     });
 
+    const testGwBtn = $("btn-gw-test");
+    if (testGwBtn) {
+      testGwBtn.addEventListener("click", async () => {
+        const endpoint = $("gw-endpoint-url").value.trim();
+        if (!endpoint) {
+          setGatewayTestStatus("warn", "请先填写接口地址后再测试连通性。");
+          $("gw-endpoint-url").focus();
+          return;
+        }
+        testGwBtn.disabled = true;
+        setGatewayTestStatus("", "正在探测端点连通性…");
+        try {
+          const apiKey = $("gw-api-key").value.trim();
+          const apiKeyEnv = $("gw-api-key-env") ? $("gw-api-key-env").value.trim() : "";
+          const res = await API.testGateway({
+            api_format: $("gw-api-format").value,
+            provider_id: $("gw-provider-id").value.trim() || "custom",
+            endpoint_url: endpoint,
+            default_model: $("gw-model").value.trim() || "default",
+            api_key: apiKey || null,
+            api_key_env: apiKeyEnv || null,
+          });
+          if (res && res.ok) {
+            setGatewayTestStatus("ok", res.message || "连接成功");
+          } else if (res && res.reachable) {
+            setGatewayTestStatus("warn", res.message || "端点可达，请检查参数");
+          } else {
+            setGatewayTestStatus("err", (res && res.message) || "无法连接到端点");
+          }
+        } catch (err) {
+          setGatewayTestStatus("err", `测试失败：${err.message}`);
+        } finally {
+          testGwBtn.disabled = false;
+        }
+      });
+    }
+
     $("gateway-config-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const saveBtn = $("btn-gw-save");
+      if (saveBtn) saveBtn.disabled = true;
       try {
         const apiKey = $("gw-api-key").value.trim();
+        const apiKeyEnv = $("gw-api-key-env") ? $("gw-api-key-env").value.trim() : "";
+        const isLocalSafe = Boolean($("gw-storage-local") && $("gw-storage-local").checked);
+        const providerId = $("gw-provider-id").value.trim();
+        const endpointUrl = $("gw-endpoint-url").value.trim();
+        const defaultModel = $("gw-model").value.trim();
+        const apiFormat = $("gw-api-format").value;
+
         await API.configureGateway({
           clear: false,
-          api_format: $("gw-api-format").value,
-          provider_id: $("gw-provider-id").value.trim(),
-          endpoint_url: $("gw-endpoint-url").value.trim(),
-          default_model: $("gw-model").value.trim(),
+          api_format: apiFormat,
+          provider_id: providerId,
+          endpoint_url: endpointUrl,
+          default_model: defaultModel,
           api_key: apiKey || null,
+          api_key_env: isLocalSafe && apiKeyEnv ? apiKeyEnv : null,
         });
+
+        if (isLocalSafe) {
+          let baseCfg = {
+            version: 1,
+            sandbox_profile: "workspace_standard",
+          };
+          try {
+            const currentCfg = await API.getConfig();
+            if (currentCfg && currentCfg.config) baseCfg = { ...currentCfg.config };
+          } catch {
+            // Fallback to default config wrapper.
+          }
+          baseCfg.gateway = {
+            provider_id: providerId,
+            endpoint_url: endpointUrl,
+            default_model: defaultModel,
+            api_format: apiFormat,
+            api_key_env: apiKeyEnv || null,
+          };
+          await API.saveUserConfig(baseCfg);
+        }
+
         $("gw-api-key").value = "";
+        const keyInput = $("gw-api-key");
+        if (keyInput && keyInput.type !== "password") keyInput.type = "password";
+        const toggleBtn = $("btn-toggle-gw-key");
+        if (toggleBtn) {
+          toggleBtn.setAttribute("aria-pressed", "false");
+          toggleBtn.textContent = "显示";
+        }
+
         await refreshGatewayStatus();
         const dlg = $("gateway-dialog");
         if (dlg && dlg.open) dlg.close();
-        showToast("已保存内存网关配置");
+        showToast(isLocalSafe ? "已启用并安全保存非密钥配置" : "已保存内存网关配置");
+
+        const pending = state.pendingFirstMessage;
+        state.pendingFirstMessage = null;
+        if (pending && state.gateway && state.gateway.configured) {
+          const studioInput = $("studio-input");
+          if (studioInput && studioInput.value.trim() === pending) {
+            studioInput.value = "";
+          }
+          await runLiveTurn(pending);
+        }
       } catch (err) {
+        setGatewayTestStatus("err", `保存失败：${err.message}`);
         showToast(`网关配置失败: ${err.message}`, true);
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
       }
     });
 
     $("btn-gw-clear").addEventListener("click", async () => {
       try {
         await API.configureGateway({ clear: true });
+        setGatewayTestStatus("", "");
         await refreshGatewayStatus();
         showToast("已清空网关配置");
       } catch (err) {
@@ -2963,18 +3293,30 @@
 
     $("studio-composer-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const text = $("studio-input").value;
+      const inputEl = $("studio-input");
+      const text = inputEl.value;
       if (!text.trim()) return;
-      $("studio-input").value = "";
+      const trimmed = text.trim();
       try {
-        if (text.trim().startsWith("/")) {
-          await executeSlashCommand(text);
+        if (trimmed.startsWith("/")) {
+          inputEl.value = "";
+          await executeSlashCommand(trimmed);
         } else if (state.studioIntent === "task") {
-          await runDispatch(text, "readonly", null);
+          if (!state.engineAvailable) {
+            showToast("当前为独立单机模式（可选接入 Axon 算力池），请切回「对话」或启动 :4771 后重试");
+            return;
+          }
+          inputEl.value = "";
+          await runDispatch(trimmed, "readonly", null);
         } else if (state.gateway && state.gateway.configured) {
-          await runLiveTurn(text);
+          inputEl.value = "";
+          await runLiveTurn(trimmed);
+        } else if (state.allowDryRunWithoutGateway) {
+          inputEl.value = "";
+          await runDryTurn(trimmed);
         } else {
-          await runDryTurn(text);
+          state.pendingFirstMessage = trimmed;
+          openGatewayDialog({ fromFirstMessage: true });
         }
       } catch (err) {
         appendFeed("error", "SUBMIT FAILED", err.message);

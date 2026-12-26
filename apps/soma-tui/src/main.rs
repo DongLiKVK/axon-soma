@@ -25,8 +25,8 @@ use soma_core::{
 };
 use soma_tui::{
     AppState, BridgeHttpClient, FeedKind, MAX_AT_REF_BYTES, MAX_AT_REFS_PER_TURN, SidebarPanel,
-    SlashCommand, extract_trailing_at_fragment, format_doctor_report_v3, parse_at_file_refs,
-    parse_engine_jobs, prepare_image_attachment, render, truncate_utf8_bytes,
+    SlashCommand, extract_trailing_at_fragment, format_doctor_report_v3, format_setup_guide,
+    parse_at_file_refs, parse_engine_jobs, prepare_image_attachment, render, truncate_utf8_bytes,
     usage_provenance_badge,
 };
 use tokio::sync::mpsc;
@@ -163,6 +163,14 @@ async fn bootstrap_session(
     state.custom_commands = client.list_commands().await.unwrap_or_default();
     if let Ok(usage) = client.usage_calls(session_id).await {
         state.apply_usage_calls(usage);
+    }
+    if state.gateway_status.as_ref().is_none_or(|g| !g.configured) {
+        let guide = format_setup_guide(state.gateway_status.as_ref(), state.engine_status.as_ref());
+        state.push_feed(
+            FeedKind::System,
+            "FIRST-RUN SETUP · 首次使用引导 (/setup)",
+            guide,
+        );
     }
     Ok(())
 }
@@ -485,8 +493,20 @@ async fn execute_command(
             state.push_feed(
                 FeedKind::System,
                 "COMMANDS",
-                "/new <id> | /switch <id> | /fork <new_id> | /rewind [cp_id|turn] [--preview] | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|swarm|ext|usage> | /doctor | /usage | /skills | /rules | /bg [stop <proc_id>] | /attach <image_path> | /model <id> | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
+                "/setup | /new <id> | /switch <id> | /fork <new_id> | /rewind [cp_id|turn] [--preview] | /mode <studio|geek|tui> | /perm <plan|safe|auto_edit|ask_all> | /panel <sessions|approvals|jobs|swarm|ext|usage> | /doctor | /usage | /skills | /rules | /bg [stop <proc_id>] | /attach <image_path> | /model <id> | !cmd | @file#L1-20 (Tab) | /live <msg> | /gateway | /tools | /ls [path] | /read <path> | /grep <q> | /approve [id] | /reject [id] | /ext [on|off|restart <id>] | /jobs | /swarm | /note <file>:<s[-e]> <txt> | /notes | /notes-clear | /feed-notes [instr] | /diff | /apply <wt> <files...> [--confirm] | /commit <msg> [--confirm] | /pr-draft [title] | /dispatch <prompt> | /engine | /mem <topic> <text> | /recall <q> | /audit | /compact [title] | /cache | /cancel | /quit",
             );
+            false
+        }
+        SlashCommand::Setup => {
+            if let Ok(gw) = client.gateway_status().await {
+                state.gateway_status = Some(gw);
+            }
+            if let Ok(st) = client.engine_status().await {
+                state.engine_status = Some(st);
+            }
+            let guide =
+                format_setup_guide(state.gateway_status.as_ref(), state.engine_status.as_ref());
+            state.push_feed(FeedKind::System, "SETUP · 30 秒连接模型", guide);
             false
         }
         SlashCommand::Cancel => {
@@ -1691,6 +1711,7 @@ async fn execute_command(
                     default_model: Some(model_id.clone()),
                     api_format: gw.api_format.unwrap_or(GatewayApiFormat::OpenaiCompat),
                     api_key: None,
+                    api_key_env: None,
                     timeout_ms: None,
                     expected_provenance: gw.expected_provenance,
                     reasoning_effort: gw.reasoning_effort,
@@ -1747,10 +1768,15 @@ async fn execute_command(
                         .get(..8)
                         .unwrap_or(&out.plan.prefix_sha256);
                     state.telemetry.prefix_bytes = out.plan.prefix_bytes;
+                    let tip = if state.gateway_status.as_ref().is_none_or(|g| !g.configured) {
+                        "\nTip: 未配置模型，运行 /setup 查看 30 秒连接指引（当前仅本地 Dry-Run 规划预览）。"
+                    } else {
+                        ""
+                    };
                     state.push_feed(
                         FeedKind::Plan,
                         format!("DRY-RUN PLAN #{}", out.turn_index),
-                        format!("prefix={short_hash} bytes={}", out.plan.prefix_bytes),
+                        format!("prefix={short_hash} bytes={}{tip}", out.plan.prefix_bytes),
                     );
                 }
                 Err(err) => state.push_feed(FeedKind::Error, "TURN ERROR", err.to_string()),

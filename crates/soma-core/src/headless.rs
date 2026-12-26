@@ -660,6 +660,7 @@ where
             default_model: Some(gw.default_model.clone()),
             api_format,
             api_key,
+            api_key_env: None,
             timeout_ms: Some(gw.timeout_ms),
             expected_provenance: Some(gw.expected_provenance),
             reasoning_effort,

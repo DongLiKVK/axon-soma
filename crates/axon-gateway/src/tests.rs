@@ -1879,3 +1879,119 @@ async fn stream_does_not_retry_after_first_delta_has_been_emitted() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn probe_connectivity_handles_success_auth_fail_404_anthropic_and_unreachable() {
+    // 1. OpenAI-compatible 200 with data[]
+    let (ok_url, ok_srv) = spawn_mock_server(|req| {
+        assert_eq!(req.uri().path(), "/v1/models");
+        assert_eq!(
+            req.headers()
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer sample-redaction-check")
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+    let ok_client = GatewayClient::new(sample_config(ok_url, UsageProvenance::RealProviderReceipt))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+    let ok_res = ok_client.probe_connectivity("openai_compat").await;
+    assert!(ok_res.ok);
+    assert!(ok_res.reachable);
+    assert_eq!(ok_res.status, Some(200));
+    assert_eq!(ok_res.model_count, Some(2));
+    ok_srv.abort();
+
+    // 2. 401 unauthorized (does not leak key)
+    let (auth_url, auth_srv) = spawn_mock_server(|_req| {
+        Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .body(Full::new(Bytes::from("unauthorized")))
+            .unwrap()
+    })
+    .await;
+    let auth_client = GatewayClient::new(sample_config(
+        auth_url,
+        UsageProvenance::RealProviderReceipt,
+    ))
+    .expect("client")
+    .with_retry_policy(RetryPolicy::disabled());
+    let auth_res = auth_client.probe_connectivity("openai_compat").await;
+    assert!(!auth_res.ok);
+    assert!(auth_res.reachable);
+    assert_eq!(auth_res.status, Some(401));
+    assert!(!auth_res.message.contains("sample-redaction-check"));
+    auth_srv.abort();
+
+    // 3. 404 reachable without /models
+    let (nf_url, nf_srv) = spawn_mock_server(|_req| {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::from("not found")))
+            .unwrap()
+    })
+    .await;
+    let nf_client = GatewayClient::new(sample_config(nf_url, UsageProvenance::RealProviderReceipt))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+    let nf_res = nf_client.probe_connectivity("openai_compat").await;
+    assert!(!nf_res.ok);
+    assert!(nf_res.reachable);
+    assert_eq!(nf_res.status, Some(404));
+    nf_srv.abort();
+
+    // 4. Anthropic uses x-api-key + anthropic-version
+    let (ant_url, ant_srv) = spawn_mock_server(|req| {
+        assert_eq!(req.uri().path(), "/v1/models");
+        assert_eq!(
+            req.headers().get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("sample-redaction-check")
+        );
+        assert_eq!(
+            req.headers()
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("2023-06-01")
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(r#"{"data":[{"id":"claude"}]}"#)))
+            .unwrap()
+    })
+    .await;
+    let ant_client =
+        GatewayClient::new(sample_config(ant_url, UsageProvenance::RealProviderReceipt))
+            .expect("client")
+            .with_retry_policy(RetryPolicy::disabled());
+    let ant_res = ant_client.probe_connectivity("anthropic_messages").await;
+    assert!(ant_res.ok);
+    assert_eq!(ant_res.model_count, Some(1));
+    ant_srv.abort();
+
+    // 5. Unreachable closed port
+    let temp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let closed_port = temp_listener.local_addr().unwrap().port();
+    drop(temp_listener);
+    let mut cfg = sample_config(
+        format!("http://127.0.0.1:{closed_port}"),
+        UsageProvenance::RealProviderReceipt,
+    );
+    cfg.timeout_ms = 1_500;
+    let closed_client = GatewayClient::new(cfg)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+    let closed_res = closed_client.probe_connectivity("openai_compat").await;
+    assert!(!closed_res.ok);
+    assert!(!closed_res.reachable);
+    assert_eq!(closed_res.status, None);
+    assert!(!closed_res.message.contains("sample-redaction-check"));
+}

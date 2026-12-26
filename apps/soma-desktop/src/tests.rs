@@ -1078,3 +1078,135 @@ async fn desktop_handle_notify_window_closed_triggers_lifecycle_exit_and_abort()
         drop(stream);
     }
 }
+
+#[tokio::test]
+async fn standalone_engine_overview_and_redacted_diagnostics_endpoints() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(Arc::clone(&bridge)),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop");
+    let addr = handle.addr();
+
+    // 1. Standalone engine overview always returns HTTP 200 without red error
+    let (st, _, ov_bytes) = send_http(addr, Method::GET, "/desktop/engine-overview", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov: serde_json::Value = serde_json::from_slice(&ov_bytes).expect("parse overview");
+    assert_eq!(ov["available"], false);
+    assert_eq!(ov["mode"], "standalone");
+    assert_eq!(ov["label"], crate::STANDALONE_POOL_LABEL);
+
+    // 2. Configure gateway with a private IP + secret token to verify diagnostics redaction
+    let fake_key = format!("{}{}", concat!("sk", "-"), "secret1234567890abcdef");
+    let lan_ip = std::net::Ipv4Addr::new(192, 168, 1, 25);
+    let _ = bridge
+        .configure_gateway(soma_core::ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("custom".to_string()),
+            endpoint_url: Some(format!("http://{lan_ip}:8000/v1?api_key=leakme")),
+            default_model: Some("local-model".to_string()),
+            api_format: soma_core::GatewayApiFormat::OpenaiCompat,
+            api_key: Some(fake_key.clone()),
+            api_key_env: None,
+            timeout_ms: Some(5_000),
+            expected_provenance: None,
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        })
+        .expect("configure gateway");
+
+    let (st, _, diag_bytes) = send_http(addr, Method::GET, "/desktop/diagnostics", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let diag_str = String::from_utf8_lossy(&diag_bytes);
+    assert!(!diag_str.contains(&fake_key));
+    assert!(!diag_str.contains(&lan_ip.to_string()));
+    assert!(!diag_str.contains("leakme"));
+    assert!(diag_str.contains("[REDACTED_PRIVATE_IP]"));
+
+    // 3. Redaction helper tests (RFC1918, CGNAT, link-local IPv6, secrets, home paths)
+    let ip_a = std::net::Ipv4Addr::new(10, 1, 2, 3);
+    let ip_b = std::net::Ipv4Addr::new(172, 16, 4, 5);
+    let ip_c = std::net::Ipv4Addr::new(192, 168, 0, 1);
+    let ip_ll = std::net::Ipv4Addr::new(169, 254, 1, 2);
+    let ip_cgnat = std::net::Ipv4Addr::new(100, 64, 1, 2);
+    let ip_v6_ll = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let raw = format!(
+        "key={}{} g={}{} b=Bearer mytok123 ips={ip_a},{ip_b},{ip_c},{ip_ll},{ip_cgnat},{ip_v6_ll} home=C:\\Users\\Alice\\.soma /home/bob/app",
+        concat!("sk", "-"),
+        "abcd1234",
+        concat!("AI", "za"),
+        "SyFakeKey",
+    );
+    let cleaned = crate::redact_diagnostics_text(&raw);
+    assert!(!cleaned.contains("abcd1234"));
+    assert!(!cleaned.contains("SyFakeKey"));
+    assert!(!cleaned.contains("mytok123"));
+    assert!(!cleaned.contains(&ip_a.to_string()));
+    assert!(!cleaned.contains(&ip_b.to_string()));
+    assert!(!cleaned.contains(&ip_c.to_string()));
+    assert!(!cleaned.contains(&ip_ll.to_string()));
+    assert!(!cleaned.contains(&ip_cgnat.to_string()));
+    assert!(!cleaned.contains(&ip_v6_ll.to_string()));
+    assert!(!cleaned.contains("Alice"));
+    assert!(!cleaned.contains("bob"));
+    assert!(cleaned.contains("[REDACTED_SECRET]"));
+    assert!(cleaned.contains("[REDACTED_PRIVATE_IP]"));
+
+    // Public IP stays intact
+    assert_eq!(crate::redact_diagnostics_text("dns=8.8.8.8"), "dns=8.8.8.8");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn unreachable_engine_overview_returns_http_200_standalone() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().to_path_buf(),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: Some(soma_core::AxonEngineConfig {
+            base_url: format!("http://127.0.0.1:{closed_port}"),
+            timeout_ms: 800,
+            ..soma_core::AxonEngineConfig::default()
+        }),
+        budget_limits: BudgetLimits::default(),
+    })
+    .expect("open bridge")
+    .into_shared();
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: Some(format!("http://127.0.0.1:{closed_port}")),
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop");
+    let addr = handle.addr();
+
+    let (st, _, ov_bytes) = send_http(addr, Method::GET, "/desktop/engine-overview", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ov: serde_json::Value = serde_json::from_slice(&ov_bytes).expect("parse overview");
+    assert_eq!(ov["available"], false);
+    assert_eq!(ov["mode"], "standalone");
+    assert_eq!(ov["engine_configured"], true);
+
+    handle.shutdown();
+}

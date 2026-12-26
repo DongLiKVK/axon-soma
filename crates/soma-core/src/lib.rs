@@ -47,7 +47,7 @@ pub use text_match::*;
 pub use web_fetch::WebFetchResult;
 pub use workspace_ops::*;
 
-use axon_gateway::GatewayError;
+pub use axon_gateway::{ConnectivityProbeResult, GatewayError};
 use axon_memory::{MemoryError, MemoryQuery, MemoryScope};
 use axon_observability::ObservabilityError;
 use axon_ops_adapter::{ResultHandle, ToolDirectoryEntry};
@@ -457,6 +457,8 @@ pub struct ConfigureGatewayRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_provenance: Option<UsageProvenance>,
@@ -475,10 +477,44 @@ impl std::fmt::Debug for ConfigureGatewayRequest {
             .field("default_model", &self.default_model)
             .field("api_format", &self.api_format)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
             .field("timeout_ms", &self.timeout_ms)
             .field("expected_provenance", &self.expected_provenance)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("thinking_budget_tokens", &self.thinking_budget_tokens)
+            .finish()
+    }
+}
+
+/// Request payload for `POST /v1/gateway/test` connectivity and auth probe.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestGatewayRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub api_format: GatewayApiFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for TestGatewayRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestGatewayRequest")
+            .field("provider_id", &self.provider_id)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("default_model", &self.default_model)
+            .field("api_format", &self.api_format)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
+            .field("timeout_ms", &self.timeout_ms)
             .finish()
     }
 }

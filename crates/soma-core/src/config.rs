@@ -264,6 +264,16 @@ pub fn save_workspace_config(
     Ok(path)
 }
 
+/// Saves `config` atomically to the platform default user config file
+/// (`%APPDATA%\axon-soma\config.json` on Windows, `~/.config/axon-soma/config.json` on Unix).
+pub fn save_user_config(config: &SomaConfigV1) -> Result<PathBuf, SomaError> {
+    let path = default_user_config_path().ok_or_else(|| {
+        SomaError::Io("unable to resolve platform default user config directory".to_string())
+    })?;
+    save_config_to_path(&path, config)?;
+    Ok(path)
+}
+
 /// Saves `config` atomically to `path` via a sibling temporary file and rename.
 pub fn save_config_to_path(path: &Path, config: &SomaConfigV1) -> Result<(), SomaError> {
     if config.version != SOMA_CONFIG_VERSION {
