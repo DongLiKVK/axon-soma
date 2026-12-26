@@ -23,11 +23,14 @@ use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use soma_core::config::ToolLoadingMode;
+#[cfg(target_os = "windows")]
 use soma_core::sandbox::{
-    SandboxProfile, SandboxViolationKind, WindowsShellBackend,
-    build_sandboxed_command_with_env_and_shell, detect_windows_shell,
-    is_disallowed_windows_bash_path, probe_niubash_binary,
-    resolve_windows_shell_with_env_and_probe, validate_command_policy,
+    SandboxProfile, SandboxViolationKind, build_sandboxed_command_with_env_and_shell,
+    validate_command_policy,
+};
+use soma_core::sandbox::{
+    WindowsShellBackend, detect_windows_shell, is_disallowed_windows_bash_path,
+    probe_niubash_binary, resolve_windows_shell_with_env_and_probe,
 };
 use soma_core::{
     BridgeConfig, BridgeEvent, ConfigureGatewayRequest, CreateSessionRequest, GatewayApiFormat,

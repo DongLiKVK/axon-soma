@@ -91,7 +91,10 @@ fn create_sess(bridge: &SessionBridge, session_id: &str) {
 }
 
 fn verify_cmd_42() -> &'static str {
-    if cfg!(windows) {
+    if cfg!(windows)
+        && soma_core::sandbox::detect_windows_shell()
+            == soma_core::sandbox::WindowsShellBackend::CmdExe
+    {
         "findstr /L /C:42 lib.rs"
     } else {
         "grep -q 42 lib.rs"

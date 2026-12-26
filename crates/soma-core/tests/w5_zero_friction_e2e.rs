@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axon_budget::BudgetLimits;
 use axon_gateway::{GatewayConfig, ProviderAuth};
 use axon_ops_adapter::PermissionMode;
-use axon_protocol::{ToolAccessMode, ToolCallRequest, UsageProvenance};
+use axon_protocol::UsageProvenance;
+#[cfg(target_os = "windows")]
+use axon_protocol::{ToolAccessMode, ToolCallRequest};
 use http::header::CONTENT_TYPE;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -19,14 +21,15 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+#[cfg(target_os = "windows")]
+use soma_core::LocalWorkspaceOps;
 use soma_core::config::ToolLoadingMode;
-use soma_core::sandbox::{
-    ManagedSandboxConfig, SandboxProfile, SandboxViolationKind, build_sandboxed_command_with_env,
-    collect_sanitized_env, validate_command_policy,
-};
+#[cfg(target_os = "windows")]
+use soma_core::sandbox::{ManagedSandboxConfig, SandboxViolationKind, validate_command_policy};
+use soma_core::sandbox::{SandboxProfile, build_sandboxed_command_with_env, collect_sanitized_env};
 use soma_core::{
     BridgeConfig, ConfigureGatewayRequest, CreateSessionRequest, DEFAULT_CMD_TIMEOUT_MS,
-    GatewayApiFormat, LocalWorkspaceOps, PROGRESSIVE_CORE_TOOLS, SessionBridge, SubmitTurnRequest,
+    GatewayApiFormat, PROGRESSIVE_CORE_TOOLS, SessionBridge, SubmitTurnRequest,
 };
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -172,6 +175,7 @@ fn create_sess(bridge: &SessionBridge, id: &str) {
         .expect("create session");
 }
 
+#[cfg(target_os = "windows")]
 fn make_cmd_call(id: &str, command: &str) -> ToolCallRequest {
     ToolCallRequest {
         call_id: id.to_string(),

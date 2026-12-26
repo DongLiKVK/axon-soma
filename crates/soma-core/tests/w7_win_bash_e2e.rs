@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axon_budget::BudgetLimits;
 use axon_gateway::{GatewayConfig, ProviderAuth};
 use axon_ops_adapter::PermissionMode;
-use axon_protocol::{ToolAccessMode, ToolCallRequest, UsageProvenance};
+use axon_protocol::UsageProvenance;
+#[cfg(target_os = "windows")]
+use axon_protocol::{ToolAccessMode, ToolCallRequest};
 use http::header::CONTENT_TYPE;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -22,16 +24,22 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+#[cfg(target_os = "windows")]
+use soma_core::LocalWorkspaceOps;
 use soma_core::config::ToolLoadingMode;
+#[cfg(target_os = "windows")]
 use soma_core::sandbox::{
-    ManagedSandboxConfig, SandboxProfile, SandboxViolationKind, WindowsShellBackend,
-    build_sandboxed_command_with_env_and_shell, detect_windows_shell,
-    is_disallowed_windows_bash_path, prepare_sandboxed_command_with_shell,
-    resolve_windows_shell_with_env, validate_command_policy,
+    ManagedSandboxConfig, SandboxProfile, SandboxViolationKind,
+    build_sandboxed_command_with_env_and_shell, prepare_sandboxed_command_with_shell,
+    validate_command_policy,
+};
+use soma_core::sandbox::{
+    WindowsShellBackend, detect_windows_shell, is_disallowed_windows_bash_path,
+    resolve_windows_shell_with_env,
 };
 use soma_core::{
     BridgeConfig, ConfigureGatewayRequest, CreateSessionRequest, GatewayApiFormat,
-    LocalWorkspaceOps, PROGRESSIVE_CORE_TOOLS, SessionBridge, SubmitTurnRequest,
+    PROGRESSIVE_CORE_TOOLS, SessionBridge, SubmitTurnRequest,
     build_harness_system_prompt_for_shell,
 };
 use tempfile::tempdir;
