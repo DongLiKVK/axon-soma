@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod capabilities;
+pub mod context_meter;
 mod encoding;
 mod gateway;
 mod segments;
