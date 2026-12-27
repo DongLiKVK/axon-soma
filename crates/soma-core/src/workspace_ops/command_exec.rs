@@ -50,7 +50,7 @@ pub(super) fn exec_run_command(
     crate::sandbox::enforce_fail_closed(profile, &probe_report, fail_closed)?;
 
     // 3. Managed LPAC+Job channel (axon-rs :4771 HTTP or Sidecar CLI).
-    let mut auth_degraded_reason: Option<String> = None;
+    let mut managed_degraded_reason: Option<String> = None;
     let mut effective_managed = managed.clone();
     if let Some(ref ch) = channel
         && matches!(
@@ -115,8 +115,23 @@ pub(super) fn exec_run_command(
                 // Safely degrade non-strict WorkspaceStandard runs when daemon auth is rejected.
                 effective_managed.daemon_endpoint = None;
                 effective_managed.auth_token = None;
-                auth_degraded_reason = Some(format!(
+                managed_degraded_reason = Some(format!(
                     "managed sandbox daemon auth failed ({err}); degraded to local workspace_standard process confinement (OS kernel isolation not enforced)"
+                ));
+            }
+            Err(err)
+                if profile == crate::sandbox::SandboxProfile::WorkspaceStandard
+                    && crate::sandbox::is_daemon_acl_limit_error(&err) =>
+            {
+                // Transparently degrade non-strict WorkspaceStandard runs when a large workspace
+                // exceeds the recursive LPAC ACL precheck entry cap (e.g. target/ or node_modules/).
+                // Strict/container profiles remain strictly fail-closed above.
+                effective_managed.daemon_endpoint = None;
+                effective_managed.auth_token = None;
+                effective_managed.helper_path = None;
+                effective_managed.disable_implicit_helper_discovery = true;
+                managed_degraded_reason = Some(format!(
+                    "managed sandbox LPAC+Job rejected large workspace ({err}); degraded to local workspace_standard process confinement (OS kernel isolation not enforced; narrow workspace_root or move heavy build caches like target/ or node_modules/ out for kernel isolation)"
                 ));
             }
             Err(err) => return Err(err),
@@ -131,7 +146,7 @@ pub(super) fn exec_run_command(
         &effective_managed,
     )?;
     let _script_guard = prepared.cleanup_guard;
-    if let Some(reason) = auth_degraded_reason {
+    if let Some(reason) = managed_degraded_reason {
         report.degraded_reason = Some(reason);
     }
     crate::sandbox::enforce_fail_closed(profile, &report, fail_closed)?;
@@ -315,5 +330,148 @@ fn kill_process_tree(pid: u32) {
                 .stderr(Stdio::null())
                 .status();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn spawn_mock_sandbox_daemon(
+        exec_status: u16,
+        exec_body: &'static str,
+    ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (code, body) = if req.starts_with("GET /api/sandbox/probe ") {
+                            (
+                                200,
+                                r#"{"ok":true,"kernel_enforced":true,"backend":"axon_lpac_job","auth_required":false}"#,
+                            )
+                        } else {
+                            (exec_status, exec_body)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {code} TEST\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), stop, handle)
+    }
+
+    fn mock_managed_cfg(endpoint: String) -> crate::sandbox::ManagedSandboxConfig {
+        crate::sandbox::ManagedSandboxConfig {
+            daemon_endpoint: Some(endpoint),
+            auth_token: Some("mock-token".to_string()),
+            helper_path: None,
+            allow_container_fallback: false,
+            container_image: crate::sandbox::DEFAULT_CONTAINER_IMAGE.to_string(),
+            limits: crate::sandbox::ManagedSandboxLimits::default(),
+            disable_implicit_helper_discovery: true,
+            disable_container_probe: true,
+        }
+    }
+
+    #[test]
+    fn workspace_standard_degrades_on_acl_limit_and_reports_reason() {
+        let ws = tempfile::tempdir().expect("ws");
+        for body in [
+            r#"{"ok":false,"error_kind":"validation_error","error_code":"workspace_too_large_for_acl","error":"validation error: workspace exceeds 20000 entries; refuse broad ACL grant"}"#,
+            r#"{"ok":false,"error_kind":"validation_error","error":"validation error: workspace exceeds 20000 entries; refuse broad ACL grant"}"#,
+        ] {
+            let (ep, stop, handle) = spawn_mock_sandbox_daemon(400, body);
+            let managed = mock_managed_cfg(ep);
+            let (ok, output, err, report) = exec_run_command(
+                ws.path(),
+                &serde_json::json!({ "command": "echo acl_degrade_ok" }),
+                crate::sandbox::SandboxProfile::WorkspaceStandard,
+                true,
+                &managed,
+                None,
+                None,
+                None,
+            )
+            .expect("standard profile should degrade cleanly on ACL entry limit");
+            stop.store(true, Ordering::Release);
+            let _ = handle.join();
+
+            assert!(ok, "output={output} err={err:?}");
+            assert!(output.contains("acl_degrade_ok"), "output={output}");
+            assert!(!report.is_kernel_enforced());
+            let reason = report
+                .degraded_reason
+                .as_deref()
+                .expect("degraded_reason must be surfaced honestly");
+            assert!(
+                reason.contains("OS kernel isolation not enforced"),
+                "{reason}"
+            );
+            assert!(reason.contains("20000"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn workspace_strict_and_junction_errors_never_degrade() {
+        let ws = tempfile::tempdir().expect("ws");
+        let (ep_acl, stop_acl, h_acl) = spawn_mock_sandbox_daemon(
+            400,
+            r#"{"ok":false,"error_kind":"validation_error","error_code":"workspace_too_large_for_acl","error":"validation error: workspace exceeds 20000 entries; refuse broad ACL grant"}"#,
+        );
+        let strict_err = exec_run_command(
+            ws.path(),
+            &serde_json::json!({ "command": "echo must_not_run" }),
+            crate::sandbox::SandboxProfile::WorkspaceStrict,
+            true,
+            &mock_managed_cfg(ep_acl),
+            None,
+            None,
+            None,
+        )
+        .expect_err("workspace_strict must fail closed on ACL limit");
+        stop_acl.store(true, Ordering::Release);
+        let _ = h_acl.join();
+        assert!(crate::sandbox::is_daemon_acl_limit_error(&strict_err));
+
+        let (ep_junc, stop_junc, h_junc) = spawn_mock_sandbox_daemon(
+            400,
+            r#"{"ok":false,"error_kind":"validation_error","error":"validation error: workspace contains reparse point/junction escaping workspace root; refusing ACL grant"}"#,
+        );
+        let junc_err = exec_run_command(
+            ws.path(),
+            &serde_json::json!({ "command": "echo must_not_run" }),
+            crate::sandbox::SandboxProfile::WorkspaceStandard,
+            true,
+            &mock_managed_cfg(ep_junc),
+            None,
+            None,
+            None,
+        )
+        .expect_err("escaping junction must never degrade even in workspace_standard");
+        stop_junc.store(true, Ordering::Release);
+        let _ = h_junc.join();
+        assert!(!crate::sandbox::is_daemon_acl_limit_error(&junc_err));
     }
 }

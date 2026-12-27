@@ -222,6 +222,20 @@ pub fn is_daemon_auth_error(err: &SomaError) -> bool {
     )
 }
 
+/// Returns `true` when the managed LPAC+Job backend rejected a workspace solely because it
+/// exceeded the recursive ACL precheck entry cap (never matches escaping junctions, UNC paths,
+/// forbidden roots, or general sandbox failures).
+#[must_use]
+pub fn is_daemon_acl_limit_error(err: &SomaError) -> bool {
+    let SomaError::Io(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("workspace_too_large_for_acl")
+        || (lower.contains("refuse broad acl grant") && lower.contains("exceeds"))
+        || lower.contains("sandbox acl precheck rejected directory exceeding")
+}
+
 pub(crate) fn resolve_daemon_auth_token(
     config: &ManagedSandboxConfig,
     port: u16,
@@ -783,4 +797,39 @@ fn execute_via_sidecar_cli(
         "sandbox sidecar error: {}",
         String::from_utf8_lossy(&stdout_bytes).trim()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_limit_classifier_matches_structured_and_legacy_only() {
+        assert!(is_daemon_acl_limit_error(&SomaError::Io(
+            r#"axon-rs /api/sandbox/exec returned HTTP 400: {"ok":false,"error_kind":"validation_error","error_code":"workspace_too_large_for_acl","error":"validation error: cap hit"}"#.to_string()
+        )));
+        assert!(is_daemon_acl_limit_error(&SomaError::Io(
+            r#"axon-rs /api/sandbox/exec returned HTTP 400: {"ok":false,"error":"validation error: workspace exceeds 20000 entries; refuse broad ACL grant"}"#.to_string()
+        )));
+        assert!(is_daemon_acl_limit_error(&SomaError::Io(
+            "sandbox sidecar error: sandbox ACL precheck rejected directory exceeding 20000 entries".to_string()
+        )));
+
+        // Non-size security violations and unrelated errors must never degrade.
+        for err in [
+            SomaError::Io(
+                r#"axon-rs /api/sandbox/exec returned HTTP 400: {"ok":false,"error":"validation error: workspace contains reparse point/junction escaping workspace root; refusing ACL grant"}"#.to_string(),
+            ),
+            SomaError::Io(
+                r#"axon-rs /api/sandbox/exec returned HTTP 400: {"ok":false,"error":"validation error: UNC workspace paths are forbidden"}"#.to_string(),
+            ),
+            SomaError::Io("axon-rs /api/sandbox/exec returned HTTP 401: unauthorized".to_string()),
+            SomaError::InvalidRequest("workspace_too_large_for_acl".to_string()),
+        ] {
+            assert!(
+                !is_daemon_acl_limit_error(&err),
+                "unexpectedly classified as ACL limit error: {err:?}"
+            );
+        }
+    }
 }
