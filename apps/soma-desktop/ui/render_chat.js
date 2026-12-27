@@ -97,12 +97,176 @@
 
   const DEFERRED_KEEP_LIVE_CARDS = 6;
 
+  function setUntilFoundHidden(node, collapsed) {
+    if (!node) return;
+    if (collapsed) {
+      node.setAttribute("hidden", "until-found");
+    } else {
+      node.removeAttribute("hidden");
+    }
+  }
+
+  function attachUntilFoundCollapsible(toggleBtn, bodyNode, opts) {
+    const options = opts || {};
+    let isOpen = Boolean(options.expanded);
+
+    const sync = () => {
+      setUntilFoundHidden(bodyNode, !isOpen);
+      if (toggleBtn) {
+        toggleBtn.setAttribute("aria-expanded", String(isOpen));
+        toggleBtn.classList.toggle("is-expanded", isOpen);
+      }
+      if (typeof options.onToggle === "function") {
+        options.onToggle(isOpen);
+      }
+    };
+
+    if (toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        isOpen = !isOpen;
+        sync();
+      });
+    }
+
+    if (bodyNode) {
+      bodyNode.addEventListener("beforematch", () => {
+        if (!isOpen) {
+          isOpen = true;
+          sync();
+        }
+      });
+    }
+
+    sync();
+    return {
+      isOpen: () => isOpen,
+      setOpen(next) {
+        isOpen = Boolean(next);
+        sync();
+      },
+    };
+  }
+
+  function createCollapsibleCard(opts) {
+    const options = opts || {};
+    const title = String(options.title || options.summary || "展开详情");
+    const expanded = Boolean(options.expanded);
+    const toggleBtn = el("button", {
+      type: "button",
+      className: options.toggleClassName || "collapsible-process-toggle",
+      text: title,
+      "aria-expanded": String(expanded),
+    });
+    const bodyNode = el(
+      "div",
+      { className: options.bodyClassName || "collapsible-process-body" },
+      Array.isArray(options.bodyChildren)
+        ? options.bodyChildren
+        : options.bodyNode
+          ? [options.bodyNode]
+          : []
+    );
+    const controller = attachUntilFoundCollapsible(toggleBtn, bodyNode, {
+      expanded,
+      onToggle(open) {
+        if (typeof options.formatLabel === "function") {
+          toggleBtn.textContent = options.formatLabel(open);
+        }
+        if (typeof options.onToggle === "function") {
+          options.onToggle(open);
+        }
+      },
+    });
+    const card = el(
+      "section",
+      { className: options.className ? `collapsible-process-card ${options.className}` : "collapsible-process-card" },
+      [toggleBtn, bodyNode]
+    );
+    return { card, toggleBtn, bodyNode, controller };
+  }
+
+  function isOlderTurnsBucket(node) {
+    return Boolean(node && node.classList && node.classList.contains("older-turns-bucket"));
+  }
+
+  function getOlderTurnsBucket(stream) {
+    if (!stream) return null;
+    const first = stream.firstElementChild;
+    return isOlderTurnsBucket(first) ? first : null;
+  }
+
+  function updateOlderTurnsBucketLabel(bucket) {
+    if (!bucket || !bucket._toggleBtn || !bucket._list) return;
+    const count = bucket._list.children.length;
+    const isOpen = bucket._controller ? bucket._controller.isOpen() : false;
+    bucket._toggleBtn.textContent = isOpen
+      ? `收起更早 ${count} 条消息`
+      : `展开更早 ${count} 条消息`;
+    bucket.dataset.foldedCount = String(count);
+  }
+
+  function ensureOlderTurnsBucket(stream) {
+    const existing = getOlderTurnsBucket(stream);
+    if (existing) return existing;
+    const toggleBtn = el("button", {
+      type: "button",
+      className: "older-turns-toggle",
+      text: "展开更早 0 条消息",
+      "aria-expanded": "false",
+    });
+    const listNode = el("div", { className: "older-turns-list" });
+    const bucket = el(
+      "section",
+      {
+        className: "older-turns-bucket",
+        "data-older-turns-bucket": "true",
+      },
+      [toggleBtn, listNode]
+    );
+    const controller = attachUntilFoundCollapsible(toggleBtn, listNode, {
+      expanded: false,
+      onToggle() {
+        updateOlderTurnsBucketLabel(bucket);
+      },
+    });
+    bucket._toggleBtn = toggleBtn;
+    bucket._list = listNode;
+    bucket._controller = controller;
+    stream.insertBefore(bucket, stream.firstElementChild);
+    return bucket;
+  }
+
+  function foldOverflowCards(stream) {
+    if (!stream) return 0;
+    const existingBucket = getOlderTurnsBucket(stream);
+    let activeCount = stream.children.length - (existingBucket ? 1 : 0);
+    if (activeCount <= MAX_DOM_CARDS) return 0;
+
+    const bucket = ensureOlderTurnsBucket(stream);
+    let moved = 0;
+    while (activeCount > MAX_DOM_CARDS) {
+      let oldest = stream.firstElementChild;
+      if (oldest === bucket) oldest = bucket.nextElementSibling;
+      if (!oldest) break;
+      oldest.classList.add("is-deferred-render");
+      bucket._list.appendChild(oldest);
+      activeCount -= 1;
+      moved += 1;
+    }
+    updateOlderTurnsBucketLabel(bucket);
+    return moved;
+  }
+
   function syncDeferredFeedCards(stream) {
     if (!stream) return;
-    const cards = stream.children;
-    const total = cards.length;
+    const activeCards = [];
+    for (let i = 0; i < stream.children.length; i += 1) {
+      const child = stream.children[i];
+      if (!isOlderTurnsBucket(child)) activeCards.push(child);
+    }
+    const total = activeCards.length;
     for (let i = 0; i < total; i += 1) {
-      const card = cards[i];
+      const card = activeCards[i];
       const shouldDefer = i < total - DEFERRED_KEEP_LIVE_CARDS;
       card.classList.toggle("is-deferred-render", shouldDefer);
     }
@@ -127,10 +291,7 @@
     const stream = $("event-stream");
     const card = buildFeedCard(item);
     stream.appendChild(card);
-    while (stream.children.length > MAX_DOM_CARDS) {
-      stream.removeChild(stream.firstElementChild);
-      if (state.feedItems.length > MAX_DOM_CARDS) state.feedItems.shift();
-    }
+    foldOverflowCards(stream);
     syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(kind === "user");
     UI.updateDomCap();
@@ -267,15 +428,26 @@
       state.totalRecords = page.total_records;
       updatePagingBar();
       const stream = $("event-stream");
-      const anchor = stream.firstElementChild;
-      for (const rec of page.records || []) {
-        const item = recordToFeedItem(rec);
-        if (!item) continue;
-        const card = buildFeedCard(item);
-        stream.insertBefore(card, anchor);
-      }
-      while (stream.children.length > MAX_DOM_CARDS) {
-        stream.removeChild(stream.lastElementChild);
+      const existingBucket = getOlderTurnsBucket(stream);
+      if (existingBucket && existingBucket._list) {
+        const bucketAnchor = existingBucket._list.firstElementChild;
+        for (const rec of page.records || []) {
+          const item = recordToFeedItem(rec);
+          if (!item) continue;
+          const card = buildFeedCard(item);
+          card.classList.add("is-deferred-render");
+          existingBucket._list.insertBefore(card, bucketAnchor);
+        }
+        updateOlderTurnsBucketLabel(existingBucket);
+      } else {
+        const anchor = stream.firstElementChild;
+        for (const rec of page.records || []) {
+          const item = recordToFeedItem(rec);
+          if (!item) continue;
+          const card = buildFeedCard(item);
+          stream.insertBefore(card, anchor);
+        }
+        foldOverflowCards(stream);
       }
       syncDeferredFeedCards(stream);
       UI.updateDomCap();
@@ -1207,9 +1379,7 @@
     state.approvalCards.set(approval.approval_id, { card, statusBadge, actions, resolve: doResolve });
     syncApprovalHotkeyTarget();
     stream.appendChild(card);
-    while (stream.children.length > MAX_DOM_CARDS) {
-      stream.removeChild(stream.firstElementChild);
-    }
+    foldOverflowCards(stream);
     syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(false);
     UI.updateDomCap();
@@ -1330,9 +1500,7 @@
       feedbackNode,
     });
     stream.appendChild(card);
-    while (stream.children.length > MAX_DOM_CARDS) {
-      stream.removeChild(stream.firstElementChild);
-    }
+    foldOverflowCards(stream);
     syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(false);
     UI.updateDomCap();
@@ -1459,6 +1627,9 @@
     renderPlainBlocks,
     buildFeedCard,
     appendFeed,
+    attachUntilFoundCollapsible,
+    createCollapsibleCard,
+    foldOverflowCards,
     updatePagingBar,
     recordToFeedItem,
     resetFeed,

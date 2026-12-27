@@ -351,6 +351,50 @@ html[data-mode="geek_tui"] .tech-details { grid-column: 2; }
   background: var(--bg-surface);
   container-type: inline-size;
 }
+.md-table-wide {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-inline-size: 100%;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  scrollbar-gutter: stable;
+}
+.md-table-wide > table,
+.md-table-wide > .rich-table {
+  width: max-content;
+  min-width: 100%;
+}
+.md-file-link {
+  appearance: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--bg-rail));
+  color: var(--accent-text, var(--accent));
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  line-height: 1.45;
+  text-decoration: none;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.md-file-link:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-border, var(--accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-file-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .rich-table {
   width: 100%;
   border-collapse: separate;
@@ -411,7 +455,8 @@ html[data-mode="geek_tui"] .tech-details { grid-column: 2; }
   font-size: 1.12em;
   overflow-x: auto;
 }
-.math-frac {
+.math-frac,
+.md-math-frac {
   display: inline-flex;
   flex-direction: column;
   align-items: center;
@@ -420,13 +465,27 @@ html[data-mode="geek_tui"] .tech-details { grid-column: 2; }
   font-size: 0.88em;
   line-height: 1.12;
 }
-.math-num {
+.math-num,
+.md-math-num {
   padding: 0 3px 1px;
   border-bottom: 1px solid currentColor;
 }
-.math-den { padding: 1px 3px 0; }
-.math-sqrt { display: inline-flex; align-items: center; }
-.math-radicand {
+.math-den,
+.md-math-den {
+  padding: 1px 3px 0;
+}
+.math-sqrt,
+.md-math-sqrt {
+  display: inline-flex;
+  align-items: center;
+}
+.md-math-root-index {
+  font-size: 0.68em;
+  margin-right: 1px;
+  align-self: flex-start;
+}
+.math-radicand,
+.md-math-radicand {
   border-top: 1px solid currentColor;
   padding: 0 2px;
   margin-left: 1px;
@@ -485,10 +544,114 @@ html[data-mode="geek_tui"] .tech-details { grid-column: 2; }
   stroke-dasharray: 4 4;
 }
 
-/* Long-Conversation Deferred Rendering (Strictly on Historical Off-Screen Cards) */
+/* Long-Conversation Deferred Rendering & Non-Destructive History Folding */
 .feed-card.is-deferred-render {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 120px;
+}
+
+.older-turns-bucket {
+  max-width: 760px;
+  width: 100%;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 48px;
+}
+
+.older-turns-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-rail);
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.older-turns-toggle:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border, var(--border-strong));
+  color: var(--ink);
+}
+
+.older-turns-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.older-turns-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.older-turns-list[hidden="until-found"] {
+  content-visibility: hidden;
+  display: block;
+}
+
+html[data-mode="geek_tui"] .older-turns-bucket {
+  max-width: none;
+  margin-inline: 0;
+  gap: 4px;
+}
+
+html[data-mode="geek_tui"] .older-turns-toggle {
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+html[data-mode="geek_tui"] .older-turns-list {
+  gap: 4px;
+}
+
+.collapsible-process-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  padding: 8px 12px;
+}
+
+.collapsible-process-toggle {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.collapsible-process-toggle:hover {
+  color: var(--ink);
+}
+
+.collapsible-process-body[hidden="until-found"] {
+  content-visibility: hidden;
+  display: block;
 }
 
 /* Floating Studio Toast */

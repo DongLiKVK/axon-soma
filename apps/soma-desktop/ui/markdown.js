@@ -230,18 +230,36 @@
           while (i < s.length && s[i] === " ") i += 1;
           const den = readBraceGroup(s, i);
           i = den.next;
-          const numNode = el("span", { className: "math-num" });
-          const denNode = el("span", { className: "math-den" });
+          const numNode = el("span", { className: "math-num md-math-num" });
+          const denNode = el("span", { className: "math-den md-math-den" });
           appendMathExpr(numNode, num.content);
           appendMathExpr(denNode, den.content);
-          target.appendChild(el("span", { className: "math-frac" }, [numNode, denNode]));
+          target.appendChild(el("span", { className: "math-frac md-math-frac" }, [numNode, denNode]));
         } else if (cmd === "sqrt") {
           while (i < s.length && s[i] === " ") i += 1;
+          let rootIdxNode = null;
+          if (s[i] === "[") {
+            const closeBracket = s.indexOf("]", i + 1);
+            if (closeBracket !== -1) {
+              const idxContent = s.slice(i + 1, closeBracket);
+              rootIdxNode = document.createElement("sup");
+              rootIdxNode.className = "md-math-root-index";
+              appendMathExpr(rootIdxNode, idxContent);
+              i = closeBracket + 1;
+              while (i < s.length && s[i] === " ") i += 1;
+            }
+          }
           const rad = readBraceGroup(s, i);
           i = rad.next;
-          const radNode = el("span", { className: "math-radicand" });
+          const radNode = el("span", { className: "math-radicand md-math-radicand" });
           appendMathExpr(radNode, rad.content);
-          target.appendChild(el("span", { className: "math-sqrt" }, [document.createTextNode("√"), radNode]));
+          target.appendChild(
+            el("span", { className: "math-sqrt md-math-sqrt" }, [
+              rootIdxNode,
+              document.createTextNode("√"),
+              radNode,
+            ])
+          );
         } else if (cmd === "text" || cmd === "mathrm" || cmd === "mathbf" || cmd === "operatorname") {
           while (i < s.length && s[i] === " ") i += 1;
           const grp = readBraceGroup(s, i);
@@ -306,7 +324,7 @@
     }
     raw = raw.replace(/^@+/, "").replace(/^\.\//, "").replace(/\\/g, "/");
     let line = 0;
-    const hashMatch = /#L(\d+)(?:C\d+)?$/i.exec(raw);
+    const hashMatch = /#L(\d+)(?:-L?\d+)?(?:C\d+)?$/i.exec(raw);
     if (hashMatch) {
       line = Number(hashMatch[1]) || 0;
       raw = raw.slice(0, hashMatch.index);
@@ -363,10 +381,64 @@
     return a;
   }
 
+  function buildFileLinkButton(label, ref, extraClass) {
+    const cls = extraClass ? `${extraClass} md-file-link` : "md-file-link";
+    const attrs = {
+      type: "button",
+      className: cls,
+      text: label,
+      "data-file-path": ref.path,
+      "data-line": ref.line > 0 ? String(ref.line) : "",
+      title: ref.line > 0 ? `打开 ${ref.path} 第 ${ref.line} 行` : `打开 ${ref.path}`,
+    };
+    const btn = el("button", attrs);
+    btn.addEventListener("click", () => {
+      if (typeof UI.openFileInCompanion === "function") {
+        UI.openFileInCompanion(ref.path, { line: ref.line });
+      } else {
+        const copyTarget = ref.line > 0 ? `${ref.path}:${ref.line}` : ref.path;
+        copyCardText(copyTarget, null, "", `已复制路径: ${copyTarget}`);
+      }
+    });
+    return btn;
+  }
+
+  function appendPlainTextWithFileLinks(target, text) {
+    const seg = String(text || "");
+    if (!seg) return;
+    const fileRefRe =
+      /(?:\.\/)?[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*\.[a-zA-Z0-9]{1,8}(?::\d+(?:[:-]\d+)?|#L\d+(?:-L?\d+)?(?:C\d+)?)/gi;
+    let last = 0;
+    let fm;
+    while ((fm = fileRefRe.exec(seg)) !== null) {
+      const candidate = fm[0];
+      const before = fm.index > 0 ? seg[fm.index - 1] : "";
+      const beforeTwo = fm.index >= 2 ? seg.slice(fm.index - 2, fm.index) : "";
+      const beforeThree = fm.index >= 3 ? seg.slice(fm.index - 3, fm.index) : "";
+      if (
+        beforeThree === "://" ||
+        beforeTwo === "//" ||
+        (before && /[a-zA-Z0-9_./:@-]/.test(before))
+      ) {
+        continue;
+      }
+      const ref = extractWorkspaceFileRef(candidate);
+      if (!ref) continue;
+      if (fm.index > last) {
+        target.appendChild(document.createTextNode(seg.slice(last, fm.index)));
+      }
+      target.appendChild(buildFileLinkButton(candidate, ref, ""));
+      last = fileRefRe.lastIndex;
+    }
+    if (last < seg.length) {
+      target.appendChild(document.createTextNode(seg.slice(last)));
+    }
+  }
+
   function appendInlineRich(target, text) {
     const raw = String(text || "");
     const pattern =
-      /(`[^`]+`|\[[^\]]+\]\([^)\s]+\)|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\s][^*]*\*|\$[^$\s](?:[^$]*[^$\s])?\$|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
+      /(`[^`]+`|\[[^\]]+\]\([^)\s]+\)|\*\*(?!\s+\*\*)(?:[^*]|\*(?!\*))+?\*\*|~~[^~]+~~|\*[^*\s][^*]*\*|\$[^$\s](?:[^$]*[^$\s])?\$|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
     let lastIdx = 0;
     let m;
     while ((m = pattern.exec(raw)) !== null) {
@@ -379,24 +451,13 @@
         }
       }
       if (m.index > lastIdx) {
-        target.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
+        appendPlainTextWithFileLinks(target, raw.slice(lastIdx, m.index));
       }
       if (token.startsWith("`")) {
         const inner = token.slice(1, -1);
         const ref = extractWorkspaceFileRef(inner);
         if (ref) {
-          const btn = el("button", {
-            type: "button",
-            className: "rich-inline-code rich-file-link",
-            text: inner,
-            title: `在右侧工作台打开 ${ref.path}`,
-          });
-          btn.addEventListener("click", () => {
-            if (typeof UI.openFileInCompanion === "function") {
-              UI.openFileInCompanion(ref.path, { line: ref.line });
-            }
-          });
-          target.appendChild(btn);
+          target.appendChild(buildFileLinkButton(inner, ref, "rich-inline-code rich-file-link"));
         } else {
           target.appendChild(el("code", { className: "rich-inline-code", text: inner }));
         }
@@ -430,7 +491,7 @@
       lastIdx = pattern.lastIndex;
     }
     if (lastIdx < raw.length) {
-      target.appendChild(document.createTextNode(raw.slice(lastIdx)));
+      appendPlainTextWithFileLinks(target, raw.slice(lastIdx));
     }
   }
 
@@ -449,11 +510,13 @@
     const ok =
       typeof UI.copyTextWithFallback === "function"
         ? await UI.copyTextWithFallback(text)
-        : await navigator.clipboard.writeText(text).then(() => true).catch(() => false);
+        : navigator.clipboard && typeof navigator.clipboard.writeText === "function"
+          ? await navigator.clipboard.writeText(text).then(() => true).catch(() => false)
+          : false;
     if (ok) {
-      flashCopyButton(btn, originalLabel);
-      if (toastMsg) showToast(toastMsg);
-    } else {
+      if (btn) flashCopyButton(btn, originalLabel);
+      if (toastMsg && typeof showToast === "function") showToast(toastMsg);
+    } else if (typeof showToast === "function") {
       showToast("复制失败", true);
     }
   }
@@ -1232,10 +1295,11 @@
             i += 1;
           }
           const table = el("table", { className: "rich-table" }, [el("thead", {}, [theadRow]), tbody]);
+          const colCount = Math.max(aligns.length, headerCells.length);
           const wrapper = el(
             "div",
             {
-              className: "table-wrapper",
+              className: colCount >= 4 ? "table-wrapper md-table-wide" : "table-wrapper",
               tabindex: "0",
               role: "region",
               "aria-label": "Markdown 数据表",
@@ -1339,7 +1403,276 @@
     flushLists(undefined);
   }
 
+  const incrementalRenderCache = new WeakMap();
+
+  function splitMarkdownBlocks(fullText) {
+    const raw = String(fullText || "").replace(/\r\n/g, "\n");
+    if (!raw.trim()) return [];
+    const lines = raw.split("\n");
+    const blocks = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const rawLine = lines[i].trimEnd();
+      const trimmed = rawLine.trim();
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      // Fenced code block (``` or ~~~)
+      const fenceOpen = /^(`{3,}|~{3,})([^\n]*)$/.exec(trimmed);
+      if (fenceOpen) {
+        const fenceChars = fenceOpen[1];
+        const fenceChar = fenceChars[0];
+        const fenceLen = fenceChars.length;
+        const lang = fenceOpen[2].trim().split(/\s+/)[0] || "";
+        const startIdx = i;
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length) {
+          const curTrimmed = lines[i].trim();
+          const closeMatch = new RegExp(`^${fenceChar}{${fenceLen},}$`).test(curTrimmed);
+          if (closeMatch) {
+            i += 1;
+            break;
+          }
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        blocks.push({
+          type: "code",
+          lang,
+          code: codeLines.join("\n"),
+          raw: lines.slice(startIdx, i).join("\n"),
+        });
+        continue;
+      }
+
+      // Display math block: $$ ... $$
+      if (trimmed.startsWith("$$")) {
+        const startIdx = i;
+        if (trimmed.endsWith("$$") && trimmed.length > 4) {
+          blocks.push({
+            type: "math",
+            expr: trimmed.slice(2, -2).trim(),
+            raw: lines[i],
+          });
+          i += 1;
+          continue;
+        }
+        const buf = [trimmed.slice(2)];
+        i += 1;
+        while (i < lines.length) {
+          const cur = lines[i].trimEnd();
+          const closeIdx = cur.indexOf("$$");
+          if (closeIdx !== -1) {
+            buf.push(cur.slice(0, closeIdx));
+            i += 1;
+            break;
+          }
+          buf.push(cur);
+          i += 1;
+        }
+        blocks.push({
+          type: "math",
+          expr: buf.join("\n").trim(),
+          raw: lines.slice(startIdx, i).join("\n"),
+        });
+        continue;
+      }
+
+      // GFM Table
+      if (rawLine.includes("|") && i + 1 < lines.length && lines[i + 1].includes("|")) {
+        const aligns = parseTableAlignment(lines[i + 1]);
+        if (aligns) {
+          const startIdx = i;
+          i += 2;
+          while (i < lines.length) {
+            const t = lines[i].trim();
+            if (!t || !lines[i].includes("|") || /^(`{3,}|~{3,})/.test(t) || t.startsWith("$$")) {
+              break;
+            }
+            i += 1;
+          }
+          blocks.push({
+            type: "table",
+            raw: lines.slice(startIdx, i).join("\n"),
+          });
+          continue;
+        }
+      }
+
+      // Heading
+      if (/^#{1,6}\s+/.test(trimmed)) {
+        blocks.push({
+          type: "heading",
+          raw: rawLine,
+        });
+        i += 1;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(rawLine)) {
+        blocks.push({
+          type: "hr",
+          raw: rawLine,
+        });
+        i += 1;
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith(">")) {
+        const startIdx = i;
+        i += 1;
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          i += 1;
+        }
+        blocks.push({
+          type: "quote",
+          raw: lines.slice(startIdx, i).join("\n"),
+        });
+        continue;
+      }
+
+      // List (UL / OL / nested / task list)
+      const expanded = rawLine.replace(/\t/g, "  ");
+      const firstListMatch = /^(\s*)([-*]|\d+\.)\s+/.exec(expanded);
+      if (firstListMatch) {
+        const startIdx = i;
+        const rootIndent = firstListMatch[1].length;
+        const rootTag = firstListMatch[2] === "-" || firstListMatch[2] === "*" ? "ul" : "ol";
+        i += 1;
+        while (i < lines.length) {
+          const curRaw = lines[i].trimEnd();
+          if (!curRaw.trim()) break;
+          const curExp = curRaw.replace(/\t/g, "  ");
+          const lm = /^(\s*)([-*]|\d+\.)\s+/.exec(curExp);
+          if (!lm) break;
+          const curIndent = lm[1].length;
+          const curTag = lm[2] === "-" || lm[2] === "*" ? "ul" : "ol";
+          if (curIndent <= rootIndent && curTag !== rootTag) break;
+          i += 1;
+        }
+        blocks.push({
+          type: "list",
+          raw: lines.slice(startIdx, i).join("\n"),
+        });
+        continue;
+      }
+
+      // Paragraph (consecutive plain lines until blank line or another block opener)
+      const startIdx = i;
+      i += 1;
+      while (i < lines.length) {
+        const nextRaw = lines[i].trimEnd();
+        const nextTrim = nextRaw.trim();
+        if (!nextTrim) break;
+        if (
+          /^(`{3,}|~{3,})/.test(nextTrim) ||
+          nextTrim.startsWith("$$") ||
+          /^#{1,6}\s+/.test(nextTrim) ||
+          /^\s*(?:---|\*\*\*|___)\s*$/.test(nextRaw) ||
+          nextTrim.startsWith(">") ||
+          /^(\s*)([-*]|\d+\.)\s+/.test(nextRaw.replace(/\t/g, "  "))
+        ) {
+          break;
+        }
+        if (nextRaw.includes("|") && i + 1 < lines.length && lines[i + 1].includes("|") && parseTableAlignment(lines[i + 1])) {
+          break;
+        }
+        i += 1;
+      }
+      blocks.push({
+        type: "paragraph",
+        raw: lines.slice(startIdx, i).join("\n"),
+      });
+    }
+
+    return blocks;
+  }
+
+  function renderMarkdownBlock(block) {
+    if (block.type === "code") {
+      return buildCodeBlock(block.lang || "", block.code || "");
+    }
+    if (block.type === "math") {
+      return buildMathNode(block.expr || "", true);
+    }
+    if (block.type === "paragraph") {
+      const p = el("p", { className: "rich-p" });
+      const pLines = String(block.raw || "").split("\n");
+      pLines.forEach((line, idx) => {
+        if (idx > 0) p.appendChild(document.createElement("br"));
+        appendInlineRich(p, line.trim());
+      });
+      return p;
+    }
+    const scratch = document.createElement("div");
+    renderPlainBlocks(scratch, block.raw);
+    if (scratch.childNodes.length === 1) {
+      return scratch.firstChild;
+    }
+    const wrapper = el("div", { className: "md-block" });
+    while (scratch.firstChild) {
+      wrapper.appendChild(scratch.firstChild);
+    }
+    return wrapper;
+  }
+
+  function renderRichTextIncremental(container, fullText) {
+    if (!container) return;
+    const raw = String(fullText || "");
+    const parsedBlocks = splitMarkdownBlocks(raw);
+    if (!parsedBlocks.length) {
+      container.replaceChildren();
+      incrementalRenderCache.set(container, { blocks: [] });
+      return;
+    }
+
+    const cached = incrementalRenderCache.get(container) || { blocks: [] };
+    const freezeLimit = Math.max(0, parsedBlocks.length - 2);
+    const nextBlocks = [];
+
+    for (let i = 0; i < parsedBlocks.length; i += 1) {
+      const blk = parsedBlocks[i];
+      const key = `${blk.type}\0${blk.raw}`;
+      const prev = i < cached.blocks.length ? cached.blocks[i] : null;
+      const existingChild = container.childNodes[i] || null;
+
+      if (
+        i < freezeLimit &&
+        prev &&
+        prev.key === key &&
+        prev.node &&
+        prev.node.parentNode === container &&
+        existingChild === prev.node
+      ) {
+        nextBlocks.push(prev);
+        continue;
+      }
+
+      const node = renderMarkdownBlock(blk);
+      if (existingChild) {
+        container.replaceChild(node, existingChild);
+      } else {
+        container.appendChild(node);
+      }
+      nextBlocks.push({ key, node });
+    }
+
+    while (container.childNodes.length > nextBlocks.length) {
+      container.removeChild(container.lastChild);
+    }
+
+    incrementalRenderCache.set(container, { blocks: nextBlocks });
+  }
+
   function renderRichText(container, text) {
+    incrementalRenderCache.delete(container);
     container.replaceChildren();
     const raw = String(text || "");
     const fence = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
@@ -1364,6 +1697,8 @@
     copyCardText,
     buildCodeBlock,
     renderPlainBlocks,
+    splitMarkdownBlocks,
+    renderRichTextIncremental,
     renderRichText,
   });
 })();
