@@ -1102,3 +1102,128 @@ html[data-mode="studio"][data-empty="false"] .welcome-hero {
   color: var(--ink);
   text-align: center;
 }
+
+/* First-Run Onboarding Wizard */
+.onboarding-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(86vh, 680px);
+}
+
+.onboarding-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.onboarding-steps {
+  display: flex;
+  gap: 6px;
+}
+
+.onboarding-step-pill {
+  flex: 1;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  color: var(--ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.onboarding-step-pill.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.onboarding-step-pill.is-done {
+  color: var(--ok);
+}
+
+.onboarding-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.onboarding-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.onboarding-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.onboarding-inline-actions,
+.onboarding-footer,
+.onboarding-nav-right,
+.onboarding-vault-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.onboarding-footer {
+  justify-content: space-between;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+}
+
+.onboarding-vault-label,
+.onboarding-subhead,
+.onboarding-divider {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.onboarding-local-list,
+.onboarding-perm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.onboarding-option-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.onboarding-option-card.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.onboarding-option-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.onboarding-option-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.onboarding-status {
+  font-size: 12px;
+  color: var(--ok);
+}
+
+.onboarding-status.is-error {
+  color: var(--err);
+}
