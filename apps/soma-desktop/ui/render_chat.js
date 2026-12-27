@@ -90,11 +90,22 @@
       techNode,
     ]);
     card.dataset.rawText = String(item.body || "");
+    card._feedItem = {
+      kind: item.kind,
+      title: item.title,
+      time: item.time,
+      body: item.body,
+      metaItems: Array.isArray(item.metaItems) ? item.metaItems.slice() : [],
+      rich: item.rich !== false,
+      isTechLog: Boolean(item.isTechLog),
+    };
     const actionsNode = buildFeedActions(card, item);
     if (actionsNode) card.appendChild(actionsNode);
     return card;
   }
 
+  const HOT_WINDOW_CARDS = 24;
+  const HYDRATE_CHUNK_SIZE = 20;
   const DEFERRED_KEEP_LIVE_CARDS = 6;
 
   function setUntilFoundHidden(node, collapsed) {
@@ -195,33 +206,196 @@
     return isOlderTurnsBucket(first) ? first : null;
   }
 
+  function extractFeedItemSpec(node) {
+    if (node && node._feedItem) {
+      const src = node._feedItem;
+      return {
+        kind: src.kind,
+        title: src.title,
+        time: src.time,
+        body: src.body,
+        metaItems: Array.isArray(src.metaItems) ? src.metaItems.slice() : [],
+        rich: src.rich !== false,
+        isTechLog: Boolean(src.isTechLog),
+      };
+    }
+    let kind = "system";
+    if (node && node.classList) {
+      for (const cls of node.classList) {
+        if (cls.startsWith("kind-")) {
+          kind = cls.slice(5);
+          break;
+        }
+      }
+    }
+    const titleNode = node ? node.querySelector(".feed-title") : null;
+    const timeNode = node ? node.querySelector(".feed-time") : null;
+    const bodyNode = node ? node.querySelector(".feed-body") : null;
+    const metaNodes = node ? node.querySelectorAll(".tech-details-body span") : [];
+    const metaItems = [];
+    for (let i = 0; i < metaNodes.length; i += 1) {
+      const txt = metaNodes[i].textContent || "";
+      if (txt) metaItems.push(txt);
+    }
+    const body =
+      node && node.dataset && node.dataset.rawText !== undefined
+        ? node.dataset.rawText
+        : bodyNode
+          ? bodyNode.textContent || ""
+          : node
+            ? node.textContent || ""
+            : "";
+    return {
+      kind,
+      title: titleNode ? titleNode.textContent || "" : "",
+      time: timeNode ? timeNode.textContent || "" : nowTime(),
+      body,
+      metaItems,
+      rich: kind === "turn" || kind === "plan",
+      isTechLog: Boolean(node && node.classList && node.classList.contains("is-tech-log")),
+    };
+  }
+
   function updateOlderTurnsBucketLabel(bucket) {
-    if (!bucket || !bucket._toggleBtn || !bucket._list) return;
-    const count = bucket._list.children.length;
+    if (!bucket || !bucket._list) return;
+    const detachedCount = Array.isArray(bucket._detachedItems) ? bucket._detachedItems.length : 0;
+    const hydratedCount = bucket._list.children.length;
+    const totalCount = detachedCount + hydratedCount;
     const isOpen = bucket._controller ? bucket._controller.isOpen() : false;
-    bucket._toggleBtn.textContent = isOpen
-      ? `收起更早 ${count} 条消息`
-      : `展开更早 ${count} 条消息`;
-    bucket.dataset.foldedCount = String(count);
+
+    bucket.dataset.detachedCount = String(detachedCount);
+    bucket.dataset.foldedCount = String(totalCount);
+
+    if (bucket._statusLabel) {
+      if (detachedCount > 0) {
+        bucket._statusLabel.textContent = `已折叠更早 ${detachedCount} 条消息（未挂载 DOM，按需加载）`;
+      } else if (hydratedCount > 0) {
+        bucket._statusLabel.textContent = `已展开更早 ${hydratedCount} 条历史消息`;
+      } else {
+        bucket._statusLabel.textContent = "暂无更早历史消息";
+      }
+    }
+
+    if (bucket._loadMoreBtn) {
+      const nextChunk = Math.min(HYDRATE_CHUNK_SIZE, detachedCount);
+      bucket._loadMoreBtn.textContent = `加载更早 ${nextChunk} 条`;
+      bucket._loadMoreBtn.classList.toggle("is-hidden", detachedCount === 0);
+    }
+
+    if (bucket._expandAllBtn) {
+      bucket._expandAllBtn.textContent = "全部展开";
+      bucket._expandAllBtn.classList.toggle("is-hidden", detachedCount === 0);
+    }
+
+    if (bucket._toggleBtn) {
+      bucket._toggleBtn.classList.toggle("is-hidden", hydratedCount === 0);
+      bucket._toggleBtn.textContent = isOpen
+        ? `收起已加载 ${hydratedCount} 条`
+        : `展开已加载 ${hydratedCount} 条`;
+    }
+  }
+
+  function hydrateDetachedItems(stream, bucket, maxItems) {
+    if (!stream || !bucket || !Array.isArray(bucket._detachedItems) || !bucket._list) return 0;
+    const remaining = bucket._detachedItems.length;
+    if (remaining === 0) return 0;
+    const take = Math.min(maxItems, remaining);
+    const prevScrollHeight = stream.scrollHeight;
+    const items = bucket._detachedItems.splice(remaining - take, take);
+    const frag = document.createDocumentFragment();
+    for (const spec of items) {
+      const card = buildFeedCard(spec);
+      card.classList.add("is-deferred-render");
+      frag.appendChild(card);
+    }
+    bucket._list.insertBefore(frag, bucket._list.firstElementChild);
+    if (bucket._controller && !bucket._controller.isOpen()) {
+      bucket._controller.setOpen(true);
+    }
+    updateOlderTurnsBucketLabel(bucket);
+    const heightDelta = stream.scrollHeight - prevScrollHeight;
+    if (heightDelta > 0) {
+      stream.scrollTop += heightDelta;
+    }
+    UI.updateDomCap();
+    return items.length;
+  }
+
+  function hydrateAllDetachedItems(stream, bucket) {
+    if (!stream || !bucket || !Array.isArray(bucket._detachedItems) || !bucket._list) return 0;
+    const total = bucket._detachedItems.length;
+    if (total === 0) return 0;
+    const prevScrollHeight = stream.scrollHeight;
+    let hydrated = 0;
+    while (bucket._detachedItems.length > 0) {
+      const remaining = bucket._detachedItems.length;
+      const take = Math.min(HYDRATE_CHUNK_SIZE, remaining);
+      const items = bucket._detachedItems.splice(remaining - take, take);
+      const frag = document.createDocumentFragment();
+      for (const spec of items) {
+        const card = buildFeedCard(spec);
+        card.classList.add("is-deferred-render");
+        frag.appendChild(card);
+      }
+      bucket._list.insertBefore(frag, bucket._list.firstElementChild);
+      hydrated += items.length;
+    }
+    if (bucket._controller && !bucket._controller.isOpen()) {
+      bucket._controller.setOpen(true);
+    }
+    updateOlderTurnsBucketLabel(bucket);
+    const heightDelta = stream.scrollHeight - prevScrollHeight;
+    if (heightDelta > 0) {
+      stream.scrollTop += heightDelta;
+    }
+    UI.updateDomCap();
+    return hydrated;
   }
 
   function ensureOlderTurnsBucket(stream) {
     const existing = getOlderTurnsBucket(stream);
-    if (existing) return existing;
+    if (existing) {
+      if (!Array.isArray(existing._detachedItems)) existing._detachedItems = [];
+      return existing;
+    }
+    const statusLabel = el("span", {
+      className: "older-turns-status",
+      text: "已折叠更早 0 条消息（未挂载 DOM，按需加载）",
+    });
+    const loadMoreBtn = el("button", {
+      type: "button",
+      className: "older-turns-btn is-hidden",
+      text: `加载更早 ${HYDRATE_CHUNK_SIZE} 条`,
+    });
+    const expandAllBtn = el("button", {
+      type: "button",
+      className: "older-turns-btn is-hidden",
+      text: "全部展开",
+    });
     const toggleBtn = el("button", {
       type: "button",
-      className: "older-turns-toggle",
-      text: "展开更早 0 条消息",
+      className: "older-turns-toggle is-hidden",
+      text: "展开已加载 0 条",
       "aria-expanded": "false",
     });
+    const actionsRow = el("div", { className: "older-turns-actions" }, [
+      loadMoreBtn,
+      expandAllBtn,
+    ]);
+    const barNode = el("div", { className: "older-turns-bar" }, [
+      statusLabel,
+      actionsRow,
+    ]);
     const listNode = el("div", { className: "older-turns-list" });
     const bucket = el(
       "section",
       {
         className: "older-turns-bucket",
         "data-older-turns-bucket": "true",
+        "data-detached-count": "0",
+        "data-folded-count": "0",
       },
-      [toggleBtn, listNode]
+      [barNode, toggleBtn, listNode]
     );
     const controller = attachUntilFoundCollapsible(toggleBtn, listNode, {
       expanded: false,
@@ -229,27 +403,41 @@
         updateOlderTurnsBucketLabel(bucket);
       },
     });
+    bucket._detachedItems = [];
+    bucket._statusLabel = statusLabel;
+    bucket._loadMoreBtn = loadMoreBtn;
+    bucket._expandAllBtn = expandAllBtn;
     bucket._toggleBtn = toggleBtn;
     bucket._list = listNode;
     bucket._controller = controller;
+
+    loadMoreBtn.addEventListener("click", () => {
+      hydrateDetachedItems(stream, bucket, HYDRATE_CHUNK_SIZE);
+    });
+    expandAllBtn.addEventListener("click", () => {
+      hydrateAllDetachedItems(stream, bucket);
+    });
+
     stream.insertBefore(bucket, stream.firstElementChild);
     return bucket;
   }
 
   function foldOverflowCards(stream) {
     if (!stream) return 0;
+    const liveCap = Math.min(MAX_DOM_CARDS, HOT_WINDOW_CARDS);
     const existingBucket = getOlderTurnsBucket(stream);
     let activeCount = stream.children.length - (existingBucket ? 1 : 0);
-    if (activeCount <= MAX_DOM_CARDS) return 0;
+    if (activeCount <= liveCap) return 0;
 
     const bucket = ensureOlderTurnsBucket(stream);
     let moved = 0;
-    while (activeCount > MAX_DOM_CARDS) {
+    while (activeCount > liveCap) {
       let oldest = stream.firstElementChild;
       if (oldest === bucket) oldest = bucket.nextElementSibling;
       if (!oldest) break;
-      oldest.classList.add("is-deferred-render");
-      bucket._list.appendChild(oldest);
+      const spec = extractFeedItemSpec(oldest);
+      bucket._detachedItems.push(spec);
+      oldest.remove();
       activeCount -= 1;
       moved += 1;
     }
@@ -388,20 +576,24 @@
     }
     if (typeof UI.resetTimelineState === "function") UI.resetTimelineState();
     state.hasConversation = false;
-    $("event-stream").replaceChildren();
+    const stream = $("event-stream");
+    if (stream) stream.replaceChildren();
     if (!detail) {
       UI.updateDomCap();
       UI.syncWelcomeVisibility(animate);
       return;
     }
-    appendFeed(
-      "system",
-      "SESSION READY",
-      `Connected to session '${detail.summary.session_id}' (${detail.summary.model_id} · ${detail.summary.provider_id}).`,
-      [`mode=${detail.summary.mode}`, `seq=${detail.summary.last_seq}`, `turns=${detail.summary.turn_count}`],
-      false,
-      true
-    );
+    const items = [
+      {
+        kind: "system",
+        title: "SESSION READY",
+        body: `Connected to session '${detail.summary.session_id}' (${detail.summary.model_id} · ${detail.summary.provider_id}).`,
+        metaItems: [`mode=${detail.summary.mode}`, `seq=${detail.summary.last_seq}`, `turns=${detail.summary.turn_count}`],
+        time: nowTime(),
+        rich: false,
+        isTechLog: true,
+      },
+    ];
     const records = page && Array.isArray(page.records) ? page.records : [];
     state.hasMore = Boolean(page && page.has_more);
     state.oldestSeq = page ? page.oldest_seq : null;
@@ -410,9 +602,35 @@
     for (const rec of records) {
       const item = recordToFeedItem(rec);
       if (item) {
-        appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich, Boolean(item.isTechLog));
+        items.push(item);
       }
     }
+    for (const item of items) {
+      state.feedItems.push(item);
+      if (!item.isTechLog) {
+        state.hasConversation = true;
+      }
+    }
+    const liveCap = Math.min(MAX_DOM_CARDS, HOT_WINDOW_CARDS);
+    const splitIdx = Math.max(0, items.length - liveCap);
+    const coldItems = splitIdx > 0 ? items.slice(0, splitIdx) : [];
+    const hotItems = items.slice(splitIdx);
+
+    if (stream) {
+      if (coldItems.length > 0) {
+        const bucket = ensureOlderTurnsBucket(stream);
+        bucket._detachedItems.push(...coldItems);
+        updateOlderTurnsBucketLabel(bucket);
+      }
+      const frag = document.createDocumentFragment();
+      for (const item of hotItems) {
+        frag.appendChild(buildFeedCard(item));
+      }
+      stream.appendChild(frag);
+      syncDeferredFeedCards(stream);
+      UI.scrollStreamToBottom(true);
+    }
+    UI.updateDomCap();
     UI.syncWelcomeVisibility(animate);
   }
 
@@ -428,28 +646,25 @@
       state.totalRecords = page.total_records;
       updatePagingBar();
       const stream = $("event-stream");
-      const existingBucket = getOlderTurnsBucket(stream);
-      if (existingBucket && existingBucket._list) {
-        const bucketAnchor = existingBucket._list.firstElementChild;
-        for (const rec of page.records || []) {
-          const item = recordToFeedItem(rec);
-          if (!item) continue;
-          const card = buildFeedCard(item);
-          card.classList.add("is-deferred-render");
-          existingBucket._list.insertBefore(card, bucketAnchor);
+      const olderItems = [];
+      for (const rec of page.records || []) {
+        const item = recordToFeedItem(rec);
+        if (!item) continue;
+        olderItems.push(item);
+        if (!item.isTechLog) {
+          state.hasConversation = true;
         }
-        updateOlderTurnsBucketLabel(existingBucket);
-      } else {
-        const anchor = stream.firstElementChild;
-        for (const rec of page.records || []) {
-          const item = recordToFeedItem(rec);
-          if (!item) continue;
-          const card = buildFeedCard(item);
-          stream.insertBefore(card, anchor);
-        }
-        foldOverflowCards(stream);
       }
-      syncDeferredFeedCards(stream);
+      if (olderItems.length > 0) {
+        state.feedItems.unshift(...olderItems);
+        if (stream) {
+          const bucket = ensureOlderTurnsBucket(stream);
+          bucket._detachedItems.unshift(...olderItems);
+          updateOlderTurnsBucketLabel(bucket);
+          syncDeferredFeedCards(stream);
+        }
+        UI.syncWelcomeVisibility(false);
+      }
       UI.updateDomCap();
     } catch (err) {
       showToast(`加载历史失败: ${err.message}`, true);

@@ -148,6 +148,12 @@ async function main() {
       const loadMs = performance.now() - tLoad0;
       const stream = document.getElementById("event-stream");
       const domNodes = stream ? stream.querySelectorAll("*").length : 0;
+      const bucket = stream ? stream.querySelector(".older-turns-bucket") : null;
+      const detachedCount =
+        bucket && Array.isArray(bucket._detachedItems)
+          ? bucket._detachedItems.length
+          : Number(bucket?.dataset?.detachedCount || 0);
+      const liveCards = stream ? stream.querySelectorAll(".feed-card").length : 0;
       const deltas = [];
       if (stream) {
         const maxScroll = Math.max(0, stream.scrollHeight - stream.clientHeight);
@@ -161,7 +167,16 @@ async function main() {
         }
       }
       const heap = performance.memory ? performance.memory.usedJSHeapSize : null;
-      return { sid, seedMs: Number(seedMs.toFixed(1)), loadMs: Number(loadMs.toFixed(1)), domNodes, deltas, heap };
+      return {
+        sid,
+        seedMs: Number(seedMs.toFixed(1)),
+        loadMs: Number(loadMs.toFixed(1)),
+        domNodes,
+        detachedCount,
+        liveCards,
+        deltas,
+        heap,
+      };
     }, turns);
 
     const out = {
@@ -170,6 +185,8 @@ async function main() {
       seedMs: seedRes.seedMs,
       loadMs: seedRes.loadMs,
       domNodes: seedRes.domNodes,
+      detachedCount: seedRes.detachedCount,
+      liveCards: seedRes.liveCards,
       p50Ms: percentile(seedRes.deltas, 0.5),
       p95Ms: percentile(seedRes.deltas, 0.95),
       maxMs: Number(Math.max(0, ...seedRes.deltas).toFixed(2)),
