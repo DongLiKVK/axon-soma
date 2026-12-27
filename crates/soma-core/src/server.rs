@@ -317,6 +317,47 @@ pub async fn route_bridge_request(
             Ok(todos) => json_response(StatusCode::OK, &todos),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "sessions", id, "context-meter"]) => match bridge.context_meter(id) {
+            Ok(meter) => json_response(StatusCode::OK, &meter),
+            Err(err) => error_response(err),
+        },
+        (Method::POST, ["v1", "sessions", id, "terminal", "write"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::TerminalWriteRequest>(req).await {
+                Ok(body) => match bridge.terminal_write(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "sessions", id, "terminal", "poll"]) => {
+            let offset = query_str
+                .split('&')
+                .find_map(|p| p.strip_prefix("offset="))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            match bridge.terminal_poll(id, offset) {
+                Ok(chunk) => json_response(StatusCode::OK, &chunk),
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "terminal", "resize"]) => {
+            let id = (*id).to_string();
+            match read_json::<crate::TerminalResizeRequest>(req).await {
+                Ok(body) => match bridge.terminal_resize(&id, body) {
+                    Ok(res) => json_response(StatusCode::OK, &res),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::POST, ["v1", "sessions", id, "terminal", "close"]) => {
+            match bridge.terminal_close(id) {
+                Ok(res) => json_response(StatusCode::OK, &res),
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "sessions", id, "ask-user"]) => {
             match bridge.pending_user_question(id) {
                 Ok(question) => json_response(StatusCode::OK, &question),

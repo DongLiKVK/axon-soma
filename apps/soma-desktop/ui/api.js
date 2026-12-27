@@ -251,8 +251,52 @@
     feedAnnotations: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/annotations/feed`, payload),
 
+    listTodos: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/todos`),
+    getPendingQuestion: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/ask-user`),
+    answerQuestion: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/ask-user/answer`,
+        payload
+      ),
+    compactSession: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
+        payload || {}
+      ),
+    getContextMeter: (sessionId) =>
+      requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/context-meter`),
+    terminalWrite: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/write`,
+        payload
+      ),
+    terminalPoll: (sessionId, offset) =>
+      requestJson(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/poll?offset=${encodeURIComponent(String(offset || 0))}`
+      ),
+    terminalResize: (sessionId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/resize`,
+        payload
+      ),
+    terminalClose: (sessionId) =>
+      requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/close`,
+        {}
+      ),
+
     connectSessionEvents: (sessionId, handlers) => {
-      const url = `/v1/sessions/${encodeURIComponent(sessionId)}/events`;
+      const cursor = handlers && Number(handlers.lastEventId || 0);
+      const qs = cursor > 0 ? `?last_event_id=${encodeURIComponent(String(Math.floor(cursor)))}` : "";
+      const url = `/v1/sessions/${encodeURIComponent(sessionId)}/events${qs}`;
       const es = new EventSource(url);
       es.addEventListener("open", () => {
         if (handlers.onOpen) handlers.onOpen();
@@ -263,7 +307,7 @@
       es.addEventListener("bridge", (ev) => {
         try {
           const parsed = JSON.parse(ev.data);
-          if (handlers.onEvent) handlers.onEvent(parsed);
+          if (handlers.onEvent) handlers.onEvent(parsed, ev.lastEventId || "");
         } catch (err) {
           if (handlers.onError) handlers.onError(err);
         }

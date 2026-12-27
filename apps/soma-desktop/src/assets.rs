@@ -29,6 +29,8 @@ const COMPANION_WORKSPACE_JS: &str = include_str!("../ui/companion_workspace.js"
 const COMPANION_TERMINAL_JS: &str = include_str!("../ui/companion_terminal.js");
 const COMPANION_SIDEBAR_JS: &str = include_str!("../ui/companion_sidebar.js");
 const COMMAND_PALETTE_JS: &str = include_str!("../ui/command_palette.js");
+const INLINE_WIDGETS_JS: &str = include_str!("../ui/inline_widgets.js");
+const PANEL_CONTEXT_METER_JS: &str = include_str!("../ui/panel_context_meter.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 const TITLEBAR_BLANK_SVG: &str =
@@ -126,6 +128,8 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/companion_terminal.js",
     "/companion_sidebar.js",
     "/command_palette.js",
+    "/inline_widgets.js",
+    "/panel_context_meter.js",
     "/app.js",
 ];
 
@@ -204,6 +208,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/command_palette.js" => Some((
             "application/javascript; charset=utf-8",
             COMMAND_PALETTE_JS.as_bytes(),
+        )),
+        "/inline_widgets.js" => Some((
+            "application/javascript; charset=utf-8",
+            INLINE_WIDGETS_JS.as_bytes(),
+        )),
+        "/panel_context_meter.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_CONTEXT_METER_JS.as_bytes(),
         )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),

@@ -1,5 +1,6 @@
 mod approvals;
 mod compaction;
+mod context_meter;
 mod doom_loop;
 mod local_subagent;
 mod memory_evolve;
@@ -11,6 +12,10 @@ mod tool_routing;
 mod tools;
 mod turn;
 
+pub use context_meter::{
+    DEFAULT_COMPACTION_THRESHOLD_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS, TerminalAckResponse,
+    TerminalResizeRequest, TerminalWriteRequest,
+};
 use doom_loop::{
     DoomLoopGuard, RoundCallRecord, build_denied_tool_exec, exec_output_error_sig,
     repeat_failure_recovery_hint, tool_args_sha256,
@@ -297,6 +302,7 @@ pub struct SessionBridge {
     pub(super) sandbox_fail_closed: RwLock<bool>,
     pub(super) managed_sandbox: RwLock<crate::sandbox::ManagedSandboxConfig>,
     pub(super) bg_processes: Arc<crate::process_manager::BackgroundProcessManager>,
+    pub(super) terminals: Arc<crate::pty_manager::SessionTerminalManager>,
     pub(super) auto_memory_recall: RwLock<crate::AutoMemoryRecallConfig>,
     pub(super) model_tiers: RwLock<BTreeMap<String, String>>,
     pub(super) lsp_diagnostics: RwLock<Vec<crate::LspDiagnosticItem>>,
@@ -553,6 +559,7 @@ impl SessionBridge {
             sandbox_fail_closed: RwLock::new(sandbox_fail_closed),
             managed_sandbox: RwLock::new(managed_sandbox),
             bg_processes: Arc::new(crate::process_manager::BackgroundProcessManager::new()),
+            terminals: Arc::new(crate::pty_manager::SessionTerminalManager::new()),
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
             lsp_diagnostics: RwLock::new(Vec::new()),
