@@ -437,13 +437,18 @@ async function main() {
       const urlInput = page.locator("#companion-browser-url");
       const goBtn = page.locator("#companion-browser-form button[type=\"submit\"]");
 
-      // Same-origin URL check.
+      // Same-origin URL must be blocked by self-origin guard (T2) + X-Frame-Options (T1).
       await urlInput.fill(`${baseUrl}/health`);
       await goBtn.click();
       await page.waitForFunction(
         () => {
+          const toast = document.getElementById("studio-toast");
           const frame = document.getElementById("companion-browser-frame");
-          return Boolean(frame && frame.getAttribute("src") && frame.getAttribute("src").includes("/health"));
+          const src = frame ? frame.getAttribute("src") || "" : "";
+          return (
+            Boolean(toast && (toast.textContent || "").includes("禁止嵌套 Soma 自身页面")) &&
+            !src.includes("/health")
+          );
         },
         { timeout: 5000 }
       );
@@ -478,7 +483,7 @@ async function main() {
       await page.locator("#btn-close-companion").click();
       await page.waitForSelector("#companion-sidebar.is-collapsed", { state: "attached", timeout: 5000 });
       await waitForZeroErrors(pageErrors, consoleErrors, "Check 3");
-      logPass(3, "右侧辅助栏（浏览器/插件/等待中）展开、同源与合法 loopback 预览均正常");
+      logPass(3, "右侧辅助栏（浏览器/插件/等待中）展开、同源拦截与合法 loopback 预览均正常");
     } else {
       await page.waitForSelector("#right-drawer:not(.is-collapsed)", { timeout: 5000 });
       await page.locator("[data-drawer-tab=\"extensions\"]").click();
