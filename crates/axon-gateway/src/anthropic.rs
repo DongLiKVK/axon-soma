@@ -171,6 +171,7 @@ struct AnthropicAccum {
     stop_reason: Option<String>,
     usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingAnthropicToolCall>,
+    message_stopped: bool,
 }
 
 impl GatewayClient {
@@ -318,6 +319,12 @@ impl GatewayClient {
                             &mut emitted_any_delta,
                             &mut on_event,
                         )?;
+                        if acc.message_stopped {
+                            break;
+                        }
+                    }
+                    if acc.message_stopped {
+                        break;
                     }
                 }
             }
@@ -326,7 +333,9 @@ impl GatewayClient {
                 continue;
             }
 
-            if let Some(sse) = decoder.finish()? {
+            if !acc.message_stopped
+                && let Some(sse) = decoder.finish()?
+            {
                 apply_anthropic_sse_event(
                     sse.event.as_deref(),
                     &sse.data,
@@ -455,6 +464,14 @@ fn build_anthropic_messages_payload(
     let mut messages: Vec<AnthropicMessage> = Vec::new();
     let mut last_cacheable_system_idx: Option<usize> = None;
     let mut cacheable_msg_targets: Vec<(usize, usize)> = Vec::new();
+    let mut push_cacheable = |is_stable: bool, msgs: &[AnthropicMessage]| {
+        if is_stable
+            && let Some(last) = msgs.last()
+            && !last.content.is_empty()
+        {
+            cacheable_msg_targets.push((msgs.len() - 1, last.content.len() - 1));
+        }
+    };
 
     for (idx, seg) in canonical_all.iter().enumerate() {
         let is_stable = idx < stable_count;
@@ -499,13 +516,7 @@ fn build_anthropic_messages_payload(
                 }
                 if !blocks.is_empty() {
                     push_or_merge_message(&mut messages, "assistant", blocks);
-                    if is_stable
-                        && let Some(last_msg) = messages.last()
-                        && !last_msg.content.is_empty()
-                    {
-                        cacheable_msg_targets
-                            .push((messages.len() - 1, last_msg.content.len() - 1));
-                    }
+                    push_cacheable(is_stable, &messages);
                 }
             }
             SegmentKind::ToolOutput => {
@@ -521,13 +532,7 @@ fn build_anthropic_messages_payload(
                             cache_control: None,
                         }],
                     );
-                    if is_stable
-                        && let Some(last_msg) = messages.last()
-                        && !last_msg.content.is_empty()
-                    {
-                        cacheable_msg_targets
-                            .push((messages.len() - 1, last_msg.content.len() - 1));
-                    }
+                    push_cacheable(is_stable, &messages);
                 } else if !seg.content.is_empty() {
                     push_or_merge_message(
                         &mut messages,
@@ -537,13 +542,7 @@ fn build_anthropic_messages_payload(
                             cache_control: None,
                         }],
                     );
-                    if is_stable
-                        && let Some(last_msg) = messages.last()
-                        && !last_msg.content.is_empty()
-                    {
-                        cacheable_msg_targets
-                            .push((messages.len() - 1, last_msg.content.len() - 1));
-                    }
+                    push_cacheable(is_stable, &messages);
                 }
             }
             SegmentKind::UserMessage
@@ -571,13 +570,7 @@ fn build_anthropic_messages_payload(
                 }
                 if !blocks.is_empty() {
                     push_or_merge_message(&mut messages, "user", blocks);
-                    if is_stable
-                        && let Some(last_msg) = messages.last()
-                        && !last_msg.content.is_empty()
-                    {
-                        cacheable_msg_targets
-                            .push((messages.len() - 1, last_msg.content.len() - 1));
-                    }
+                    push_cacheable(is_stable, &messages);
                 }
             }
         }
@@ -756,7 +749,6 @@ where
                         "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
                     )));
                 }
-                *emitted_any_delta = true;
                 let entry = acc.tool_calls.entry(index).or_default();
                 if let Some(id) = block.get("id").and_then(Value::as_str)
                     && !id.is_empty()
@@ -812,7 +804,6 @@ where
                                     "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
                                 )));
                             }
-                            *emitted_any_delta = true;
                             let pending = acc.tool_calls.entry(index).or_default();
                             pending.input_buf.push_str(partial);
                         }
@@ -845,7 +836,8 @@ where
                 "anthropic stream error: {msg}"
             )));
         }
-        "message_stop" | "ping" | "content_block_stop" => {}
+        "message_stop" => acc.message_stopped = true,
+        "ping" | "content_block_stop" => {}
         _ => {}
     }
 

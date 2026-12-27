@@ -1678,3 +1678,178 @@ fn sse_decoder_default_uses_non_zero_cap_and_extract_reasoning_tokens_is_strict(
     };
     assert_eq!(extract_reasoning_tokens(&r_none), None);
 }
+
+#[tokio::test]
+async fn anthropic_tool_use_mid_stream_timeout_retries_and_recovers() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits_conn = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let attempt = hits_conn.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if attempt == 0 {
+                    let partial = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"deepseek-chat\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pa\"}}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                        partial.len(),
+                        partial
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    let full = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"deepseek-chat\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        full.len(),
+                        full
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                }
+            });
+        }
+    });
+
+    let mut c = cfg(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    );
+    c.timeout_ms = 150;
+    let client = GatewayClient::new(c)
+        .expect("client")
+        .with_retry_policy(fast_retry(2));
+    let mut events_seen = 0usize;
+    let resp = client
+        .send_anthropic_messages_stream_cancellable(&mk_req(&[]), None, |_| {
+            events_seen += 1;
+        })
+        .await
+        .expect("tool_use mid-stream timeout should retry and recover");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].tool_name, "read_file");
+    assert_eq!(resp.tool_calls[0].call_id, "call_2");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(events_seen, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn anthropic_tool_use_mid_stream_drop_retries_and_recovers() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let attempt = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            if attempt == 0 {
+                let partial = concat!(
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_drop\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"p\"}}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                    partial.len(),
+                    partial
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+            } else {
+                let full = concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"deepseek-chat\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_ok\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    full.len(),
+                    full
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        }
+    });
+
+    let client = GatewayClient::new(cfg(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client")
+    .with_retry_policy(fast_retry(2));
+    let resp = client
+        .send_anthropic_messages_stream_cancellable(&mk_req(&[]), None, |_| {})
+        .await
+        .expect("tool_use mid-stream drop should retry and recover");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].call_id, "call_ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn anthropic_message_stop_completes_without_waiting_for_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let sse = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"deepseek-chat\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            // Hold TCP open without chunked terminator or EOF.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+
+    let mut c = cfg(
+        format!("http://{addr}"),
+        UsageProvenance::SimulatedMockServer,
+    );
+    c.timeout_ms = 300;
+    let client = GatewayClient::new(c)
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+    let started = Instant::now();
+    let resp = client
+        .send_anthropic_messages_stream_cancellable(&mk_req(&[]), None, |_| {})
+        .await
+        .expect("message_stop must complete stream without waiting for EOF");
+    assert_eq!(resp.output_text, "done");
+    assert_eq!(resp.finish_reason.as_deref(), Some("end_turn"));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    server.abort();
+}

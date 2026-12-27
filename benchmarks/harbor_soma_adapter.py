@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -261,30 +262,90 @@ def _resolve_verify_command(verify_cmd: str) -> str:
     return resolved
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Best-effort forceful termination of a subprocess and all of its descendants."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_process_with_tree_kill(
+    cmd: Any,
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    shell: bool = False,
+    stdin_text: str | None = None,
+    timeout_secs: float = 60.0,
+) -> tuple[int, str, str, bool]:
+    """Run a subprocess in its own process group and kill the full tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "shell": shell,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
+    if env is not None:
+        popen_kwargs["env"] = env
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        try:
+            out, err = proc.communicate(input=stdin_text, timeout=timeout_secs)
+            return proc.returncode, out or "", err or "", False
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out, err = "", ""
+            return -1, out or "", err or "", True
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 def _run_verify_command(verify_cmd: str, workspace: Path, timeout_secs: int) -> dict[str, Any]:
     started = time.monotonic()
     effective_cmd = _resolve_verify_command(verify_cmd)
-    try:
-        proc = subprocess.run(
-            effective_cmd,
-            cwd=str(workspace),
-            shell=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(10, min(timeout_secs, 120)),
-        )
-        return {
-            "command": verify_cmd,
-            "effective_command": effective_cmd,
-            "exit_code": proc.returncode,
-            "passed": proc.returncode == 0,
-            "stdout": proc.stdout[-4000:],
-            "stderr": proc.stderr[-4000:],
-            "wall_clock_ms": int((time.monotonic() - started) * 1000),
-        }
-    except subprocess.TimeoutExpired:
+    rc, out, err, timed_out = _run_process_with_tree_kill(
+        effective_cmd,
+        cwd=workspace,
+        shell=True,
+        timeout_secs=max(1, min(timeout_secs, 120)),
+    )
+    if timed_out:
         return {
             "command": verify_cmd,
             "effective_command": effective_cmd,
@@ -294,6 +355,15 @@ def _run_verify_command(verify_cmd: str, workspace: Path, timeout_secs: int) -> 
             "stderr": "verify command timed out",
             "wall_clock_ms": int((time.monotonic() - started) * 1000),
         }
+    return {
+        "command": verify_cmd,
+        "effective_command": effective_cmd,
+        "exit_code": rc,
+        "passed": rc == 0,
+        "stdout": out[-4000:],
+        "stderr": err[-4000:],
+        "wall_clock_ms": int((time.monotonic() - started) * 1000),
+    }
 
 
 def run_harbor_task(
@@ -360,23 +430,16 @@ def run_harbor_task(
         isolated_cfg_path = Path(isolated_cfg_ctx.name) if isolated_cfg_ctx else None
         env = _build_env(extra_env, isolate_env, isolated_cfg_path)
         started = time.monotonic()
-        try:
-            proc = subprocess.run(
-                cmd,
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_secs + 30,
-            )
-            exit_code = proc.returncode
-            raw_stdout = proc.stdout
-            raw_stderr = proc.stderr
-        except subprocess.TimeoutExpired as exc:
+        rc, raw_stdout, raw_stderr, timed_out = _run_process_with_tree_kill(
+            cmd,
+            env=env,
+            timeout_secs=timeout_secs + 30,
+        )
+        if timed_out:
             exit_code = 3
-            raw_stdout = exc.stdout if isinstance(exc.stdout, str) else ""
             raw_stderr = f"adapter subprocess timeout after {timeout_secs + 30}s"
+        else:
+            exit_code = rc
         adapter_wall_clock_ms = int((time.monotonic() - started) * 1000)
     finally:
         if isolated_cfg_ctx is not None:

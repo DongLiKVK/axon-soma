@@ -247,6 +247,62 @@ class MultiHarnessArenaTests(unittest.TestCase):
                 self.assertIsNone(captured[0]["max_rounds"])
                 self.assertIsNone(captured[1]["max_rounds"])
 
+    def test_verify_command_timeout_kills_grandchild_without_pipe_deadlock(self) -> None:
+        import os
+        import time
+
+        def _is_pid_alive(pid: int) -> bool:
+            if os.name == "nt":
+                import ctypes
+
+                process_query_limited_information = 0x1000
+                still_active = 259
+                handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, pid)
+                if not handle:
+                    return False
+                try:
+                    code = ctypes.c_ulong()
+                    ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                    return bool(ok and code.value == still_active)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pid_file = root / "grandchild.pid"
+            script = root / "_hang_verify.py"
+            script.write_text(
+                "\n".join(
+                    [
+                        "import subprocess, sys, pathlib",
+                        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])",
+                        f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')",
+                        "p.wait()",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            started = time.monotonic()
+            res = multi_harness_arena._run_verify_command("{python} _hang_verify.py", root, timeout_secs=2)
+            elapsed = time.monotonic() - started
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["exit_code"], -1)
+            self.assertIn("timed out", res["stderr"])
+            self.assertLess(elapsed, 8.0)
+            self.assertTrue(pid_file.exists(), "grandchild pid file was not written before timeout")
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 2.0
+            while _is_pid_alive(grandchild_pid) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(_is_pid_alive(grandchild_pid), f"grandchild PID {grandchild_pid} leaked after timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from harbor_soma_adapter import (  # noqa: E402
+    _run_process_with_tree_kill,
     _run_verify_command,
     find_soma_binary,
     inject_hidden_verify,
@@ -411,26 +412,17 @@ def _run_subprocess(
     timeout_secs: int,
 ) -> tuple[int, str, str, int]:
     started = time.monotonic()
-    try:
-        run_kwargs: dict[str, Any] = {
-            "cwd": str(cwd),
-            "env": env,
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": timeout_secs,
-        }
-        if stdin_text is None:
-            run_kwargs["stdin"] = subprocess.DEVNULL
-        else:
-            run_kwargs["input"] = stdin_text
-        proc = subprocess.run(cmd, **run_kwargs)
-        return proc.returncode, proc.stdout or "", proc.stderr or "", int((time.monotonic() - started) * 1000)
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr if isinstance(exc.stderr, str) else "") + f"\ntimeout after {timeout_secs}s"
-        return 3, out, err, int((time.monotonic() - started) * 1000)
+    rc, out, err, timed_out = _run_process_with_tree_kill(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin_text=stdin_text,
+        timeout_secs=timeout_secs,
+    )
+    wall_ms = int((time.monotonic() - started) * 1000)
+    if timed_out:
+        return 3, out, err + f"\ntimeout after {timeout_secs}s", wall_ms
+    return rc, out, err, wall_ms
 
 
 def _run_dsh_task(
