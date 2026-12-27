@@ -129,21 +129,7 @@ impl SessionBridge {
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
                     if let Some(items) = res.get("ready").and_then(serde_json::Value::as_array) {
-                        for item in items {
-                            let jid = item
-                                .get("jobId")
-                                .or_else(|| item.get("job_id"))
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unknown")
-                                .to_string();
-                            let st = item
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("completed")
-                                .to_string();
-                            self.update_remote_job_tracking(session_id, &jid, &st, item);
-                            ready.push(item.clone());
-                        }
+                        ready.extend(self.process_remote_wait_ready(session_id, items));
                     }
                     if let Some(items) = res.get("pending").and_then(serde_json::Value::as_array) {
                         pending = items
@@ -183,21 +169,7 @@ impl SessionBridge {
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
                     if let Some(items) = res.get("ready").and_then(serde_json::Value::as_array) {
-                        for item in items {
-                            let jid = item
-                                .get("jobId")
-                                .or_else(|| item.get("job_id"))
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unknown")
-                                .to_string();
-                            let st = item
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("completed")
-                                .to_string();
-                            self.update_remote_job_tracking(session_id, &jid, &st, item);
-                            r_remote.push(item.clone());
-                        }
+                        r_remote.extend(self.process_remote_wait_ready(session_id, items));
                     }
                     if let Some(items) = res.get("pending").and_then(serde_json::Value::as_array) {
                         p_remote = items
@@ -251,5 +223,34 @@ impl SessionBridge {
             duration_ms: 0,
             sandbox_probe: None,
         })
+    }
+
+    fn process_remote_wait_ready(
+        &self,
+        session_id: &str,
+        items: &[serde_json::Value],
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let jid = item
+                .get("jobId")
+                .or_else(|| item.get("job_id"))
+                .or_else(|| {
+                    item.get("job")
+                        .and_then(|j| j.get("jobId").or_else(|| j.get("job_id")))
+                })
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let st = item
+                .get("status")
+                .or_else(|| item.get("job").and_then(|j| j.get("status")))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("completed")
+                .to_string();
+            self.update_remote_job_tracking(session_id, &jid, &st, item);
+            out.push(item.clone());
+        }
+        out
     }
 }
