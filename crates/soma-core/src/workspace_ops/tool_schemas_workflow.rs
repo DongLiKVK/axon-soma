@@ -166,7 +166,7 @@ pub(super) fn workflow_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "glob_files".to_string(),
-                description: "Find files by glob pattern.".to_string(),
+                description: "Find by glob.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",

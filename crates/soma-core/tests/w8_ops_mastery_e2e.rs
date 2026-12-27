@@ -2596,3 +2596,165 @@ async fn w11_01_multi_round_large_tool_outputs_no_premature_compaction_or_double
     }
     srv.abort();
 }
+
+#[tokio::test]
+async fn w12_01_edit_file_multi_hunk_schema_and_large_repo_batching() {
+    let make_call = |call_id: &str, name: &str, args: Value| {
+        let args_str = serde_json::to_string(&args).expect("args");
+        let escaped = serde_json::to_string(&args_str).expect("escaped");
+        format!(
+            "data: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{escaped}}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"1\",\"model\":\"mock-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":10}}}}\n\ndata: [DONE]\n\n"
+        )
+    };
+    let make_stop = |text: &str| {
+        format!(
+            "data: {{\"model\":\"mock-model\",\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":120,\"completion_tokens\":5}}}}\n\ndata: [DONE]\n\n"
+        )
+    };
+
+    // 1. Small workspace (2 files): Auto -> Minimal omits LARGE_REPO_DISCIPLINE_SUFFIX,
+    //    exposes edit_file.edits[] schema, performs atomic multi-hunk edit + atomic rollback,
+    //    and delivers untruncated L{n} line numbers on multi-match error.
+    let ws_small = tempdir().expect("ws_small");
+    let orig = "fn a() { let dup = 1; }\nfn b() { let dup = 1; }\nfn c() { let keep = 2; }\n";
+    fs::write(ws_small.path().join("lib.rs"), orig).expect("write lib.rs");
+    fs::write(ws_small.path().join("README.md"), "# small\n").expect("write readme");
+
+    let data_small = tempdir().expect("data_small");
+    let (url_s, cap_s, srv_s) = spawn_mock_openai(vec![
+        // Round 1: atomic multi-hunk edit where hunk[1] fails -> must rollback disk untouched
+        make_call(
+            "c_fail_atomic",
+            "edit_file",
+            json!({
+                "path": "lib.rs",
+                "edits": [
+                    { "old_str": "let keep = 2;", "new_str": "let keep = 99;" },
+                    { "old_str": "DOES_NOT_EXIST", "new_str": "X" }
+                ]
+            }),
+        ),
+        // Round 2: ambiguous multi-match -> must surface L1 & L2 previews to LLM
+        make_call(
+            "c_ambig",
+            "edit_file",
+            json!({ "path": "lib.rs", "old_str": "let dup = 1;", "new_str": "let dup = 3;" }),
+        ),
+        // Round 3: valid atomic multi-hunk edit with start_line/end_line
+        make_call(
+            "c_ok_batch",
+            "edit_file",
+            json!({
+                "path": "lib.rs",
+                "edits": [
+                    { "old_str": "let dup = 1;", "new_str": "let dup = 10;", "start_line": 1, "end_line": 1 },
+                    { "old_str": "let keep = 2;", "new_str": "let keep = 20;" }
+                ]
+            }),
+        ),
+        make_stop("done small"),
+    ])
+    .await;
+
+    let bridge_s = open_bridge(data_small.path(), ws_small.path(), &url_s);
+    bridge_s.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge_s, "w12-small");
+    bridge_s
+        .set_permission_mode("w12-small", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let out_s = bridge_s
+        .submit_turn(
+            "w12-small",
+            SubmitTurnRequest {
+                content: "batch edit lib.rs".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(6),
+                timestamp_ms: 10_000,
+            },
+        )
+        .await
+        .expect("w12 small turn");
+    assert_eq!(out_s.output_text.as_deref(), Some("done small"));
+    let updated = fs::read_to_string(ws_small.path().join("lib.rs")).expect("read updated");
+    assert_eq!(
+        updated, "fn a() { let dup = 10; }\nfn b() { let dup = 1; }\nfn c() { let keep = 20; }\n",
+        "multi-hunk edit_file must apply both hunks cleanly and rollback failed batch"
+    );
+    {
+        let reqs = cap_s.lock();
+        let sys_small = reqs[0].1["messages"][0]["content"]
+            .as_str()
+            .expect("sys str");
+        assert!(sys_small.contains("edit_file` (supports `edits[]`)"));
+        assert!(!sys_small.contains("Large-repo focus"));
+        assert!(!sys_small.contains("Fail-all verification"));
+
+        let tools_arr = reqs[0].1["tools"].as_array().expect("tools array");
+        assert_eq!(tools_arr.len(), 4, "Minimal4 must expose 4 tools");
+        let edit_tool = tools_arr
+            .iter()
+            .find(|t| t["function"]["name"] == "edit_file")
+            .expect("edit_file schema");
+        let edits_props =
+            &edit_tool["function"]["parameters"]["properties"]["edits"]["items"]["properties"];
+        for field in ["old_str", "new_str", "start_line", "end_line"] {
+            assert!(
+                edits_props.get(field).is_some(),
+                "edit_file.edits[].items.properties missing {field}"
+            );
+        }
+
+        // Round 3 request must contain multi-match error from round 2 with L1 & L2 previews
+        let r3_json = serde_json::to_string(&reqs[2].1["messages"]).expect("r3 msgs");
+        assert!(
+            r3_json.contains("matched 2 times")
+                && r3_json.contains("L1: fn a() { let dup = 1; }")
+                && r3_json.contains("L2: fn b() { let dup = 1; }"),
+            "LLM must receive full multi-match line locations & previews: {r3_json}"
+        );
+    }
+    srv_s.abort();
+
+    // 2. Large workspace (26 files): Auto -> Minimal includes LARGE_REPO_DISCIPLINE_SUFFIX
+    //    with edits[], parallel edit, and fail-all guidance.
+    let ws_large = tempdir().expect("ws_large");
+    for i in 0..26 {
+        fs::write(ws_large.path().join(format!("f_{i:02}.rs")), "fn f() {}\n").expect("write");
+    }
+    let data_large = tempdir().expect("data_large");
+    let (url_l, cap_l, srv_l) = spawn_mock_openai(vec![make_stop("done large")]).await;
+    let bridge_l = open_bridge(data_large.path(), ws_large.path(), &url_l);
+    bridge_l.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge_l, "w12-large");
+    let _ = bridge_l
+        .submit_turn(
+            "w12-large",
+            SubmitTurnRequest {
+                content: "inspect large repo".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 11_000,
+            },
+        )
+        .await
+        .expect("w12 large turn");
+    {
+        let reqs = cap_l.lock();
+        let sys_large = reqs[0].1["messages"][0]["content"]
+            .as_str()
+            .expect("sys str");
+        assert!(sys_large.contains("Large-repo focus"));
+        assert!(sys_large.contains("edit_file(edits=[...])"));
+        assert!(sys_large.contains("parallel"));
+        assert!(sys_large.contains("Fail-all verification"));
+    }
+    srv_l.abort();
+}

@@ -6,7 +6,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "list_files".to_string(),
-                description: "List workspace files.".to_string(),
+                description: "List files.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -22,7 +22,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "read_file".to_string(),
-                description: "Read file(s) by path/paths, line range, or symbol.".to_string(),
+                description: "Read file(s)/range/symbol.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -41,7 +41,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "list_symbols".to_string(),
-                description: "List code symbols.".to_string(),
+                description: "List symbols.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -60,7 +60,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "search_text".to_string(),
-                description: "Search text/regex in workspace.".to_string(),
+                description: "Search text/regex.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -82,7 +82,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "edit_file".to_string(),
-                description: "Edit existing file (preferred).".to_string(),
+                description: "Edit file (single or edits[]).".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -91,6 +91,19 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
                         "path": { "type": "string" },
                         "old_str": { "type": "string" },
                         "new_str": { "type": "string" },
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["old_str", "new_str"],
+                                "properties": {
+                                    "old_str": { "type": "string" },
+                                    "new_str": { "type": "string" },
+                                    "start_line": { "type": "integer" },
+                                    "end_line": { "type": "integer" }
+                                }
+                            }
+                        },
                         "replace_all": { "type": "boolean" },
                         "expected_occurrences": { "type": "integer" },
                         "start_line": { "type": "integer" },
@@ -104,7 +117,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "multi_replace".to_string(),
-                description: "Atomic multi-hunk edit in one or many files.".to_string(),
+                description: "Multi-file atomic edit.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -117,11 +130,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
                                 "required": ["old_str", "new_str"],
                                 "properties": {
                                     "old_str": { "type": "string" },
-                                    "new_str": { "type": "string" },
-                                    "replace_all": { "type": "boolean" },
-                                    "expected_occurrences": { "type": "integer" },
-                                    "start_line": { "type": "integer" },
-                                    "end_line": { "type": "integer" }
+                                    "new_str": { "type": "string" }
                                 }
                             }
                         },
@@ -155,7 +164,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "write_file".to_string(),
-                description: "Create or overwrite UTF-8 file.".to_string(),
+                description: "Write UTF-8 file.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",
@@ -188,7 +197,7 @@ pub(super) fn core_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "run_command".to_string(),
-                description: "Run shell command in workspace.".to_string(),
+                description: "Run shell command.".to_string(),
                 access_mode: ToolAccessMode::Mutating,
                 input_schema: json!({
                     "type": "object",

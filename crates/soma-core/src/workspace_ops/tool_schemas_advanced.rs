@@ -228,7 +228,7 @@ pub(super) fn advanced_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "invoke_tool".to_string(),
-                description: "Call extended/MCP tool by name.".to_string(),
+                description: "Call extended tool.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
@@ -249,7 +249,7 @@ pub(super) fn advanced_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         (
             ToolSchema {
                 name: "load_tools".to_string(),
-                description: "Discover extended/MCP tools (git, remove, LSP).".to_string(),
+                description: "Discover extended tools.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,
                 input_schema: json!({
                     "type": "object",
