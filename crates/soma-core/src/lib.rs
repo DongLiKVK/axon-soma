@@ -8,7 +8,9 @@ pub mod config;
 pub mod diagnostics;
 pub mod doctor;
 mod engine;
+pub mod extension_slots;
 mod extensions;
+pub mod goal_loop;
 pub mod headless;
 mod hooks_runtime;
 pub mod json_schema;
@@ -23,7 +25,9 @@ pub mod process_manager;
 pub mod pty_manager;
 mod redaction;
 pub mod sandbox;
+pub mod scheduler;
 mod server;
+mod server_automation;
 pub mod skills_discovery;
 pub mod stream_replay;
 pub mod summarizer;
@@ -52,7 +56,9 @@ pub use config::{
 pub use diagnostics::*;
 pub use doctor::*;
 pub use engine::*;
+pub use extension_slots::*;
 pub use extensions::*;
+pub use goal_loop::*;
 pub use hooks_runtime::*;
 pub use lsp::{LspDiagnosticItem, LspServerProbe, LspStatusOverview};
 pub use lsp_client::*;
@@ -63,6 +69,7 @@ pub use plan_mode::*;
 pub use process_manager::{BackgroundProcessInfo, BackgroundProcessStatus};
 pub use redaction::{redact_diagnostics_text, redact_endpoint_url};
 pub use sandbox::{SandboxProbeReport, SandboxProfile};
+pub use scheduler::*;
 pub use server::*;
 pub use skills_discovery::{
     CustomCommandEntry, SkillIndexEntry, WorkspaceInstructionEntry, WorkspaceInstructionsReport,

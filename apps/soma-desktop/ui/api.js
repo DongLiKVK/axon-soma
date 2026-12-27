@@ -307,6 +307,24 @@
         {}
       ),
 
+    listSchedules: () => requestJson("GET", "/v1/schedules"),
+    createSchedule: (payload) => requestJson("POST", "/v1/schedules", payload),
+    toggleSchedule: (id, payload) =>
+      requestJson("POST", `/v1/schedules/${encodeURIComponent(id)}/toggle`, payload || {}),
+    runSchedule: (id) =>
+      requestJson("POST", `/v1/schedules/${encodeURIComponent(id)}/run`, {}),
+    deleteSchedule: (id) =>
+      requestJson("DELETE", `/v1/schedules/${encodeURIComponent(id)}`),
+
+    listGoals: () => requestJson("GET", "/v1/goals"),
+    createGoal: (payload) => requestJson("POST", "/v1/goals", payload),
+    pauseGoal: (id) =>
+      requestJson("POST", `/v1/goals/${encodeURIComponent(id)}/pause`, {}),
+    resumeGoal: (id) =>
+      requestJson("POST", `/v1/goals/${encodeURIComponent(id)}/resume`, {}),
+    stopGoal: (id) =>
+      requestJson("POST", `/v1/goals/${encodeURIComponent(id)}/stop`, {}),
+
     connectSessionEvents: (sessionId, handlers) => {
       const cursor = handlers && Number(handlers.lastEventId || 0);
       const qs = cursor > 0 ? `?last_event_id=${encodeURIComponent(String(Math.floor(cursor)))}` : "";

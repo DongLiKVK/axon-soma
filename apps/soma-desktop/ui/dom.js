@@ -23,6 +23,7 @@
     checkpoints: "快照",
     harness: "治理",
     extensions: "扩展",
+    automation: "自动化",
     dispatch: "算力",
     memory: "记忆",
     audit: "审计",

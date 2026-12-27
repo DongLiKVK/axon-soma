@@ -366,6 +366,7 @@
                     <span id="topbar-permission-pill-label">智能护栏</span>
                   </button>
                   <button type="button" class="composer-plan-chip is-hidden" id="composer-plan-chip" title="当前处于只读规划模式，点击退出并恢复智能护栏">规划模式 ×</button>
+                  <div class="composer-ext-slots" id="composer-ext-slots" aria-label="扩展快捷操作"></div>
                 </div>
                 <div class="composer-bar-right">
                   <select id="composer-tier-select" class="composer-tier-select" aria-label="模型档位" title="按任务复杂度选择模型档位">
@@ -441,6 +442,7 @@
           <button type="button" class="drawer-tab" data-drawer-tab="checkpoints">快照</button>
           <button type="button" class="drawer-tab" data-drawer-tab="harness">治理</button>
           <button type="button" class="drawer-tab" data-drawer-tab="extensions">扩展</button>
+          <button type="button" class="drawer-tab" data-drawer-tab="automation">自动化</button>
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
           <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
@@ -609,6 +611,11 @@
               <button type="submit" class="btn btn-primary btn-xs full-width">验证并安装</button>
             </form>
           </details>
+        </div>
+
+        <!-- Automation Tab (Schedules & Goal Loops) -->
+        <div class="drawer-pane" id="pane-automation">
+          <div class="empty-hint">自动化模块加载中…</div>
         </div>
 
         <!-- Dispatch / 4771 Tab -->
@@ -1081,6 +1088,7 @@
           <div class="companion-list" id="companion-plugins-list">
             <div class="empty-hint">加载已安装扩展与 MCP 插件…</div>
           </div>
+          <div class="companion-ext-slots" id="companion-ext-slots" aria-label="扩展伴生卡片"></div>
         </div>
 
         <div class="companion-pane" id="companion-pane-waiting" role="tabpanel">
@@ -1320,6 +1328,15 @@
         </svg>
         <span class="popover-item-label">复制诊断信息（已脱敏）</span>
       </button>
+      <button type="button" class="popover-item" id="btn-open-onboarding" title="重新打开首次配置向导">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/>
+          <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        <span class="popover-item-label">配置向导</span>
+      </button>
+      <div class="settings-ext-slots" id="settings-ext-slots" aria-label="扩展设置区块"></div>
 
       <div class="popover-meta" id="brand-meta">v0.1.0 · MITNC-1.1</div>
     </div>
@@ -1611,6 +1628,9 @@
   <script src="/command_palette.js"></script>
   <script src="/inline_widgets.js"></script>
   <script src="/panel_context_meter.js"></script>
+  <script src="/panel_automation.js"></script>
+  <script src="/onboarding.js"></script>
+  <script src="/extension_slots.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

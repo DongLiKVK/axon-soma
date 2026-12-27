@@ -31,6 +31,9 @@ const COMPANION_SIDEBAR_JS: &str = include_str!("../ui/companion_sidebar.js");
 const COMMAND_PALETTE_JS: &str = include_str!("../ui/command_palette.js");
 const INLINE_WIDGETS_JS: &str = include_str!("../ui/inline_widgets.js");
 const PANEL_CONTEXT_METER_JS: &str = include_str!("../ui/panel_context_meter.js");
+const PANEL_AUTOMATION_JS: &str = include_str!("../ui/panel_automation.js");
+const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
+const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 const TITLEBAR_BLANK_SVG: &str =
@@ -130,6 +133,9 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/command_palette.js",
     "/inline_widgets.js",
     "/panel_context_meter.js",
+    "/panel_automation.js",
+    "/onboarding.js",
+    "/extension_slots.js",
     "/app.js",
 ];
 
@@ -216,6 +222,18 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/panel_context_meter.js" => Some((
             "application/javascript; charset=utf-8",
             PANEL_CONTEXT_METER_JS.as_bytes(),
+        )),
+        "/panel_automation.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_AUTOMATION_JS.as_bytes(),
+        )),
+        "/onboarding.js" => Some((
+            "application/javascript; charset=utf-8",
+            ONBOARDING_JS.as_bytes(),
+        )),
+        "/extension_slots.js" => Some((
+            "application/javascript; charset=utf-8",
+            EXTENSION_SLOTS_JS.as_bytes(),
         )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),

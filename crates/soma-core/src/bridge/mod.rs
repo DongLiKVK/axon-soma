@@ -305,6 +305,8 @@ pub struct SessionBridge {
     pub(super) managed_sandbox: RwLock<crate::sandbox::ManagedSandboxConfig>,
     pub(super) bg_processes: Arc<crate::process_manager::BackgroundProcessManager>,
     pub(super) terminals: Arc<crate::pty_manager::SessionTerminalManager>,
+    pub(super) schedules: Arc<crate::scheduler::ScheduleStore>,
+    pub(super) goals: Arc<crate::goal_loop::GoalLoopStore>,
     pub(super) auto_memory_recall: RwLock<crate::AutoMemoryRecallConfig>,
     pub(super) model_tiers: RwLock<BTreeMap<String, String>>,
     pub(super) lsp_diagnostics: RwLock<Vec<crate::LspDiagnosticItem>>,
@@ -526,6 +528,8 @@ impl SessionBridge {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (event_id_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let event_replay = Arc::new(crate::stream_replay::SessionEventReplay::new());
+        let schedules = Arc::new(crate::scheduler::ScheduleStore::open(config.data_dir.clone())?);
+        let goals = Arc::new(crate::goal_loop::GoalLoopStore::open(config.data_dir.clone())?);
         let mut orchestrator = ContextOrchestrator::default();
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
@@ -564,6 +568,8 @@ impl SessionBridge {
             managed_sandbox: RwLock::new(managed_sandbox),
             bg_processes: Arc::new(crate::process_manager::BackgroundProcessManager::new()),
             terminals: Arc::new(crate::pty_manager::SessionTerminalManager::new()),
+            schedules,
+            goals,
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
             lsp_diagnostics: RwLock::new(Vec::new()),
@@ -725,6 +731,18 @@ impl SessionBridge {
     #[must_use]
     pub fn event_replay(&self) -> Arc<crate::stream_replay::SessionEventReplay> {
         Arc::clone(&self.event_replay)
+    }
+
+    /// Returns a shared handle to the persistent schedule store.
+    #[must_use]
+    pub fn schedules(&self) -> Arc<crate::scheduler::ScheduleStore> {
+        Arc::clone(&self.schedules)
+    }
+
+    /// Returns a shared handle to the persistent goal loop store.
+    #[must_use]
+    pub fn goals(&self) -> Arc<crate::goal_loop::GoalLoopStore> {
+        Arc::clone(&self.goals)
     }
 
     pub(super) fn event_publisher(&self) -> crate::stream_replay::EventPublisher {

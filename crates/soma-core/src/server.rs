@@ -225,6 +225,17 @@ pub async fn route_bridge_request(
     let query_str = req.uri().query().unwrap_or("").to_string();
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
+    if crate::server_automation::handles_path(&parts) {
+        if let Some(resp) =
+            crate::server_automation::try_route(&bridge, &method, &parts, &query_str, req).await
+        {
+            return resp;
+        }
+        return error_response(SomaError::SessionNotFound(format!(
+            "route not found: {path}"
+        )));
+    }
+
     match (method, parts.as_slice()) {
         (Method::GET, ["health"]) => {
             let sbx = bridge.sandbox_health_summary_offline();

@@ -4,7 +4,7 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
-  const CONTROL_TABS = new Set(["tokens", "checkpoints", "harness", "extensions", "audit", "home"]);
+  const CONTROL_TABS = new Set(["tokens", "checkpoints", "harness", "extensions", "automation", "audit", "home"]);
   const PAGE_TITLES = {
     tools: "工作区与工具",
     dispatch: "算力与任务编排",
@@ -13,6 +13,7 @@
     checkpoints: "运行控制台 · 快照与分叉",
     harness: "运行控制台 · 治理与规则",
     extensions: "运行控制台 · 扩展插件",
+    automation: "运行控制台 · 自动化",
     audit: "运行控制台 · 账单审计",
     home: "运行控制台",
   };
@@ -113,6 +114,7 @@
     if (paneView === "tools" && UI.refreshWorkspaceOverview) UI.refreshWorkspaceOverview();
     if (paneView === "dispatch" && UI.refreshEngine) UI.refreshEngine();
     if (paneView === "extensions" && UI.refreshExtensions) UI.refreshExtensions();
+    if (paneView === "automation" && UI.refreshAutomationPanel) UI.refreshAutomationPanel();
     if (paneView === "tokens" && UI.refreshUsageCalls) UI.refreshUsageCalls();
     if (paneView === "checkpoints" && UI.refreshCheckpoints) UI.refreshCheckpoints();
     if (paneView === "harness" && UI.refreshHarnessPanel) UI.refreshHarnessPanel();

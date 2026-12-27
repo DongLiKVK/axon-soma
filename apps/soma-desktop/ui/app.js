@@ -2214,6 +2214,9 @@
     await UI.refreshLspStatus();
     await UI.refreshExtensions();
     await UI.refreshEngine();
+    if (typeof UI.initExtensionSlots === "function") UI.initExtensionSlots();
+    if (typeof UI.initAutomationPanel === "function") UI.initAutomationPanel();
+    if (typeof UI.initOnboarding === "function") UI.initOnboarding();
     state.engineTimer = setInterval(UI.refreshEngine, 10000);
   }
 
