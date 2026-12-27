@@ -1,14 +1,14 @@
 //! HTTP route delegation for `/v1/schedules` and `/v1/goals`.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -16,13 +16,24 @@ use crate::{
     ToggleScheduleRequest, redact_diagnostics_text,
 };
 
+#[derive(Debug, Default, Deserialize)]
+struct StartAutomationRequest {
+    #[serde(default)]
+    tick_interval_ms: Option<u64>,
+}
+
+const DEFAULT_AUTOMATION_TICK_MS: u64 = 5_000;
+
 /// Returns `true` when `segments` belongs to automation HTTP routes.
 #[must_use]
 pub(crate) fn handles_path(segments: &[&str]) -> bool {
-    matches!(segments, ["v1", "schedules", ..] | ["v1", "goals", ..])
+    matches!(
+        segments,
+        ["v1", "schedules", ..] | ["v1", "goals", ..] | ["v1", "automation", ..]
+    )
 }
 
-/// Dispatches `/v1/schedules` and `/v1/goals` HTTP routes.
+/// Dispatches `/v1/schedules`, `/v1/goals`, and `/v1/automation` HTTP routes.
 pub(crate) async fn try_route(
     bridge: &Arc<SessionBridge>,
     method: &Method,
@@ -31,6 +42,37 @@ pub(crate) async fn try_route(
     req: Request<Incoming>,
 ) -> Option<Response<BridgeBody>> {
     match (method, segments) {
+        (&Method::GET, ["v1", "automation", "status"]) => Some(json_response(
+            StatusCode::OK,
+            &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
+        )),
+        (&Method::POST, ["v1", "automation", "start"]) => {
+            let tick_ms = match read_optional_json::<StartAutomationRequest>(req).await {
+                Ok(Some(v)) => v.tick_interval_ms.unwrap_or(DEFAULT_AUTOMATION_TICK_MS),
+                Ok(None) => DEFAULT_AUTOMATION_TICK_MS,
+                Err(err) => return Some(error_response(err)),
+            };
+            let weak = Arc::downgrade(bridge);
+            Some(
+                match bridge
+                    .automation_runner()
+                    .start(weak, Duration::from_millis(tick_ms))
+                {
+                    Ok(()) => json_response(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
+                    ),
+                    Err(err) => error_response(err),
+                },
+            )
+        }
+        (&Method::POST, ["v1", "automation", "stop"]) => {
+            bridge.automation_runner().stop();
+            Some(json_response(
+                StatusCode::OK,
+                &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
+            ))
+        }
         (&Method::GET, ["v1", "schedules"]) => {
             let schedules = bridge.schedules().list();
             Some(json_response(
