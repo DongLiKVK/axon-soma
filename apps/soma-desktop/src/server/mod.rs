@@ -278,6 +278,18 @@ async fn route_desktop_request(
         }
         (&Method::GET, "/desktop/ui-prefs") => ui_prefs::handle_get_ui_prefs(state).await,
         (&Method::POST, "/desktop/ui-prefs") => ui_prefs::handle_post_ui_prefs(state, req).await,
+        #[cfg(feature = "embedded-bridge")]
+        (_, p) if p.starts_with("/desktop/v022/") => {
+            let mut resp = crate::v022_http::handle_v022_http(
+                req,
+                state.engine_url.as_deref(),
+                &state.data_dir,
+            )
+            .await
+            .map(DesktopBody::Bridge);
+            apply_security_headers(resp.headers_mut(), None);
+            resp
+        }
         _ => forward_to_backend(&state.backend, req).await,
     }
 }

@@ -19,6 +19,7 @@ mod tests;
 
 pub use app::*;
 pub use client::*;
+pub use commands::pool_v022::*;
 pub use composer::*;
 pub use diff::*;
 pub use palette::*;

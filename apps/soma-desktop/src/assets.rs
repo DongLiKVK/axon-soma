@@ -32,6 +32,7 @@ const PANEL_EXTENSIONS_JS: &str = include_str!("../ui/panel_extensions.js");
 const PANEL_TOKENS_JS: &str = include_str!("../ui/panel_tokens.js");
 const PANEL_HARNESS_JS: &str = include_str!("../ui/panel_harness.js");
 const PANELS_JS: &str = include_str!("../ui/panels.js");
+const POOL_V022_PANEL_JS: &str = include_str!("../ui/pool_v022_panel.js");
 const GATEWAY_CATALOG_JS: &str = include_str!("../ui/gateway_catalog.js");
 const GATEWAY_DRAWER_JS: &str = include_str!("../ui/gateway_drawer.js");
 const EVENTS_JS: &str = include_str!("../ui/events.js");
@@ -144,6 +145,7 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/panel_tokens.js",
     "/panel_harness.js",
     "/panels.js",
+    "/pool_v022_panel.js",
     "/gateway_catalog.js",
     "/gateway_drawer.js",
     "/events.js",
@@ -225,6 +227,10 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/panels.js" => Some((
             "application/javascript; charset=utf-8",
             PANELS_JS.as_bytes(),
+        )),
+        "/pool_v022_panel.js" => Some((
+            "application/javascript; charset=utf-8",
+            POOL_V022_PANEL_JS.as_bytes(),
         )),
         "/gateway_catalog.js" => Some((
             "application/javascript; charset=utf-8",

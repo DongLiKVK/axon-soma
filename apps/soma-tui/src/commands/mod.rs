@@ -1,4 +1,5 @@
 mod harness;
+pub mod pool_v022;
 mod session;
 mod tools;
 mod workspace;
@@ -259,6 +260,24 @@ pub(crate) async fn execute_perm_command(
             );
         }
     }
+}
+
+pub(crate) async fn try_execute_ext_slash(
+    client: &BridgeHttpClient,
+    state: &mut AppState,
+    raw: &str,
+) -> bool {
+    if let Some(perm_cmd) = parse_perm_command(raw) {
+        execute_perm_command(client, state, perm_cmd).await;
+        return true;
+    }
+    if let Some(v022_cmd) = pool_v022::parse_pool_v022_command(raw) {
+        let port = state.engine_status.as_ref().map(|s| s.port);
+        let cfg = pool_v022::PoolV022Config::from_env_or_port(port);
+        pool_v022::execute_pool_v022_command(state, &cfg, v022_cmd).await;
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

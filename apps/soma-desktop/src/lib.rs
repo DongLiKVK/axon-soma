@@ -7,6 +7,10 @@ mod launcher;
 pub mod security;
 mod security_csp;
 mod server;
+#[cfg(feature = "embedded-bridge")]
+pub mod v022_commands;
+#[cfg(feature = "embedded-bridge")]
+mod v022_http;
 
 #[cfg(all(test, feature = "embedded-bridge"))]
 mod tests;
@@ -20,6 +24,8 @@ pub use security::{
     WINDOW_EVENT_MAX_BODY_BYTES,
 };
 pub use server::*;
+#[cfg(feature = "embedded-bridge")]
+pub use v022_commands::*;
 
 use std::path::PathBuf;
 #[cfg(feature = "embedded-bridge")]

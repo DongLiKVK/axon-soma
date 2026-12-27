@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::commands::{
-    execute_command, execute_perm_command, expand_at_file_refs, parse_perm_command,
-    refresh_workspace_files_cache,
+    execute_command, expand_at_file_refs, refresh_workspace_files_cache, try_execute_ext_slash,
 };
 use crate::runner::{attach_existing_session, now_ms};
 use crate::{
@@ -715,8 +714,7 @@ async fn dispatch_submitted_input(
     raw: String,
     act_tx: &mpsc::UnboundedSender<AsyncActionResult>,
 ) -> Option<String> {
-    if let Some(perm_cmd) = parse_perm_command(&raw) {
-        execute_perm_command(client, state, perm_cmd).await;
+    if try_execute_ext_slash(client, state, &raw).await {
         return None;
     }
     let cmd = SlashCommand::parse(&raw)?;

@@ -38,6 +38,7 @@
         needs_human_count: 0,
         stopped_count: 0,
       });
+      if (typeof UI.refreshPoolV022Panel === "function") UI.refreshPoolV022Panel();
     };
 
     try {
@@ -106,6 +107,7 @@
       }
       refreshHealthySlots();
       refreshLatestRace();
+      if (typeof UI.refreshPoolV022Panel === "function") UI.refreshPoolV022Panel();
     } catch {
       applyStandalone();
       refreshHealthySlots();
