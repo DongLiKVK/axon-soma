@@ -528,8 +528,12 @@ impl SessionBridge {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (event_id_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let event_replay = Arc::new(crate::stream_replay::SessionEventReplay::new());
-        let schedules = Arc::new(crate::scheduler::ScheduleStore::open(config.data_dir.clone())?);
-        let goals = Arc::new(crate::goal_loop::GoalLoopStore::open(config.data_dir.clone())?);
+        let schedules = Arc::new(crate::scheduler::ScheduleStore::open(
+            config.data_dir.clone(),
+        )?);
+        let goals = Arc::new(crate::goal_loop::GoalLoopStore::open(
+            config.data_dir.clone(),
+        )?);
         let mut orchestrator = ContextOrchestrator::default();
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
