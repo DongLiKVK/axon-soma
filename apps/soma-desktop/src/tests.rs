@@ -3062,7 +3062,7 @@ async fn model_hub_vault_discovery_and_gateway_proxy_e2e() {
 
     // Mock loopback OpenAI-compatible provider returning /v1/models and validating Bearer header.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-    let mock_addr = listener.local_addr().expect("mock addr");
+    let _mock_addr = listener.local_addr().expect("mock addr");
     let expected_key = "mock-e2e-dpapi-secret-42";
     let mock_task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -3139,7 +3139,7 @@ async fn model_hub_vault_discovery_and_gateway_proxy_e2e() {
     // 3. Activate saving key to DPAPI vault on Windows (skip DPAPI assertions on non-Windows).
     #[cfg(target_os = "windows")]
     {
-        let endpoint = format!("http://{mock_addr}/v1");
+        let endpoint = format!("http://{_mock_addr}/v1");
         let (st, _, body) = send_http(
             addr,
             Method::POST,
