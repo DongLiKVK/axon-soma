@@ -2902,7 +2902,6 @@ async fn w12_02_post_edit_command_spin_emits_convergence_hint_and_resets_on_edit
     srv_l.abort();
 }
 
-<<<<<<< HEAD
 // ============================================================================
 // W14: Alternating edit <-> command spin soft hint & zero KV drift
 // ============================================================================
