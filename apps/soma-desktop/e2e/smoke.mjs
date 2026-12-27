@@ -458,6 +458,15 @@ async function main() {
 
     if (hasCompanion) {
       await page.waitForSelector("#companion-sidebar:not(.is-collapsed)", { timeout: 5000 });
+      const browserLauncher = page.locator("#btn-launcher-browser");
+      const browserTab = page.locator("#tab-companion-browser");
+      if ((await browserLauncher.count()) > 0 && (await browserLauncher.isVisible())) {
+        await browserLauncher.click();
+        await page.waitForSelector("#companion-pane-browser.is-active", { timeout: 5000 });
+      } else if ((await browserTab.count()) > 0 && (await browserTab.isVisible())) {
+        await browserTab.click();
+        await page.waitForSelector("#companion-pane-browser.is-active", { timeout: 5000 });
+      }
       const urlInput = page.locator("#companion-browser-url");
       const goBtn = page.locator("#companion-browser-form button[type=\"submit\"]");
 
