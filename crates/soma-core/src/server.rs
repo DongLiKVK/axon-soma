@@ -155,24 +155,59 @@ impl Body for BridgeBody {
 
 fn spawn_sse_body(
     session_id: String,
-    mut rx: broadcast::Receiver<crate::BridgeEvent>,
+    cursor: Option<u64>,
+    outcome: crate::stream_replay::ReplayOutcome,
+    mut rx: broadcast::Receiver<(u64, crate::BridgeEvent)>,
+    replay: Arc<crate::stream_replay::SessionEventReplay>,
 ) -> BridgeBody {
     let (tx, mpsc_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut last_sent_id = cursor.unwrap_or(0);
+        if outcome.truncated {
+            let frame = crate::stream_replay::format_resync_sse_frame(
+                &session_id,
+                outcome.oldest_event_id,
+                outcome.latest_event_id,
+            );
+            if tx.send(Bytes::from(frame)).is_err() {
+                return;
+            }
+        }
+        for (eid, event) in outcome.events {
+            if eid <= last_sent_id {
+                continue;
+            }
+            if let Some(frame) = crate::stream_replay::format_sse_frame(eid, &event) {
+                if tx.send(Bytes::from(frame)).is_err() {
+                    return;
+                }
+                last_sent_id = eid;
+            }
+        }
         loop {
             match rx.recv().await {
-                Ok(event) => {
+                Ok((eid, event)) => {
+                    if eid <= last_sent_id {
+                        continue;
+                    }
                     if event.session_id() != session_id.as_str() && event.session_id() != "*" {
                         continue;
                     }
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        let frame = Bytes::from(format!("event: bridge\ndata: {json}\n\n"));
-                        if tx.send(frame).is_err() {
+                    if let Some(frame) = crate::stream_replay::format_sse_frame(eid, &event) {
+                        if tx.send(Bytes::from(frame)).is_err() {
                             break;
                         }
+                        last_sent_id = eid;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (oldest, latest) = replay.session_bounds(&session_id);
+                    let frame =
+                        crate::stream_replay::format_resync_sse_frame(&session_id, oldest, latest);
+                    if tx.send(Bytes::from(frame)).is_err() {
+                        break;
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -316,11 +351,23 @@ pub async fn route_bridge_request(
             Err(err) => error_response(err),
         },
         (Method::GET, ["v1", "sessions", id, "events"]) => {
-            let rx = bridge.subscribe();
+            let header_val = req
+                .headers()
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok());
+            let cursor = crate::stream_replay::parse_last_event_id(header_val, &query_str);
+            let (outcome, rx) = bridge.subscribe_with_replay(id, cursor);
+            let replay = bridge.event_replay();
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/event-stream")
-                .body(spawn_sse_body((*id).to_string(), rx))
+                .body(spawn_sse_body(
+                    (*id).to_string(),
+                    cursor,
+                    outcome,
+                    rx,
+                    replay,
+                ))
                 .expect("build SSE response")
         }
         (Method::GET, ["v1", "sessions", id, "records"]) => {

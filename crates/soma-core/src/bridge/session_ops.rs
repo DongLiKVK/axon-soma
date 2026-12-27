@@ -1350,6 +1350,8 @@ impl SessionBridge {
     }
 
     pub(super) fn emit(&self, event: BridgeEvent) {
+        let id = self.event_replay.record(event.clone());
+        let _ = self.event_id_tx.send((id, event.clone()));
         let _ = self.events.send(event);
     }
 

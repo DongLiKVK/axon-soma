@@ -286,6 +286,8 @@ pub struct SessionBridge {
     pub(super) hard_cost_usd_limit: RwLock<Option<f64>>,
     pub(super) engine: Option<AxonEngineClient>,
     pub(super) events: broadcast::Sender<BridgeEvent>,
+    pub(super) event_id_tx: broadcast::Sender<(u64, BridgeEvent)>,
+    pub(super) event_replay: Arc<crate::stream_replay::SessionEventReplay>,
     pub(super) max_auto_tool_rounds: RwLock<usize>,
     pub(super) active_cancels: RwLock<BTreeMap<String, CancelToken>>,
     pub(super) prefill_heartbeat_threshold_ms: RwLock<u64>,
@@ -514,6 +516,8 @@ impl SessionBridge {
             .map(AxonEngineClient::new)
             .transpose()?;
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (event_id_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let event_replay = Arc::new(crate::stream_replay::SessionEventReplay::new());
         let mut orchestrator = ContextOrchestrator::default();
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
@@ -536,6 +540,8 @@ impl SessionBridge {
             hard_cost_usd_limit: RwLock::new(hard_cost_usd_limit),
             engine,
             events,
+            event_id_tx,
+            event_replay,
             max_auto_tool_rounds: RwLock::new(max_auto_tool_rounds),
             active_cancels: RwLock::new(BTreeMap::new()),
             prefill_heartbeat_threshold_ms: RwLock::new(
@@ -674,6 +680,48 @@ impl SessionBridge {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
         self.events.subscribe()
+    }
+
+    /// Subscribes to ID-tagged live [`BridgeEvent`] updates and optionally replays missed events
+    /// after `last_event_id`. Subscribes before replaying so zero events slip across the boundary.
+    #[must_use]
+    pub fn subscribe_with_replay(
+        &self,
+        session_id: &str,
+        last_event_id: Option<u64>,
+    ) -> (
+        crate::stream_replay::ReplayOutcome,
+        broadcast::Receiver<(u64, BridgeEvent)>,
+    ) {
+        let rx = self.event_id_tx.subscribe();
+        let outcome = match last_event_id {
+            Some(cursor) => self.event_replay.replay_since(session_id, cursor),
+            None => {
+                let (oldest_event_id, latest_event_id) =
+                    self.event_replay.session_bounds(session_id);
+                crate::stream_replay::ReplayOutcome {
+                    events: Vec::new(),
+                    truncated: false,
+                    oldest_event_id,
+                    latest_event_id,
+                }
+            }
+        };
+        (outcome, rx)
+    }
+
+    /// Returns a shared handle to the per-session SSE event replay ring buffer.
+    #[must_use]
+    pub fn event_replay(&self) -> Arc<crate::stream_replay::SessionEventReplay> {
+        Arc::clone(&self.event_replay)
+    }
+
+    pub(super) fn event_publisher(&self) -> crate::stream_replay::EventPublisher {
+        crate::stream_replay::EventPublisher::new(
+            Arc::clone(&self.event_replay),
+            self.event_id_tx.clone(),
+            self.events.clone(),
+        )
     }
 
     /// Returns the number of currently loaded sessions.
@@ -1056,17 +1104,22 @@ impl SessionBridge {
         let threshold_ms = *self.prefill_heartbeat_threshold_ms.read();
         let interval_ms = *self.prefill_heartbeat_interval_ms.read();
         let events = self.events.clone();
+        let event_id_tx = self.event_id_tx.clone();
+        let event_replay = Arc::clone(&self.event_replay);
         let started = Instant::now();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(threshold_ms)).await;
             while !first_token_seen.load(Ordering::Acquire) {
                 let elapsed_secs = started.elapsed().as_secs().max(1);
-                let _ = events.send(BridgeEvent::PrefillHeartbeat {
+                let event = BridgeEvent::PrefillHeartbeat {
                     session_id: session_id.clone(),
                     turn_index,
                     elapsed_secs,
                     estimated_context_tokens,
-                });
+                };
+                let id = event_replay.record(event.clone());
+                let _ = event_id_tx.send((id, event.clone()));
+                let _ = events.send(event);
                 tokio::time::sleep(Duration::from_millis(interval_ms)).await;
             }
         });

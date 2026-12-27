@@ -1003,7 +1003,7 @@ impl SessionBridge {
                 ));
         }
 
-        let delta_tx = self.events.clone();
+        let delta_tx = self.event_publisher();
         let delta_session = session_id.to_string();
         let first_token_seen = Arc::new(AtomicBool::new(false));
         let hb_guard = self.spawn_prefill_heartbeat(
