@@ -5,11 +5,13 @@
 
 mod emergency_stop;
 mod failure_lineage;
+mod failure_lineage_job;
 mod resource_profile;
 mod usage;
 
 pub use emergency_stop::*;
 pub use failure_lineage::*;
+pub use failure_lineage_job::*;
 pub use resource_profile::*;
 pub use usage::*;
 
