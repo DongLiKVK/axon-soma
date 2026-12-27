@@ -245,6 +245,15 @@ async fn serves_embedded_ui_assets() {
     assert!(manifest_text.contains("/icon-128.png"));
     assert!(manifest_text.contains("/icon-256.png"));
 
+    // Transparent titlebar icon placeholder keeps taskbar big icon while hiding top bar blue mark.
+    let (st, ct, blank_svg) = send_http(addr, Method::GET, "/titlebar-blank.svg", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.contains("image/svg+xml"));
+    assert!(String::from_utf8_lossy(&blank_svg).contains("<svg"));
+    let blank_ico = crate::assets::blank_titlebar_ico();
+    assert!(blank_ico.starts_with(&[0x00, 0x00, 0x01, 0x00]));
+    assert_eq!(blank_ico.len(), 1150);
+
     handle.shutdown();
 }
 
@@ -2145,6 +2154,283 @@ async fn w4a_healthy_slots_and_race_review_pure_dom_e2e() {
         send_http(addr, Method::GET, "/v1/sessions/w4a-desk/race", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(String::from_utf8_lossy(&race_bytes).trim(), "null");
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
+    let css = std::fs::read_to_string(ui_dir.join("styles.css")).expect("read styles.css");
+
+    assert!(
+        crate::assets::JS_ASSET_PATHS.contains(&"/composer_ux.js"),
+        "JS_ASSET_PATHS must include /composer_ux.js"
+    );
+    assert!(
+        crate::assets::JS_ASSET_PATHS.contains(&"/companion_sidebar.js"),
+        "JS_ASSET_PATHS must include /companion_sidebar.js"
+    );
+
+    let node_available = std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+
+    let mut combined_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let file = ui_dir.join(path.trim_start_matches('/'));
+        let content = std::fs::read_to_string(&file).expect("read js asset");
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
+        }
+        for cdn in [
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.",
+            "fonts.googleapis.com",
+        ] {
+            assert!(!content.contains(cdn), "{path} references CDN {cdn}");
+        }
+        if node_available {
+            let check = std::process::Command::new("node")
+                .arg("--check")
+                .arg(&file)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check failed for {path}: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+        combined_js.push_str(&content);
+        combined_js.push('\n');
+    }
+
+    for marker in [
+        "id=\"composer-suggest-popover\"",
+        "id=\"btn-scroll-bottom\"",
+        "id=\"permission-quick-popover\"",
+        "id=\"welcome-starters\"",
+        "id=\"right-drawer-resizer\"",
+        "id=\"btn-rail-refresh\"",
+        "id=\"btn-brand-mode-studio\"",
+        "id=\"btn-brand-mode-geek\"",
+        "id=\"pending-approval-bar\"",
+        "id=\"nav-chat\"",
+        "id=\"nav-control\"",
+        "data-stage-view=\"chat\"",
+        "id=\"companion-sidebar\"",
+        "id=\"companion-browser-frame\"",
+        "id=\"companion-plugins-list\"",
+        "id=\"companion-waiting-approvals\"",
+        "/composer_ux.js",
+        "/companion_sidebar.js",
+        "Shift+Tab",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing ergonomics marker: {marker}"
+        );
+    }
+
+    for marker in [
+        "listWorkspaceFiles",
+        "scrollStreamToBottom",
+        "e.key === \"Tab\" && e.shiftKey",
+        "isComposing",
+        "recordPromptHistory",
+        "saveSessionDraft",
+        "restoreSessionDraft",
+        "bindComposerUxEvents",
+        "refreshClientAndPlugins",
+        "scrollToLatestApproval",
+        "toggleCompanionSidebar",
+        "refreshCompanionWaiting",
+        "adoptSessionMode",
+        "soma.viewMode",
+    ] {
+        assert!(
+            combined_js.contains(marker),
+            "split JS missing ergonomics marker: {marker}"
+        );
+    }
+
+    for marker in [
+        ".composer-suggest",
+        ".scroll-bottom-btn",
+        ".permission-quick-popover",
+        ".welcome-starters",
+        ".drawer-resizer",
+        ".feed-actions",
+        ".right-drawer > :not(.drawer-resizer)",
+        "--drawer-w",
+        "container-name: stage",
+        ".companion-sidebar",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing ergonomics class: {marker}"
+        );
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(ws.join("src")).expect("create src");
+    std::fs::create_dir_all(ws.join(".git")).expect("create .git");
+    std::fs::create_dir_all(ws.join("target")).expect("create target");
+    std::fs::write(ws.join("src/hello.rs"), "fn main() {}\n").expect("write hello.rs");
+    std::fs::write(ws.join(".git/hello_ignored.txt"), "skip").expect("write git ignored");
+    std::fs::write(ws.join("target/hello_ignored.bin"), "skip").expect("write target ignored");
+
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/v1/workspace",
+        Some(serde_json::json!({ "workspace_root": ws.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, body) =
+        send_http(addr, Method::GET, "/desktop/workspace-files?q=hello", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("parse workspace files");
+    let files = json["files"].as_array().expect("files array");
+    assert!(
+        files
+            .iter()
+            .any(|f| f["path"].as_str() == Some("src/hello.rs")),
+        "expected src/hello.rs in {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .all(|f| !f["path"].as_str().unwrap_or("").contains("ignored")),
+        "ignored directories must be excluded: {files:?}"
+    );
+
+    // Official Axon Soma website fonts must be embedded locally with font/woff2 MIME type.
+    for font_path in [
+        "/fonts/ibm-plex-sans-latin.woff2",
+        "/fonts/ibm-plex-mono-400-latin.woff2",
+        "/fonts/ibm-plex-mono-700-latin.woff2",
+    ] {
+        let (st, ct, bytes) = send_http(addr, Method::GET, font_path, None).await;
+        assert_eq!(st, StatusCode::OK, "expected 200 OK for {font_path}");
+        assert!(
+            ct.contains("font/woff2"),
+            "expected font/woff2 for {font_path}, got {ct}"
+        );
+        assert!(
+            bytes.starts_with(b"wOF2"),
+            "expected woff2 magic bytes for {font_path}"
+        );
+    }
+
+    // Verify official website visual tokens and composer select overflow fix.
+    for token in [
+        "#f5f4f0",
+        "#101013",
+        "#e8521a",
+        "#f06024",
+        "IBM Plex Sans",
+        "IBM Plex Mono",
+        "width: auto;",
+    ] {
+        assert!(
+            css.contains(token),
+            "styles.css missing official Soma site token: {token}"
+        );
+    }
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn tui_view_mode_persists_across_session_switch_e2e() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    for sid in ["tui-a", "tui-b"] {
+        let create = serde_json::to_value(CreateSessionRequest {
+            session_id: sid.to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "axon-local".to_string(),
+            timestamp_ms: 100,
+        })
+        .expect("serialize create");
+        let (st, _, _) = send_http(addr, Method::POST, "/v1/sessions", Some(create)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let switch = serde_json::to_value(SwitchViewModeRequest {
+        view_mode: ViewMode::GeekTui,
+    })
+    .expect("serialize switch");
+    let (st, _, body) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/tui-a/view-mode",
+        Some(switch),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let switched: serde_json::Value = serde_json::from_slice(&body).expect("parse switch");
+    assert_eq!(switched["view_mode"].as_str(), Some("geek_tui"));
+
+    let attach_b = serde_json::to_value(AttachClientRequest {
+        client_id: "soma-desktop-ui".to_string(),
+        surface: ViewMode::GeekTui,
+        attached_at_ms: 105,
+        switch_view_mode: true,
+    })
+    .expect("serialize attach_b");
+    let (st, _, body) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/tui-b/attach",
+        Some(attach_b),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let detail_b: serde_json::Value = serde_json::from_slice(&body).expect("parse detail_b");
+    assert_eq!(detail_b["summary"]["view_mode"].as_str(), Some("geek_tui"));
 
     handle.shutdown();
 }

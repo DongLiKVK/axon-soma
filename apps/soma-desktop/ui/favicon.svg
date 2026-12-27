@@ -1,24 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <defs>
-    <linearGradient id="soma-soft" x1="12%" y1="6%" x2="88%" y2="94%">
-      <stop offset="0%" stop-color="#7bb5ff"/>
-      <stop offset="52%" stop-color="#5b8ff2"/>
-      <stop offset="100%" stop-color="#436fe4"/>
-    </linearGradient>
-    <radialGradient id="soma-sheen" cx="28%" cy="18%" r="72%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.20"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="64" height="64" rx="16.5" fill="url(#soma-soft)"/>
-  <rect width="64" height="64" rx="16.5" fill="url(#soma-sheen)"/>
-  <rect x="0.5" y="0.5" width="63" height="63" rx="16" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1"/>
-  <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="#ffffff" stroke-width="4.0"/>
-  <circle cx="26.7" cy="36.8" r="3.1" fill="#ffffff"/>
-  <line x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke="#ffffff" stroke-width="2.9" stroke-linecap="round"/>
-  <circle cx="15.5" cy="21.9" r="2.4" fill="#ffffff"/>
-  <line x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke="#ffffff" stroke-width="2.9" stroke-linecap="round"/>
-  <circle cx="42.1" cy="46.4" r="2.4" fill="#ffffff"/>
-  <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="#ffffff" stroke-width="3.6" stroke-linecap="round"/>
-  <circle cx="49.6" cy="14.4" r="3.7" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 8 46 44" width="64" height="64" role="img" aria-label="Axon Soma">
+  <style>
+    .soma-ink { stroke: #f0f0f3; }
+    .soma-fill { fill: #f0f0f3; }
+    @media (prefers-color-scheme: light) {
+      .soma-ink { stroke: #1b1b1f; }
+      .soma-fill { fill: #1b1b1f; }
+    }
+  </style>
+  <circle class="soma-ink" cx="26.7" cy="36.8" r="7.7" fill="none" stroke-width="4.2"/>
+  <circle cx="26.7" cy="36.8" r="3.2" fill="#f06024"/>
+  <line class="soma-ink" x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke-width="3.2" stroke-linecap="round"/>
+  <circle class="soma-fill" cx="15.5" cy="21.9" r="2.7"/>
+  <line class="soma-ink" x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke-width="3.2" stroke-linecap="round"/>
+  <circle class="soma-fill" cx="42.1" cy="46.4" r="2.7"/>
+  <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="#f06024" stroke-width="4.0" stroke-linecap="round"/>
+  <circle cx="49.6" cy="14.4" r="4.2" fill="#f06024"/>
 </svg>

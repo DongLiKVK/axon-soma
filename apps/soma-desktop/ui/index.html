@@ -13,10 +13,7 @@
     } catch {}
   </script>
   <title>Axon Soma</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=5">
-  <link rel="icon" type="image/png" sizes="256x256" href="/icon-256.png?v=5">
-  <link rel="icon" type="image/png" sizes="128x128" href="/icon-128.png?v=5">
-  <link rel="alternate icon" type="image/x-icon" href="/favicon.ico?v=5">
+  <link rel="icon" type="image/svg+xml" href="/titlebar-blank.svg?v=6">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -25,10 +22,20 @@
     <!-- Geek TUI Top Bar (Hidden in Studio so the sidebar runs full height) -->
     <header class="topbar geek-only">
       <div class="topbar-left">
-        <div class="brand">
-          <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="24" height="24">
+        <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-geek" title="点击切回 Studio 模式 (Ctrl+Shift+T)" aria-label="点击切回 Studio 模式">
+          <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
+            <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="currentColor" stroke-width="4.2"/>
+            <circle cx="26.7" cy="36.8" r="3.2" fill="var(--accent)"/>
+            <line x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+            <circle cx="15.5" cy="21.9" r="2.7" fill="currentColor"/>
+            <line x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+            <circle cx="42.1" cy="46.4" r="2.7" fill="currentColor"/>
+            <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="var(--accent)" stroke-width="4.0" stroke-linecap="round"/>
+            <circle cx="49.6" cy="14.4" r="4.2" fill="var(--accent)"/>
+          </svg>
           <span class="brand-name">Axon Soma</span>
-        </div>
+          <span class="brand-mode-chip mono">TUI</span>
+        </button>
         <div class="session-crumb" id="active-session-pill" title="当前对话">
           <span class="crumb-sep">·</span>
           <span class="crumb-id" id="pill-session-id">default</span>
@@ -51,20 +58,37 @@
     </header>
 
     <!-- Main Layout -->
-    <div class="workbench" id="workbench">
+    <div class="workbench" id="workbench" data-stage-view="chat">
       <!-- Gemini-Style Full-Height Left Sidebar (Open by Default on Desktop) -->
       <aside class="left-rail" id="left-rail" aria-label="导航侧栏">
         <div class="rail-header studio-only">
-          <div class="brand">
-            <img src="/favicon.svg" alt="Axon Soma" class="brand-logo" width="22" height="22">
-            <span class="brand-name">Axon Soma</span>
-          </div>
-          <button type="button" class="icon-btn" id="btn-toggle-sidebar" title="收起侧栏 (Ctrl+B)" aria-label="收起侧栏" aria-expanded="true" aria-controls="left-rail">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="4" width="18" height="16" rx="2"/>
-              <line x1="9" y1="4" x2="9" y2="20"/>
+          <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-studio" title="点击切换到 TUI 模式 (Ctrl+Shift+T)" aria-label="点击切换到 TUI 模式">
+            <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
+              <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="currentColor" stroke-width="4.2"/>
+              <circle cx="26.7" cy="36.8" r="3.2" fill="var(--accent)"/>
+              <line x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+              <circle cx="15.5" cy="21.9" r="2.7" fill="currentColor"/>
+              <line x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
+              <circle cx="42.1" cy="46.4" r="2.7" fill="currentColor"/>
+              <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="var(--accent)" stroke-width="4.0" stroke-linecap="round"/>
+              <circle cx="49.6" cy="14.4" r="4.2" fill="var(--accent)"/>
             </svg>
+            <span class="brand-name">Axon Soma</span>
           </button>
+          <div class="rail-header-actions">
+            <button type="button" class="icon-btn rail-refresh-btn" id="btn-rail-refresh" title="刷新状态并重载插件（Shift+点击强制重载页面）" aria-label="刷新状态并重载插件">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10"/>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+              </svg>
+            </button>
+            <button type="button" class="icon-btn" id="btn-toggle-sidebar" title="收起侧栏 (Ctrl+B)" aria-label="收起侧栏" aria-expanded="true" aria-controls="left-rail">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2"/>
+                <line x1="9" y1="4" x2="9" y2="20"/>
+              </svg>
+            </button>
+          </div>
         </div>
 
         <div class="rail-top">
@@ -96,18 +120,27 @@
         </div>
 
         <nav class="rail-nav studio-only" aria-label="快捷入口">
-          <button type="button" class="rail-nav-item" id="nav-memory">
+          <button type="button" class="rail-nav-item is-active" id="nav-chat">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
             </svg>
-            <span>记忆</span>
+            <span>对话</span>
           </button>
           <button type="button" class="rail-nav-item" id="nav-tools">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
             </svg>
             <span>工作区</span>
+          </button>
+          <button type="button" class="rail-nav-item" id="nav-review">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="18" cy="18" r="3"/>
+              <circle cx="6" cy="6" r="3"/>
+              <path d="M13 6h3a2 2 0 0 1 2 2v7"/>
+              <line x1="6" y1="9" x2="6" y2="21"/>
+            </svg>
+            <span>代码评审</span>
+            <span class="badge badge-amber is-hidden" id="nav-review-badge">0</span>
           </button>
           <button type="button" class="rail-nav-item" id="nav-dispatch">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -120,15 +153,21 @@
             </svg>
             <span>算力任务</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-review">
+          <button type="button" class="rail-nav-item" id="nav-memory">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="18" cy="18" r="3"/>
-              <circle cx="6" cy="6" r="3"/>
-              <path d="M13 6h3a2 2 0 0 1 2 2v7"/>
-              <line x1="6" y1="9" x2="6" y2="21"/>
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
             </svg>
-            <span>代码评审</span>
-            <span class="badge badge-amber is-hidden" id="nav-review-badge">0</span>
+            <span>记忆</span>
+          </button>
+          <button type="button" class="rail-nav-item" id="nav-control">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+              <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+              <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+            </svg>
+            <span>控制台</span>
           </button>
         </nav>
 
@@ -177,12 +216,13 @@
                 <line x1="9" y1="4" x2="9" y2="20"/>
               </svg>
             </button>
+            <span class="stage-session-title truncate" id="stage-session-title">default</span>
             <button type="button" class="sandbox-pill is-off" id="sandbox-boundary-pill" title="查看 OS 沙箱边界与降级诊断" aria-label="OS 沙箱边界状态">
               <span class="sandbox-dot" id="sandbox-pill-dot" aria-hidden="true"></span>
               <span class="sandbox-pill-label truncate" id="sandbox-pill-label">沙箱 · 检测中</span>
               <span class="badge badge-amber sandbox-degraded-tag is-hidden" id="sandbox-pill-degraded">降级</span>
             </button>
-            <button type="button" class="topbar-perm-pill" id="topbar-permission-pill" title="当前权限模式（点击切换）">
+            <button type="button" class="topbar-perm-pill perm-quick-anchor" id="topbar-permission-pill" popovertarget="permission-quick-popover" title="当前权限模式（点击切换或按 Shift+Tab）">
               <span class="mono" id="topbar-permission-pill-label">safe_auto</span>
             </button>
             <button type="button" class="topbar-lsp-pill" id="lsp-status-pill" title="工作区 LSP 诊断状态（点击刷新）" aria-label="LSP 诊断状态">
@@ -205,7 +245,7 @@
                 <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="right-drawer" title="打开或收起右侧边栏" aria-label="右侧边栏">
+            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧边栏（浏览器 / 插件 / 等待中 · Ctrl+.）" aria-label="右侧边栏">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="16" rx="2"/>
                 <line x1="15" y1="4" x2="15" y2="20"/>
@@ -238,10 +278,28 @@
           <div class="hero-inner">
             <h1 class="hero-title">需要我为你做些什么？</h1>
             <p class="hero-subtitle">本地优先 · 透明计费 · 确定性安全沙箱</p>
+            <div class="welcome-starters" id="welcome-starters" aria-label="快速开始">
+              <button type="button" class="starter-chip" data-starter-prompt="帮我巡检当前工作区的目录结构和核心入口文件">巡检项目结构</button>
+              <button type="button" class="starter-chip" data-starter-action="review">评审未提交改动</button>
+              <button type="button" class="starter-chip" data-starter-prompt="/tools">查看可用工具</button>
+              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理下一步实现方案并先给出执行计划（不要直接改文件）">拆解执行计划</button>
+            </div>
           </div>
         </section>
 
         <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
+
+        <!-- Smart Auto-Scroll Return Pill -->
+        <button type="button" class="scroll-bottom-btn studio-only is-hidden" id="btn-scroll-bottom" aria-label="回到底部">
+          <span aria-hidden="true">↓</span>
+          <span id="scroll-bottom-label">回到底部</span>
+        </button>
+
+        <!-- Non-Blocking Pending Approval Jump Bar -->
+        <button type="button" class="pending-approval-bar studio-only is-hidden" id="pending-approval-bar" aria-live="polite">
+          <span class="pending-approval-dot" aria-hidden="true"></span>
+          <span id="pending-approval-label">有 0 项操作等待确认 · 点击定位 (Alt+Y 批准 / Alt+N 拒绝)</span>
+        </button>
 
         <!-- Floating Studio Toast -->
         <div class="studio-toast is-hidden studio-only" id="studio-toast" role="status"></div>
@@ -251,6 +309,7 @@
         <!-- Gemini-Style 2-Row Input Capsule + Intent Switch (Studio Mode) -->
         <div class="composer-wrap studio-only" id="composer-wrap">
           <div class="composer-dock">
+            <div class="composer-suggest is-hidden" id="composer-suggest-popover" role="listbox" aria-label="命令与文件补全"></div>
             <form class="composer-form" id="studio-composer-form">
               <div class="composer-attachments is-hidden" id="composer-attachments" aria-label="已附加图片"></div>
               <input type="file" id="composer-attachment-input" class="is-hidden" accept="image/png,image/jpeg,image/webp" multiple aria-label="上传图片附件">
@@ -271,7 +330,7 @@
                       <path d="m21 15-5-5L5 21"/>
                     </svg>
                   </button>
-                  <button type="button" class="composer-pill-btn" id="btn-composer-workspace" title="查看或切换当前工作区">
+                  <button type="button" class="composer-pill-btn ws-quick-anchor" id="btn-composer-workspace" popovertarget="workspace-quick-popover" title="点击切换当前工作区文件夹">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
                     </svg>
@@ -280,10 +339,10 @@
                 </div>
                 <div class="composer-bar-right">
                   <select id="composer-tier-select" class="composer-tier-select mono" aria-label="Model Tier" title="切换模型路由档位 (planner / executor / fast / fallback)">
-                    <option value="planner">planner</option>
-                    <option value="executor" selected>executor</option>
-                    <option value="fast">fast</option>
-                    <option value="fallback">fallback</option>
+                    <option value="planner">planner · 规划</option>
+                    <option value="executor" selected>executor · 执行</option>
+                    <option value="fast">fast · 极速</option>
+                    <option value="fallback">fallback · 兜底</option>
                   </select>
                   <button type="button" class="composer-model-btn" id="btn-composer-model" title="配置或切换模型">
                     <span id="composer-model-label">连接模型</span>
@@ -303,7 +362,7 @@
             </form>
           </div>
           <div class="composer-meta-strip" id="composer-meta-strip" aria-label="工作区与模型状态">
-            <button type="button" class="meta-strip-pill ws-quick-anchor" id="btn-empty-workspace-picker" popovertarget="workspace-quick-popover" title="点击切换当前工作区文件夹">
+            <button type="button" class="meta-strip-pill" id="btn-empty-workspace-picker" popovertarget="workspace-quick-popover" title="点击切换当前工作区文件夹">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
               </svg>
@@ -320,6 +379,7 @@
             <button type="button" class="intent-pill is-active" data-studio-intent="chat" id="btn-intent-chat">对话</button>
             <button type="button" class="intent-pill" data-studio-intent="task" id="btn-intent-task">任务</button>
           </div>
+          <div class="composer-kbd-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行 · / 命令 · @ 文件 · Shift+Tab 切权限 · Esc 停止</div>
         </div>
 
         <!-- Geek TUI Prompt -->
@@ -332,6 +392,7 @@
 
       <!-- DSH-Style Dedicated Docked Right Side Panel -->
       <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="home" aria-label="右侧边栏">
+        <div class="drawer-resizer" id="right-drawer-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节侧栏宽度" tabindex="0"></div>
         <div class="drawer-header">
           <div class="drawer-header-left">
             <button type="button" class="drawer-back-btn" id="btn-drawer-home" title="返回开始面板">
@@ -339,11 +400,17 @@
                 <circle cx="12" cy="12" r="9"/>
                 <polygon points="16 8 14 14 8 16 10 10 16 8"/>
               </svg>
-              <span id="drawer-home-label">开始</span>
+              <span id="drawer-home-label">← 返回对话</span>
             </button>
             <span class="drawer-crumb is-hidden" id="drawer-current-label"></span>
           </div>
           <div class="drawer-header-actions">
+            <button type="button" class="icon-btn" id="btn-subpage-toggle-companion" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧边栏（浏览器 / 插件 / 等待中 · Ctrl+.）" aria-label="右侧边栏">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2"/>
+                <line x1="15" y1="4" x2="15" y2="20"/>
+              </svg>
+            </button>
             <button type="button" class="icon-btn" id="btn-expand-drawer" title="加宽或还原侧边栏" aria-label="加宽或还原侧边栏" aria-pressed="false">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 3 21 3 21 9"/>
@@ -949,6 +1016,101 @@
           </div>
         </div>
       </aside>
+
+      <!-- Dedicated Right Companion Sidebar (Browser / Plugins / Waiting) -->
+      <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="browser" aria-label="右侧辅助边栏">
+        <div class="companion-resizer" id="companion-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节右侧边栏宽度" tabindex="0"></div>
+        <div class="companion-header">
+          <div class="companion-tabs" role="tablist" aria-label="右侧边栏视图">
+            <button type="button" class="companion-tab is-active" role="tab" aria-selected="true" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="plugins" id="tab-companion-plugins">插件</button>
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="waiting" id="tab-companion-waiting">
+              <span>等待中</span>
+              <span class="badge badge-amber is-hidden" id="companion-waiting-badge">0</span>
+            </button>
+          </div>
+          <button type="button" class="icon-btn icon-btn-xs" id="btn-close-companion" title="收起右侧边栏 (Ctrl+.)" aria-label="收起右侧边栏">×</button>
+        </div>
+
+        <div class="companion-pane is-active" id="companion-pane-browser" role="tabpanel">
+          <form class="companion-browser-bar" id="companion-browser-form">
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-browser-reload" title="刷新预览" aria-label="刷新预览">↻</button>
+            <input type="url" id="companion-browser-url" class="mono" placeholder="http://127.0.0.1:3000" aria-label="预览网址">
+            <button type="submit" class="btn btn-primary btn-xs">前往</button>
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-browser-external" title="在外部浏览器打开" aria-label="外部打开">↗</button>
+          </form>
+          <div class="companion-quick-urls" id="companion-quick-urls">
+            <button type="button" class="chip-btn" data-browser-url="http://127.0.0.1:3000">localhost:3000</button>
+            <button type="button" class="chip-btn" data-browser-url="http://127.0.0.1:5173">Vite :5173</button>
+            <button type="button" class="chip-btn" data-browser-url="http://127.0.0.1:8080">:8080</button>
+            <button type="button" class="chip-btn" data-browser-url="http://127.0.0.1:4771/health">Axon :4771</button>
+          </div>
+          <div class="companion-browser-stage" id="companion-browser-stage">
+            <div class="companion-browser-empty" id="companion-browser-empty">
+              <div class="companion-empty-title">内置预览浏览器</div>
+              <p class="empty-hint">输入本地开发服务地址（如 http://127.0.0.1:3000）或点击上方快捷端口，在对话旁实时预览页面；若外部站点禁止内嵌，可点右上角 ↗ 在外部打开。</p>
+            </div>
+            <iframe id="companion-browser-frame" class="companion-browser-frame is-hidden" title="内置页面预览" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
+          </div>
+        </div>
+
+        <div class="companion-pane" id="companion-pane-plugins" role="tabpanel">
+          <div class="companion-pane-toolbar">
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-companion-reload-plugins">重载插件</button>
+            <button type="button" class="btn btn-primary btn-xs" id="btn-companion-sample-plugin">安装示例</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-manage-plugins">完整管理</button>
+          </div>
+          <div class="companion-list" id="companion-plugins-list">
+            <div class="empty-hint">加载已安装扩展与 MCP 插件…</div>
+          </div>
+        </div>
+
+        <div class="companion-pane" id="companion-pane-waiting" role="tabpanel">
+          <div class="companion-pane-toolbar">
+            <span class="subhead" style="margin:0">实时等待与后台运行</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-refresh-waiting">刷新</button>
+          </div>
+          <section class="companion-section">
+            <div class="subhead">待确认审批</div>
+            <div class="companion-list" id="companion-waiting-approvals">
+              <div class="empty-hint">暂无待确认操作。</div>
+            </div>
+          </section>
+          <section class="companion-section">
+            <div class="subhead">后台进程</div>
+            <div class="companion-list" id="companion-waiting-bg">
+              <div class="empty-hint">当前会话无运行中的后台进程。</div>
+            </div>
+          </section>
+          <section class="companion-section">
+            <div class="subhead">算力池 / 异步排队</div>
+            <div class="companion-list" id="companion-waiting-jobs">
+              <div class="empty-hint">当前无排队或等待人工的异步任务。</div>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Lightweight Quick Permission Mode Switcher Popover -->
+    <div id="permission-quick-popover" class="permission-quick-popover studio-only" popover="auto" aria-label="切换会话权限模式">
+      <div class="popover-group-label">权限模式（Shift+Tab 循环）</div>
+      <button type="button" class="perm-option-item" data-perm-mode="plan_only">
+        <span class="mono perm-option-name">plan_only</span>
+        <span class="perm-option-desc">仅规划 · 不修改文件</span>
+      </button>
+      <button type="button" class="perm-option-item" data-perm-mode="safe_auto">
+        <span class="mono perm-option-name">safe_auto</span>
+        <span class="perm-option-desc">安全自动 · 读自动 / 写审批</span>
+      </button>
+      <button type="button" class="perm-option-item" data-perm-mode="auto_edit">
+        <span class="mono perm-option-name">auto_edit</span>
+        <span class="perm-option-desc">自动编辑 · 写自动 / 命令审批</span>
+      </button>
+      <button type="button" class="perm-option-item" data-perm-mode="ask_all">
+        <span class="mono perm-option-name">ask_all</span>
+        <span class="perm-option-desc">全部询问 · 严格逐项确认</span>
+      </button>
     </div>
 
     <!-- Lightweight Quick Workspace Switcher Popover -->
@@ -1258,6 +1420,8 @@
   <script src="/panels.js"></script>
   <script src="/gateway_drawer.js"></script>
   <script src="/events.js"></script>
+  <script src="/composer_ux.js"></script>
+  <script src="/companion_sidebar.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

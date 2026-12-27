@@ -594,6 +594,7 @@
     syncGatewayBanner,
     retryGatewayConnection,
     openGatewayDialog,
+    copyTextWithFallback,
     copyDiagnosticsReport,
     refreshGatewayStatus,
     runOpenNativeTui,

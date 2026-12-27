@@ -2,6 +2,8 @@
 pub(super) const WINDOWS_ICON_WATCHER_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $icoPath = $env:SOMA_ICON_PATH
+$smallIcoPath = $env:SOMA_SMALL_ICON_PATH
+if ([string]::IsNullOrWhiteSpace($smallIcoPath) -or -not (Test-Path -LiteralPath $smallIcoPath)) { $smallIcoPath = $icoPath }
 $profileDir = $env:SOMA_ICON_PROFILE
 $childPid = 0
 [void][int]::TryParse($env:SOMA_ICON_CHILD_PID, [ref]$childPid)
@@ -121,7 +123,7 @@ function Get-DpiIcons([uint32]$dpi) {
     if ($bigSz -le 0) { $bigSz = 32 }
     if ($smallSz -le 0) { $smallSz = 16 }
     $hBig = [SomaWinIcon]::LoadImageW([IntPtr]::Zero, $icoPath, 1, $bigSz, $bigSz, 0x0010)
-    $hSmall = [SomaWinIcon]::LoadImageW([IntPtr]::Zero, $icoPath, 1, $smallSz, $smallSz, 0x0010)
+    $hSmall = [SomaWinIcon]::LoadImageW([IntPtr]::Zero, $smallIcoPath, 1, $smallSz, $smallSz, 0x0010)
     $entry = @{ Big = $hBig; Small = $hSmall }
     $iconCache[$dpi] = $entry
     return $entry

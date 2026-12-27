@@ -5,7 +5,7 @@
   const { API, MAX_DOM_CARDS, ALLOWED_IMAGE_TYPES, state, el, $, nowTime, shortHash, showToast } = UI;
 
   function appendInlineRich(target, text) {
-    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+    const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
     let lastIdx = 0;
     let m;
     while ((m = pattern.exec(text)) !== null) {
@@ -15,8 +15,21 @@
       const token = m[0];
       if (token.startsWith("`")) {
         target.appendChild(el("code", { className: "rich-inline-code", text: token.slice(1, -1) }));
-      } else {
+      } else if (token.startsWith("**")) {
         target.appendChild(el("strong", { text: token.slice(2, -2) }));
+      } else if (token.startsWith("*")) {
+        target.appendChild(el("em", { text: token.slice(1, -1) }));
+      } else if (token.startsWith("http://") || token.startsWith("https://")) {
+        const a = el("a", {
+          className: "rich-link",
+          text: token,
+          href: token,
+          target: "_blank",
+          rel: "noopener noreferrer",
+        });
+        target.appendChild(a);
+      } else {
+        target.appendChild(document.createTextNode(token));
       }
       lastIdx = pattern.lastIndex;
     }
@@ -25,15 +38,34 @@
     }
   }
 
+  function flashCopyButton(btn, originalLabel) {
+    if (!btn) return;
+    btn.textContent = "✓ 已复制";
+    btn.classList.add("is-copied");
+    clearTimeout(btn._copyResetTimer);
+    btn._copyResetTimer = setTimeout(() => {
+      btn.textContent = originalLabel;
+      btn.classList.remove("is-copied");
+    }, 1600);
+  }
+
+  async function copyCardText(text, btn, originalLabel, toastMsg) {
+    const ok =
+      typeof UI.copyTextWithFallback === "function"
+        ? await UI.copyTextWithFallback(text)
+        : await navigator.clipboard.writeText(text).then(() => true).catch(() => false);
+    if (ok) {
+      flashCopyButton(btn, originalLabel);
+      if (toastMsg) showToast(toastMsg);
+    } else {
+      showToast("复制失败", true);
+    }
+  }
+
   function buildCodeBlock(lang, codeText) {
-    const copyBtn = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "Copy" });
-    copyBtn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(codeText);
-        showToast("已复制代码块");
-      } catch {
-        showToast("复制失败", true);
-      }
+    const copyBtn = el("button", { type: "button", className: "btn btn-ghost btn-xs code-copy-btn", text: "Copy" });
+    copyBtn.addEventListener("click", () => {
+      copyCardText(codeText, copyBtn, "Copy", "已复制代码块");
     });
     const isDiff =
       lang.toLowerCase() === "diff" ||
@@ -63,17 +95,67 @@
   }
 
   function renderPlainBlocks(container, text) {
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
+    const lines = text.split("\n");
+    let listEl = null;
+    let listTag = null;
+    const flushList = () => {
+      if (listEl) {
+        container.appendChild(listEl);
+        listEl = null;
+        listTag = null;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (!line.trim()) {
+        flushList();
+        continue;
+      }
+      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
+        flushList();
+        container.appendChild(el("hr", { className: "rich-hr" }));
+        continue;
+      }
+      const ulMatch = /^\s*[-*]\s+(.*)$/.exec(line);
+      if (ulMatch) {
+        if (listTag !== "ul") {
+          flushList();
+          listEl = el("ul", { className: "rich-list" });
+          listTag = "ul";
+        }
+        const li = el("li");
+        appendInlineRich(li, ulMatch[1]);
+        listEl.appendChild(li);
+        continue;
+      }
+      const olMatch = /^\s*\d+\.\s+(.*)$/.exec(line);
+      if (olMatch) {
+        if (listTag !== "ol") {
+          flushList();
+          listEl = el("ol", { className: "rich-list rich-ol" });
+          listTag = "ol";
+        }
+        const li = el("li");
+        appendInlineRich(li, olMatch[1]);
+        listEl.appendChild(li);
+        continue;
+      }
+      flushList();
       if (line.startsWith("#")) {
         const cleaned = line.replace(/^#+\s*/, "");
         container.appendChild(el("div", { className: "rich-heading", text: cleaned }));
+      } else if (line.startsWith(">")) {
+        const q = el("blockquote", { className: "rich-quote" });
+        appendInlineRich(q, line.replace(/^>\s?/, ""));
+        container.appendChild(q);
       } else {
         const p = el("p", { className: "rich-p" });
         appendInlineRich(p, line);
         container.appendChild(p);
       }
     }
+    flushList();
   }
 
   function renderRichText(container, text) {
@@ -88,6 +170,64 @@
       last = fence.lastIndex;
     }
     if (last < raw.length) renderPlainBlocks(container, raw.slice(last));
+  }
+
+  function buildFeedActions(card, item) {
+    const isAssistant = item.kind === "turn" || item.kind === "plan";
+    const isUser = item.kind === "user";
+    if (!isAssistant && !isUser) return null;
+
+    const getRaw = () =>
+      card.dataset.rawText !== undefined ? card.dataset.rawText : String(item.body || "");
+
+    const copyBtn = el("button", {
+      type: "button",
+      className: "feed-action-btn",
+      text: "复制",
+      "aria-label": "复制消息内容",
+    });
+    copyBtn.addEventListener("click", () => {
+      copyCardText(getRaw(), copyBtn, "复制", "已复制消息");
+    });
+
+    const buttons = [copyBtn];
+    if (isAssistant) {
+      const quoteBtn = el("button", {
+        type: "button",
+        className: "feed-action-btn",
+        text: "引用追问",
+        "aria-label": "引用此消息追问",
+      });
+      quoteBtn.addEventListener("click", () => {
+        const input = $("studio-input");
+        if (!input) return;
+        const snippet = getRaw().trim().split("\n").slice(0, 6).map((l) => `> ${l}`).join("\n");
+        input.value = snippet ? `${snippet}\n\n` : "";
+        if (typeof UI.saveSessionDraft === "function") UI.saveSessionDraft(state.activeSessionId, input.value);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      });
+      buttons.push(quoteBtn);
+    } else if (isUser) {
+      const editBtn = el("button", {
+        type: "button",
+        className: "feed-action-btn",
+        text: "编辑重发",
+        "aria-label": "载入到输入框重新编辑发送",
+      });
+      editBtn.addEventListener("click", () => {
+        const input = $("studio-input");
+        if (!input) return;
+        input.value = getRaw();
+        if (typeof UI.saveSessionDraft === "function") UI.saveSessionDraft(state.activeSessionId, input.value);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      });
+      buttons.push(editBtn);
+    }
+    return el("div", { className: "feed-actions studio-only" }, buttons);
   }
 
   function buildFeedCard(item) {
@@ -109,7 +249,7 @@
         ])
       : null;
     const classes = `feed-card kind-${item.kind}${item.isTechLog ? " is-tech-log" : ""}`;
-    return el("article", { className: classes }, [
+    const card = el("article", { className: classes }, [
       el("div", { className: "feed-head" }, [
         el("span", { className: "feed-title", text: item.title }),
         el("span", { className: "feed-time", text: item.time }),
@@ -117,6 +257,10 @@
       bodyNode,
       techNode,
     ]);
+    card.dataset.rawText = String(item.body || "");
+    const actionsNode = buildFeedActions(card, item);
+    if (actionsNode) card.appendChild(actionsNode);
+    return card;
   }
 
   function appendFeed(kind, title, body, metaItems, rich, isTechLog) {
@@ -142,7 +286,7 @@
       stream.removeChild(stream.firstElementChild);
       if (state.feedItems.length > MAX_DOM_CARDS) state.feedItems.shift();
     }
-    stream.scrollTop = stream.scrollHeight;
+    UI.scrollStreamToBottom(kind === "user");
     UI.updateDomCap();
     return card;
   }
@@ -163,14 +307,54 @@
   function recordToFeedItem(rec) {
     const ev = rec.event || {};
     if (ev.type === "turn_appended") {
-      const segText = (ev.segments || []).map((s) => `[${s.kind}] ${s.content}`).join("\n");
+      const segs = Array.isArray(ev.segments) ? ev.segments : [];
+      const isUserKind = (k) => k === "user_message" || k === "user";
+      const isAssistantKind = (k) => k === "assistant_message" || k === "assistant";
+      const metaItems = [
+        `seq=${rec.seq}`,
+        `turn=#${ev.turn_index}`,
+        `sha256=${shortHash(rec.record_sha256)}`,
+      ];
+      if (segs.length > 0 && segs.every((s) => isUserKind(s.kind))) {
+        return {
+          kind: "user",
+          title: "你",
+          body: segs.map((s) => s.content).join("\n"),
+          metaItems,
+          time: nowTime(),
+          rich: false,
+          isTechLog: false,
+        };
+      }
+      if (segs.length > 0 && segs.every((s) => isAssistantKind(s.kind))) {
+        return {
+          kind: "turn",
+          title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Axon Soma",
+          body: segs.map((s) => s.content).join("\n"),
+          metaItems,
+          time: nowTime(),
+          rich: true,
+          isTechLog: false,
+        };
+      }
+      const segText = segs
+        .map((s) =>
+          isUserKind(s.kind) || isAssistantKind(s.kind)
+            ? String(s.content || "")
+            : `[${s.kind}] ${s.content}`
+        )
+        .join("\n");
       return {
         kind: "turn",
-        title: `SEQ ${rec.seq} · TURN #${ev.turn_index}`,
+        title:
+          state.viewMode === "geek_tui"
+            ? `SEQ ${rec.seq} · TURN #${ev.turn_index}`
+            : `Axon Soma · Turn #${ev.turn_index}`,
         body: segText,
-        metaItems: [`sha256=${shortHash(rec.record_sha256)}`],
+        metaItems,
         time: nowTime(),
         rich: true,
+        isTechLog: false,
       };
     }
     if (ev.type === "watermark_confirmed" && ev.watermark) {
@@ -181,6 +365,7 @@
         metaItems: [`prefix=${shortHash(ev.watermark.prefix_sha256)}`],
         time: nowTime(),
         rich: false,
+        isTechLog: true,
       };
     }
     return null;
@@ -215,7 +400,7 @@
     for (const rec of records) {
       const item = recordToFeedItem(rec);
       if (item) {
-        appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich, false);
+        appendFeed(item.kind, item.title, item.body, item.metaItems, item.rich, Boolean(item.isTechLog));
       }
     }
     UI.syncWelcomeVisibility(animate);
@@ -307,6 +492,7 @@
         {
           type: "button",
           className: `session-item${active ? " is-active" : ""}`,
+          title: `${s.session_id} · ${permLabel} · T${s.turn_count || 0}`,
         },
         [
           el("div", { className: "session-item-top" }, [
@@ -345,8 +531,15 @@
     if (topPerm) topPerm.textContent = permText;
     const geekPerm = $("geek-permission-pill-label");
     if (geekPerm) geekPerm.textContent = permText;
+    document.querySelectorAll("[data-perm-mode]").forEach((btn) => {
+      const isActive = btn.dataset.permMode === permText;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    });
 
     $("pill-session-id").textContent = s.session_id;
+    const stageSessionTitle = $("stage-session-title");
+    if (stageSessionTitle) stageSessionTitle.textContent = s.session_id;
     $("pill-model-id").textContent = s.model_id;
     $("pill-session-mode").textContent = s.mode;
     const geekPrefix = $("geek-prompt-prefix");
@@ -412,11 +605,34 @@
   }
 
   function updateApprovalsBadge() {
-    const badge = $("ribbon-approvals");
-    if (!badge) return;
     const count = state.pendingApprovals.size;
-    badge.textContent = String(count);
-    badge.className = count > 0 ? "icon-dot" : "icon-dot is-hidden";
+    const badge = $("ribbon-approvals");
+    if (badge) {
+      badge.textContent = String(count);
+      badge.className = count > 0 ? "icon-dot" : "icon-dot is-hidden";
+    }
+    const bar = $("pending-approval-bar");
+    const barLabel = $("pending-approval-label");
+    if (bar) {
+      bar.classList.toggle("is-hidden", count === 0);
+    }
+    if (barLabel) {
+      barLabel.textContent = `有 ${count} 项操作等待确认 · 点击定位 (Alt+Y 批准 / Alt+N 拒绝)`;
+    }
+    if (typeof UI.refreshCompanionWaiting === "function") {
+      UI.refreshCompanionWaiting();
+    }
+  }
+
+  function scrollToLatestApproval() {
+    let lastId = null;
+    for (const id of state.pendingApprovals.keys()) lastId = id;
+    if (!lastId) return false;
+    const rec = state.approvalCards.get(lastId);
+    if (!rec || !rec.card) return false;
+    rec.card.scrollIntoView({ behavior: "smooth", block: "center" });
+    rec.card.classList.add("is-hotkey-target");
+    return true;
   }
 
   function friendlyApprovalTitle(approval) {
@@ -586,7 +802,7 @@
     while (stream.children.length > MAX_DOM_CARDS) {
       stream.removeChild(stream.firstElementChild);
     }
-    stream.scrollTop = stream.scrollHeight;
+    UI.scrollStreamToBottom(false);
     UI.updateDomCap();
   }
 
@@ -708,7 +924,7 @@
     while (stream.children.length > MAX_DOM_CARDS) {
       stream.removeChild(stream.firstElementChild);
     }
-    stream.scrollTop = stream.scrollHeight;
+    UI.scrollStreamToBottom(false);
     UI.updateDomCap();
   }
 
@@ -735,10 +951,14 @@
 
   function renderStagedAttachments() {
     const strip = $("composer-attachments");
-    if (!strip) return;
+    if (!strip) {
+      if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+      return;
+    }
     strip.replaceChildren();
     if (!state.stagedAttachments.length) {
       strip.classList.add("is-hidden");
+      if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
       return;
     }
     strip.classList.remove("is-hidden");
@@ -765,6 +985,7 @@
         ])
       );
     }
+    if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
   }
 
   function readFileAsDataUrl(file) {
@@ -834,6 +1055,7 @@
     hidePrefillHeartbeat,
     showPrefillHeartbeat,
     updateApprovalsBadge,
+    scrollToLatestApproval,
     friendlyApprovalTitle,
     renderApprovalCard,
     markApprovalResolved,

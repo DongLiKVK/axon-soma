@@ -76,6 +76,7 @@ internal static class SomaIconWatcher {
     private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
 
     private static string _icoPath;
+    private static string _smallIcoPath;
     private static string _profileNeedle;
     private static int _parentPid;
     private static readonly Dictionary<uint, IconPair> _iconCache = new Dictionary<uint, IconPair>();
@@ -117,7 +118,8 @@ internal static class SomaIconWatcher {
         if (smallSz <= 0) smallSz = 16;
         pair = new IconPair();
         pair.Big = LoadImageW(IntPtr.Zero, _icoPath, IMAGE_ICON, bigSz, bigSz, LR_LOADFROMFILE);
-        pair.Small = LoadImageW(IntPtr.Zero, _icoPath, IMAGE_ICON, smallSz, smallSz, LR_LOADFROMFILE);
+        string smallPath = (!string.IsNullOrEmpty(_smallIcoPath) && File.Exists(_smallIcoPath)) ? _smallIcoPath : _icoPath;
+        pair.Small = LoadImageW(IntPtr.Zero, smallPath, IMAGE_ICON, smallSz, smallSz, LR_LOADFROMFILE);
         _iconCache[dpi] = pair;
         return pair;
     }
@@ -222,6 +224,7 @@ internal static class SomaIconWatcher {
 
     private static void Main() {
         _icoPath = Environment.GetEnvironmentVariable("SOMA_ICON_PATH");
+        _smallIcoPath = Environment.GetEnvironmentVariable("SOMA_SMALL_ICON_PATH");
         _profileNeedle = NormalizePathToken(Environment.GetEnvironmentVariable("SOMA_ICON_PROFILE"));
         int.TryParse(Environment.GetEnvironmentVariable("SOMA_ICON_PARENT_PID"), out _parentPid);
 

@@ -8,8 +8,15 @@ const RENDER_CHAT_JS: &str = include_str!("../ui/render_chat.js");
 const PANELS_JS: &str = include_str!("../ui/panels.js");
 const GATEWAY_DRAWER_JS: &str = include_str!("../ui/gateway_drawer.js");
 const EVENTS_JS: &str = include_str!("../ui/events.js");
+const COMPOSER_UX_JS: &str = include_str!("../ui/composer_ux.js");
+const COMPANION_SIDEBAR_JS: &str = include_str!("../ui/companion_sidebar.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
+const TITLEBAR_BLANK_SVG: &str =
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"/>"#;
+const FONT_IBM_PLEX_SANS: &[u8] = include_bytes!("../ui/fonts/ibm-plex-sans-latin.woff2");
+const FONT_IBM_PLEX_MONO_400: &[u8] = include_bytes!("../ui/fonts/ibm-plex-mono-400-latin.woff2");
+const FONT_IBM_PLEX_MONO_700: &[u8] = include_bytes!("../ui/fonts/ibm-plex-mono-700-latin.woff2");
 const FAVICON_ICO: &[u8] = include_bytes!("../../../packaging/tauri/icons/icon.ico");
 const ICON_128_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128.png");
 const ICON_256_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128@2x.png");
@@ -40,6 +47,36 @@ pub fn app_icon_ico() -> &'static [u8] {
     FAVICON_ICO
 }
 
+/// Generates a valid 16x16 32-bit transparent ICO for hiding the window titlebar small icon.
+#[must_use]
+pub fn blank_titlebar_ico() -> Vec<u8> {
+    const XOR_BYTES: usize = 16 * 16 * 4;
+    const AND_BYTES: usize = 16 * 4;
+    const DIB_SIZE: u32 = 40 + (XOR_BYTES + AND_BYTES) as u32;
+    let mut buf = Vec::with_capacity(6 + 16 + DIB_SIZE as usize);
+    // ICONDIR
+    buf.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+    // ICONDIRENTRY
+    buf.extend_from_slice(&[16, 16, 0, 0]);
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&32u16.to_le_bytes());
+    buf.extend_from_slice(&DIB_SIZE.to_le_bytes());
+    buf.extend_from_slice(&22u32.to_le_bytes());
+    // BITMAPINFOHEADER
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&16i32.to_le_bytes());
+    buf.extend_from_slice(&32i32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&32u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&((XOR_BYTES + AND_BYTES) as u32).to_le_bytes());
+    buf.extend_from_slice(&[0u8; 16]);
+    // XOR mask (all transparent BGRA) + AND mask (all 0xFF)
+    buf.resize(buf.len() + XOR_BYTES, 0x00);
+    buf.resize(buf.len() + AND_BYTES, 0xFF);
+    buf
+}
+
 /// Ordered list of all embedded JavaScript static asset routes.
 pub const JS_ASSET_PATHS: &[&str] = &[
     "/api.js",
@@ -50,6 +87,8 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/panels.js",
     "/gateway_drawer.js",
     "/events.js",
+    "/composer_ux.js",
+    "/companion_sidebar.js",
     "/app.js",
 ];
 
@@ -85,8 +124,20 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             EVENTS_JS.as_bytes(),
         )),
+        "/composer_ux.js" => Some((
+            "application/javascript; charset=utf-8",
+            COMPOSER_UX_JS.as_bytes(),
+        )),
+        "/companion_sidebar.js" => Some((
+            "application/javascript; charset=utf-8",
+            COMPANION_SIDEBAR_JS.as_bytes(),
+        )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),
+        "/titlebar-blank.svg" => Some(("image/svg+xml", TITLEBAR_BLANK_SVG.as_bytes())),
+        "/fonts/ibm-plex-sans-latin.woff2" => Some(("font/woff2", FONT_IBM_PLEX_SANS)),
+        "/fonts/ibm-plex-mono-400-latin.woff2" => Some(("font/woff2", FONT_IBM_PLEX_MONO_400)),
+        "/fonts/ibm-plex-mono-700-latin.woff2" => Some(("font/woff2", FONT_IBM_PLEX_MONO_700)),
         "/favicon.ico" => Some(("image/x-icon", FAVICON_ICO)),
         "/icon-128.png" => Some(("image/png", ICON_128_PNG)),
         "/icon-256.png" => Some(("image/png", ICON_256_PNG)),

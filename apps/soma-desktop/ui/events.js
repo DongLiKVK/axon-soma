@@ -21,6 +21,7 @@
     if (!ev || !ev.type) return;
     switch (ev.type) {
       case "view_mode_switched": {
+        if (ev.session_id && ev.session_id !== state.activeSessionId) break;
         if (ev.view_mode === "studio" || ev.view_mode === "geek_tui") {
           UI.applyViewMode(ev.view_mode, true);
         } else {
@@ -60,14 +61,30 @@
       case "turn_delta": {
         UI.hidePrefillHeartbeat();
         if (!state.streamingCard || state.streamingCard.turnIndex !== ev.turn_index) {
-          const card = UI.appendFeed("turn", `STREAMING · TURN #${ev.turn_index}`, ev.delta || "", ["streaming=true"], false);
+          const streamTitle =
+            state.viewMode === "geek_tui"
+              ? `STREAMING · TURN #${ev.turn_index}`
+              : "Axon Soma · 生成中";
+          const card = UI.appendFeed("turn", streamTitle, ev.delta || "", ["streaming=true"], false);
           card.classList.add("is-streaming");
-          state.streamingCard = { turnIndex: ev.turn_index, card, text: ev.delta || "" };
+          card.dataset.rawText = ev.delta || "";
+          state.streamingCard = { turnIndex: ev.turn_index, card, text: ev.delta || "", rafPending: false };
         } else {
           state.streamingCard.text += ev.delta || "";
-          const bodyNode = state.streamingCard.card.querySelector(".feed-body");
-          if (bodyNode) bodyNode.textContent = state.streamingCard.text;
-          $("event-stream").scrollTop = $("event-stream").scrollHeight;
+          state.streamingCard.card.dataset.rawText = state.streamingCard.text;
+          if (!state.streamingCard.rafPending) {
+            state.streamingCard.rafPending = true;
+            const sc = state.streamingCard;
+            requestAnimationFrame(() => {
+              sc.rafPending = false;
+              const bodyNode = sc.card.querySelector(".feed-body");
+              if (bodyNode) {
+                if (state.viewMode !== "geek_tui") UI.renderRichText(bodyNode, sc.text);
+                else bodyNode.textContent = sc.text;
+              }
+              UI.scrollStreamToBottom(false);
+            });
+          }
         }
         break;
       }
@@ -78,17 +95,29 @@
         }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           const card = state.streamingCard.card;
+          const finalText = ev.output_text || state.streamingCard.text || "";
           card.classList.remove("is-streaming");
+          card.dataset.rawText = finalText;
           const titleNode = card.querySelector(".feed-title");
-          if (titleNode) titleNode.textContent = `TURN COMPLETED #${ev.turn_index}`;
+          if (titleNode) {
+            titleNode.textContent =
+              state.viewMode === "geek_tui"
+                ? `TURN COMPLETED #${ev.turn_index}`
+                : "Axon Soma";
+          }
           const bodyNode = card.querySelector(".feed-body");
           if (bodyNode) {
-            if (state.viewMode !== "geek_tui") UI.renderRichText(bodyNode, ev.output_text || "");
-            else bodyNode.textContent = ev.output_text || "";
+            if (state.viewMode !== "geek_tui") UI.renderRichText(bodyNode, finalText);
+            else bodyNode.textContent = finalText;
           }
           state.streamingCard = null;
+          UI.scrollStreamToBottom(false);
         } else {
-          UI.appendFeed("turn", `TURN COMPLETED #${ev.turn_index}`, ev.output_text || "(empty)", [
+          const doneTitle =
+            state.viewMode === "geek_tui"
+              ? `TURN COMPLETED #${ev.turn_index}`
+              : "Axon Soma";
+          UI.appendFeed("turn", doneTitle, ev.output_text || "(empty)", [
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
         }
@@ -320,6 +349,9 @@
           [`session=${ev.session_id}`]
         );
         UI.refreshEngine();
+        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+          UI.refreshCompanionWaiting();
+        }
         break;
       case "session_created":
         UI.refreshSessions();
@@ -327,6 +359,9 @@
       case "extension_state_changed":
         UI.refreshExtensions();
         UI.refreshToolsOverview();
+        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+          UI.refreshCompanionPlugins();
+        }
         if (ev.extension_id && ev.extension_id !== "*") {
           showToast(`扩展 ${ev.extension_id} 状态：${ev.status}`);
         }
@@ -365,6 +400,9 @@
           false,
           true
         );
+        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+          UI.refreshCompanionWaiting();
+        }
         break;
       case "hook_executed": {
         const verdict = ev.allowed ? "allow" : "deny";
@@ -461,6 +499,7 @@
     const attachmentIds = state.stagedAttachments.map((a) => a.id);
     const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
     UI.appendFeed("user", "你", content.trim(), attMeta, false, false);
+    UI.scrollStreamToBottom(true);
     UI.clearStagedAttachments();
     UI.setTurnRunning(true);
     try {
@@ -484,6 +523,7 @@
     const attachmentIds = state.stagedAttachments.map((a) => a.id);
     const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
     UI.appendFeed("user", "你", content.trim(), attMeta, false, false);
+    UI.scrollStreamToBottom(true);
     UI.clearStagedAttachments();
     const outcome = await API.submitTurn(state.activeSessionId, {
       content: content.trim(),

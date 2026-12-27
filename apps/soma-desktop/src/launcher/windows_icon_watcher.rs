@@ -9,7 +9,7 @@ use super::windows_icon_script::WINDOWS_ICON_WATCHER_SCRIPT;
 use crate::DesktopError;
 
 /// Filename of the cached native Windows icon watcher compiled into `profile_dir`.
-pub const WINDOWS_ICON_WATCHER_EXE_NAME: &str = "axon-soma-icon-watcher-v1.exe";
+pub const WINDOWS_ICON_WATCHER_EXE_NAME: &str = "axon-soma-icon-watcher-v2.exe";
 
 /// Returns the expected path of the cached native Windows icon watcher inside `profile_dir`.
 #[must_use]
@@ -22,6 +22,18 @@ pub fn write_app_icon_file(profile_dir: &Path) -> Result<PathBuf, DesktopError> 
     std::fs::create_dir_all(profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
     let icon_path = profile_dir.join("axon-soma-app.ico");
     let expected = crate::assets::app_icon_ico();
+    let up_to_date = std::fs::read(&icon_path).is_ok_and(|existing| existing == expected);
+    if !up_to_date {
+        std::fs::write(&icon_path, expected).map_err(|err| DesktopError::Io(err.to_string()))?;
+    }
+    Ok(icon_path)
+}
+
+#[cfg(windows)]
+pub(super) fn write_blank_titlebar_icon_file(profile_dir: &Path) -> Result<PathBuf, DesktopError> {
+    std::fs::create_dir_all(profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
+    let icon_path = profile_dir.join("axon-soma-titlebar-blank.ico");
+    let expected = crate::assets::blank_titlebar_ico();
     let up_to_date = std::fs::read(&icon_path).is_ok_and(|existing| existing == expected);
     if !up_to_date {
         std::fs::write(&icon_path, expected).map_err(|err| DesktopError::Io(err.to_string()))?;
@@ -91,8 +103,11 @@ pub(super) fn prewarm_windows_icon_watcher(ico_path: &Path, profile_dir: &Path) 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let exe = ensure_windows_icon_watcher_exe(profile_dir)?;
+    let small_ico_path =
+        write_blank_titlebar_icon_file(profile_dir).unwrap_or_else(|_| ico_path.to_path_buf());
     let mut watcher = Command::new(&exe)
         .env("SOMA_ICON_PATH", ico_path)
+        .env("SOMA_SMALL_ICON_PATH", &small_ico_path)
         .env("SOMA_ICON_PROFILE", profile_dir)
         .env("SOMA_ICON_PARENT_PID", std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW)
@@ -124,6 +139,8 @@ pub(super) fn spawn_windows_icon_watcher(ico_path: &Path, profile_dir: &Path, ch
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    let small_ico_path =
+        write_blank_titlebar_icon_file(profile_dir).unwrap_or_else(|_| ico_path.to_path_buf());
     let _ = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -136,6 +153,7 @@ pub(super) fn spawn_windows_icon_watcher(ico_path: &Path, profile_dir: &Path, ch
             WINDOWS_ICON_WATCHER_SCRIPT,
         ])
         .env("SOMA_ICON_PATH", ico_path)
+        .env("SOMA_SMALL_ICON_PATH", &small_ico_path)
         .env("SOMA_ICON_PROFILE", profile_dir)
         .env("SOMA_ICON_CHILD_PID", child_pid.to_string())
         .env("SOMA_ICON_PARENT_PID", std::process::id().to_string())

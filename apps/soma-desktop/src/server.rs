@@ -266,6 +266,11 @@ async fn route_desktop_request(
         return handle_diagnostics(state).await;
     }
 
+    if method == Method::GET && path == "/desktop/workspace-files" {
+        let query = req.uri().query().unwrap_or("");
+        return handle_workspace_files(state, query).await;
+    }
+
     if method == Method::POST && path == "/desktop/open-tui" {
         return handle_open_tui(state, req).await;
     }
@@ -823,5 +828,247 @@ fn error_response(err: DesktopError) -> Response<BridgeBody> {
             "ok": false,
             "error": err.to_string(),
         }),
+    )
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceFileItem {
+    path: String,
+    is_dir: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceFilesResponse {
+    workspace_root: String,
+    files: Vec<WorkspaceFileItem>,
+    truncated: bool,
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_workspace_files_query(query: &str) -> (String, usize) {
+    let mut q = String::new();
+    let mut limit: usize = 24;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "q" => q = decode_query_component(v).trim().to_string(),
+            "limit" => {
+                if let Ok(parsed) = decode_query_component(v).trim().parse::<usize>() {
+                    limit = parsed.clamp(1, 50);
+                }
+            }
+            _ => {}
+        }
+    }
+    (q, limit)
+}
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".soma"
+            | ".local"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".venv"
+            | ".next"
+            | ".turbo"
+    )
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = needle.chars();
+    let Some(mut target) = chars.next() else {
+        return true;
+    };
+    for ch in haystack.chars() {
+        if ch == target {
+            if let Some(next) = chars.next() {
+                target = next;
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn score_workspace_entry(item: &WorkspaceFileItem, q_lower: &str) -> Option<(u8, usize, String)> {
+    if q_lower.is_empty() {
+        let dir_rank = u8::from(item.is_dir);
+        return Some((dir_rank, item.path.len(), item.path.clone()));
+    }
+    let path_lower = item.path.to_lowercase();
+    let base_lower = path_lower.rsplit('/').next().unwrap_or(&path_lower);
+    let rank = if base_lower == q_lower {
+        0
+    } else if base_lower.starts_with(q_lower) {
+        1
+    } else if base_lower.contains(q_lower) {
+        2
+    } else if path_lower.contains(q_lower) {
+        3
+    } else if is_subsequence(q_lower, &path_lower) {
+        4
+    } else {
+        return None;
+    };
+    Some((rank, item.path.len(), item.path.clone()))
+}
+
+fn collect_workspace_files(
+    root: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> (Vec<WorkspaceFileItem>, bool) {
+    const MAX_DEPTH: usize = 6;
+    const MAX_SCANNED: usize = 2_500;
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut scanned: usize = 0;
+    let mut truncated = false;
+    let mut collected = Vec::new();
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > MAX_DEPTH {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            scanned += 1;
+            if scanned > MAX_SCANNED {
+                truncated = true;
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_dir && is_ignored_dir_name(&name) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(rel) = entry_path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            collected.push(WorkspaceFileItem {
+                path: rel_str,
+                is_dir,
+            });
+            if is_dir && depth < MAX_DEPTH {
+                queue.push_back((entry_path, depth + 1));
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    let q_lower = query.to_lowercase();
+    let mut scored: Vec<((u8, usize, String), WorkspaceFileItem)> = collected
+        .into_iter()
+        .filter_map(|item| score_workspace_entry(&item, &q_lower).map(|key| (key, item)))
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    let files = scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, item)| item)
+        .collect();
+    (files, truncated)
+}
+
+async fn handle_workspace_files(state: Arc<DesktopState>, query: &str) -> Response<BridgeBody> {
+    let (q, limit) = parse_workspace_files_query(query);
+    let workspace_root = match &state.backend {
+        DesktopBackend::Embedded(bridge) => match bridge.tools_overview() {
+            Ok(ov) => ov.workspace_root,
+            Err(err) => return error_response(DesktopError::from(err)),
+        },
+        DesktopBackend::Attached { bridge_url } => {
+            let Some(ov) = fetch_upstream_json(bridge_url, "/v1/tools").await else {
+                return error_response(DesktopError::Upstream(
+                    "failed to query upstream workspace root".to_string(),
+                ));
+            };
+            let Some(root) = ov.get("workspace_root").and_then(serde_json::Value::as_str) else {
+                return error_response(DesktopError::Upstream(
+                    "upstream workspace root missing".to_string(),
+                ));
+            };
+            root.to_string()
+        }
+    };
+
+    let root_path = std::path::PathBuf::from(&workspace_root);
+    let q_owned = q;
+    let Ok((files, truncated)) =
+        tokio::task::spawn_blocking(move || collect_workspace_files(&root_path, &q_owned, limit))
+            .await
+    else {
+        return error_response(DesktopError::Io(
+            "workspace file indexing task failed".to_string(),
+        ));
+    };
+
+    json_response(
+        StatusCode::OK,
+        &WorkspaceFilesResponse {
+            workspace_root,
+            files,
+            truncated,
+        },
     )
 }

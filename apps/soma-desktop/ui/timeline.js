@@ -84,7 +84,7 @@
     const stream = $("event-stream");
     if (stream) {
       stream.appendChild(card);
-      stream.scrollTop = stream.scrollHeight;
+      UI.scrollStreamToBottom(false);
     }
     state.feedItems.push({ kind: "timeline", title: titleText, time: nowTime(), isTechLog: false });
     enforceStreamCap();
@@ -114,8 +114,7 @@
     }
     tl.stepsCount += 1;
     updateTimelineHeader(tl);
-    const stream = $("event-stream");
-    if (stream) stream.scrollTop = stream.scrollHeight;
+    UI.scrollStreamToBottom(false);
   }
 
   function recordPromptPlanned(ev) {

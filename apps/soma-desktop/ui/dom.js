@@ -85,9 +85,57 @@
     usageCallsCache: [],
     usageBreakdownCache: null,
     usageProvenanceFilter: "all",
+    streamAutoScroll: true,
+    streamHasUnread: false,
+    sessionDrafts: new Map(),
+    promptHistory: [],
+    lastDrawerView: "home",
     engineTimer: null,
     toastTimer: null,
   };
+
+  function isStreamNearBottom(threshold = 72) {
+    const stream = $("event-stream");
+    if (!stream) return true;
+    const distance = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+    return distance <= threshold;
+  }
+
+  function updateScrollBottomButton() {
+    const btn = $("btn-scroll-bottom");
+    const label = $("scroll-bottom-label");
+    if (!btn) return;
+    const shouldShow = state.viewMode === "studio" && state.hasConversation && !isStreamNearBottom(96);
+    btn.classList.toggle("is-hidden", !shouldShow);
+    btn.classList.toggle("is-has-new", Boolean(state.streamHasUnread));
+    if (label) {
+      label.textContent = state.streamHasUnread ? "有新输出 · 回到底部" : "回到底部";
+    }
+  }
+
+  function scrollStreamToBottom(force = false, smooth = false) {
+    const stream = $("event-stream");
+    if (!stream) return;
+    if (force) {
+      state.streamAutoScroll = true;
+      state.streamHasUnread = false;
+      if (smooth && typeof stream.scrollTo === "function") {
+        stream.scrollTo({ top: stream.scrollHeight, behavior: "smooth" });
+      } else {
+        stream.scrollTop = stream.scrollHeight;
+      }
+      updateScrollBottomButton();
+      return;
+    }
+    if (state.streamAutoScroll) {
+      stream.scrollTop = stream.scrollHeight;
+      state.streamHasUnread = false;
+      updateScrollBottomButton();
+    } else {
+      state.streamHasUnread = true;
+      updateScrollBottomButton();
+    }
+  }
 
   function getSessionMeta(sessionId) {
     if (!sessionId) {
@@ -364,6 +412,10 @@
       const statusBadge = $("status-mode-badge");
       if (statusBadge) statusBadge.textContent = `[${normalized.toUpperCase()}]`;
       applyExtensionThemeTokens();
+      if (normalized === "geek_tui") {
+        closeSettingsPopover();
+        if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+      }
       syncWelcomeVisibility();
     };
     const routeFocus = () => {
@@ -415,15 +467,15 @@
     const reason = sandboxProbe.degraded_reason ? String(sandboxProbe.degraded_reason) : "";
     const isStrict = active === "workspace_strict" || active === "container_strict";
     const kernelBackends = {
-      axon_lpac_job: "KERNEL ENFORCED (LPAC+Job)",
-      bubblewrap: "KERNEL ENFORCED (bwrap)",
-      macos_seatbelt: "KERNEL ENFORCED (Seatbelt)",
-      container_oci: "CONTAINER (OCI)",
+      axon_lpac_job: "LPAC+Job",
+      bubblewrap: "bwrap",
+      macos_seatbelt: "Seatbelt",
+      container_oci: "OCI",
     };
 
     if (active === "off" || backend === "none") {
       pill.classList.add("is-off");
-      labelNode.textContent = "沙箱 · 关闭 (off)";
+      labelNode.textContent = "沙箱关闭";
       if (degradedNode) degradedNode.classList.add("is-hidden");
       pill.title = "OS 沙箱当前已关闭（点击查看治理面板）";
       pill.setAttribute("aria-label", "OS 沙箱状态：已关闭");
@@ -436,7 +488,7 @@
       pill.setAttribute("aria-label", desc);
     } else if (failClosed && isStrict) {
       pill.classList.add("is-fail-closed");
-      labelNode.textContent = "FAIL-CLOSED";
+      labelNode.textContent = "沙箱阻断";
       if (degradedNode) {
         degradedNode.textContent = "阻断";
         degradedNode.classList.remove("is-hidden");
@@ -446,7 +498,7 @@
       pill.setAttribute("aria-label", desc);
     } else {
       pill.classList.add("is-degraded");
-      labelNode.textContent = "DEGRADED (Userspace)";
+      labelNode.textContent = "沙箱降级";
       if (degradedNode) {
         degradedNode.textContent = "降级";
         degradedNode.classList.remove("is-hidden");
@@ -541,6 +593,9 @@
     showToast,
     syncWelcomeVisibility,
     updateDomCap,
+    isStreamNearBottom,
+    updateScrollBottomButton,
+    scrollStreamToBottom,
     setThemeOverride,
     currentThemeChoice,
     effectiveIsDark,

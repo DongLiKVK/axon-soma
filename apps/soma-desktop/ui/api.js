@@ -31,6 +31,13 @@
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
+    listWorkspaceFiles: (query, limit) => {
+      const params = new URLSearchParams();
+      if (query) params.set("q", String(query));
+      if (limit) params.set("limit", String(limit));
+      const qs = params.toString();
+      return requestJson("GET", `/desktop/workspace-files${qs ? `?${qs}` : ""}`);
+    },
     openNativeTui: (sessionId) =>
       requestJson("POST", "/desktop/open-tui", { session_id: sessionId }),
 
