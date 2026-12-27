@@ -563,59 +563,7 @@ impl Default for AxonDispatchParams {
     }
 }
 
-/// Normalized lifecycle state of a Stage-2 `axon-rs` mission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AxonMissionState {
-    Queued,
-    Running,
-    Paused,
-    NeedsAction,
-    Completed,
-    Cancelled,
-    Failed,
-    Unknown,
-}
-
-impl AxonMissionState {
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "queued" | "pending" => Self::Queued,
-            "running" | "active" | "in_progress" | "steered" => Self::Running,
-            "paused" => Self::Paused,
-            "needs_action" | "needs_human" | "awaiting_approval" | "blocked" => Self::NeedsAction,
-            "completed" | "succeeded" | "done" => Self::Completed,
-            "cancelled" | "canceled" | "stopped" | "aborted" => Self::Cancelled,
-            "failed" | "error" => Self::Failed,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// Typed Stage-2 mission snapshot parsed from `POST /api/mission` or `GET /api/mission/{id}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AxonMissionSnapshot {
-    pub ok: bool,
-    pub mission_id: String,
-    pub state: AxonMissionState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_instruction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost_tier: Option<String>,
-    #[serde(default)]
-    pub job_ids: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs_action_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub raw: Value,
-}
+pub use axon_protocol::desktop_bridge::{AxonMissionSnapshot, AxonMissionState};
 
 /// Typed receipt returned from `axon_dispatch` or `dispatch_with_race_hints`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

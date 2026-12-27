@@ -1,7 +1,10 @@
 mod approvals;
+mod checkpoint_ops;
 mod compaction;
 mod context_meter;
 mod doom_loop;
+mod extensions_ops;
+mod gateway_ops;
 mod local_subagent;
 mod memory_evolve;
 mod session_cleanup;
@@ -307,6 +310,7 @@ pub struct SessionBridge {
     pub(super) terminals: Arc<crate::pty_manager::SessionTerminalManager>,
     pub(super) schedules: Arc<crate::scheduler::ScheduleStore>,
     pub(super) goals: Arc<crate::goal_loop::GoalLoopStore>,
+    pub(super) automation_runner: Arc<crate::automation_runner::AutomationRunner>,
     pub(super) auto_memory_recall: RwLock<crate::AutoMemoryRecallConfig>,
     pub(super) model_tiers: RwLock<BTreeMap<String, String>>,
     pub(super) lsp_diagnostics: RwLock<Vec<crate::LspDiagnosticItem>>,
@@ -323,6 +327,7 @@ pub struct SessionBridge {
 
 impl Drop for SessionBridge {
     fn drop(&mut self) {
+        self.automation_runner.stop();
         self.bg_processes.stop_all();
         self.lsp.shutdown_all();
         self.mcp.shutdown_all();
@@ -574,6 +579,7 @@ impl SessionBridge {
             terminals: Arc::new(crate::pty_manager::SessionTerminalManager::new()),
             schedules,
             goals,
+            automation_runner: Arc::new(crate::automation_runner::AutomationRunner::new()),
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
             lsp_diagnostics: RwLock::new(Vec::new()),
@@ -747,6 +753,12 @@ impl SessionBridge {
     #[must_use]
     pub fn goals(&self) -> Arc<crate::goal_loop::GoalLoopStore> {
         Arc::clone(&self.goals)
+    }
+
+    /// Returns a shared handle to the background automation runner.
+    #[must_use]
+    pub fn automation_runner(&self) -> Arc<crate::automation_runner::AutomationRunner> {
+        Arc::clone(&self.automation_runner)
     }
 
     pub(super) fn event_publisher(&self) -> crate::stream_replay::EventPublisher {

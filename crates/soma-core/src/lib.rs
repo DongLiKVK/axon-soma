@@ -2,7 +2,9 @@
 
 //! Loopback-only local session bridge daemon and hot-handoff runtime for **Axon Soma**.
 
+pub mod automation_runner;
 mod bridge;
+mod bridge_dto;
 pub mod cli_router;
 pub mod config;
 pub mod diagnostics;
@@ -22,12 +24,14 @@ pub mod migrate;
 pub mod model_profile;
 pub mod plan_mode;
 pub mod process_manager;
+mod process_tree;
 pub mod pty_manager;
 mod redaction;
 pub mod sandbox;
 pub mod scheduler;
 mod server;
 mod server_automation;
+mod server_workspace;
 pub mod skills_discovery;
 pub mod stream_replay;
 pub mod summarizer;
@@ -38,15 +42,20 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
+pub use automation_runner::*;
 pub use axon_budget::{
     CallUsagePurpose, CallUsageRecord, ModelUsageSummary, PurposeUsageSummary, UsageBreakdown,
 };
 pub use axon_ops_adapter::{PermissionMode, WorkspacePermissionRules};
+pub use axon_protocol::desktop_bridge::{
+    ConfigureGatewayRequest, GatewayApiFormat, TestGatewayRequest,
+};
 pub use axon_session::{
     FileSnapshotEntry, RestoreFilePreview, RestorePreview, RestoreReport, WorkspaceCheckpoint,
     WorkspaceCheckpointStore,
 };
 pub use bridge::*;
+pub use bridge_dto::*;
 pub use cli_router::*;
 pub use config::{
     ConfigSourceReport, LspConfigV1, LspServerOverride, PersistedGatewayConfig, ResolvedConfig,
@@ -657,98 +666,6 @@ pub struct SubmitTurnRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
     pub timestamp_ms: u64,
-}
-
-/// Wire format spoken by the configured runtime LLM gateway.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GatewayApiFormat {
-    AxonProtocol,
-    #[default]
-    OpenaiCompat,
-    AnthropicMessages,
-    OpenaiResponses,
-    GeminiNative,
-}
-
-/// Runtime gateway configuration request (`POST /v1/gateway`).
-///
-/// Stored strictly in memory and never persisted to disk.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigureGatewayRequest {
-    #[serde(default)]
-    pub clear: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    #[serde(default)]
-    pub api_format: GatewayApiFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_provenance: Option<UsageProvenance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_budget_tokens: Option<u64>,
-}
-
-impl std::fmt::Debug for ConfigureGatewayRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConfigureGatewayRequest")
-            .field("clear", &self.clear)
-            .field("provider_id", &self.provider_id)
-            .field("endpoint_url", &self.endpoint_url)
-            .field("default_model", &self.default_model)
-            .field("api_format", &self.api_format)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("api_key_env", &self.api_key_env)
-            .field("timeout_ms", &self.timeout_ms)
-            .field("expected_provenance", &self.expected_provenance)
-            .field("reasoning_effort", &self.reasoning_effort)
-            .field("thinking_budget_tokens", &self.thinking_budget_tokens)
-            .finish()
-    }
-}
-
-/// Request payload for `POST /v1/gateway/test` connectivity and auth probe.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestGatewayRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub endpoint_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    #[serde(default)]
-    pub api_format: GatewayApiFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-}
-
-impl std::fmt::Debug for TestGatewayRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TestGatewayRequest")
-            .field("provider_id", &self.provider_id)
-            .field("endpoint_url", &self.endpoint_url)
-            .field("default_model", &self.default_model)
-            .field("api_format", &self.api_format)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("api_key_env", &self.api_key_env)
-            .field("timeout_ms", &self.timeout_ms)
-            .finish()
-    }
 }
 
 /// Public redacted status of the active runtime gateway (`GET /v1/gateway`).

@@ -4,6 +4,7 @@ pub mod capability;
 pub mod env;
 pub mod guard;
 pub mod managed;
+pub mod managed_policy;
 pub mod unix;
 
 pub use capability::*;

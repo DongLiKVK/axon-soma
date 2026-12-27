@@ -6,30 +6,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::{SessionBridge, redact_diagnostics_text, redact_endpoint_url};
-
-/// Calm standalone label shown when the optional `:4771` Axon compute pool is not running.
-pub const STANDALONE_POOL_LABEL: &str = "独立单机模式（可选接入 Axon 算力池）";
+pub use axon_protocol::desktop_bridge::{EngineOverviewResponse, STANDALONE_POOL_LABEL};
 
 const ENGINE_PROBE_TIMEOUT_MS: u64 = 1_200;
-
-/// Calm HTTP-200 overview returned by `GET /v1/engine/overview`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EngineOverviewResponse {
-    pub available: bool,
-    pub mode: String,
-    pub label: String,
-    pub engine_configured: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jobs: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swarm: Option<serde_json::Value>,
-    #[serde(default)]
-    pub require_axon_engine_for_subagents: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missions: Vec<crate::AxonMissionSnapshot>,
-}
 
 /// Redacted core diagnostics snapshot returned by `GET /v1/diagnostics`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -11,6 +11,7 @@ pub mod model_limits;
 mod openai;
 mod router;
 mod transport;
+mod transport_probe;
 
 #[cfg(test)]
 mod tests;

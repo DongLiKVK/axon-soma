@@ -1,6 +1,7 @@
 //! Sandboxed local workspace operations implementing all `axon-ops-adapter` traits.
 
 mod adapter_traits;
+mod command_env;
 mod command_exec;
 mod diff_parse;
 mod dispatch;
