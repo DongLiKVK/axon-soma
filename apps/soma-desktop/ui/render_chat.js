@@ -434,6 +434,75 @@
     }
   }
 
+  const PERMISSION_LABELS_ZH = {
+    plan_only: "只读",
+    safe_auto: "智能护栏",
+    auto_edit: "自动放行",
+    ask_all: "每次确认",
+  };
+
+  function formatPermissionLabel(mode) {
+    const raw = String(mode || "safe_auto").trim();
+    return PERMISSION_LABELS_ZH[raw] || raw;
+  }
+
+  function formatStudioSandboxLabel(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "沙箱检测中";
+    if (
+      text === "LPAC+Job" ||
+      text === "bwrap" ||
+      text === "Seatbelt" ||
+      text === "OCI"
+    ) {
+      return "沙箱正常";
+    }
+    if (text === "沙箱 · 检测中") return "沙箱检测中";
+    if (text === "沙箱关闭") return "沙箱未开启";
+    return text;
+  }
+
+  function formatStudioLspLabel(raw) {
+    const text = String(raw || "").trim();
+    if (!text || text === "LSP · 0/0") return "代码检查";
+    if (text === "LSP · 离线") return "检查离线";
+    const match = /^LSP:\s*(.+?)\s*·\s*(\d+)\/(\d+)$/.exec(text);
+    if (!match) return text;
+    const names = match[1].trim();
+    const errors = Number(match[2] || 0);
+    const warnings = Number(match[3] || 0);
+    if (errors > 0 && warnings > 0) return `代码 ${errors} 错 ${warnings} 警`;
+    if (errors > 0) return `代码错误 ${errors}`;
+    if (warnings > 0) return `代码警告 ${warnings}`;
+    if (!names || names === "无" || names.endsWith("未就绪")) return "代码检查";
+    return "代码检查正常";
+  }
+
+  let studioLabelObserversInstalled = false;
+
+  function installStudioLabelObservers() {
+    if (studioLabelObserversInstalled || typeof MutationObserver !== "function") return;
+    const bindings = [
+      ["topbar-permission-pill-label", formatPermissionLabel],
+      ["sandbox-pill-label", formatStudioSandboxLabel],
+      ["lsp-status-label", formatStudioLspLabel],
+    ];
+    let attached = 0;
+    for (const [id, formatter] of bindings) {
+      const node = $(id);
+      if (!node) continue;
+      attached += 1;
+      const sync = () => {
+        const next = formatter(node.textContent);
+        if (node.textContent !== next) node.textContent = next;
+      };
+      sync();
+      const observer = new MutationObserver(sync);
+      observer.observe(node, { characterData: true, childList: true, subtree: true });
+    }
+    if (attached > 0) studioLabelObserversInstalled = true;
+  }
+
   function renderSessions() {
     const list = $("session-list");
     if (!list) return;
@@ -475,44 +544,59 @@
       const pendingApprovals = active
         ? state.pendingApprovals.size
         : Number(meta.pendingApprovals || 0);
-      const dotCls = isRunning || pendingApprovals > 0 ? "is-busy" : "is-idle";
+      const dotCls =
+        pendingApprovals > 0 ? "is-pending" : isRunning ? "is-busy" : "is-idle";
       const dotLabel = pendingApprovals > 0
         ? `待审批 ${pendingApprovals}`
         : isRunning
           ? "运行中"
           : "空闲就绪";
-      const permLabel = String(s.permission_mode || meta.permissionMode || "safe_auto");
+      const permMode = String(s.permission_mode || meta.permissionMode || "safe_auto");
+      const permZh = formatPermissionLabel(permMode);
+      const turnCount = Number(s.turn_count || 0);
       const cacheLabel =
         typeof meta.cacheHitRatePct === "number" && !Number.isNaN(meta.cacheHitRatePct)
           ? `缓存 ${meta.cacheHitRatePct.toFixed(0)}%`
           : "缓存 —";
+      const statusBadge =
+        pendingApprovals > 0
+          ? el("span", {
+              className: "badge badge-amber session-approval-badge",
+              text: `${pendingApprovals} 待审`,
+            })
+          : isRunning
+            ? el("span", {
+                className: "badge badge-cyan session-running-badge",
+                text: "运行中",
+              })
+            : null;
+      const secondaryMetaText =
+        permMode !== "safe_auto"
+          ? permZh
+          : turnCount > 0
+            ? `${turnCount} 轮`
+            : "新对话";
 
       const btn = el(
         "button",
         {
           type: "button",
           className: `session-item${active ? " is-active" : ""}`,
-          title: `${s.session_id} · ${permLabel} · T${s.turn_count || 0}`,
+          title: `${s.session_id} · 权限：${permZh} (${permMode}) · ${turnCount} 轮 · ${cacheLabel} · ${dotLabel}`,
         },
         [
           el("div", { className: "session-item-top" }, [
             el("span", {
               className: `session-live-dot ${dotCls}`,
               title: dotLabel,
-              "aria-label": dotLabel,
+              "aria-hidden": statusBadge ? "true" : null,
+              "aria-label": statusBadge ? null : dotLabel,
             }),
             el("span", { className: "session-item-id", text: s.session_id }),
-            pendingApprovals > 0
-              ? el("span", {
-                  className: "badge badge-amber session-approval-badge",
-                  text: `${pendingApprovals} 待审`,
-                })
-              : null,
+            statusBadge,
           ]),
           el("div", { className: "session-item-meta" }, [
-            el("span", { className: "badge badge-subtle session-perm-pill", text: permLabel }),
-            el("span", { className: "mono session-cache-pill", text: cacheLabel }),
-            el("span", { className: "mono session-turn-pill", text: `T${s.turn_count || 0}` }),
+            el("span", { className: "session-meta-single", text: secondaryMetaText }),
           ]),
         ]
       );
@@ -523,12 +607,18 @@
 
   function renderHeaderAndRibbon(detail) {
     if (!detail) return;
+    installStudioLabelObservers();
     const s = detail.summary;
     const meta = UI.getSessionMeta(s.session_id);
     if (s.permission_mode) meta.permissionMode = s.permission_mode;
     const permText = String(s.permission_mode || meta.permissionMode || "safe_auto");
+    const permZh = formatPermissionLabel(permText);
     const topPerm = $("topbar-permission-pill-label");
-    if (topPerm) topPerm.textContent = permText;
+    if (topPerm) topPerm.textContent = permZh;
+    const topPermBtn = $("topbar-permission-pill");
+    if (topPermBtn) {
+      topPermBtn.title = `当前权限：${permZh}（${permText}）· 点击切换或按 Shift+Tab`;
+    }
     const geekPerm = $("geek-permission-pill-label");
     if (geekPerm) geekPerm.textContent = permText;
     document.querySelectorAll("[data-perm-mode]").forEach((btn) => {
@@ -1038,6 +1128,11 @@
   }
 
   Object.assign(UI, {
+    PERMISSION_LABELS_ZH,
+    formatPermissionLabel,
+    formatStudioSandboxLabel,
+    formatStudioLspLabel,
+    installStudioLabelObservers,
     appendInlineRich,
     buildCodeBlock,
     renderRichText,
@@ -1067,4 +1162,10 @@
     readFileAsDataUrl,
     uploadImageFile,
   });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", installStudioLabelObservers, { once: true });
+  } else {
+    installStudioLabelObservers();
+  }
 })();

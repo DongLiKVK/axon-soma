@@ -1892,20 +1892,15 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
         assert!(!css.contains(cdn), "styles.css references CDN {cdn}");
     }
 
-    // Minimalist centered empty workbench + workspace/model strip + dismissible offline banner.
+    // Minimalist centered empty workbench + primary composer workspace/model controls + dismissible offline banner.
     for marker in [
         "id=\"gateway-status-banner\"",
         "id=\"btn-banner-configure\"",
         "id=\"btn-banner-retry\"",
         "id=\"btn-banner-dryrun\"",
         "id=\"btn-banner-dismiss\"",
-        "id=\"composer-meta-strip\"",
-        "id=\"btn-empty-workspace-picker\"",
-        "Project / Folder",
-        "id=\"empty-workspace-path\"",
-        "id=\"btn-empty-model-capsule\"",
-        "id=\"empty-model-label\"",
-        "id=\"empty-loading-mode-badge\"",
+        "id=\"btn-composer-workspace\"",
+        "id=\"btn-composer-model\"",
         "id=\"workspace-quick-popover\"",
         "id=\"quick-workspace-form\"",
         "id=\"btn-quick-open-tools\"",
@@ -1915,6 +1910,14 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
             "index.html missing W3-C marker: {marker}"
         );
     }
+    assert!(
+        !html.contains("id=\"composer-meta-strip\""),
+        "redundant composer-meta-strip should be removed from index.html"
+    );
+    assert!(
+        !html.contains("id=\"btn-topbar-review\""),
+        "redundant btn-topbar-review should be removed from index.html"
+    );
 
     for marker in [
         "syncGatewayBanner",
@@ -1935,8 +1938,6 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
     for marker in [
         ".gateway-status-banner",
         ".gateway-status-banner.is-offline",
-        ".composer-meta-strip",
-        ".meta-strip-pill",
         ".workspace-quick-popover",
     ] {
         assert!(
@@ -1944,6 +1945,20 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
             "styles.css missing W3-C class: {marker}"
         );
     }
+    assert!(
+        !css.contains("prefers-color-scheme"),
+        "styles.css must rely on [data-effective-theme] / color-scheme instead of prefers-color-scheme"
+    );
+    assert!(
+        !css.contains("#btn-topbar-review"),
+        "styles.css must not keep the !important hide patch for #btn-topbar-review"
+    );
+    let favicon_svg =
+        std::fs::read_to_string(ui_dir.join("favicon.svg")).expect("read favicon.svg");
+    assert!(
+        favicon_svg.contains("light-dark("),
+        "favicon.svg should use light-dark() for consistent light/dark theme contrast"
+    );
 
     // Embedded server smoke check for landing page, gateway status, config loading mode, and workspace switch.
     let tmp = TempDir::new().expect("tempdir");

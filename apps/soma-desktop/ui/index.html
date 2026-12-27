@@ -217,24 +217,20 @@
               </svg>
             </button>
             <span class="stage-session-title truncate" id="stage-session-title">default</span>
-            <button type="button" class="sandbox-pill is-off" id="sandbox-boundary-pill" title="查看 OS 沙箱边界与降级诊断" aria-label="OS 沙箱边界状态">
+            <button type="button" class="sandbox-pill is-off" id="sandbox-boundary-pill" title="查看本地安全沙箱状态" aria-label="安全沙箱状态">
               <span class="sandbox-dot" id="sandbox-pill-dot" aria-hidden="true"></span>
-              <span class="sandbox-pill-label truncate" id="sandbox-pill-label">沙箱 · 检测中</span>
+              <span class="sandbox-pill-label truncate" id="sandbox-pill-label">沙箱检测中</span>
               <span class="badge badge-amber sandbox-degraded-tag is-hidden" id="sandbox-pill-degraded">降级</span>
             </button>
-            <button type="button" class="topbar-perm-pill perm-quick-anchor" id="topbar-permission-pill" popovertarget="permission-quick-popover" title="当前权限模式（点击切换或按 Shift+Tab）">
-              <span class="mono" id="topbar-permission-pill-label">safe_auto</span>
+            <button type="button" class="topbar-perm-pill perm-quick-anchor" id="topbar-permission-pill" popovertarget="permission-quick-popover" title="当前权限：智能护栏（点击切换或按 Shift+Tab）">
+              <span id="topbar-permission-pill-label">智能护栏</span>
             </button>
-            <button type="button" class="topbar-lsp-pill" id="lsp-status-pill" title="工作区 LSP 诊断状态（点击刷新）" aria-label="LSP 诊断状态">
+            <button type="button" class="topbar-lsp-pill" id="lsp-status-pill" title="代码静态检查状态（点击刷新）" aria-label="代码静态检查状态">
               <span class="lsp-dot" id="lsp-status-dot" aria-hidden="true"></span>
-              <span class="mono" id="lsp-status-label">LSP · 0/0</span>
+              <span id="lsp-status-label">代码检查</span>
             </button>
           </div>
           <div class="stage-topbar-right">
-            <button type="button" class="pill-btn pill-btn-xs topbar-review-btn" id="btn-topbar-review" title="打开交互式 Split/Unified Diff 代码评审台">
-              <span>代码评审</span>
-              <span class="badge badge-amber is-hidden" id="topbar-review-count">0</span>
-            </button>
             <button type="button" class="pill-btn pill-btn-xs topbar-cmd-btn" id="btn-open-command-palette" title="打开全局命令面板 (Ctrl+K)">
               <span>命令</span>
               <kbd class="menu-kbd">Ctrl+K</kbd>
@@ -277,12 +273,24 @@
         <section class="welcome-hero studio-only" id="welcome-hero">
           <div class="hero-inner">
             <h1 class="hero-title">需要我为你做些什么？</h1>
-            <p class="hero-subtitle">本地优先 · 透明计费 · 确定性安全沙箱</p>
+            <p class="hero-subtitle">直接说出你的想法，从读懂项目、修改代码到代码评审，每一步都清晰可控</p>
             <div class="welcome-starters" id="welcome-starters" aria-label="快速开始">
-              <button type="button" class="starter-chip" data-starter-prompt="帮我巡检当前工作区的目录结构和核心入口文件">巡检项目结构</button>
-              <button type="button" class="starter-chip" data-starter-action="review">评审未提交改动</button>
-              <button type="button" class="starter-chip" data-starter-prompt="/tools">查看可用工具</button>
-              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理下一步实现方案并先给出执行计划（不要直接改文件）">拆解执行计划</button>
+              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理当前项目的目录结构、核心入口和运行方式">
+                <span class="starter-card-title">认识当前项目</span>
+                <span class="starter-card-desc">快速看懂目录结构与核心入口</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter-action="review">
+                <span class="starter-card-title">检查本地改动</span>
+                <span class="starter-card-desc">对比未提交代码并逐行评审</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理下一步实现方案并先给出执行计划（不要直接改文件）">
+                <span class="starter-card-title">先出方案再动手</span>
+                <span class="starter-card-desc">只做拆解与规划，不直接改文件</span>
+              </button>
+              <button type="button" class="starter-chip" data-starter-prompt="/tools">
+                <span class="starter-card-title">看看能帮我做什么</span>
+                <span class="starter-card-desc">查看当前工作区已就绪的能力</span>
+              </button>
             </div>
           </div>
         </section>
@@ -338,11 +346,11 @@
                   </button>
                 </div>
                 <div class="composer-bar-right">
-                  <select id="composer-tier-select" class="composer-tier-select mono" aria-label="Model Tier" title="切换模型路由档位 (planner / executor / fast / fallback)">
-                    <option value="planner">planner · 规划</option>
-                    <option value="executor" selected>executor · 执行</option>
-                    <option value="fast">fast · 极速</option>
-                    <option value="fallback">fallback · 兜底</option>
+                  <select id="composer-tier-select" class="composer-tier-select" aria-label="模型档位" title="按任务复杂度选择模型档位">
+                    <option value="planner">深度规划</option>
+                    <option value="executor" selected>默认执行</option>
+                    <option value="fast">极速响应</option>
+                    <option value="fallback">兜底模型</option>
                   </select>
                   <button type="button" class="composer-model-btn" id="btn-composer-model" title="配置或切换模型">
                     <span id="composer-model-label">连接模型</span>
@@ -361,20 +369,6 @@
               </div>
             </form>
           </div>
-          <div class="composer-meta-strip" id="composer-meta-strip" aria-label="工作区与模型状态">
-            <button type="button" class="meta-strip-pill" id="btn-empty-workspace-picker" popovertarget="workspace-quick-popover" title="点击切换当前工作区文件夹">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
-              </svg>
-              <span class="meta-strip-prefix">Project / Folder</span>
-              <span class="meta-strip-value truncate" id="empty-workspace-path">工作区</span>
-            </button>
-            <button type="button" class="meta-strip-pill" id="btn-empty-model-capsule" title="点击打开模型连接向导">
-              <span class="meta-strip-dot" id="empty-model-dot" aria-hidden="true"></span>
-              <span class="meta-strip-value truncate" id="empty-model-label">未连接模型</span>
-              <span class="meta-mode-tag mono" id="empty-loading-mode-badge">progressive</span>
-            </button>
-          </div>
           <div class="intent-switch" role="group" aria-label="输入模式">
             <button type="button" class="intent-pill is-active" data-studio-intent="chat" id="btn-intent-chat">对话</button>
             <button type="button" class="intent-pill" data-studio-intent="task" id="btn-intent-task">任务</button>
@@ -391,7 +385,7 @@
       </main>
 
       <!-- DSH-Style Dedicated Docked Right Side Panel -->
-      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="home" aria-label="右侧边栏">
+      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="tokens" aria-label="右侧边栏">
         <div class="drawer-resizer" id="right-drawer-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节侧栏宽度" tabindex="0"></div>
         <div class="drawer-header">
           <div class="drawer-header-left">
@@ -432,152 +426,6 @@
           <button type="button" class="drawer-tab" data-drawer-tab="dispatch">算力</button>
           <button type="button" class="drawer-tab" data-drawer-tab="memory">记忆</button>
           <button type="button" class="drawer-tab" data-drawer-tab="audit">审计</button>
-        </div>
-
-        <!-- DSH-Style Capability Launcher Home -->
-        <div class="drawer-pane drawer-home is-active" id="pane-home">
-          <div class="panel-launcher-grid">
-            <button type="button" class="launcher-card" data-panel-launch="review">
-              <span class="launcher-icon tone-amber">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="18" cy="18" r="3"/>
-                  <circle cx="6" cy="6" r="3"/>
-                  <path d="M13 6h3a2 2 0 0 1 2 2v7"/>
-                  <line x1="6" y1="9" x2="6" y2="21"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">代码评审台</span>
-                <span class="launcher-desc">Split/Unified Diff 与行级批注回喂</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="tools">
-              <span class="launcher-icon tone-amber">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">文件与工作区</span>
-                <span class="launcher-desc">浏览目录、读写文件与运行工具</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="dispatch">
-              <span class="launcher-icon tone-gold">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <polygon points="12 2 2 7 12 12 22 7 12 2"/>
-                  <polyline points="2 17 12 22 22 17"/>
-                  <polyline points="2 12 12 17 22 12"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">算力任务</span>
-                <span class="launcher-desc">免费池槽位、异步派发与任务追踪</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="memory">
-              <span class="launcher-icon tone-blue">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
-                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">记忆库</span>
-                <span class="launcher-desc">沉淀长期偏好、约定与语义检索</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="extensions">
-              <span class="launcher-icon tone-emerald">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="7" height="7" rx="1"/>
-                  <rect x="14" y="3" width="7" height="7" rx="1"/>
-                  <rect x="14" y="14" width="7" height="7" rx="1"/>
-                  <rect x="3" y="14" width="7" height="7" rx="1"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">扩展中心</span>
-                <span class="launcher-desc">隔离插件包、能力协商与清单管理</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="tokens">
-              <span class="launcher-icon tone-cyan">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="18" y1="20" x2="18" y2="10"/>
-                  <line x1="12" y1="20" x2="12" y2="4"/>
-                  <line x1="6" y1="20" x2="6" y2="14"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">Token Calls 用量</span>
-                <span class="launcher-desc">单次明细、缓存命中率与来源徽章</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="checkpoints">
-              <span class="launcher-icon tone-violet">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
-                  <path d="M3 3v5h5"/>
-                  <path d="M12 7v5l3 2"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">Checkpoints / Fork</span>
-                <span class="launcher-desc">按轮次预览回滚 Diff 与分叉会话</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="harness">
-              <span class="launcher-icon tone-emerald">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
-                  <path d="m9 12 2 2 4-4"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">Skills · Rules · BG</span>
-                <span class="launcher-desc">指令发现、权限规则与后台进程</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="audit">
-              <span class="launcher-icon tone-rose">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                  <polyline points="14 2 14 8 20 8"/>
-                  <line x1="8" y1="13" x2="16" y2="13"/>
-                  <line x1="8" y1="17" x2="13" y2="17"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">上下文与审计</span>
-                <span class="launcher-desc">缓存水位、来源核账与报告导出</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="gateway">
-              <span class="launcher-icon tone-violet">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">模型连接</span>
-                <span class="launcher-desc">配置 OpenAI 兼容或本地 Ollama</span>
-              </span>
-            </button>
-            <button type="button" class="launcher-card" data-panel-launch="tui">
-              <span class="launcher-icon tone-slate">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="2" y="4" width="20" height="16" rx="2"/>
-                  <path d="m7 9 3 3-3 3"/>
-                  <line x1="13" y1="15" x2="17" y2="15"/>
-                </svg>
-              </span>
-              <span class="launcher-text">
-                <span class="launcher-title">原生终端</span>
-                <span class="launcher-desc">热切换到独立 ratatui 窗口</span>
-              </span>
-            </button>
-          </div>
         </div>
 
         <!-- Tools Tab -->
@@ -1096,20 +944,20 @@
     <div id="permission-quick-popover" class="permission-quick-popover studio-only" popover="auto" aria-label="切换会话权限模式">
       <div class="popover-group-label">权限模式（Shift+Tab 循环）</div>
       <button type="button" class="perm-option-item" data-perm-mode="plan_only">
-        <span class="mono perm-option-name">plan_only</span>
-        <span class="perm-option-desc">仅规划 · 不修改文件</span>
+        <span class="perm-option-name">只读</span>
+        <span class="perm-option-desc">仅分析与规划，不修改文件或运行命令</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="safe_auto">
-        <span class="mono perm-option-name">safe_auto</span>
-        <span class="perm-option-desc">安全自动 · 读自动 / 写审批</span>
+        <span class="perm-option-name">智能护栏</span>
+        <span class="perm-option-desc">读取自动放行，修改文件与命令前先确认</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="auto_edit">
-        <span class="mono perm-option-name">auto_edit</span>
-        <span class="perm-option-desc">自动编辑 · 写自动 / 命令审批</span>
+        <span class="perm-option-name">自动放行</span>
+        <span class="perm-option-desc">文件修改自动执行，仅高风险命令确认</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="ask_all">
-        <span class="mono perm-option-name">ask_all</span>
-        <span class="perm-option-desc">全部询问 · 严格逐项确认</span>
+        <span class="perm-option-name">每次确认</span>
+        <span class="perm-option-desc">每一步读写与命令都先请你确认</span>
       </button>
     </div>
 
@@ -1135,13 +983,6 @@
         </svg>
         <span class="popover-item-label">模型连接</span>
         <span class="menu-hint" id="menu-model-hint">未配置</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-tools">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
-        </svg>
-        <span class="popover-item-label">工作区与工具</span>
-        <span class="menu-chevron">›</span>
       </button>
       <button type="button" class="popover-item" id="menu-open-extensions">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -1174,22 +1015,6 @@
       </button>
 
       <div class="popover-group-label">数据与关于</div>
-      <button type="button" class="popover-item" id="menu-open-memory">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
-          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
-        </svg>
-        <span class="popover-item-label">记忆管理</span>
-        <span class="menu-chevron">›</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-dispatch">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="4" y="4" width="16" height="16" rx="2"/>
-          <rect x="9" y="9" width="6" height="6"/>
-        </svg>
-        <span class="popover-item-label">算力池与任务</span>
-        <span class="menu-hint" id="menu-engine-hint">独立单机模式</span>
-      </button>
       <button type="button" class="popover-item" id="menu-open-tokens">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>
