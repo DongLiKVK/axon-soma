@@ -5,25 +5,28 @@
 pub mod assets;
 mod launcher;
 pub mod security;
+mod security_csp;
 mod server;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "embedded-bridge"))]
 mod tests;
 
+pub use axon_protocol::{
+    EngineOverviewResponse, STANDALONE_POOL_LABEL, redact_diagnostics_text, redact_endpoint_url,
+};
 pub use launcher::*;
 pub use security::{
     ATTACHMENT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES, SESSION_COOKIE_NAME, TOKEN_HEADER_NAME,
     WINDOW_EVENT_MAX_BODY_BYTES,
 };
 pub use server::*;
-pub use soma_core::{
-    EngineOverviewResponse, STANDALONE_POOL_LABEL, redact_diagnostics_text, redact_endpoint_url,
-};
 
 use std::path::PathBuf;
+#[cfg(feature = "embedded-bridge")]
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "embedded-bridge")]
 use soma_core::{SessionBridge, SomaError};
 use thiserror::Error;
 use url::Url;
@@ -62,6 +65,7 @@ pub enum DesktopError {
     Launcher(String),
 }
 
+#[cfg(feature = "embedded-bridge")]
 impl From<SomaError> for DesktopError {
     fn from(err: SomaError) -> Self {
         match err {
@@ -76,6 +80,7 @@ impl From<SomaError> for DesktopError {
 #[derive(Debug, Clone)]
 pub enum DesktopBackend {
     /// Runs an in-process `soma-core` [`SessionBridge`] directly inside the desktop server.
+    #[cfg(feature = "embedded-bridge")]
     Embedded(Arc<SessionBridge>),
     /// Proxies `/health` and `/v1/*` (including streaming SSE) to an external loopback `soma-core`.
     Attached { bridge_url: Url },

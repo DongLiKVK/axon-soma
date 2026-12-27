@@ -6,7 +6,8 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [features]
-default = ["chrome-shell", "tui-launcher"]
+default = ["embedded-bridge", "chrome-shell", "tui-launcher"]
+embedded-bridge = ["dep:soma-core", "dep:axon-budget"]
 chrome-shell = []
 tui-launcher = []
 
@@ -19,8 +20,8 @@ required-features = ["chrome-shell", "tui-launcher"]
 workspace = true
 
 [dependencies]
-soma-core.workspace = true
-axon-budget.workspace = true
+soma-core = { workspace = true, optional = true }
+axon-budget = { workspace = true, optional = true }
 axon-protocol.workspace = true
 clap.workspace = true
 http.workspace = true

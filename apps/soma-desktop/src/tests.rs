@@ -1,3 +1,5 @@
+#![cfg(feature = "embedded-bridge")]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
