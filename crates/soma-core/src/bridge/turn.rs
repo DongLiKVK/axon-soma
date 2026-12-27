@@ -29,9 +29,8 @@ use super::session_ops::{require_non_empty, validate_session_id};
 use super::tools::{BridgeOpsView, execute_tool_call_blocking_with_hooks, is_session_builtin_tool};
 use super::{
     ActiveCancelGuard, DoomLoopGuard, MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS,
-    SessionBridge, build_denied_tool_exec, build_harness_system_prompt_for_mode,
-    exec_output_error_sig, invoke_result_error_sig, scan_small_workspace_snapshot,
-    tool_args_sha256,
+    RoundCallRecord, SessionBridge, build_denied_tool_exec, build_harness_system_prompt_for_mode,
+    exec_output_error_sig, scan_small_workspace_snapshot, tool_args_sha256,
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
@@ -258,7 +257,7 @@ impl SessionBridge {
                 None
             };
 
-            let mut round_records: Vec<(String, String, bool, Option<String>)> = Vec::new();
+            let mut round_records: Vec<RoundCallRecord> = Vec::new();
             let mut idx = 0usize;
             while idx < round_items.len() {
                 if cancel.is_cancelled() {
@@ -311,13 +310,7 @@ impl SessionBridge {
                             )
                             .await
                         {
-                            let ok = res.result.as_ref().is_some_and(|r| r.ok);
-                            round_records.push((
-                                call.tool_name.clone(),
-                                args_hash,
-                                ok,
-                                invoke_result_error_sig(&res),
-                            ));
+                            round_records.push(RoundCallRecord::from_invoke(call, args_hash, &res));
                         }
                     } else {
                         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READONLY_TOOLS));
@@ -390,7 +383,8 @@ impl SessionBridge {
                                     timestamp_ms,
                                     hint,
                                 )?;
-                                round_records.push((call.tool_name.clone(), args_hash, ok, sig));
+                                round_records
+                                    .push(RoundCallRecord::from_call(&call, args_hash, ok, sig));
                             }
                         }
                     }
@@ -418,13 +412,8 @@ impl SessionBridge {
                                 )
                                 .await
                             {
-                                let ok = res.result.as_ref().is_some_and(|r| r.ok);
-                                round_records.push((
-                                    call.tool_name.clone(),
-                                    args_hash,
-                                    ok,
-                                    invoke_result_error_sig(&res),
-                                ));
+                                round_records
+                                    .push(RoundCallRecord::from_invoke(&call, args_hash, &res));
                             }
                         }
                         PreparedRoundItem::Denied { call, reason } => {
@@ -449,7 +438,8 @@ impl SessionBridge {
                                 timestamp_ms,
                                 hint,
                             )?;
-                            round_records.push((call.tool_name.clone(), args_hash, false, sig));
+                            round_records
+                                .push(RoundCallRecord::from_call(&call, args_hash, false, sig));
                         }
                     }
                 }
@@ -464,7 +454,7 @@ impl SessionBridge {
                 return Ok(outcome);
             }
 
-            if round_records.iter().any(|(_, _, ok, _)| !*ok) {
+            if round_records.iter().any(|r| !r.ok) {
                 consecutive_tool_failures += 1;
                 if consecutive_tool_failures >= 2 && !reflected_this_streak {
                     reflected_this_streak = true;
@@ -504,7 +494,7 @@ impl SessionBridge {
                         turn_index: outcome.turn_index,
                         timestamp_ms,
                         kind: TrajectoryEventKind::RetryExhausted,
-                        tool_name: round_records.last().map(|(name, _, _, _)| name.clone()),
+                        tool_name: round_records.last().map(|r| r.tool_name.clone()),
                         error_code: "doom_loop".to_string(),
                         error_signature: doom_reason.clone(),
                         resolution_hint: Some(

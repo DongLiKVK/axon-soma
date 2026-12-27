@@ -453,6 +453,137 @@ fn multi_replace_miss_returns_plus_minus_five_line_window_and_hint() {
     assert!(!err.contains("L18:"));
 }
 
+#[test]
+fn multi_replace_exact_match_has_priority_over_trimmed_ws_variant() {
+    let orig = "let flag = 1;   \nlet flag = 1;\n";
+    let res = apply_multi_replace(
+        "prio.rs",
+        orig,
+        &[ReplaceHunk {
+            old_str: "let flag = 1;\n".to_string(),
+            new_str: "let flag = 2;\n".to_string(),
+            start_line: None,
+            end_line: None,
+            expected_occurrences: None,
+            replace_all: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(res.normalized_indent_matches, 0);
+    assert_eq!(res.new_text, "let flag = 1;   \nlet flag = 2;\n");
+}
+
+#[test]
+fn multi_replace_recovers_unique_crlf_and_trailing_ws_preserving_crlf() {
+    let orig = "fn f() {\r\n    let a = 1;   \r\n    let b = 2;\t \r\n}\r\n";
+    let res = apply_multi_replace(
+        "crlf.rs",
+        orig,
+        &[ReplaceHunk {
+            old_str: "    let a = 1;\n    let b = 2;\n".to_string(),
+            new_str: "    let a = 10;\n    let b = 20;\n".to_string(),
+            start_line: None,
+            end_line: None,
+            expected_occurrences: None,
+            replace_all: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(res.line_ending, LineEnding::CrLf);
+    assert_eq!(res.normalized_indent_matches, 1);
+    assert_eq!(
+        res.new_text,
+        "fn f() {\r\n    let a = 10;\r\n    let b = 20;\r\n}\r\n"
+    );
+}
+
+#[test]
+fn multi_replace_rejects_ambiguous_trimmed_ws_only_matches() {
+    let orig = "    let same = 1;  \n    let same = 1;\t\n";
+    let err = apply_multi_replace(
+        "ambig_ws.rs",
+        orig,
+        &[ReplaceHunk {
+            old_str: "    let same = 1;\n".to_string(),
+            new_str: "    let same = 2;\n".to_string(),
+            start_line: None,
+            end_line: None,
+            expected_occurrences: None,
+            replace_all: false,
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("matched 2 times after whitespace/indent normalization"),
+        "err={err}"
+    );
+    assert!(err.contains("L1:") && err.contains("L2:"), "err={err}");
+}
+
+#[test]
+fn multi_replace_atomic_rollback_and_unique_drifted_line_hint() {
+    let orig = "alpha\nbeta   \ngamma\n";
+    let err = apply_multi_replace(
+        "atomic.txt",
+        orig,
+        &[
+            ReplaceHunk {
+                old_str: "beta".to_string(),
+                new_str: "BETA".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            },
+            ReplaceHunk {
+                old_str: "missing".to_string(),
+                new_str: "X".to_string(),
+                start_line: None,
+                end_line: None,
+                expected_occurrences: None,
+                replace_all: false,
+            },
+        ],
+    )
+    .unwrap_err();
+    assert!(err.contains("hunk[1]"));
+
+    let mut lines = Vec::new();
+    for i in 1..=30 {
+        lines.push(format!("line_{i:02} = {i}"));
+    }
+    let big = format!("{}\n", lines.join("\n"));
+    let res_win = apply_multi_replace(
+        "drift.txt",
+        &big,
+        &[ReplaceHunk {
+            old_str: "line_10 = 10".to_string(),
+            new_str: "line_10 = TEN".to_string(),
+            start_line: Some(12),
+            end_line: Some(15),
+            expected_occurrences: None,
+            replace_all: false,
+        }],
+    )
+    .unwrap();
+    assert!(res_win.new_text.contains("line_10 = TEN"));
+
+    let res_hint = apply_multi_replace(
+        "drift.txt",
+        &big,
+        &[ReplaceHunk {
+            old_str: "line_05 = 5".to_string(),
+            new_str: "line_05 = FIVE".to_string(),
+            start_line: Some(16),
+            end_line: None,
+            expected_occurrences: None,
+            replace_all: false,
+        }],
+    )
+    .unwrap();
+    assert!(res_hint.new_text.contains("line_05 = FIVE"));
+}
+
 // ---- 6. extract_symbols tests ----
 
 #[test]

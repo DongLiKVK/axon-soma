@@ -2196,7 +2196,13 @@ async fn w10_01_sandbox_env_cargo_wrapper_and_prompt_stability() {
         let reqs = cap.lock();
         assert_eq!(reqs.len(), 2);
         let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
-        assert!(sys.contains("edge/invalid inputs"), "sys={sys}");
+        assert!(!sys.contains("Verify thoroughly"), "sys={sys}");
+        assert!(!sys.contains("edge/invalid inputs"), "sys={sys}");
+        assert!(
+            sys.contains("conclude immediately once verification passes"),
+            "sys={sys}"
+        );
+        assert!(sys.contains("non-overlapping"), "sys={sys}");
         assert!(sys.contains("rm -f"), "sys={sys}");
         assert!(sys.contains("rmdir"), "sys={sys}");
         assert!(sys.contains("Prefer `edit_file`"), "sys={sys}");
@@ -2894,4 +2900,111 @@ async fn w12_02_post_edit_command_spin_emits_convergence_hint_and_resets_on_edit
         assert!(sys_large.contains("rm -f"), "sys={sys_large}");
     }
     srv_l.abort();
+}
+
+// ============================================================================
+// W14: Alternating edit <-> command spin soft hint & zero KV drift
+// ============================================================================
+
+#[tokio::test]
+async fn w14_01_alternating_edit_cmd_spin_emits_soft_hint_with_zero_kv_drift() {
+    let ws = tempdir().expect("ws");
+    fs::write(ws.path().join("a.txt"), "v0\n").expect("write a.txt");
+    let soma_dir = ws.path().join(".soma");
+    fs::create_dir_all(&soma_dir).expect("soma dir");
+    fs::write(
+        soma_dir.join("permissions.json"),
+        json!({ "allow_tools": ["edit_file", "run_command"] }).to_string(),
+    )
+    .expect("write permissions");
+
+    let mut responses = Vec::new();
+    for i in 0..10 {
+        responses.push(multi_tool_call_sse(&[(
+            &format!("e{i}"),
+            "edit_file",
+            json!({
+                "path": "a.txt",
+                "old_str": format!("v{i}"),
+                "new_str": format!("v{}", i + 1)
+            }),
+        )]));
+        responses.push(multi_tool_call_sse(&[(
+            &format!("c{i}"),
+            "run_command",
+            json!({ "command": format!("echo check_{i}") }),
+        )]));
+    }
+    responses.push(stop_sse("done w14"));
+
+    let data = tempdir().expect("data");
+    let (url, cap, srv) = spawn_mock_openai(responses).await;
+    let bridge = open_bridge(data.path(), ws.path(), &url);
+    bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge, "w14-alt");
+    bridge
+        .set_permission_mode("w14-alt", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let out = bridge
+        .submit_turn(
+            "w14-alt",
+            SubmitTurnRequest {
+                content: "fix alternating loop".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(30),
+                timestamp_ms: 14_000,
+            },
+        )
+        .await
+        .expect("w14 turn");
+    assert_eq!(out.output_text.as_deref(), Some("done w14"));
+
+    let reqs = cap.lock();
+    assert_eq!(reqs.len(), 21);
+    let sys0 = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+    let tools0 = serde_json::to_string(&reqs[0].1["tools"]).expect("tools0");
+    let last_msg = |i: usize| {
+        reqs[i].1["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut hint_reqs = Vec::new();
+    for i in 1..reqs.len() {
+        assert_eq!(
+            reqs[i].1["messages"][0]["content"].as_str().unwrap_or(""),
+            sys0,
+            "system prompt drifted at req {i}"
+        );
+        assert_eq!(
+            serde_json::to_string(&reqs[i].1["tools"]).expect("tools"),
+            tools0,
+            "tools schema drifted at req {i}"
+        );
+        if last_msg(i).contains("in an edit-test loop") {
+            hint_reqs.push(i);
+        }
+    }
+    assert!(
+        hint_reqs.len() == 2 && hint_reqs[0] >= 11 && hint_reqs[1] == hint_reqs[0] + 8,
+        "expected alternating spin hint at >=11 and repeated +8 rounds, got {hint_reqs:?}"
+    );
+    assert!(
+        last_msg(hint_reqs[0]).contains("6 edits to `a.txt`"),
+        "hint should identify hot edited path: {}",
+        last_msg(hint_reqs[0])
+    );
+    assert!(
+        last_msg(hint_reqs[0]).contains("wrong expectations"),
+        "hint should warn about custom test expectations: {}",
+        last_msg(hint_reqs[0])
+    );
+    srv.abort();
 }

@@ -10,7 +10,7 @@ mod tools;
 mod turn;
 
 use doom_loop::{
-    DoomLoopGuard, build_denied_tool_exec, exec_output_error_sig, invoke_result_error_sig,
+    DoomLoopGuard, RoundCallRecord, build_denied_tool_exec, exec_output_error_sig,
     repeat_failure_recovery_hint, tool_args_sha256,
 };
 pub use local_subagent::{

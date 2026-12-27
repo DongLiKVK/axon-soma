@@ -8,7 +8,8 @@ use super::line_ending::{
     normalize_to_lf,
 };
 use super::replace_match::{
-    find_closest_snippet, find_normalized_indent_matches, reindent_replacement,
+    find_closest_snippet, find_normalized_indent_matches, find_trimmed_line_end_matches,
+    reindent_replacement,
 };
 
 /// Validates and applies a batch of search-and-replace hunks atomically in memory.
@@ -81,6 +82,24 @@ pub fn apply_multi_replace(
             if !allow_normalized_fallback {
                 return Ok(None);
             }
+            let trimmed = find_trimmed_line_end_matches(
+                &lf_text,
+                &lf_lines,
+                &line_starts,
+                &lf_old,
+                s_opt,
+                e_opt,
+            );
+            if trimmed.len() == 1 {
+                return Ok(Some((trimmed[0].0, trimmed[0].1, lf_new.clone())));
+            }
+            if trimmed.len() > 1 {
+                return Err(format!(
+                    "hunk[{idx}]: 'old_str' matched {} times after whitespace/indent normalization in '{path}'; provide more context or start_line/end_line:\n{}",
+                    trimmed.len(),
+                    format_match_locations(&trimmed, &lf_lines)
+                ));
+            }
             let cands = find_normalized_indent_matches(
                 &lf_text,
                 &lf_lines,
@@ -122,26 +141,35 @@ pub fn apply_multi_replace(
                         resolved_spans.push((sb, eb, rep, idx));
                         continue;
                     }
-                    let window = format_line_window(&lf_lines, s, e);
-                    let mut msg = format!(
-                        "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
-                    );
-                    if !all_matches.is_empty() {
-                        let _ = write!(
-                            msg,
-                            "\nFound {} occurrence(s) outside window:\n{}",
-                            all_matches.len(),
-                            format_match_locations(&all_matches, &lf_lines)
+                    if allow_normalized_fallback
+                        && all_matches.len() == 1
+                        && (all_matches[0].2.abs_diff(s) <= 25
+                            || all_matches[0].3.abs_diff(e) <= 25)
+                    {
+                        all_matches.clone()
+                    } else {
+                        let window = format_line_window(&lf_lines, s, e);
+                        let mut msg = format!(
+                            "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
                         );
+                        if !all_matches.is_empty() {
+                            let _ = write!(
+                                msg,
+                                "\nFound {} occurrence(s) outside window:\n{}",
+                                all_matches.len(),
+                                format_match_locations(&all_matches, &lf_lines)
+                            );
+                        }
+                        let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
+                        if all_matches.is_empty() {
+                            let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                            let _ = write!(msg, "\n{}", closest.format_hint());
+                        }
+                        return Err(msg);
                     }
-                    let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
-                    if all_matches.is_empty() {
-                        let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
-                        let _ = write!(msg, "\n{}", closest.format_hint());
-                    }
-                    return Err(msg);
+                } else {
+                    in_win
                 }
-                in_win
             }
             (Some(s), None) => {
                 let multi_mode = hunk.expected_occurrences.is_some_and(|n| n > 1)
@@ -181,22 +209,25 @@ pub fn apply_multi_replace(
                             resolved_spans.push((sb, eb, rep, idx));
                             continue;
                         }
-                        let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
-                        let mut msg = format!(
-                            "hunk[{idx}]: 'old_str' not found near line L{s} (+/-{LINE_HINT_TOLERANCE}) in '{path}'."
-                        );
-                        if !all_matches.is_empty() {
-                            let _ = write!(
-                                msg,
-                                "\nFound {} occurrence(s) elsewhere:\n{}",
-                                all_matches.len(),
-                                format_match_locations(&all_matches, &lf_lines)
+                        if allow_normalized_fallback && all_matches.len() == 1 {
+                            all_matches.clone()
+                        } else {
+                            let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                            let mut msg = format!(
+                                "hunk[{idx}]: 'old_str' not found near line L{s} (+/-{LINE_HINT_TOLERANCE}) in '{path}'."
                             );
+                            if !all_matches.is_empty() {
+                                let _ = write!(
+                                    msg,
+                                    "\nFound {} occurrence(s) elsewhere:\n{}",
+                                    all_matches.len(),
+                                    format_match_locations(&all_matches, &lf_lines)
+                                );
+                            }
+                            let _ = write!(msg, "\n{}", closest.format_hint());
+                            return Err(msg);
                         }
-                        let _ = write!(msg, "\n{}", closest.format_hint());
-                        return Err(msg);
-                    }
-                    if near.len() > 1 {
+                    } else if near.len() > 1 {
                         let exact: Vec<_> = near
                             .iter()
                             .copied()

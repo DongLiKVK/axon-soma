@@ -153,7 +153,51 @@ pub(super) fn split_leading_ws(line: &str) -> (&str, &str) {
 }
 
 pub(super) fn trim_trailing_horiz_ws(line: &str) -> &str {
-    line.trim_end_matches([' ', '\t'])
+    line.trim_end()
+}
+
+pub(super) fn find_trimmed_line_end_matches(
+    lf_text: &str,
+    lf_lines: &[&str],
+    line_starts: &[usize],
+    lf_old: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Vec<(usize, usize, usize, usize)> {
+    let had_trailing_nl = lf_old.ends_with('\n');
+    let old_body = if had_trailing_nl {
+        &lf_old[..lf_old.len() - 1]
+    } else {
+        lf_old
+    };
+    let old_lines: Vec<&str> = old_body.split('\n').map(trim_trailing_horiz_ws).collect();
+    if old_lines.is_empty() || old_lines.len() > lf_lines.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for i in 0..=(lf_lines.len() - old_lines.len()) {
+        let s1 = i + 1;
+        let e1 = i + old_lines.len();
+        let in_scope = match (start_line, end_line) {
+            (Some(s), Some(e)) => s1 >= s && e1 <= e,
+            (Some(s), None) => s1.abs_diff(s) <= LINE_HINT_TOLERANCE,
+            (None, Some(e)) => e1 <= e,
+            (None, None) => true,
+        };
+        if !in_scope
+            || (0..old_lines.len()).any(|k| trim_trailing_horiz_ws(lf_lines[i + k]) != old_lines[k])
+        {
+            continue;
+        }
+        let sb = line_starts[i];
+        let last = i + old_lines.len() - 1;
+        let mut eb = line_starts[last] + lf_lines[last].len();
+        if had_trailing_nl && eb < lf_text.len() && lf_text.as_bytes()[eb] == b'\n' {
+            eb += 1;
+        }
+        matches.push((sb, eb, s1, e1));
+    }
+    matches
 }
 
 pub(super) fn longest_common_ws_prefix<'a>(indents: &[&'a str]) -> &'a str {

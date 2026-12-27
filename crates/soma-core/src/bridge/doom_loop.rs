@@ -1,6 +1,59 @@
 //! Progress-aware doom-loop detection, error signatures, and turn recovery hints.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use axon_protocol::sha256_hex;
+
+pub(super) struct RoundCallRecord {
+    pub(super) tool_name: String,
+    pub(super) args_hash: String,
+    pub(super) ok: bool,
+    pub(super) err_sig: Option<String>,
+    pub(super) edit_path: Option<String>,
+}
+
+impl RoundCallRecord {
+    pub(super) fn from_call(
+        call: &axon_protocol::ToolCallRequest,
+        args_hash: String,
+        ok: bool,
+        err_sig: Option<String>,
+    ) -> Self {
+        Self {
+            edit_path: edit_target_path(&call.tool_name, &call.arguments),
+            tool_name: call.tool_name.clone(),
+            args_hash,
+            ok,
+            err_sig,
+        }
+    }
+
+    pub(super) fn from_invoke(
+        call: &axon_protocol::ToolCallRequest,
+        args_hash: String,
+        res: &crate::InvokeToolResponse,
+    ) -> Self {
+        let ok = res.result.as_ref().is_some_and(|r| r.ok);
+        Self::from_call(call, args_hash, ok, invoke_result_error_sig(res))
+    }
+}
+
+pub(super) fn edit_target_path(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    if !matches!(tool_name, "edit_file" | "write_file" | "multi_replace") {
+        return None;
+    }
+    let raw = args.get("path").and_then(|v| v.as_str()).or_else(|| {
+        (tool_name == "multi_replace").then_some(())?;
+        args.get("files")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|f| f.get("path"))
+            .and_then(|v| v.as_str())
+    })?;
+    let norm = raw.trim().replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    (!norm.is_empty()).then(|| norm.to_string())
+}
 
 pub(super) fn tool_error_signature_hash(error: Option<&str>, preview: &str) -> String {
     let err_part = error.unwrap_or("").trim();
@@ -80,10 +133,17 @@ pub(super) struct DoomLoopGuard {
     consecutive_stalled_fail_rounds: usize,
     had_any_edit: bool,
     post_edit_cmd_spin_rounds: usize,
+    post_edit_total_rounds: usize,
+    edit_rounds_by_path: BTreeMap<String, usize>,
+    last_alternating_hint_round: Option<usize>,
 }
 
 impl DoomLoopGuard {
-    pub(super) fn round_hint(&self, max_rounds: usize, remaining_rounds: usize) -> Option<String> {
+    pub(super) fn round_hint(
+        &mut self,
+        max_rounds: usize,
+        remaining_rounds: usize,
+    ) -> Option<String> {
         if let Some(budget) = round_budget_convergence_hint(max_rounds, remaining_rounds) {
             return Some(budget);
         }
@@ -96,39 +156,77 @@ impl DoomLoopGuard {
                 self.post_edit_cmd_spin_rounds
             ));
         }
+        let hot_path = self
+            .edit_rounds_by_path
+            .iter()
+            .max_by_key(|(_, cnt)| *cnt)
+            .map(|(p, cnt)| (p.as_str(), *cnt));
+        let max_path_edits = hot_path.map(|(_, cnt)| cnt).unwrap_or(0);
+        let churn_triggered = self.had_any_edit
+            && self.post_edit_total_rounds >= 10
+            && (self.post_edit_total_rounds >= 18 || max_path_edits >= 6);
+        let cadence_ok = self
+            .last_alternating_hint_round
+            .is_none_or(|prev| self.post_edit_total_rounds.saturating_sub(prev) >= 8);
+        if churn_triggered && cadence_ok {
+            self.last_alternating_hint_round = Some(self.post_edit_total_rounds);
+            let detail = match hot_path {
+                Some((path, cnt)) if cnt >= 6 => format!(
+                    "{} post-edit rounds ({cnt} edits to `{path}`)",
+                    self.post_edit_total_rounds
+                ),
+                _ => format!("{} post-edit rounds", self.post_edit_total_rounds),
+            };
+            return Some(format!(
+                "[Hint] {detail} in an edit-test loop. Pause tweaking: re-read the original task requirements and root cause, check whether a custom temporary test assertion itself has wrong expectations, and if existing tests already pass, remove temp files with `rm -f` and conclude immediately."
+            ));
+        }
         None
     }
 
-    pub(super) fn record_round(
-        &mut self,
-        calls: &[(String, String, bool, Option<String>)],
-    ) -> Option<String> {
+    pub(super) fn record_round(&mut self, calls: &[RoundCallRecord]) -> Option<String> {
         if calls.is_empty() {
             return None;
         }
-        let has_edit_tool = calls.iter().any(|(name, _, _, _)| {
-            matches!(name.as_str(), "edit_file" | "write_file" | "multi_replace")
+        let has_edit_tool = calls.iter().any(|c| {
+            matches!(
+                c.tool_name.as_str(),
+                "edit_file" | "write_file" | "multi_replace"
+            )
         });
-        let has_edit_ok = calls.iter().any(|(name, _, ok, _)| {
-            *ok && matches!(name.as_str(), "edit_file" | "write_file" | "multi_replace")
+        let has_edit_ok = calls.iter().any(|c| {
+            c.ok && matches!(
+                c.tool_name.as_str(),
+                "edit_file" | "write_file" | "multi_replace"
+            )
         });
-        let has_cmd = calls.iter().any(|(name, _, _, _)| name == "run_command");
+        let has_cmd = calls.iter().any(|c| c.tool_name == "run_command");
+        let had_edit_before = self.had_any_edit;
         if has_edit_ok {
             self.had_any_edit = true;
+        }
+        if had_edit_before {
+            self.post_edit_total_rounds += 1;
+        }
+        let edited_paths: BTreeSet<&str> = calls
+            .iter()
+            .filter(|c| c.ok)
+            .filter_map(|c| c.edit_path.as_deref())
+            .collect();
+        for p in edited_paths {
+            *self.edit_rounds_by_path.entry(p.to_string()).or_insert(0) += 1;
         }
         if has_edit_tool {
             self.post_edit_cmd_spin_rounds = 0;
         } else if self.had_any_edit && has_cmd {
             self.post_edit_cmd_spin_rounds += 1;
         }
-        let all_failed = calls.iter().all(|(_, _, ok, _)| !*ok);
+        let all_failed = calls.iter().all(|c| !c.ok);
         if all_failed {
             self.consecutive_all_fail_rounds += 1;
             let round_parts: Vec<String> = calls
                 .iter()
-                .map(|(tool_name, _, _, err_sig)| {
-                    format!("{tool_name}:{}", err_sig.as_deref().unwrap_or(""))
-                })
+                .map(|c| format!("{}:{}", c.tool_name, c.err_sig.as_deref().unwrap_or("")))
                 .collect();
             let round_sig = sha256_hex(round_parts.join("|").as_bytes());
             if self.last_fail_round_sig.as_ref() == Some(&round_sig) {
@@ -143,11 +241,11 @@ impl DoomLoopGuard {
             self.last_fail_round_sig = None;
         }
 
-        for (tool_name, args_hash, ok, _) in calls {
-            let key = (tool_name.clone(), args_hash.clone());
+        for call in calls {
+            let key = (call.tool_name.clone(), call.args_hash.clone());
             if self.last_key.as_ref() == Some(&key) {
                 self.consecutive_same += 1;
-                if !*ok {
+                if !call.ok {
                     self.consecutive_same_fail += 1;
                 } else {
                     self.consecutive_same_fail = 0;
@@ -155,19 +253,19 @@ impl DoomLoopGuard {
             } else {
                 self.last_key = Some(key);
                 self.consecutive_same = 1;
-                self.consecutive_same_fail = usize::from(!*ok);
+                self.consecutive_same_fail = usize::from(!call.ok);
             }
 
             if self.consecutive_same_fail >= 3 {
                 return Some(format!(
-                    "doom-loop detected: tool '{tool_name}' failed {} times consecutively with identical arguments",
-                    self.consecutive_same_fail
+                    "doom-loop detected: tool '{}' failed {} times consecutively with identical arguments",
+                    call.tool_name, self.consecutive_same_fail
                 ));
             }
             if self.consecutive_same >= 4 {
                 return Some(format!(
-                    "doom-loop detected: tool '{tool_name}' repeated {} times consecutively with identical arguments",
-                    self.consecutive_same
+                    "doom-loop detected: tool '{}' repeated {} times consecutively with identical arguments",
+                    call.tool_name, self.consecutive_same
                 ));
             }
         }
@@ -233,3 +331,7 @@ pub(super) fn tool_args_sha256(args: &serde_json::Value) -> String {
     let serialized = serde_json::to_string(args).unwrap_or_default();
     sha256_hex(serialized.as_bytes())
 }
+
+#[cfg(test)]
+#[path = "doom_loop_tests.rs"]
+mod tests;
