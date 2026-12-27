@@ -187,6 +187,9 @@ impl AppWindowSpec {
             "--disable-sync".to_string(),
             "--disable-features=Translate,msEdgeSidebarV2".to_string(),
             "--disable-background-mode".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-backgrounding-occluded-windows".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
         ]
     }
 }

@@ -424,11 +424,15 @@
     return !isLocalNoAuthEndpoint(gw.endpoint_url, gw.provider_id);
   }
 
+  function normalizeVaultKeyId(raw) {
+    return String(raw || "").trim().replace(/\s+/g, "-") || "custom";
+  }
+
   function hasVaultKeyForProvider(providerId) {
     ensureVaultState();
-    const pid = String(providerId || "").trim();
-    if (!pid) return false;
-    return state.vaultProviders.has(pid);
+    const raw = String(providerId || "").trim();
+    if (!raw) return false;
+    return state.vaultProviders.has(raw) || state.vaultProviders.has(normalizeVaultKeyId(raw));
   }
 
   function lookupRamKey(providerId, endpointUrl, model) {
@@ -738,7 +742,7 @@
         api_key_env: profile.api_key_env || null,
         save_to_vault: false,
         use_vault: hasVault && !cachedKey,
-        vault_key_id: profile.provider_id,
+        vault_key_id: normalizeVaultKeyId(profile.provider_id),
       });
       if (res && Array.isArray(res.saved_providers)) {
         ensureVaultState();
@@ -1049,7 +1053,7 @@
         api_key: apiKey || null,
         api_key_env: apiKeyEnv || null,
         use_vault: useVault,
-        vault_key_id: providerId,
+        vault_key_id: normalizeVaultKeyId(providerId),
       });
       if (res && Array.isArray(res.models) && res.models.length > 0) {
         candidateFetchedModels = normalizeModelList(
@@ -1195,7 +1199,7 @@
         api_key_env: last.api_key_env || null,
         save_to_vault: false,
         use_vault: canUseVault,
-        vault_key_id: last.provider_id,
+        vault_key_id: normalizeVaultKeyId(last.provider_id),
       });
       if (res && res.ok) {
         state.gatewayReachable = true;
@@ -1331,7 +1335,7 @@
         api_key: null,
         api_key_env: gw.api_key_env || null,
         use_vault: hasVaultKeyForProvider(gw.provider_id),
-        vault_key_id: gw.provider_id || "custom",
+        vault_key_id: normalizeVaultKeyId(gw.provider_id),
       });
       if (res && res.ok) {
         state.gatewayReachable = true;
@@ -1641,7 +1645,7 @@
             api_key_env: isLocalSafe && apiKeyEnv ? apiKeyEnv : null,
             save_to_vault: isVault && Boolean(apiKey),
             use_vault: (isVault || hasVault) && !apiKey,
-            vault_key_id: providerId,
+            vault_key_id: normalizeVaultKeyId(providerId),
           });
           if (res && Array.isArray(res.saved_providers)) {
             ensureVaultState();

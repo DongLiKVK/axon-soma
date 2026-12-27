@@ -34,6 +34,7 @@
       ? window.crypto.randomUUID()
       : `win-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   let windowClosedSent = false;
+  let heartbeatFailCount = 0;
 
   const state = {
     meta: null,
@@ -178,16 +179,38 @@
     return entry;
   }
 
+  function resetWindowClosedFlag() {
+    windowClosedSent = false;
+  }
+
   function sendWindowHeartbeat() {
     fetch("/desktop/heartbeat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Soma-Client": "desktop-ui",
+      },
       body: JSON.stringify({ window_id: WINDOW_ID }),
       keepalive: true,
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (res && res.ok) {
+          heartbeatFailCount = 0;
+          state.desktopDisconnected = false;
+        }
+      })
+      .catch(() => {
+        heartbeatFailCount += 1;
+        if (heartbeatFailCount >= 2 && !state.desktopDisconnected) {
+          state.desktopDisconnected = true;
+          showToast("本地 Soma 桌面服务已断开，请关闭窗口后重新启动应用", true);
+        }
+      });
   }
 
-  function notifyWindowClosed() {
+  function notifyWindowClosed(ev) {
+    if (ev && ev.persisted) return;
     if (windowClosedSent) return;
     windowClosedSent = true;
     const payload = JSON.stringify({ window_id: WINDOW_ID });
@@ -197,7 +220,11 @@
     }
     fetch("/desktop/window-closed", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Soma-Client": "desktop-ui",
+      },
       body: payload,
       keepalive: true,
     }).catch(() => {});
@@ -645,6 +672,7 @@
     getSessionMeta,
     sendWindowHeartbeat,
     notifyWindowClosed,
+    resetWindowClosedFlag,
     el,
     $,
     nowTime,

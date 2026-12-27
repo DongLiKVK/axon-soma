@@ -113,8 +113,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !cli.no_launch || cli.auto_exit {
         wait_for_desktop_exit(
             &handle,
-            Duration::from_millis(1200),
-            Duration::from_secs(12),
+            Duration::from_millis(1500),
+            Duration::from_secs(120),
         )
         .await;
     } else {

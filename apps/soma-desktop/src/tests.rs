@@ -594,6 +594,9 @@ fn app_window_spec_builds_expected_args() {
     assert!(args.contains(&"--app=http://127.0.0.1:4780".to_string()));
     assert!(args.contains(&"--window-size=1440,920".to_string()));
     assert!(args.contains(&"--disable-background-mode".to_string()));
+    assert!(args.contains(&"--disable-background-timer-throttling".to_string()));
+    assert!(args.contains(&"--disable-backgrounding-occluded-windows".to_string()));
+    assert!(args.contains(&"--disable-renderer-backgrounding".to_string()));
     assert!(args.contains(&"--disable-extensions".to_string()));
     assert!(args.contains(&"--disable-component-extensions-with-background-pages".to_string()));
     assert!(args.contains(&"--disable-default-apps".to_string()));

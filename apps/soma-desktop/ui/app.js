@@ -2138,6 +2138,14 @@
     bindEvents();
     UI.sendWindowHeartbeat();
     setInterval(UI.sendWindowHeartbeat, 3000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) UI.sendWindowHeartbeat();
+    });
+    window.addEventListener("focus", UI.sendWindowHeartbeat);
+    window.addEventListener("pageshow", () => {
+      if (typeof UI.resetWindowClosedFlag === "function") UI.resetWindowClosedFlag();
+      UI.sendWindowHeartbeat();
+    });
     window.addEventListener("pagehide", UI.notifyWindowClosed);
     window.addEventListener("beforeunload", UI.notifyWindowClosed);
     UI.setSidebarCollapsed(window.innerWidth < 900);

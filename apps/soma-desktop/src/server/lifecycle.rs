@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 /// Default timeout before `--auto-exit` shuts down when no window ever sends a heartbeat.
-pub(super) const DEFAULT_STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DEFAULT_STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Default)]
 pub(super) struct WindowLifecycle {
