@@ -433,8 +433,8 @@ fn p0_2_read_file_24kb_line_boundary_and_run_command_head_tail() {
     assert!(mid_out.offloaded_handle.is_none());
     assert!(mid_out.output_preview.contains("L520:"));
 
-    // 2. ~36 KB file exceeds 24 KB and must truncate cleanly on a line boundary (never mid-word).
-    let big_file: String = (1..=550)
+    // 2. ~62 KB file exceeds 48 KB and must truncate cleanly on a line boundary (never mid-word).
+    let big_file: String = (1..=950)
         .map(|i| format!("line_{i:04}_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_ENDMARK"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -465,9 +465,9 @@ fn p0_2_read_file_24kb_line_boundary_and_run_command_head_tail() {
         "expected clean line boundary cut, got: {last_content_line}"
     );
 
-    // 3. run_command > 12 KB preserves BOTH head sentinel and tail error sentinel inside 8 KB.
+    // 3. run_command > 45 KB preserves BOTH head sentinel and tail error sentinel inside 32 KB.
     let mut long_log = String::from("HEAD_SENTINEL_START\n");
-    for i in 1..=280 {
+    for i in 1..=700 {
         long_log.push_str(&format!(
             "verbose_log_row_{i:04}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
         ));

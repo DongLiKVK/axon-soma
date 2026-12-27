@@ -645,13 +645,29 @@ fn w8_02_read_file_single_and_multi_path_batch_security() {
         .expect("over");
     assert!(!over.ok);
 
-    // 5. Large batch truncates on line boundary within READ_FILE_INLINE_BUDGET.
-    let big_content = (1..=350)
+    // 5. Large 2-file batch fits within dynamic 2x inline budget (96 KiB) with zero tail loss,
+    //    while explicit READ_FILE_INLINE_BUDGET truncates on line boundary and offloads.
+    let big_content = (1..=850)
         .map(|i| format!("row_{i:03}_abcdefghijklmnopqrstuvwxyz_END"))
         .collect::<Vec<_>>()
         .join("\n");
     fs::write(ws.path().join("big1.txt"), format!("{big_content}\n")).expect("big1");
     fs::write(ws.path().join("big2.txt"), format!("{big_content}\n")).expect("big2");
+    let big_auto = ops
+        .execute_single_approved(
+            &make_tool_call(
+                "b-big-auto",
+                "read_file",
+                json!({ "paths": ["big1.txt", "big2.txt"] }),
+                ToolAccessMode::ReadOnly,
+            ),
+            0,
+        )
+        .expect("big auto");
+    assert!(big_auto.ok);
+    assert!(big_auto.offloaded_handle.is_none());
+    assert!(big_auto.output_preview.contains("=== big1.txt"));
+    assert!(big_auto.output_preview.contains("=== big2.txt"));
     let big = ops
         .execute_single_approved(
             &make_tool_call(
@@ -660,7 +676,7 @@ fn w8_02_read_file_single_and_multi_path_batch_security() {
                 json!({ "paths": ["big1.txt", "big2.txt"] }),
                 ToolAccessMode::ReadOnly,
             ),
-            0,
+            READ_FILE_INLINE_BUDGET,
         )
         .expect("big");
     assert!(big.ok);
@@ -2202,6 +2218,7 @@ async fn w10_01_sandbox_env_cargo_wrapper_and_prompt_stability() {
             sys.contains("conclude immediately once verification passes"),
             "sys={sys}"
         );
+        assert!(sys.contains("- Model: "), "sys={sys}");
         assert!(sys.contains("non-overlapping"), "sys={sys}");
         assert!(sys.contains("rm -f"), "sys={sys}");
         assert!(sys.contains("rmdir"), "sys={sys}");
@@ -2311,10 +2328,15 @@ async fn w10_02_large_repo_tail_discipline_only_when_snapshot_absent() {
         );
         assert!(sys0.contains("Large-repo focus"), "sys0={sys0}");
         assert!(
-            sys0.contains("Preserve existing public APIs/exports"),
+            sys0.contains("preserve existing public APIs/exports"),
             "sys0={sys0}"
         );
         assert!(sys0.contains("conclude immediately"), "sys0={sys0}");
+        assert!(sys0.contains("- Model: "), "sys0={sys0}");
+        assert!(
+            sys0.contains("- Workspace layout (initial skeleton):"),
+            "sys0={sys0}"
+        );
         assert!(!sys0.contains("load_tools"), "sys0={sys0}");
         assert_eq!(reqs[0].1["tools"], reqs[1].1["tools"]);
     }
@@ -2758,9 +2780,11 @@ async fn w12_01_edit_file_multi_hunk_schema_and_large_repo_batching() {
             .as_str()
             .expect("sys str");
         assert!(sys_large.contains("Large-repo focus"));
+        assert!(sys_large.contains("shared types/constants"));
+        assert!(sys_large.contains("never copy logic from legacy/deprecated files"));
+        assert!(sys_large.contains("read_file(paths=[...])"));
         assert!(sys_large.contains("edit_file(path=..., edits=[...])"));
-        assert!(sys_large.contains("Concise verification"));
-        assert!(sys_large.contains("repeated micro-probes"));
+        assert!(sys_large.contains("conclude immediately once verified"));
     }
     srv_l.abort();
 }
@@ -2891,13 +2915,12 @@ async fn w12_02_post_edit_command_spin_emits_convergence_hint_and_resets_on_edit
     {
         let reqs = cap_l.lock();
         let sys_large = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
-        assert!(sys_large.contains("one temp file"), "sys={sys_large}");
+        assert!(sys_large.contains("one cwd temp file"), "sys={sys_large}");
+        assert!(sys_large.contains("rm -f"), "sys={sys_large}");
         assert!(
-            sys_large.contains("tweak with `edit_file`"),
+            sys_large.contains("conclude immediately once verified"),
             "sys={sys_large}"
         );
-        assert!(sys_large.contains("inline `-e`/`-c`"), "sys={sys_large}");
-        assert!(sys_large.contains("rm -f"), "sys={sys_large}");
     }
     srv_l.abort();
 }

@@ -9,6 +9,7 @@ mod regex_ast;
 mod regex_nfa;
 mod replace_match;
 mod scoring;
+mod sequential_fallback;
 mod symbols;
 mod symbols_python;
 mod symbols_rust;

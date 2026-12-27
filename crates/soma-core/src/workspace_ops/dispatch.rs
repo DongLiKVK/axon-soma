@@ -11,7 +11,7 @@ use super::file_read::exec_read_file;
 use super::listing::{exec_glob_files, exec_list_files};
 use super::search::exec_search_text;
 use super::symbols::exec_list_symbols;
-use super::truncation::{inline_budget_for_tool, truncate_head_tail, truncate_on_line_boundary};
+use super::truncation::{inline_budget_for_call, truncate_head_tail, truncate_on_line_boundary};
 use super::types::{CommandChunkFn, LocalWorkspaceOps, ToolExecutionOutput};
 
 impl LocalWorkspaceOps {
@@ -153,7 +153,7 @@ impl LocalWorkspaceOps {
 
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let budget = if inline_byte_budget == 0 {
-            inline_budget_for_tool(&call.tool_name)
+            inline_budget_for_call(call)
         } else {
             inline_byte_budget
         };

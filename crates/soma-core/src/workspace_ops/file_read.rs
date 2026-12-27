@@ -8,9 +8,42 @@ use crate::text_match::extract_symbols;
 
 use super::path_guard::{normalize_workspace_rel_for_policy, resolve_safe_path};
 use super::truncation::floor_char_boundary;
-use super::types::{DEFAULT_READ_FILE_MAX_LINES, MAX_READ_FILE_BYTES, MAX_READ_FILE_LINES};
+use super::types::{
+    DEFAULT_READ_FILE_MAX_LINES, MAX_READ_FILE_BATCH_INLINE_BUDGET, MAX_READ_FILE_BYTES,
+    MAX_READ_FILE_LINES, READ_FILE_INLINE_BUDGET,
+};
 
 const MAX_READ_FILE_BATCH_PATHS: usize = 16;
+const BATCH_HEADER_RESERVE_BYTES: usize = 512;
+
+fn format_bounded_lines(
+    lines: &[&str],
+    start_1: usize,
+    max_end_1: usize,
+    body_cap: usize,
+) -> (Vec<String>, usize, bool) {
+    let mut body_lines = Vec::with_capacity(max_end_1.saturating_sub(start_1) + 1);
+    let mut body_bytes = 0usize;
+    let mut actual_end_1 = start_1.saturating_sub(1);
+    let mut byte_capped = false;
+    for line_no in start_1..=max_end_1 {
+        let formatted = format!("L{line_no}: {}", lines[line_no - 1]);
+        let added_bytes = formatted.len() + usize::from(!body_lines.is_empty());
+        if body_bytes + added_bytes > body_cap {
+            if body_lines.is_empty() {
+                let cut = floor_char_boundary(&formatted, body_cap.max(128));
+                body_lines.push(formatted[..cut].to_string());
+                actual_end_1 = line_no;
+            }
+            byte_capped = true;
+            break;
+        }
+        body_bytes += added_bytes;
+        body_lines.push(formatted);
+        actual_end_1 = line_no;
+    }
+    (body_lines, actual_end_1, byte_capped)
+}
 
 pub(super) fn exec_read_file(root: &Path, args: &Value) -> Result<String, SomaError> {
     if let Some(paths_val) = args.get("paths").filter(|v| !v.is_null()) {
@@ -69,47 +102,51 @@ fn exec_read_file_batch(root: &Path, paths_val: &Value, args: &Value) -> Result<
         .and_then(Value::as_u64)
         .map(|v| v as usize);
 
-    let mut sections = Vec::with_capacity(validated.len());
+    enum BatchEntry {
+        Fixed(String),
+        Loaded(String, String, usize, usize, usize, usize),
+    }
+
+    let mut entries = Vec::with_capacity(validated.len());
     for (raw, candidate) in validated {
         let display_rel = normalize_workspace_rel_for_policy(root, &raw);
+        let err_sec = |msg: String| BatchEntry::Fixed(format!("=== {display_rel} ===\n[{msg}]"));
         if !candidate.exists() {
-            sections.push(format!("=== {display_rel} ===\n[error: path not found]"));
+            entries.push(err_sec("error: path not found".to_string()));
             continue;
         }
         let target = resolve_safe_path(root, &raw, false)?;
         if !target.is_file() {
-            sections.push(format!(
-                "=== {display_rel} ===\n[error: path is a directory]"
-            ));
+            entries.push(err_sec("error: path is a directory".to_string()));
             continue;
         }
         let text = match fs::read_to_string(&target) {
             Ok(t) => t,
             Err(err) => {
-                sections.push(format!(
-                    "=== {display_rel} ===\n[error: read failed: {err}]"
-                ));
+                entries.push(err_sec(format!("error: read failed: {err}")));
                 continue;
             }
         };
         let lines: Vec<&str> = text.lines().collect();
         let total_lines = lines.len();
         if total_lines == 0 {
-            sections.push(format!("=== {display_rel} (empty file) ==="));
+            entries.push(BatchEntry::Fixed(format!(
+                "=== {display_rel} (empty file) ==="
+            )));
             continue;
         }
         let start_1 = start_arg.unwrap_or(1);
         if start_1 > total_lines {
-            sections.push(format!(
+            entries.push(BatchEntry::Fixed(format!(
                 "=== {display_rel} (lines {start_1}..={start_1} out of range; file has {total_lines} lines) ==="
-            ));
+            )));
             continue;
         }
         let max_end_1 = match end_arg {
             Some(end_1) if end_1 < start_1 => {
-                sections.push(format!(
+                entries.push(BatchEntry::Fixed(format!(
                     "=== {display_rel} (empty range of {total_lines} lines) ==="
-                ));
+                )));
                 continue;
             }
             Some(end_1) => end_1
@@ -119,40 +156,85 @@ fn exec_read_file_batch(root: &Path, paths_val: &Value, args: &Value) -> Result<
                 .saturating_add(DEFAULT_READ_FILE_MAX_LINES - 1)
                 .min(total_lines),
         };
-        let mut body_lines = Vec::with_capacity(max_end_1 - start_1 + 1);
-        let mut body_bytes = 0usize;
-        let mut actual_end_1 = start_1.saturating_sub(1);
-        let mut byte_capped = false;
-        for line_no in start_1..=max_end_1 {
-            let formatted = format!("L{line_no}: {}", lines[line_no - 1]);
-            let added_bytes = formatted.len() + usize::from(!body_lines.is_empty());
-            if body_bytes + added_bytes > MAX_READ_FILE_BYTES {
-                if body_lines.is_empty() {
-                    let cut = floor_char_boundary(&formatted, MAX_READ_FILE_BYTES);
-                    body_lines.push(formatted[..cut].to_string());
-                    actual_end_1 = line_no;
-                }
-                byte_capped = true;
+        let mut est_body = 0usize;
+        for (i, line) in lines[start_1 - 1..max_end_1].iter().enumerate() {
+            let line_no = start_1 + i;
+            let num_digits = line_no.checked_ilog10().unwrap_or(0) as usize + 1;
+            est_body = est_body.saturating_add(num_digits + 3 + line.len() + usize::from(i > 0));
+            if est_body >= MAX_READ_FILE_BYTES + 512 {
                 break;
             }
-            body_bytes += added_bytes;
-            body_lines.push(formatted);
-            actual_end_1 = line_no;
         }
-        let mut section =
-            format!("=== {display_rel} (lines {start_1}..={actual_end_1} of {total_lines}) ===");
-        if !body_lines.is_empty() {
-            section.push('\n');
-            section.push_str(&body_lines.join("\n"));
+        let est_bytes = est_body.min(MAX_READ_FILE_BYTES) + display_rel.len() + 180;
+        entries.push(BatchEntry::Loaded(
+            display_rel,
+            text,
+            start_1,
+            max_end_1,
+            total_lines,
+            est_bytes,
+        ));
+    }
+
+    let k = entries.len();
+    let batch_cap = if k >= 2 {
+        READ_FILE_INLINE_BUDGET
+            .saturating_mul(k)
+            .min(MAX_READ_FILE_BATCH_INLINE_BUDGET)
+            .saturating_sub(BATCH_HEADER_RESERVE_BYTES)
+    } else {
+        MAX_READ_FILE_BYTES + 512
+    };
+    let mut fixed_bytes = k.saturating_sub(1) * 2;
+    let mut loaded_indices: Vec<(usize, usize)> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        match entry {
+            BatchEntry::Fixed(s) => fixed_bytes = fixed_bytes.saturating_add(s.len()),
+            BatchEntry::Loaded(_, _, _, _, _, est) => loaded_indices.push((idx, *est)),
         }
-        if actual_end_1 < total_lines && (byte_capped || end_arg.is_none()) {
-            section.push_str(&format!(
-                "\n... [{} more lines; pass start_line={} to continue]",
-                total_lines - actual_end_1,
-                actual_end_1 + 1
-            ));
+    }
+    loaded_indices.sort_by_key(|&(idx, est)| (est, idx));
+    let mut rem_budget = batch_cap.saturating_sub(fixed_bytes);
+    let mut section_caps = vec![0usize; k];
+    for (pos, &(idx, est)) in loaded_indices.iter().enumerate() {
+        let fair = (rem_budget / (loaded_indices.len() - pos)).min(MAX_READ_FILE_BYTES + 256);
+        let alloc = est.min(fair);
+        section_caps[idx] = alloc;
+        rem_budget = rem_budget.saturating_sub(alloc);
+    }
+
+    let mut sections = Vec::with_capacity(k);
+    for (idx, entry) in entries.into_iter().enumerate() {
+        match entry {
+            BatchEntry::Fixed(s) => sections.push(s),
+            BatchEntry::Loaded(display_rel, text, start_1, max_end_1, total_lines, est_bytes) => {
+                let cap = section_caps[idx];
+                let lines: Vec<&str> = text.lines().collect();
+                let reserve = display_rel.len() * 2 + 128;
+                let body_cap = if est_bytes <= cap {
+                    MAX_READ_FILE_BYTES
+                } else {
+                    cap.saturating_sub(reserve).min(MAX_READ_FILE_BYTES)
+                };
+                let (body_lines, actual_end_1, byte_capped) =
+                    format_bounded_lines(&lines, start_1, max_end_1, body_cap);
+                let mut section = format!(
+                    "=== {display_rel} (lines {start_1}..={actual_end_1} of {total_lines}) ==="
+                );
+                if !body_lines.is_empty() {
+                    section.push('\n');
+                    section.push_str(&body_lines.join("\n"));
+                }
+                if actual_end_1 < total_lines && (byte_capped || end_arg.is_none()) {
+                    section.push_str(&format!(
+                        "\n... [{} more lines; pass path=\"{display_rel}\" start_line={} to continue]",
+                        total_lines - actual_end_1,
+                        actual_end_1 + 1
+                    ));
+                }
+                sections.push(section);
+            }
         }
-        sections.push(section);
     }
 
     Ok(sections.join("\n\n"))
@@ -263,27 +345,8 @@ fn exec_read_single_file(root: &Path, rel: &str, args: &Value) -> Result<String,
             .min(total_lines),
     };
 
-    let mut body_lines = Vec::new();
-    let mut body_bytes = 0usize;
-    let mut actual_end_1 = start_1.saturating_sub(1);
-    let mut byte_capped = false;
-
-    for line_no in start_1..=max_end_1 {
-        let formatted = format!("L{line_no}: {}", lines[line_no - 1]);
-        let added_bytes = formatted.len() + usize::from(!body_lines.is_empty());
-        if body_bytes + added_bytes > MAX_READ_FILE_BYTES {
-            if body_lines.is_empty() {
-                let cut = floor_char_boundary(&formatted, MAX_READ_FILE_BYTES);
-                body_lines.push(formatted[..cut].to_string());
-                actual_end_1 = line_no;
-            }
-            byte_capped = true;
-            break;
-        }
-        body_bytes += added_bytes;
-        body_lines.push(formatted);
-        actual_end_1 = line_no;
-    }
+    let (body_lines, actual_end_1, byte_capped) =
+        format_bounded_lines(&lines, start_1, max_end_1, MAX_READ_FILE_BYTES);
 
     let mut out = format!("// {rel} (lines {start_1}..={actual_end_1} of {total_lines})");
     if !body_lines.is_empty() {
@@ -302,7 +365,7 @@ fn exec_read_single_file(root: &Path, rel: &str, args: &Value) -> Result<String,
             "\n... [{remaining} more lines; pass start_line={next_start} to continue]"
         ));
     } else if byte_capped {
-        out.push_str("\n... [line truncated at 64 KiB]");
+        out.push_str("\n... [line truncated at 96 KiB]");
     }
 
     Ok(out)

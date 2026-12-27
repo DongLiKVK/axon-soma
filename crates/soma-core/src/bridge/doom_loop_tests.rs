@@ -68,3 +68,77 @@ fn edit_target_path_normalizes_separators_and_multi_replace() {
         None
     );
 }
+
+#[test]
+fn escalated_warning_at_14_and_hard_breaker_at_24_edits() {
+    // 17 edits across 38 post-edit rounds: Tier 2 warning fires, no hard break.
+    let mut g1 = DoomLoopGuard::default();
+    assert!(
+        g1.record_round(&[mk_rec("edit_file", Some("src/lib.rs"), 0)])
+            .is_none()
+    );
+    let mut warnings = Vec::new();
+    for r in 1..=38 {
+        let rec = if r <= 16 {
+            mk_rec("edit_file", Some("src/lib.rs"), r)
+        } else {
+            mk_rec("run_command", None, r)
+        };
+        assert!(
+            g1.record_round(&[rec]).is_none(),
+            "must not hard-break at 17 edits / {r}r"
+        );
+        if let Some(h) = g1.round_hint(100, 100 - r)
+            && h.starts_with("[Warning]")
+        {
+            warnings.push((r, h));
+        }
+    }
+    assert!(
+        !warnings.is_empty(),
+        "expected Tier 2 [Warning] at >=14 edits"
+    );
+    assert!(warnings[0].1.contains("src/lib.rs"));
+
+    // 16 edits across 50 post-edit rounds: must NOT hard-break.
+    let mut g2 = DoomLoopGuard::default();
+    assert!(
+        g2.record_round(&[mk_rec("edit_file", Some("skiplist.py"), 0)])
+            .is_none()
+    );
+    for r in 1..=50 {
+        let rec = if r <= 15 {
+            mk_rec("edit_file", Some("skiplist.py"), r)
+        } else {
+            mk_rec("run_command", None, r)
+        };
+        assert!(
+            g2.record_round(&[rec]).is_none(),
+            "must not hard-break at 16 edits / {r}r"
+        );
+    }
+
+    // 24 edits on same path across >=45 post-edit rounds: MUST trigger runaway churn breaker.
+    let mut g3 = DoomLoopGuard::default();
+    assert!(
+        g3.record_round(&[mk_rec("edit_file", Some("mixer.rs"), 0)])
+            .is_none()
+    );
+    let mut tripped = None;
+    for r in 1..=50 {
+        let rec = if r <= 23 {
+            mk_rec("edit_file", Some("mixer.rs"), r)
+        } else {
+            mk_rec("run_command", None, r)
+        };
+        if let Some(reason) = g3.record_round(&[rec]) {
+            tripped = Some((r, reason));
+            break;
+        }
+    }
+    let (round, msg) =
+        tripped.expect("expected runaway churn breaker at 24 edits / 45 post-edit rounds");
+    assert_eq!(round, 45);
+    assert!(msg.contains("runaway single-file churn"), "msg={msg}");
+    assert!(msg.contains("mixer.rs"), "msg={msg}");
+}

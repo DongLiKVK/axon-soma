@@ -1,30 +1,9 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use super::workspace_snapshot::scan_small_workspace_snapshot;
 use super::{ActiveSession, SessionBridge, session_ops};
 use crate::{PermissionMode, SomaError, ToolLoadingMode};
-
-pub(crate) const SMALL_WORKSPACE_SNAPSHOT_MAX_FILES: usize = 25;
-pub(crate) const SMALL_WORKSPACE_SNAPSHOT_MAX_DEPTH: usize = 4;
-pub(crate) const SMALL_WORKSPACE_SNAPSHOT_MAX_BYTES: usize = 900;
-const SNAPSHOT_SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".soma",
-    "target",
-    "node_modules",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".next",
-    ".cache",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    "vendor",
-];
 
 pub(crate) const BUILTIN_HARNESS_SYSTEM_PROMPT: &str = "\
 You are Axon Soma, a local coding assistant in a sandboxed workspace.
@@ -61,66 +40,8 @@ Rules:
 - Keep final answers brief (1-3 sentences); report only observed results.";
 
 const LARGE_REPO_DISCIPLINE_SUFFIX: &str = "\n\
-- Large-repo focus: trace active imports/exports from entry files; skip legacy/deprecated/v1/docs/fixture/changelog dirs unless referenced by the task or a failing test.\n\
-- Batch reads/edits: use `read_file(paths=[...])`, combine same-file hunks into `edit_file(path=..., edits=[...])`, and emit independent cross-file `edit_file` calls in parallel (never shell/python slicing, never oversized multi-file `write_file` in one round, never re-read read/edited files; Preserve existing public APIs/exports).\n\
-- Concise verification: run existing tests plus at most 1-2 short targeted checks (if a check exceeds ~15 lines or needs tweaking, put it in one temp file, tweak with `edit_file`, and delete with `rm -f` instead of re-emitting long inline `-e`/`-c` commands; avoid repeated micro-probes or `cargo clean`); once verification passes, conclude immediately.";
-
-/// Scans a small workspace (up to 25 regular files, max depth 4, max 900 bytes joined)
-/// and returns a compact sorted relative-path snapshot such as `"(3) README.md, src/a.py, src/b.py"`.
-/// Returns `None` for empty workspaces, large repos, or unreadable roots.
-#[must_use]
-pub fn scan_small_workspace_snapshot(workspace_root: &Path) -> Option<String> {
-    let mut stack: Vec<(PathBuf, usize)> = vec![(workspace_root.to_path_buf(), 0)];
-    let mut files: Vec<String> = Vec::new();
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if ft.is_dir() {
-                if depth < SMALL_WORKSPACE_SNAPSHOT_MAX_DEPTH
-                    && !SNAPSHOT_SKIP_DIRS
-                        .iter()
-                        .any(|skip| skip.eq_ignore_ascii_case(name_str))
-                {
-                    stack.push((entry.path(), depth + 1));
-                }
-            } else if ft.is_file() {
-                if name_str.eq_ignore_ascii_case(".DS_Store") {
-                    continue;
-                }
-                let path = entry.path();
-                let Ok(rel) = path.strip_prefix(workspace_root) else {
-                    continue;
-                };
-                let norm = rel.to_string_lossy().replace('\\', "/");
-                files.push(norm);
-                if files.len() > SMALL_WORKSPACE_SNAPSHOT_MAX_FILES {
-                    return None;
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        return None;
-    }
-    files.sort();
-    let joined = files.join(", ");
-    if joined.len() > SMALL_WORKSPACE_SNAPSHOT_MAX_BYTES {
-        return None;
-    }
-    Some(format!("({}) {joined}", files.len()))
-}
+- Large-repo focus: start from entry files and shared types/constants; skip unused legacy/deprecated/v1/docs/fixture/changelog dirs (never copy logic from legacy/deprecated files; preserve existing public APIs/exports).\n\
+- Batching: use `read_file(paths=[...])` and same-file `edit_file(path=..., edits=[...])`; reuse one cwd temp file cleaned with `rm -f`, and conclude immediately once verified.";
 
 /// Builds the deterministic harness system prompt declaring the active shell backend
 /// and optional frozen initial workspace file snapshot.
@@ -135,6 +56,8 @@ pub fn build_harness_system_prompt_with_snapshot(
         workspace_root,
         windows_shell,
         files_snapshot,
+        None,
+        None,
     )
 }
 
@@ -143,6 +66,8 @@ fn build_prompt_with_base(
     workspace_root: &Path,
     windows_shell: Option<&crate::sandbox::WindowsShellBackend>,
     files_snapshot: Option<&str>,
+    large_skeleton: Option<&str>,
+    model_id: Option<&str>,
 ) -> String {
     let ws_display = {
         let s = workspace_root.display().to_string();
@@ -168,12 +93,22 @@ fn build_prompt_with_base(
         }
         None => "sh (-c)",
     };
-    let files_line = match files_snapshot.filter(|s| !s.is_empty()) {
-        Some(snap) => format!("\n- Workspace files (initial snapshot): {snap}"),
+    let model_line = match model_id
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "axon-default" && *m != "unconfigured")
+    {
+        Some(m) => format!("\n- Model: {m}"),
         None => String::new(),
     };
+    let files_line = if let Some(snap) = files_snapshot.filter(|s| !s.is_empty()) {
+        format!("\n- Workspace files (initial snapshot): {snap}")
+    } else if let Some(skel) = large_skeleton.filter(|s| !s.is_empty()) {
+        format!("\n- Workspace layout (initial skeleton): {skel}")
+    } else {
+        String::new()
+    };
     format!(
-        "{base}\nEnvironment:\n- OS: {os_name}\n- Shell: {shell_line}\n- Workspace: {ws_display}{files_line}"
+        "{base}\nEnvironment:\n- OS: {os_name}\n- Shell: {shell_line}\n- Workspace: {ws_display}{model_line}{files_line}"
     )
 }
 
@@ -189,7 +124,9 @@ pub fn build_harness_system_prompt_for_shell(
 pub(crate) fn build_harness_system_prompt_for_mode(
     workspace_root: &Path,
     files_snapshot: Option<&str>,
+    large_skeleton: Option<&str>,
     mode: ToolLoadingMode,
+    model_id: Option<&str>,
 ) -> String {
     let base_owned;
     let base = match mode {
@@ -210,14 +147,17 @@ pub(crate) fn build_harness_system_prompt_for_mode(
         base
     };
     #[cfg(windows)]
-    {
-        let shell = crate::sandbox::detect_windows_shell();
-        build_prompt_with_base(effective_base, workspace_root, Some(&shell), files_snapshot)
-    }
+    let shell = Some(crate::sandbox::detect_windows_shell());
     #[cfg(not(windows))]
-    {
-        build_prompt_with_base(effective_base, workspace_root, None, files_snapshot)
-    }
+    let shell: Option<crate::sandbox::WindowsShellBackend> = None;
+    build_prompt_with_base(
+        effective_base,
+        workspace_root,
+        shell.as_ref(),
+        files_snapshot,
+        large_skeleton,
+        model_id,
+    )
 }
 
 #[allow(dead_code)]
@@ -228,7 +168,9 @@ pub(crate) fn build_harness_system_prompt(
     build_harness_system_prompt_for_mode(
         workspace_root,
         files_snapshot,
+        None,
         ToolLoadingMode::Progressive,
+        None,
     )
 }
 
@@ -359,11 +301,39 @@ mod tests {
             ToolLoadingMode::Full,
             ToolLoadingMode::Auto,
         ] {
-            let prompt = build_harness_system_prompt_for_mode(ws, None, mode);
+            let prompt = build_harness_system_prompt_for_mode(ws, None, None, mode, None);
             assert!(
                 prompt.contains("Reply in the user's language unless asked otherwise."),
                 "mode {mode:?} missing user-language reply rule: {prompt}"
             );
         }
+    }
+
+    #[test]
+    fn model_identity_line_renders_only_for_concrete_models() {
+        let f = |m| {
+            build_harness_system_prompt_for_mode(
+                Path::new("."),
+                None,
+                None,
+                ToolLoadingMode::Minimal,
+                m,
+            )
+        };
+        assert!(f(Some("deepseek-chat")).contains("\n- Model: deepseek-chat"));
+        for m in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("axon-default"),
+            Some("unconfigured"),
+        ] {
+            assert!(!f(m).contains("- Model:"), "m={m:?}");
+        }
+        assert!(
+            LARGE_REPO_DISCIPLINE_SUFFIX.len() <= 420,
+            "suffix exceeded 420 B: {}",
+            LARGE_REPO_DISCIPLINE_SUFFIX.len()
+        );
     }
 }

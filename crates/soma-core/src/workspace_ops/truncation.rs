@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use super::types::{
     COMMAND_SEARCH_INLINE_BUDGET, DEFAULT_CMD_TIMEOUT_MS, DEFAULT_TOOL_INLINE_BUDGET,
-    MAX_CMD_TIMEOUT_MS, MIN_CMD_TIMEOUT_MS, READ_FILE_INLINE_BUDGET, TURN_DEADLINE_MIN_CLAMP_MS,
-    TURN_DEADLINE_SAFETY_BUFFER_MS,
+    MAX_CMD_TIMEOUT_MS, MAX_READ_FILE_BATCH_INLINE_BUDGET, MIN_CMD_TIMEOUT_MS,
+    READ_FILE_INLINE_BUDGET, TURN_DEADLINE_MIN_CLAMP_MS, TURN_DEADLINE_SAFETY_BUFFER_MS,
 };
 
 /// Returns the tiered inline byte budget for `tool_name`.
@@ -14,6 +14,28 @@ pub fn inline_budget_for_tool(tool_name: &str) -> usize {
         "run_command" | "search_text" | "glob_files" => COMMAND_SEARCH_INLINE_BUDGET,
         _ => DEFAULT_TOOL_INLINE_BUDGET,
     }
+}
+
+/// Returns the effective inline byte budget for a concrete tool call.
+/// Multi-file `read_file(paths=[...])` batches scale linearly by file count up to
+/// `MAX_READ_FILE_BATCH_INLINE_BUDGET` (160 KiB) so trailing files are never starved.
+#[must_use]
+pub fn inline_budget_for_call(call: &axon_protocol::ToolCallRequest) -> usize {
+    if call.tool_name == "read_file"
+        && let Some(arr) = call
+            .arguments
+            .get("paths")
+            .and_then(serde_json::Value::as_array)
+        && !arr.is_empty()
+    {
+        let k = arr.len().clamp(1, 16);
+        if k >= 2 {
+            return READ_FILE_INLINE_BUDGET
+                .saturating_mul(k)
+                .min(MAX_READ_FILE_BATCH_INLINE_BUDGET);
+        }
+    }
+    inline_budget_for_tool(&call.tool_name)
 }
 
 /// Truncates `text` strictly on a `\n` line boundary (unless line 1 alone exceeds `max_bytes`),

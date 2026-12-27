@@ -23,6 +23,21 @@ pub fn apply_multi_replace(
     original_text: &str,
     hunks: &[ReplaceHunk],
 ) -> Result<MultiReplaceResult, String> {
+    match apply_multi_replace_simultaneous(path, original_text, hunks) {
+        Ok(res) => Ok(res),
+        Err(orig_err) if hunks.len() >= 2 => {
+            super::sequential_fallback::try_apply_hunks_sequentially(path, original_text, hunks)
+                .ok_or(orig_err)
+        }
+        Err(orig_err) => Err(orig_err),
+    }
+}
+
+pub(super) fn apply_multi_replace_simultaneous(
+    path: &str,
+    original_text: &str,
+    hunks: &[ReplaceHunk],
+) -> Result<MultiReplaceResult, String> {
     if hunks.is_empty() {
         return Err("replacement batch must not be empty".to_string());
     }
@@ -60,8 +75,13 @@ pub fn apply_multi_replace(
             ));
         }
 
-        let lf_old = normalize_to_lf(&hunk.old_str);
-        let lf_new = normalize_to_lf(&hunk.new_str);
+        let lf_old_raw = normalize_to_lf(&hunk.old_str);
+        let lf_new_raw = normalize_to_lf(&hunk.new_str);
+        let (lf_old, lf_new) = super::sequential_fallback::strip_accidental_read_line_prefixes(
+            &lf_text,
+            &lf_old_raw,
+            &lf_new_raw,
+        );
         let allow_normalized_fallback =
             !hunk.replace_all && hunk.expected_occurrences.is_none_or(|n| n == 1);
 
@@ -141,31 +161,43 @@ pub fn apply_multi_replace(
                         resolved_spans.push((sb, eb, rep, idx));
                         continue;
                     }
-                    if allow_normalized_fallback
-                        && all_matches.len() == 1
-                        && (all_matches[0].2.abs_diff(s) <= 25
-                            || all_matches[0].3.abs_diff(e) <= 25)
-                    {
-                        all_matches.clone()
-                    } else {
-                        let window = format_line_window(&lf_lines, s, e);
-                        let mut msg = format!(
-                            "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
-                        );
-                        if !all_matches.is_empty() {
-                            let _ = write!(
-                                msg,
-                                "\nFound {} occurrence(s) outside window:\n{}",
-                                all_matches.len(),
-                                format_match_locations(&all_matches, &lf_lines)
+                    match super::sequential_fallback::find_expanded_window_unique_match(
+                        &all_matches,
+                        s,
+                        e,
+                        allow_normalized_fallback,
+                        try_normalized,
+                    )? {
+                        super::sequential_fallback::ExpandedWindowMatch::Normalized((
+                            sb,
+                            eb,
+                            rep,
+                        )) => {
+                            normalized_indent_matches += 1;
+                            resolved_spans.push((sb, eb, rep, idx));
+                            continue;
+                        }
+                        super::sequential_fallback::ExpandedWindowMatch::Exact(exact) => exact,
+                        super::sequential_fallback::ExpandedWindowMatch::None => {
+                            let window = format_line_window(&lf_lines, s, e);
+                            let mut msg = format!(
+                                "hunk[{idx}]: 'old_str' not found in lines L{s}..=L{e} of '{path}'."
                             );
+                            if !all_matches.is_empty() {
+                                let _ = write!(
+                                    msg,
+                                    "\nFound {} occurrence(s) outside window:\n{}",
+                                    all_matches.len(),
+                                    format_match_locations(&all_matches, &lf_lines)
+                                );
+                            }
+                            let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
+                            if all_matches.is_empty() {
+                                let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
+                                let _ = write!(msg, "\n{}", closest.format_hint());
+                            }
+                            return Err(msg);
                         }
-                        let _ = write!(msg, "\nLines L{s}..=L{e}:\n{window}");
-                        if all_matches.is_empty() {
-                            let closest = find_closest_snippet(&lf_lines, &lf_old, Some(s));
-                            let _ = write!(msg, "\n{}", closest.format_hint());
-                        }
-                        return Err(msg);
                     }
                 } else {
                     in_win
@@ -295,21 +327,13 @@ pub fn apply_multi_replace(
                     format_match_locations(&selected, &lf_lines)
                 ));
             }
-        } else if hunk.replace_all {
-            if selected.is_empty() {
-                let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
-                return Err(format!(
-                    "hunk[{idx}]: 'old_str' not found in '{path}'.\n{}",
-                    closest.format_hint()
-                ));
-            }
         } else if selected.is_empty() {
             let closest = find_closest_snippet(&lf_lines, &lf_old, hunk.start_line);
             return Err(format!(
                 "hunk[{idx}]: 'old_str' not found in '{path}'.\n{}",
                 closest.format_hint()
             ));
-        } else if selected.len() > 1 {
+        } else if !hunk.replace_all && selected.len() > 1 {
             return Err(format!(
                 "hunk[{idx}]: 'old_str' matched {} times in '{path}'; provide more context, start_line/end_line, or expected_occurrences:\n{}",
                 selected.len(),
@@ -341,12 +365,7 @@ pub fn apply_multi_replace(
     let mut byte_delta: isize = 0;
     for (start, end, replacement, _) in &resolved_spans {
         let new_start = (*start as isize + byte_delta).max(0) as usize;
-        let rep_len = replacement.len() as isize;
-        let old_len = (*end - *start) as isize;
-        let start_line_approx = byte_to_line_1(&line_starts, *start);
-        // Compute exact line delta from prior replacements using current prefix before new_start.
-        let _ = start_line_approx;
-        byte_delta += rep_len - old_len;
+        byte_delta += replacement.len() as isize - (*end - *start) as isize;
         edited_ranges.push((new_start, new_start + replacement.len()));
     }
     for (start, end, replacement, _) in resolved_spans.iter().rev() {

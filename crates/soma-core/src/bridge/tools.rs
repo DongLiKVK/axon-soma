@@ -208,7 +208,7 @@ impl SessionBridge {
                     &call,
                     timestamp_ms,
                 );
-                let budget = crate::inline_budget_for_tool(&call.tool_name);
+                let budget = crate::inline_budget_for_call(&call);
                 let (exec, degraded) = execute_tool_call_blocking_with_hooks(
                     self.ops.as_ref(),
                     self.mcp.as_ref(),
@@ -401,7 +401,7 @@ impl SessionBridge {
         let cancel_owned = cancel.cloned();
         let events_tx = self.events.clone();
         let sess_id = session_id.to_string();
-        let budget = crate::inline_budget_for_tool(&call.tool_name);
+        let budget = crate::inline_budget_for_call(&call);
         let (mut exec, degraded) = tokio::task::spawn_blocking(move || {
             execute_tool_call_blocking_with_hooks(
                 ops.as_ref(),

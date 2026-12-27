@@ -170,6 +170,14 @@ impl DoomLoopGuard {
             .is_none_or(|prev| self.post_edit_total_rounds.saturating_sub(prev) >= 8);
         if churn_triggered && cadence_ok {
             self.last_alternating_hint_round = Some(self.post_edit_total_rounds);
+            if let Some((path, cnt)) = hot_path
+                && cnt >= 14
+            {
+                return Some(format!(
+                    "[Warning] {} post-edit rounds ({cnt} edits to `{path}`). Incremental patching is not converging: stop tweaking `{path}`, re-read the exact task requirements and callers from scratch, question your core assumption or test expectation, and apply one clean fix — or stop and report the blocker.",
+                    self.post_edit_total_rounds
+                ));
+            }
             let detail = match hot_path {
                 Some((path, cnt)) if cnt >= 6 => format!(
                     "{} post-edit rounds ({cnt} edits to `{path}`)",
@@ -281,6 +289,19 @@ impl DoomLoopGuard {
             return Some(format!(
                 "doom-loop detected: {} consecutive tool rounds failed completely",
                 self.consecutive_all_fail_rounds
+            ));
+        }
+
+        if self.post_edit_total_rounds >= 45
+            && let Some((path, cnt)) = self
+                .edit_rounds_by_path
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .filter(|(_, c)| **c >= 24)
+        {
+            return Some(format!(
+                "doom-loop detected: runaway single-file churn ({cnt} edits to '{path}' across {} post-edit rounds without converging)",
+                self.post_edit_total_rounds
             ));
         }
 

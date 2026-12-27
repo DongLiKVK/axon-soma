@@ -621,10 +621,31 @@ impl SessionBridge {
             let final_outcome = if next_calls.is_empty() {
                 cont_outcome
             } else {
+                let last_user_prompt = self
+                    .sessions
+                    .read()
+                    .get(session_id)
+                    .and_then(|active| {
+                        active
+                            .ledger
+                            .records()
+                            .iter()
+                            .rev()
+                            .find_map(|rec| match &rec.event {
+                                RolloutEvent::TurnAppended { segments, .. } => segments
+                                    .iter()
+                                    .rev()
+                                    .find(|s| s.kind == axon_protocol::SegmentKind::UserMessage)
+                                    .map(|s| s.content.clone()),
+                                _ => None,
+                            })
+                    })
+                    .unwrap_or_default();
                 self.run_auto_tool_loop(
                     session_id,
                     cont_outcome,
                     next_calls,
+                    &last_user_prompt,
                     &[],
                     true,
                     req.timestamp_ms,

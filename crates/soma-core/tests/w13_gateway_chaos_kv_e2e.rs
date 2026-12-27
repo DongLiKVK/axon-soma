@@ -340,12 +340,12 @@ async fn w13_03_thirty_round_kv_prefix_lock_and_zero_premature_compaction() {
         let (name, args) = match r % 3 {
             0 => ("read_file", json!({"path": "src.txt"})),
             1 => (
-                "run_command",
-                json!({"command": format!("echo round_{r:02}")}),
-            ),
-            _ => (
                 "edit_file",
                 json!({"path": "src.txt", "old_str": format!("line-{r:02}"), "new_str": format!("done-{r:02}")}),
+            ),
+            _ => (
+                "run_command",
+                json!({"command": format!("echo round_{r:02}")}),
             ),
         };
         steps.push(MockStep::Chunked(

@@ -146,6 +146,8 @@ impl SessionBridge {
             last_race_report: None,
             consecutive_tool_failures_by_name: BTreeMap::new(),
             initial_workspace_files_snapshot: None,
+            initial_workspace_skeleton: None,
+            frozen_prompt_model_id: None,
             resolved_tool_loading_mode: None,
             workspace_root: Some(super::session_meta::normalize_workspace_display(
                 &self.ops.workspace_root(),

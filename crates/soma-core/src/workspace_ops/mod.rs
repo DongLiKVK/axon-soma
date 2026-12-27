@@ -32,12 +32,12 @@ pub use path_guard::{build_unified_diff, resolve_safe_path};
 pub use tool_catalog::{MINIMAL_CORE_TOOLS, PROGRESSIVE_CORE_TOOLS, SLIM_PROGRESSIVE_CORE_TOOLS};
 pub(crate) use tool_catalog::{score_tool_directory_entry, tokenize_tool_query};
 pub use truncation::{
-    effective_command_timeout_ms, inline_budget_for_tool, truncate_head_tail,
-    truncate_on_line_boundary,
+    effective_command_timeout_ms, inline_budget_for_call, inline_budget_for_tool,
+    truncate_head_tail, truncate_on_line_boundary,
 };
 pub use types::{
     ApplyWorktreeRequest, COMMAND_SEARCH_INLINE_BUDGET, CommandChunkFn, DEFAULT_CMD_TIMEOUT_MS,
     DEFAULT_TOOL_INLINE_BUDGET, GitCommitRequest, LocalWorkspaceOps, MAX_CMD_TIMEOUT_MS,
-    PrDraftRequest, PrDraftResponse, READ_FILE_INLINE_BUDGET, ToolExecutionOutput,
-    WorkspaceActionResponse, WorkspaceGitStatus,
+    MAX_READ_FILE_BATCH_INLINE_BUDGET, PrDraftRequest, PrDraftResponse, READ_FILE_INLINE_BUDGET,
+    ToolExecutionOutput, WorkspaceActionResponse, WorkspaceGitStatus,
 };

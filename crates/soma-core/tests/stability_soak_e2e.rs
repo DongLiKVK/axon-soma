@@ -23,10 +23,10 @@ use soma_core::process_manager::{
     BackgroundProcessManager, MAX_BG_LOG_BUFFER_BYTES, ProcessExecutionLimits,
 };
 use soma_core::{
-    AxonEngineClient, AxonEngineConfig, BridgeConfig, CreateSessionRequest, LocalWorkspaceOps,
-    ManagedSandboxAvailability, READ_FILE_INLINE_BUDGET, SandboxProfile, SessionBridge,
-    SubmitTurnRequest, ToolLoadingMode, inline_budget_for_tool, truncate_head_tail,
-    truncate_on_line_boundary,
+    AxonEngineClient, AxonEngineConfig, BridgeConfig, COMMAND_SEARCH_INLINE_BUDGET,
+    CreateSessionRequest, LocalWorkspaceOps, ManagedSandboxAvailability, READ_FILE_INLINE_BUDGET,
+    SandboxProfile, SessionBridge, SubmitTurnRequest, ToolLoadingMode, inline_budget_for_tool,
+    truncate_head_tail, truncate_on_line_boundary,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -961,7 +961,7 @@ fn soak_04d_large_command_output_offloads_within_inline_budget() {
         "expected >256 KiB output to offload"
     );
     assert!(
-        out.output_preview.len() <= 8_192 + 512,
+        out.output_preview.len() <= COMMAND_SEARCH_INLINE_BUDGET + 512,
         "output_preview exceeded command budget: {}",
         out.output_preview.len()
     );

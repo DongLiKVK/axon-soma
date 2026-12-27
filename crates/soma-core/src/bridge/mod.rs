@@ -14,6 +14,9 @@ mod swarm_engine;
 mod tool_routing;
 mod tools;
 mod turn;
+mod turn_fallback;
+mod verify_gate;
+mod workspace_snapshot;
 
 pub use context_meter::{
     DEFAULT_COMPACTION_THRESHOLD_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS, TerminalAckResponse,
@@ -34,14 +37,18 @@ pub use swarm_engine::*;
 #[allow(unused_imports)]
 pub(super) use tool_routing::{
     BUILTIN_HARNESS_SYSTEM_PROMPT, BUILTIN_MINIMAL_SYSTEM_PROMPT,
-    BUILTIN_SLIM_PROGRESSIVE_SYSTEM_PROMPT, SMALL_WORKSPACE_SNAPSHOT_MAX_BYTES,
-    SMALL_WORKSPACE_SNAPSHOT_MAX_DEPTH, SMALL_WORKSPACE_SNAPSHOT_MAX_FILES,
-    build_harness_system_prompt, build_harness_system_prompt_for_mode,
+    BUILTIN_SLIM_PROGRESSIVE_SYSTEM_PROMPT, build_harness_system_prompt,
+    build_harness_system_prompt_for_mode,
 };
 pub use tool_routing::{
     build_harness_system_prompt_for_shell, build_harness_system_prompt_with_snapshot,
-    scan_small_workspace_snapshot,
 };
+#[allow(unused_imports)]
+pub(super) use workspace_snapshot::{
+    SMALL_WORKSPACE_SNAPSHOT_MAX_BYTES, SMALL_WORKSPACE_SNAPSHOT_MAX_DEPTH,
+    SMALL_WORKSPACE_SNAPSHOT_MAX_FILES,
+};
+pub use workspace_snapshot::{scan_large_workspace_skeleton, scan_small_workspace_snapshot};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -127,6 +134,8 @@ pub(super) struct ActiveSession {
     pub(super) last_race_report: Option<BestOfNSelectionReport>,
     pub(super) consecutive_tool_failures_by_name: BTreeMap<String, usize>,
     pub(super) initial_workspace_files_snapshot: Option<Option<String>>,
+    pub(super) initial_workspace_skeleton: Option<Option<String>>,
+    pub(super) frozen_prompt_model_id: Option<Option<String>>,
     pub(super) resolved_tool_loading_mode: Option<ToolLoadingMode>,
     pub(super) workspace_root: Option<String>,
 }

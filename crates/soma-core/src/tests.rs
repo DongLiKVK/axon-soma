@@ -3330,8 +3330,8 @@ fn edit_file_single_batch_overlap_and_ambiguous_rejection() {
 #[test]
 fn read_file_outputs_line_numbers_and_paginates() {
     let ws = TempDir::new().unwrap();
-    let content = (1..=700)
-        .map(|i| format!("row_{i:03}"))
+    let content = (1..=1_300)
+        .map(|i| format!("row_{i:04}"))
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(ws.path().join("long.txt"), format!("{content}\n")).unwrap();
@@ -3353,16 +3353,16 @@ fn read_file_outputs_line_numbers_and_paginates() {
     assert!(
         first_page
             .output_preview
-            .contains("// long.txt (lines 1..=600 of 700)"),
+            .contains("// long.txt (lines 1..=1200 of 1300)"),
         "missing pagination header in:\n{}",
         first_page.output_preview
     );
-    assert!(first_page.output_preview.contains("L1: row_001"));
-    assert!(first_page.output_preview.contains("L600: row_600"));
-    assert!(!first_page.output_preview.contains("L601:"));
+    assert!(first_page.output_preview.contains("L1: row_0001"));
+    assert!(first_page.output_preview.contains("L1200: row_1200"));
+    assert!(!first_page.output_preview.contains("L1201:"));
     assert!(
-        first_page.output_preview.contains("601"),
-        "expected continuation hint referencing line 601"
+        first_page.output_preview.contains("1201"),
+        "expected continuation hint referencing line 1201"
     );
 
     let explicit_page = ops
@@ -3372,8 +3372,8 @@ fn read_file_outputs_line_numbers_and_paginates() {
                 tool_name: "read_file".to_string(),
                 arguments: serde_json::json!({
                     "path": "long.txt",
-                    "start_line": 601,
-                    "end_line": 610
+                    "start_line": 1201,
+                    "end_line": 1210
                 }),
                 access_mode: axon_protocol::ToolAccessMode::ReadOnly,
                 timeout_ms: None,
@@ -3385,12 +3385,12 @@ fn read_file_outputs_line_numbers_and_paginates() {
     assert!(
         explicit_page
             .output_preview
-            .contains("// long.txt (lines 601..=610 of 700)")
+            .contains("// long.txt (lines 1201..=1210 of 1300)")
     );
-    assert!(explicit_page.output_preview.contains("L601: row_601"));
-    assert!(explicit_page.output_preview.contains("L610: row_610"));
-    assert!(!explicit_page.output_preview.contains("L600:"));
-    assert!(!explicit_page.output_preview.contains("L611:"));
+    assert!(explicit_page.output_preview.contains("L1201: row_1201"));
+    assert!(explicit_page.output_preview.contains("L1210: row_1210"));
+    assert!(!explicit_page.output_preview.contains("L1200:"));
+    assert!(!explicit_page.output_preview.contains("L1211:"));
 }
 
 #[test]

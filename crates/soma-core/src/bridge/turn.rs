@@ -5,13 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use axon_budget::{
-    CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord, ModelPricingCatalog,
-    usd_to_micros,
+    CalibrationInvalidationReason, CallUsagePurpose, CallUsageRecord, usd_to_micros,
 };
 use axon_client_context::ContextAssemblyRequest;
 use axon_gateway::{
     CancelToken, GatewayError, ModelTier, ModelTierRouter, OpenAiStreamDelta, RetryPolicy,
-    RouteTarget, TierConfig,
+    TierConfig,
 };
 use axon_memory::{MemoryQuery, TrajectoryEventKind, TrajectoryOutcomeEvent};
 use axon_observability::{TraceEventKind, TraceLevel, TraceSink};
@@ -27,10 +26,16 @@ use uuid::Uuid;
 use super::approvals::PreparedToolCall;
 use super::session_ops::{require_non_empty, validate_session_id};
 use super::tools::{BridgeOpsView, execute_tool_call_blocking_with_hooks, is_session_builtin_tool};
+use super::turn_fallback::{
+    FallbackBlockedInfo, FallbackTriggerInfo, filter_non_escalating_fallback_targets,
+    is_free_or_local_model, is_pre_delta_fallback_eligible,
+};
+use super::verify_gate::VerifyGateTracker;
 use super::{
     ActiveCancelGuard, DoomLoopGuard, MAX_AGENTS_MD_BYTES, MAX_CONCURRENT_READONLY_TOOLS,
     RoundCallRecord, SessionBridge, build_denied_tool_exec, build_harness_system_prompt_for_mode,
-    exec_output_error_sig, scan_small_workspace_snapshot, tool_args_sha256,
+    exec_output_error_sig, scan_large_workspace_skeleton, scan_small_workspace_snapshot,
+    tool_args_sha256,
 };
 use crate::{
     BridgeEvent, GatewayApiFormat, HookEventV1, MAX_ALLOWED_AUTO_TOOL_ROUNDS, PermissionMode,
@@ -134,6 +139,7 @@ impl SessionBridge {
             }
         }
 
+        let user_prompt = req.content.clone();
         let (outcome, tool_calls) = self
             .execute_llm_round(
                 session_id,
@@ -156,6 +162,7 @@ impl SessionBridge {
                 session_id,
                 outcome,
                 tool_calls,
+                &user_prompt,
                 &req.requested_tool_names,
                 req.stream,
                 req.timestamp_ms,
@@ -187,6 +194,7 @@ impl SessionBridge {
         session_id: &str,
         mut outcome: TurnOutcome,
         mut tool_calls: Vec<ToolCallRequest>,
+        user_prompt: &str,
         requested_tool_names: &[String],
         stream: bool,
         timestamp_ms: u64,
@@ -196,6 +204,8 @@ impl SessionBridge {
     ) -> Result<TurnOutcome, SomaError> {
         let mut round = 0usize;
         let mut doom_guard = DoomLoopGuard::default();
+        let ws_root_for_gate = self.ops.workspace_root();
+        let mut verify_gate = VerifyGateTracker::new(&ws_root_for_gate);
         let mut consecutive_tool_failures = 0usize;
         let mut reflected_this_streak = false;
 
@@ -327,7 +337,7 @@ impl SessionBridge {
                                     SomaError::Io(format!("semaphore closed: {err}"))
                                 })?;
                                 let call_for_blocking = call.clone();
-                                let budget = crate::inline_budget_for_tool(&call.tool_name);
+                                let budget = crate::inline_budget_for_call(&call);
                                 let res = tokio::task::spawn_blocking(move || {
                                     execute_tool_call_blocking_with_hooks(
                                         ops.as_ref(),
@@ -483,6 +493,7 @@ impl SessionBridge {
                 reflected_this_streak = false;
             }
 
+            verify_gate.observe_round(&round_records);
             if let Some(doom_reason) = doom_guard.record_round(&round_records) {
                 if let Some(active) = self.sessions.write().get_mut(session_id) {
                     active.trajectory_events.push(TrajectoryOutcomeEvent {
@@ -555,6 +566,48 @@ impl SessionBridge {
                 .await?;
             outcome = next_outcome;
             tool_calls = next_calls;
+            if tool_calls.is_empty()
+                && !verify_gate.has_fired()
+                && verify_gate.had_any_mutation()
+                && round < max_rounds
+            {
+                let gate_eligible = {
+                    let sessions = self.sessions.read();
+                    sessions.get(session_id).is_some_and(|active| {
+                        active.permission_mode != PermissionMode::PlanOnly
+                            && active.pending_question.is_none()
+                            && !matches!(
+                                active.plan_state,
+                                PlanSessionState::AwaitingApproval { .. }
+                            )
+                    })
+                };
+                if gate_eligible
+                    && let Some(gate_prompt) = verify_gate.check_before_conclude(
+                        &ws_root_for_gate,
+                        user_prompt,
+                        max_rounds,
+                    )
+                {
+                    round += 1;
+                    let (gate_outcome, gate_calls) = self
+                        .execute_llm_round(
+                            session_id,
+                            Some(gate_prompt),
+                            Vec::new(),
+                            round as u64,
+                            requested_tool_names.to_vec(),
+                            None,
+                            false,
+                            stream,
+                            timestamp_ms,
+                            Some(cancel),
+                        )
+                        .await?;
+                    outcome = gate_outcome;
+                    tool_calls = gate_calls;
+                }
+            }
         }
 
         Ok(outcome)
@@ -708,6 +761,26 @@ impl SessionBridge {
                 .initial_workspace_files_snapshot
                 .get_or_insert_with(|| scan_small_workspace_snapshot(&ws_root))
                 .clone();
+            let ws_skeleton = active
+                .initial_workspace_skeleton
+                .get_or_insert_with(|| {
+                    if ws_snapshot.is_none() {
+                        scan_large_workspace_skeleton(&ws_root)
+                    } else {
+                        None
+                    }
+                })
+                .clone();
+            let prompt_model_id = active
+                .frozen_prompt_model_id
+                .get_or_insert_with(|| {
+                    let candidate = [base_model.as_str(), model_for_gw.as_str()]
+                        .into_iter()
+                        .map(str::trim)
+                        .find(|m| !m.is_empty() && *m != "axon-default" && *m != "unconfigured");
+                    candidate.map(ToString::to_string)
+                })
+                .clone();
             let mut seen_ids = HashSet::new();
             let mut fragments = Vec::new();
             let mut push_unique = |frag: AttributedFragment| {
@@ -723,7 +796,9 @@ impl SessionBridge {
                 content: build_harness_system_prompt_for_mode(
                     &ws_root,
                     ws_snapshot.as_deref(),
+                    ws_skeleton.as_deref(),
                     effective_tool_mode,
+                    prompt_model_id.as_deref(),
                 ),
                 token_estimate: None,
                 tool_calls: Vec::new(),
@@ -1723,116 +1798,4 @@ impl SessionBridge {
             resp.tool_calls,
         ))
     }
-}
-
-struct FallbackTriggerInfo {
-    requested_tier: String,
-    primary_provider_id: String,
-    primary_model_id: String,
-    route_id: String,
-    provider_id: String,
-    model_id: String,
-    provenance: axon_protocol::UsageProvenance,
-    reason: String,
-}
-
-struct FallbackBlockedInfo {
-    requested_tier: String,
-    primary_provider_id: String,
-    primary_model_id: String,
-    reason: String,
-}
-
-fn is_pre_delta_fallback_eligible(err: &GatewayError, any_delta_emitted: bool) -> bool {
-    if any_delta_emitted {
-        return false;
-    }
-    match err {
-        GatewayError::Transport(_) => true,
-        GatewayError::HttpStatus { status, .. } => (500..=599).contains(status),
-        GatewayError::InvalidConfig(_)
-        | GatewayError::Protocol(_)
-        | GatewayError::Budget(_)
-        | GatewayError::Observability(_)
-        | GatewayError::Tls(_)
-        | GatewayError::Decode(_)
-        | GatewayError::Cancelled => false,
-    }
-}
-
-fn is_free_or_local_model(
-    provider_id: &str,
-    model_id: &str,
-    endpoint_url: &str,
-    catalog: &ModelPricingCatalog,
-) -> bool {
-    if let Some(entry) = catalog.lookup(model_id) {
-        return entry.input_per_1m == 0.0 && entry.output_per_1m == 0.0;
-    }
-    let prov_low = provider_id.trim().to_ascii_lowercase();
-    let model_low = model_id.trim().to_ascii_lowercase();
-    if prov_low.contains("paid") || model_low.contains("paid") {
-        return false;
-    }
-    let free_markers = [
-        "free",
-        "free_pool",
-        "local",
-        "ollama",
-        "lan-",
-        "lan_",
-        "lmstudio",
-        "zero-cost",
-        "zero_cost",
-    ];
-    if free_markers
-        .iter()
-        .any(|m| prov_low.contains(m) || model_low.contains(m))
-    {
-        return true;
-    }
-    if let Ok(parsed) = url::Url::parse(endpoint_url.trim())
-        && matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
-        )
-    {
-        return true;
-    }
-    false
-}
-
-fn target_is_paid(target: &RouteTarget, catalog: &ModelPricingCatalog) -> bool {
-    let model = target.effective_model();
-    if let Some(entry) = catalog.lookup(model)
-        && (entry.input_per_1m > 0.0 || entry.output_per_1m > 0.0)
-    {
-        return true;
-    }
-    let rid = target.route_id.trim().to_ascii_lowercase();
-    let prov = target.gateway.provider_id.trim().to_ascii_lowercase();
-    rid.contains("paid")
-        || rid.contains("premium")
-        || prov.contains("paid")
-        || prov.contains("premium")
-}
-
-fn filter_non_escalating_fallback_targets(
-    primary_is_free: bool,
-    targets: &[RouteTarget],
-    catalog: &ModelPricingCatalog,
-) -> (Vec<RouteTarget>, usize) {
-    if !primary_is_free {
-        return (targets.to_vec(), 0);
-    }
-    let mut allowed = Vec::new();
-    let mut blocked = 0usize;
-    for target in targets {
-        if target_is_paid(target, catalog) {
-            blocked += 1;
-        } else {
-            allowed.push(target.clone());
-        }
-    }
-    (allowed, blocked)
 }

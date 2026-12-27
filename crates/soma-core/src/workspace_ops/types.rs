@@ -7,10 +7,12 @@ use axon_ops_adapter::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
-/// Default inline byte budget for `read_file` (24 KiB, line-boundary truncated).
-pub const READ_FILE_INLINE_BUDGET: usize = 24_576;
-/// Default inline byte budget for `run_command`, `search_text`, and `glob_files` (8 KiB).
-pub const COMMAND_SEARCH_INLINE_BUDGET: usize = 8_192;
+/// Default inline byte budget for `read_file` (48 KiB, line-boundary truncated).
+pub const READ_FILE_INLINE_BUDGET: usize = 49_152;
+/// Maximum combined inline byte budget for multi-file `read_file(paths=[...])` batches (160 KiB).
+pub const MAX_READ_FILE_BATCH_INLINE_BUDGET: usize = 163_840;
+/// Default inline byte budget for `run_command`, `search_text`, and `glob_files` (32 KiB).
+pub const COMMAND_SEARCH_INLINE_BUDGET: usize = 32_768;
 /// Default inline byte budget for all other tools (4 KiB).
 pub const DEFAULT_TOOL_INLINE_BUDGET: usize = 4_096;
 /// Maximum byte length of compact edited-context echo appended to `edit_file` output.
@@ -18,9 +20,9 @@ pub(super) const EDIT_CONTEXT_ECHO_MAX_BYTES: usize = 1_536;
 pub(super) const EDIT_CONTEXT_ECHO_LINES: usize = 3;
 
 pub(super) const DEFAULT_MAX_LIST_ENTRIES: usize = 200;
-pub(super) const DEFAULT_READ_FILE_MAX_LINES: usize = 600;
-pub(super) const MAX_READ_FILE_LINES: usize = 1000;
-pub(super) const MAX_READ_FILE_BYTES: usize = 64 * 1024;
+pub(super) const DEFAULT_READ_FILE_MAX_LINES: usize = 1_200;
+pub(super) const MAX_READ_FILE_LINES: usize = 2_000;
+pub(super) const MAX_READ_FILE_BYTES: usize = 96 * 1024;
 pub(super) const DEFAULT_MAX_SEARCH_MATCHES: usize = 100;
 pub(super) const DEFAULT_MAX_MATCHES_PER_FILE: usize = 20;
 pub(super) const MAX_SEARCH_MATCHES_LIMIT: usize = 500;
