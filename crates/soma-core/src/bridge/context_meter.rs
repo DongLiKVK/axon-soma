@@ -1,8 +1,14 @@
 //! Session context-window occupancy calculation and thin interactive terminal bridge adapters.
 
+use std::collections::HashSet;
+
+use axon_budget::CallUsagePurpose;
 use axon_protocol::context_meter::ContextOccupancyBreakdown;
+use axon_protocol::{CanonicalSegment, SegmentKind};
+use axon_session::{RolloutEvent, RolloutRecord};
 use serde::{Deserialize, Serialize};
 
+use crate::model_profile::find_model_profile;
 use crate::pty_manager::{TerminalOutputChunk, TerminalSize};
 use crate::{PermissionMode, SessionBridge, SomaError};
 
@@ -35,17 +41,179 @@ pub struct TerminalAckResponse {
     pub ok: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct BucketTokens {
+    system: u64,
+    tools: u64,
+    messages: u64,
+    memory: u64,
+}
+
+impl BucketTokens {
+    fn total(self) -> u64 {
+        self.system
+            .saturating_add(self.tools)
+            .saturating_add(self.messages)
+            .saturating_add(self.memory)
+    }
+
+    fn add_segment(&mut self, kind: SegmentKind, content_tokens: u64, tool_call_tokens: u64) {
+        match kind {
+            SegmentKind::System | SegmentKind::Developer => {
+                self.system = self.system.saturating_add(content_tokens);
+            }
+            SegmentKind::ToolOutput => {
+                self.tools = self.tools.saturating_add(content_tokens);
+            }
+            SegmentKind::MemoryRecall => {
+                self.memory = self.memory.saturating_add(content_tokens);
+            }
+            SegmentKind::UserMessage
+            | SegmentKind::AssistantMessage
+            | SegmentKind::CompactedSummary
+            | SegmentKind::AttachmentContext => {
+                self.messages = self.messages.saturating_add(content_tokens);
+            }
+        }
+        if tool_call_tokens > 0 {
+            self.tools = self.tools.saturating_add(tool_call_tokens);
+        }
+    }
+}
+
+fn estimate_str_tokens(text: &str) -> u64 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    (trimmed.len() as u64).div_ceil(4)
+}
+
+fn estimate_segment_tokens(seg: &CanonicalSegment) -> (u64, u64) {
+    let content_tokens = estimate_str_tokens(&seg.content);
+    let mut tool_call_tokens = 0u64;
+    for tc in &seg.tool_calls {
+        tool_call_tokens = tool_call_tokens
+            .saturating_add(estimate_str_tokens(&tc.tool_name))
+            .saturating_add(estimate_str_tokens(&tc.arguments_json));
+    }
+    (content_tokens, tool_call_tokens)
+}
+
+fn estimate_rollout_buckets(records: &[RolloutRecord]) -> (BucketTokens, bool) {
+    let mut active: Vec<(String, SegmentKind, u64, u64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut folded_after_usage = false;
+
+    for rec in records {
+        match &rec.event {
+            RolloutEvent::TurnAppended { segments, .. } => {
+                for seg in segments {
+                    if seen.insert(seg.segment_id.clone()) {
+                        let (content_toks, tool_toks) = estimate_segment_tokens(seg);
+                        active.push((seg.segment_id.clone(), seg.kind, content_toks, tool_toks));
+                    }
+                }
+            }
+            RolloutEvent::ToolResultRecorded { result, .. } => {
+                let id = format!("tool-result-{}", result.call_id);
+                if seen.insert(id.clone()) {
+                    let output_str = result.output.to_string();
+                    let err_toks = result.error.as_deref().map_or(0, estimate_str_tokens);
+                    let toks = estimate_str_tokens(&result.tool_name)
+                        .saturating_add(estimate_str_tokens(&output_str))
+                        .saturating_add(err_toks);
+                    active.push((id, SegmentKind::ToolOutput, toks, 0));
+                }
+            }
+            RolloutEvent::ContextFolded {
+                replaced_segment_ids,
+                summary_segment,
+                ..
+            } => {
+                let replaced: HashSet<&str> =
+                    replaced_segment_ids.iter().map(String::as_str).collect();
+                active.retain(|(id, _, _, _)| !replaced.contains(id.as_str()));
+                if seen.insert(summary_segment.segment_id.clone()) {
+                    let (content_toks, tool_toks) = estimate_segment_tokens(summary_segment);
+                    active.push((
+                        summary_segment.segment_id.clone(),
+                        summary_segment.kind,
+                        content_toks,
+                        tool_toks,
+                    ));
+                }
+                folded_after_usage = true;
+            }
+            RolloutEvent::UsageRecorded { .. } => {
+                folded_after_usage = false;
+            }
+            _ => {}
+        }
+    }
+
+    let mut buckets = BucketTokens::default();
+    for (_, kind, content_toks, tool_toks) in active {
+        buckets.add_segment(kind, content_toks, tool_toks);
+    }
+    (buckets, folded_after_usage)
+}
+
 impl SessionBridge {
     /// Computes the current [`ContextOccupancyBreakdown`] for `session_id`.
-    /// Wave 2 Slice W2-C replaces the baseline stub with full prompt/usage/profile breakdown.
     pub fn context_meter(&self, session_id: &str) -> Result<ContextOccupancyBreakdown, SomaError> {
-        let _ = self.resume_session(session_id)?;
+        let detail = self.resume_session(session_id)?;
+        let cfg = self.config_view().config;
+        let window_tokens = find_model_profile(
+            &cfg.model_profiles,
+            &detail.summary.provider_id,
+            &detail.summary.model_id,
+        )
+        .and_then(|profile| profile.context_window_tokens)
+        .filter(|&tokens| tokens > 0)
+        .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
+
+        let (mut buckets, folded_after_usage) = estimate_rollout_buckets(&detail.records);
+
+        if !folded_after_usage && let Ok(usage) = self.usage_calls(session_id) {
+            let latest_input = usage
+                .calls
+                .iter()
+                .rev()
+                .find(|c| {
+                    matches!(
+                        c.purpose,
+                        CallUsagePurpose::Turn | CallUsagePurpose::ToolRound
+                    ) && c.input_tokens.is_some_and(|n| n > 0)
+                })
+                .or_else(|| {
+                    usage
+                        .calls
+                        .iter()
+                        .rev()
+                        .find(|c| c.input_tokens.is_some_and(|n| n > 0))
+                })
+                .and_then(|c| c.input_tokens);
+
+            if let Some(actual_in) = latest_input {
+                let est_total = buckets.total();
+                if actual_in > est_total {
+                    let delta = actual_in.saturating_sub(est_total);
+                    if buckets.system == 0 {
+                        buckets.system = buckets.system.saturating_add(delta);
+                    } else {
+                        buckets.messages = buckets.messages.saturating_add(delta);
+                    }
+                }
+            }
+        }
+
         Ok(ContextOccupancyBreakdown::compute(
-            DEFAULT_CONTEXT_WINDOW_TOKENS,
-            0,
-            0,
-            0,
-            0,
+            window_tokens,
+            buckets.system,
+            buckets.tools,
+            buckets.messages,
+            buckets.memory,
             DEFAULT_COMPACTION_THRESHOLD_PCT,
         ))
     }
