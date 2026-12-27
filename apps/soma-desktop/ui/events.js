@@ -9,6 +9,10 @@
   const sseCoalesceMap = new Map();
   let backfillInFlight = false;
 
+  if (!(state.lastSseEventIdBySession instanceof Map)) {
+    state.lastSseEventIdBySession = new Map();
+  }
+
   function isAuthErrorMessage(msg) {
     const lower = String(msg || "").toLowerCase();
     return (
@@ -249,8 +253,13 @@
     cancelCoalesced("refreshCompanionWaiting");
     state.sseWasDisconnected = false;
     const mySeq = state.selectionSeq;
+    const lastEventId =
+      state.lastSseEventIdBySession instanceof Map
+        ? state.lastSseEventIdBySession.get(sessionId) || 0
+        : 0;
     UI.setSseIndicator("warn", "SSE…");
     const es = API.connectSessionEvents(sessionId, {
+      lastEventId,
       onOpen: () => {
         if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
           return;
@@ -278,17 +287,80 @@
           UI.setSseIndicator("err", "SSE Retry");
         }
       },
-      onEvent: (ev) => {
+      onEvent: (ev, eventId) => {
         if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
           return;
         }
-        handleBridgeEvent(ev);
+        const parsedId = Number(eventId);
+        if (Number.isFinite(parsedId) && parsedId > 0) {
+          if (!(state.lastSseEventIdBySession instanceof Map)) {
+            state.lastSseEventIdBySession = new Map();
+          }
+          const prevId = state.lastSseEventIdBySession.get(sessionId) || 0;
+          if (parsedId > prevId) {
+            state.lastSseEventIdBySession.set(sessionId, parsedId);
+          }
+        }
+        handleBridgeEvent(ev, mySeq);
       },
     });
     state.sse = es;
   }
 
-  function handleBridgeEvent(ev) {
+  async function submitQueuedMessage(text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed || !state.activeSessionId) return;
+    try {
+      if (trimmed.startsWith("/")) {
+        await executeSlashCommand(trimmed);
+      } else if (state.gateway && state.gateway.configured) {
+        if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
+          state.pendingFirstMessage = trimmed;
+          UI.openGatewayDialog({ reason: "missing_auth" });
+          return;
+        }
+        await runLiveTurn(trimmed);
+      } else if (state.allowDryRunWithoutGateway) {
+        await runDryTurn(trimmed);
+      } else {
+        state.pendingFirstMessage = trimmed;
+        UI.openGatewayDialog({ fromFirstMessage: true });
+      }
+    } catch (err) {
+      if (isDuplicateTurnFailure(state.activeSessionId, err.message)) return;
+      recordTurnFailure(state.activeSessionId, err.message);
+      UI.appendFeed("error", "SUBMIT FAILED", err.message);
+      showToast(formatFailureToast(err.message), true);
+    }
+  }
+
+  function scheduleQueueDrainAfterTurn(sessionId, allowNormalFifo) {
+    const sid = sessionId || state.activeSessionId;
+    if (!sid || sid !== state.activeSessionId) return;
+    if (typeof UI.consumePendingSteer === "function") {
+      const steer = UI.consumePendingSteer(sid);
+      if (steer && steer.item && steer.item.text) {
+        setTimeout(() => {
+          if (state.activeSessionId === sid && !state.turnRunning) {
+            void submitQueuedMessage(steer.item.text);
+          }
+        }, 0);
+        return;
+      }
+    }
+    if (allowNormalFifo && typeof UI.dequeueNextMessage === "function") {
+      const next = UI.dequeueNextMessage(sid);
+      if (next && next.text) {
+        setTimeout(() => {
+          if (state.activeSessionId === sid && !state.turnRunning) {
+            void submitQueuedMessage(next.text);
+          }
+        }, 0);
+      }
+    }
+  }
+
+  function handleBridgeEvent(ev, expectedSeq) {
     if (!ev || !ev.type) return;
     if (ev.seq !== undefined && (!ev.session_id || ev.session_id === state.activeSessionId)) {
       advanceLastRenderedSeq(ev.seq);
@@ -315,6 +387,26 @@
         UI.appendFeed("system", "CLIENT DETACHED", ev.client_id, [], false, true);
         UI.refreshActiveDetail();
         break;
+      case "stream_resync_required": {
+        const targetSid = ev.session_id || state.activeSessionId;
+        if (targetSid && targetSid === state.activeSessionId) {
+          backfillSessionAfterReconnect(
+            targetSid,
+            expectedSeq !== undefined ? expectedSeq : state.selectionSeq
+          );
+        }
+        break;
+      }
+      case "todo_updated":
+        if (typeof UI.renderTodoPanel === "function") {
+          UI.renderTodoPanel(ev.todos);
+        }
+        break;
+      case "user_question_asked":
+        if (typeof UI.renderUserQuestionCard === "function") {
+          UI.renderUserQuestionCard(ev.question);
+        }
+        break;
       case "prompt_planned": {
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = true;
@@ -326,6 +418,9 @@
         if (ev.compacted) {
           const cutEl = $("ribbon-live-cut");
           if (cutEl) cutEl.textContent = `Compacted (${ev.folded_segments})`;
+        }
+        if (typeof UI.refreshContextMeter === "function") {
+          UI.refreshContextMeter(state.activeSessionId);
         }
         break;
       }
@@ -353,8 +448,15 @@
               sc.rafPending = false;
               const bodyNode = sc.card.querySelector(".feed-body");
               if (bodyNode) {
-                if (state.viewMode !== "geek_tui") UI.renderRichText(bodyNode, sc.text);
-                else bodyNode.textContent = sc.text;
+                if (state.viewMode !== "geek_tui") {
+                  if (typeof UI.renderRichTextIncremental === "function") {
+                    UI.renderRichTextIncremental(bodyNode, sc.text);
+                  } else {
+                    UI.renderRichText(bodyNode, sc.text);
+                  }
+                } else {
+                  bodyNode.textContent = sc.text;
+                }
               }
               UI.scrollStreamToBottom(false);
             });
@@ -417,9 +519,13 @@
         }
         scheduleRenderSessions();
         UI.refreshActiveDetail();
+        if (typeof UI.refreshContextMeter === "function") {
+          UI.refreshContextMeter(state.activeSessionId);
+        }
         if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
           UI.refreshUsageCalls();
         }
+        scheduleQueueDrainAfterTurn(ev.session_id, true);
         break;
       case "turn_failed": {
         const rawErr = String(ev.error || "unknown error");
@@ -507,6 +613,7 @@
           false
         );
         UI.refreshActiveDetail();
+        scheduleQueueDrainAfterTurn(ev.session_id, false);
         break;
       case "reasoning_delta": {
         if (!ev.delta) break;
@@ -751,6 +858,9 @@
           false,
           true
         );
+        if (typeof UI.refreshContextMeter === "function") {
+          UI.refreshContextMeter(state.activeSessionId);
+        }
         break;
       case "diff_annotations_updated":
         UI.refreshAnnotations();
@@ -1101,6 +1211,7 @@
     handleBridgeEvent,
     runLiveTurn,
     runDryTurn,
+    submitQueuedMessage,
     runDispatch,
     executeSlashCommand,
   });

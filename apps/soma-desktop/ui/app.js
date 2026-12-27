@@ -259,6 +259,15 @@
     UI.refreshLspStatus();
     UI.refreshModelTier();
     if (typeof UI.refreshLatestRace === "function") UI.refreshLatestRace();
+    if (typeof UI.refreshTodoPanel === "function") {
+      Promise.resolve(UI.refreshTodoPanel(sessionId)).catch(() => {});
+    }
+    if (typeof UI.refreshPendingQuestion === "function") {
+      Promise.resolve(UI.refreshPendingQuestion(sessionId)).catch(() => {});
+    }
+    if (typeof UI.refreshContextMeter === "function") {
+      Promise.resolve(UI.refreshContextMeter(sessionId)).catch(() => {});
+    }
     API.getPlanReview(sessionId)
       .then((plan) => {
         if (isStale()) return;
@@ -274,6 +283,9 @@
     UI.connectSse(sessionId);
     if (typeof UI.restoreSessionDraft === "function") {
       UI.restoreSessionDraft(sessionId);
+    }
+    if (typeof UI.renderQueueDock === "function") {
+      UI.renderQueueDock();
     }
     if (typeof UI.updateScrollBottomButton === "function") {
       UI.updateScrollBottomButton();
@@ -1443,11 +1455,29 @@
       e.preventDefault();
       const inputEl = $("studio-input");
       const text = inputEl.value;
-      if (!text.trim()) return;
-      const trimmed = text.trim();
+      const hasTextAtt = Boolean(
+        Array.isArray(state.stagedTextAttachments) && state.stagedTextAttachments.length > 0
+      );
+      if (!text.trim() && !hasTextAtt) return;
+      const rawTrimmed = text.trim();
+      const isSlash = rawTrimmed.startsWith("/") && !hasTextAtt;
+      const trimmed =
+        !isSlash && typeof UI.consumeStagedTextAttachments === "function"
+          ? UI.consumeStagedTextAttachments(rawTrimmed)
+          : rawTrimmed;
+      if (!trimmed) return;
       try {
         if (typeof UI.closeComposerSuggest === "function") UI.closeComposerSuggest();
-        if (trimmed.startsWith("/")) {
+        if (state.turnRunning && state.activeSessionId && typeof UI.enqueueMessage === "function") {
+          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
+          inputEl.value = "";
+          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
+          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+          UI.enqueueMessage(state.activeSessionId, trimmed);
+          showToast("已加入待发送队列（可编辑或立即纠偏）");
+          return;
+        }
+        if (isSlash) {
           if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(trimmed);
           inputEl.value = "";
           if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
@@ -1459,13 +1489,13 @@
             UI.openGatewayDialog({ reason: "missing_auth" });
             return;
           }
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(trimmed);
+          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
           inputEl.value = "";
           if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
           await UI.runLiveTurn(trimmed);
         } else if (state.allowDryRunWithoutGateway) {
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(trimmed);
+          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
           inputEl.value = "";
           if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
@@ -1535,26 +1565,39 @@
     const filterBtn = $("btn-filter-sessions");
     const filterInput = $("session-filter-input");
     if (filterBtn && filterInput) {
+      let filterDebounceTimer = null;
+      const cancelFilterDebounce = () => {
+        if (filterDebounceTimer !== null) {
+          clearTimeout(filterDebounceTimer);
+          filterDebounceTimer = null;
+        }
+      };
       filterBtn.addEventListener("click", () => {
         const hidden = filterInput.classList.toggle("is-hidden");
         filterBtn.setAttribute("aria-expanded", String(!hidden));
         if (!hidden) {
           filterInput.focus();
         } else {
+          cancelFilterDebounce();
           filterInput.value = "";
           state.sessionFilter = "";
           UI.renderSessions();
         }
       });
       filterInput.addEventListener("input", () => {
-        state.sessionFilter = filterInput.value;
-        UI.renderSessions();
+        cancelFilterDebounce();
+        filterDebounceTimer = setTimeout(() => {
+          filterDebounceTimer = null;
+          state.sessionFilter = filterInput.value;
+          UI.renderSessions();
+        }, 250);
       });
       filterInput.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           if (e.isComposing || e.keyCode === 229) return;
           e.preventDefault();
           e.stopPropagation();
+          cancelFilterDebounce();
           filterInput.value = "";
           state.sessionFilter = "";
           filterInput.classList.add("is-hidden");

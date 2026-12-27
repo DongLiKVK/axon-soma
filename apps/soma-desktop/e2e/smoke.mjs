@@ -318,11 +318,23 @@ function listFilesRecursive(dir) {
 
 async function readActiveSessionId(page) {
   return page.evaluate(() => {
-    const active = document.querySelector("#session-list .session-item.is-active .session-item-id");
-    if (active && active.textContent) return active.textContent.trim();
+    const fromState = window.SomaUI?.state?.activeSessionId;
+    if (fromState) return String(fromState).trim();
+    const activeRow = document.querySelector("#session-list .session-item.is-active");
+    const fromAttr = activeRow?.getAttribute("data-session-id");
+    if (fromAttr) return fromAttr.trim();
     const pill = document.getElementById("pill-session-id");
     return pill && pill.textContent ? pill.textContent.trim() : "";
   });
+}
+
+function sessionRowLocator(page, sid) {
+  const escaped = sid.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return page
+    .locator(
+      `#session-list .session-item[data-session-id="${escaped}"], #session-list .session-item[title*="(${escaped})"]`
+    )
+    .first();
 }
 
 async function waitForZeroErrors(pageErrors, consoleErrors, stepLabel) {
@@ -376,6 +388,7 @@ async function main() {
     await page.locator("#studio-input").waitFor({ state: "visible", timeout: 10000 });
     await page.waitForFunction(
       () => document.querySelectorAll("#session-list .session-item").length >= 1,
+      null,
       { timeout: 10000 }
     );
     await waitForZeroErrors(pageErrors, consoleErrors, "Check 1");
@@ -393,6 +406,7 @@ async function main() {
     await page.locator("#btn-close-review-workbench").click();
     await page.waitForFunction(
       () => !document.getElementById("review-workbench-dialog")?.open,
+      null,
       { timeout: 5000 }
     );
 
@@ -406,8 +420,18 @@ async function main() {
       await page.locator("#nav-control").click();
       await page.waitForSelector("#right-drawer[data-panel-group=\"control\"]", { timeout: 5000 });
       await page.waitForSelector("#pane-tokens.is-active", { timeout: 5000 });
+      const isModalSheet = await page
+        .locator("#right-drawer")
+        .evaluate((el) => el.classList.contains("is-modal-sheet"));
       const stageView = await page.locator("#workbench").getAttribute("data-stage-view");
-      assert(stageView === "panel", `expected data-stage-view=panel, got ${stageView}`);
+      if (isModalSheet) {
+        assert(stageView === "chat", `expected data-stage-view=chat for modal control sheet, got ${stageView}`);
+        await page.waitForSelector("#control-drawer-backdrop", { state: "visible", timeout: 5000 });
+        await page.keyboard.press("Escape");
+        await page.waitForSelector("#right-drawer.is-collapsed", { state: "attached", timeout: 5000 });
+      } else {
+        assert(stageView === "panel", `expected data-stage-view=panel, got ${stageView}`);
+      }
     } else {
       await page.locator("[data-drawer-tab=\"tokens\"]").click();
       await page.waitForSelector("#pane-tokens.is-active", { timeout: 5000 });
@@ -450,6 +474,7 @@ async function main() {
             !src.includes("/health")
           );
         },
+        null,
         { timeout: 5000 }
       );
 
@@ -530,6 +555,7 @@ async function main() {
     }
     await page.waitForFunction(
       () => document.documentElement.getAttribute("data-mode") === "geek_tui",
+      null,
       { timeout: 5000 }
     );
     await page.locator("#geek-input").waitFor({ state: "visible", timeout: 5000 });
@@ -542,6 +568,7 @@ async function main() {
     }
     await page.waitForFunction(
       () => document.documentElement.getAttribute("data-mode") === "studio",
+      null,
       { timeout: 5000 }
     );
     await page.locator("#studio-input").waitFor({ state: "visible", timeout: 5000 });
@@ -549,53 +576,75 @@ async function main() {
     logPass(4, "浅色/深色主题与 Studio / Geek TUI 模式双向切换无报错");
 
     // Check 5: Create/switch 2 sessions, send offline dry-run preview message, verify persistence & clean exit.
+    const initialSession = await readActiveSessionId(page);
     await page.locator("#btn-quick-new-chat").click();
     await page.waitForFunction(
       () => {
-        const id = document.querySelector("#session-list .session-item.is-active .session-item-id")?.textContent?.trim() || "";
-        return id.startsWith("chat-");
+        const id = String(window.SomaUI?.state?.activeSessionId || "").trim();
+        if (!id.startsWith("chat-")) return false;
+        const activeRow = document.querySelector("#session-list .session-item.is-active");
+        if (!activeRow) return false;
+        const attrId = activeRow.getAttribute("data-session-id");
+        const title = activeRow.getAttribute("title") || "";
+        return attrId === id || title.includes(`(${id})`);
       },
+      null,
       { timeout: 5000 }
     );
     const sessionA = await readActiveSessionId(page);
+    // Keep a draft on sessionA so switching away does not auto-discard the empty quick session.
+    await page.locator("#studio-input").fill("draft-keep-a");
+    if (initialSession && initialSession !== sessionA) {
+      await sessionRowLocator(page, initialSession).click();
+      await page.waitForFunction(
+        (expected) => String(window.SomaUI?.state?.activeSessionId || "").trim() === expected,
+        initialSession,
+        { timeout: 5000 }
+      );
+    }
     await page.waitForTimeout(40);
 
     await page.locator("#btn-quick-new-chat").click();
     await page.waitForFunction(
       (prev) => {
-        const id = document.querySelector("#session-list .session-item.is-active .session-item-id")?.textContent?.trim() || "";
-        return id.startsWith("chat-") && id !== prev;
+        const id = String(window.SomaUI?.state?.activeSessionId || "").trim();
+        if (!id.startsWith("chat-") || id === prev) return false;
+        const activeRow = document.querySelector("#session-list .session-item.is-active");
+        if (!activeRow) return false;
+        const attrId = activeRow.getAttribute("data-session-id");
+        const title = activeRow.getAttribute("title") || "";
+        return attrId === id || title.includes(`(${id})`);
       },
       sessionA,
       { timeout: 5000 }
     );
     const sessionB = await readActiveSessionId(page);
     assert(sessionA && sessionB && sessionA !== sessionB, `expected distinct sessions, got ${sessionA} / ${sessionB}`);
+    await page.locator("#studio-input").fill("draft-keep-b");
 
     // Rapidly switch A -> B -> A.
-    const itemA = page.locator("#session-list .session-item", { hasText: sessionA }).first();
-    const itemB = page.locator("#session-list .session-item", { hasText: sessionB }).first();
+    const itemA = sessionRowLocator(page, sessionA);
+    const itemB = sessionRowLocator(page, sessionB);
+    const waitActiveSession = (expected) =>
+      page.waitForFunction(
+        (exp) => {
+          const id = String(window.SomaUI?.state?.activeSessionId || "").trim();
+          if (id !== exp) return false;
+          const activeRow = document.querySelector("#session-list .session-item.is-active");
+          if (!activeRow) return false;
+          const attrId = activeRow.getAttribute("data-session-id");
+          const title = activeRow.getAttribute("title") || "";
+          return attrId === exp || title.includes(`(${exp})`);
+        },
+        expected,
+        { timeout: 5000 }
+      );
     await itemA.click();
-    await page.waitForFunction(
-      (expected) =>
-        (document.querySelector("#session-list .session-item.is-active .session-item-id")?.textContent?.trim() || "") === expected,
-      sessionA,
-      { timeout: 5000 }
-    );
+    await waitActiveSession(sessionA);
     await itemB.click();
-    await page.waitForFunction(
-      (expected) =>
-        (document.querySelector("#session-list .session-item.is-active .session-item-id")?.textContent?.trim() || "") === expected,
-      sessionB,
-      { timeout: 5000 }
-    );
+    await waitActiveSession(sessionB);
     await itemA.click();
-    await page.waitForFunction(
-      (expected) =>
-        (document.querySelector("#session-list .session-item.is-active .session-item-id")?.textContent?.trim() || "") === expected,
-      sessionA,
-      { timeout: 5000 }
-    );
+    await waitActiveSession(sessionA);
 
     // Ensure offline dry-run preview mode (never spend real API credits during E2E smoke).
     const gwInfo = await page.evaluate(async () => {

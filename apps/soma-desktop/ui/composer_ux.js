@@ -8,6 +8,51 @@
   const HISTORY_STORAGE_KEY = "soma.promptHistory.v1";
   const MAX_DRAFTS = 30;
   const MAX_HISTORY = 50;
+  const MAX_TEXT_ATTACHMENT_BYTES = 512 * 1024;
+
+  const TEXT_MIME_EXACT = new Set([
+    "application/json",
+    "application/ld+json",
+    "application/javascript",
+    "application/x-javascript",
+    "application/typescript",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/x-sh",
+    "application/x-shellscript",
+    "application/sql",
+    "application/graphql",
+  ]);
+
+  const TEXT_FILE_EXTS = new Set([
+    "txt", "md", "markdown", "mdx", "json", "jsonl", "jsonc", "json5",
+    "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+    "rs", "py", "pyi", "go", "java", "kt", "kts", "scala", "swift",
+    "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "rb", "php", "lua", "r",
+    "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd",
+    "html", "htm", "css", "scss", "sass", "less", "svg", "xml",
+    "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "properties",
+    "sql", "graphql", "gql", "proto", "csv", "tsv", "log", "diff", "patch",
+    "dockerfile", "makefile", "cmake", "gitignore", "gitattributes", "editorconfig",
+  ]);
+
+  const TEXT_BASENAMES = new Set([
+    "dockerfile", "makefile", "rakefile", "gemfile", "procfile",
+    "cmakelists.txt", "license", "readme", "changelog",
+  ]);
+
+  if (!(state.queuedMessages instanceof Map)) {
+    state.queuedMessages = new Map();
+  }
+  if (state.pendingSteer === undefined) {
+    state.pendingSteer = null;
+  }
+  if (!Array.isArray(state.stagedTextAttachments)) {
+    state.stagedTextAttachments = [];
+  }
 
   let slashCatalog = [];
   let dynamicSlashLoadedFor = null;
@@ -18,7 +63,9 @@
   let fileFetchSeq = 0;
   let historyCursor = -1;
   let historyDraftStash = "";
-  let dragDepth = 0;
+  let stageDragDepth = 0;
+  let queueIdSeq = 0;
+  let textAttSeq = 0;
 
   function loadPersistedDrafts() {
     if (state.sessionDrafts && state.sessionDrafts.size > 0) return;
@@ -76,6 +123,7 @@
     historyCursor = -1;
     historyDraftStash = "";
     syncComposerSendState();
+    renderQueueDock();
   }
 
   function clearSessionDraft(sessionId) {
@@ -122,9 +170,368 @@
     if (!sendBtn) return;
     const hasText = Boolean(input && input.value.trim().length > 0);
     const hasAtt = Boolean(state.stagedAttachments && state.stagedAttachments.length > 0);
-    const ready = hasText || hasAtt;
+    const hasTextAtt = Boolean(state.stagedTextAttachments && state.stagedTextAttachments.length > 0);
+    const ready = hasText || hasAtt || hasTextAtt;
     sendBtn.classList.toggle("is-ready", ready);
     sendBtn.disabled = !ready;
+  }
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n < 1024) return `${Math.max(0, Math.round(n))} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+  }
+
+  function fileExtensionOf(name) {
+    const base = String(name || "").trim();
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return "";
+    return base.slice(dot + 1).toLowerCase();
+  }
+
+  function isSupportedTextFile(file) {
+    if (!file) return false;
+    const mime = String(file.type || "").toLowerCase().trim();
+    if (mime.startsWith("text/") || TEXT_MIME_EXACT.has(mime)) return true;
+    const name = String(file.name || "").trim();
+    const ext = fileExtensionOf(name);
+    if (ext && TEXT_FILE_EXTS.has(ext)) return true;
+    if (TEXT_BASENAMES.has(name.toLowerCase())) return true;
+    return false;
+  }
+
+  function readFileAsText(file) {
+    if (typeof file.text === "function") {
+      return file.text();
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error("读取文本文件失败"));
+      reader.readAsText(file);
+    });
+  }
+
+  function getSessionQueue(sessionId) {
+    if (!(state.queuedMessages instanceof Map)) {
+      state.queuedMessages = new Map();
+    }
+    if (!sessionId) return [];
+    const list = state.queuedMessages.get(sessionId);
+    return Array.isArray(list) ? list : [];
+  }
+
+  function ensureQueueDockElement() {
+    let dock = $("composer-queue-dock");
+    if (dock) return dock;
+    const composerWrap = $("composer-wrap") || document.querySelector(".composer-wrap");
+    if (!composerWrap || !composerWrap.parentNode) return null;
+    dock = el("div", {
+      id: "composer-queue-dock",
+      className: "composer-queue-dock studio-only is-hidden",
+      role: "region",
+      "aria-label": "待发送队列与文本附件",
+    });
+    composerWrap.parentNode.insertBefore(dock, composerWrap);
+    return dock;
+  }
+
+  function ensureStageDropOverlay() {
+    let overlay = $("stage-drop-overlay");
+    if (overlay) return overlay;
+    const stage = document.querySelector(".center-stage");
+    if (!stage) return null;
+    overlay = el(
+      "div",
+      {
+        id: "stage-drop-overlay",
+        className: "stage-drop-overlay studio-only is-hidden",
+        "aria-hidden": "true",
+      },
+      [
+        el("div", { className: "stage-drop-card" }, [
+          el("div", { className: "stage-drop-title", text: "释放以上传图片或附加文本/代码文件" }),
+          el("div", {
+            className: "stage-drop-sub",
+            text: "支持 PNG/JPEG/WebP 图片，以及 ≤ 512 KiB 的文本、代码、Markdown、JSON 文件",
+          }),
+        ]),
+      ]
+    );
+    stage.appendChild(overlay);
+    return overlay;
+  }
+
+  function setStageDropOverlayVisible(visible) {
+    const overlay = ensureStageDropOverlay();
+    if (!overlay) return;
+    overlay.classList.toggle("is-hidden", !visible);
+    overlay.setAttribute("aria-hidden", String(!visible));
+  }
+
+  function enqueueMessage(sessionId, text) {
+    const clean = String(text || "").trim();
+    if (!sessionId || !clean) return null;
+    if (!(state.queuedMessages instanceof Map)) {
+      state.queuedMessages = new Map();
+    }
+    let list = state.queuedMessages.get(sessionId);
+    if (!Array.isArray(list)) {
+      list = [];
+      state.queuedMessages.set(sessionId, list);
+    }
+    const item = {
+      id: `q-${Date.now()}-${++queueIdSeq}`,
+      text: clean,
+      createdAt: Date.now(),
+      steer: false,
+    };
+    list.push(item);
+    renderQueueDock();
+    return item;
+  }
+
+  function dequeueNextMessage(sessionId) {
+    if (!sessionId || !(state.queuedMessages instanceof Map)) return null;
+    const list = state.queuedMessages.get(sessionId);
+    if (!Array.isArray(list) || !list.length) return null;
+    const next = list.shift();
+    if (list.length === 0) state.queuedMessages.delete(sessionId);
+    if (state.pendingSteer && state.pendingSteer.item && state.pendingSteer.item.id === next.id) {
+      state.pendingSteer = null;
+    }
+    renderQueueDock();
+    return next;
+  }
+
+  function removeQueuedMessage(sessionId, itemId) {
+    if (!sessionId || !(state.queuedMessages instanceof Map)) return null;
+    const list = state.queuedMessages.get(sessionId);
+    if (!Array.isArray(list)) return null;
+    const idx = list.findIndex((it) => it && it.id === itemId);
+    if (idx < 0) return null;
+    const [removed] = list.splice(idx, 1);
+    if (list.length === 0) state.queuedMessages.delete(sessionId);
+    if (state.pendingSteer && state.pendingSteer.item && state.pendingSteer.item.id === itemId) {
+      state.pendingSteer = null;
+    }
+    renderQueueDock();
+    return removed;
+  }
+
+  function consumePendingSteer(sessionId) {
+    const pending = state.pendingSteer;
+    if (!pending) return null;
+    if (sessionId && pending.sessionId && pending.sessionId !== sessionId) return null;
+    state.pendingSteer = null;
+    if (pending.item && pending.sessionId) {
+      removeQueuedMessage(pending.sessionId, pending.item.id);
+    } else {
+      renderQueueDock();
+    }
+    return pending;
+  }
+
+  async function steerQueuedMessage(sessionId, itemId) {
+    if (!sessionId || !itemId) return;
+    const list = getSessionQueue(sessionId);
+    const item = list.find((it) => it && it.id === itemId);
+    if (!item) return;
+    item.steer = true;
+    state.pendingSteer = { sessionId, item };
+    renderQueueDock();
+    if (!state.turnRunning) {
+      const pending = consumePendingSteer(sessionId);
+      if (pending && pending.item && typeof UI.submitQueuedMessage === "function") {
+        await UI.submitQueuedMessage(pending.item.text);
+      }
+      return;
+    }
+    try {
+      await API.cancelTurn(sessionId);
+      showToast("正在停止当前回合以立即纠偏…");
+    } catch (err) {
+      item.steer = false;
+      if (state.pendingSteer && state.pendingSteer.item && state.pendingSteer.item.id === itemId) {
+        state.pendingSteer = null;
+      }
+      renderQueueDock();
+      showToast(`纠偏取消失败: ${err.message}`, true);
+    }
+  }
+
+  async function addStagedTextAttachment(file) {
+    if (!file) return false;
+    const name = String(file.name || "attachment.txt").trim() || "attachment.txt";
+    const size = Number(file.size || 0);
+    if (size > MAX_TEXT_ATTACHMENT_BYTES) {
+      showToast(`文件过大（超过 512 KiB 上限）：${name}`, true);
+      return false;
+    }
+    if (!isSupportedTextFile(file)) {
+      showToast(`暂不支持该文件类型：${name}`, true);
+      return false;
+    }
+    try {
+      const content = await readFileAsText(file);
+      if (content.includes("\0")) {
+        showToast(`检测到二进制内容，已跳过：${name}`, true);
+        return false;
+      }
+      if (!Array.isArray(state.stagedTextAttachments)) {
+        state.stagedTextAttachments = [];
+      }
+      state.stagedTextAttachments.push({
+        id: `txt-${Date.now()}-${++textAttSeq}`,
+        name,
+        size: size || content.length,
+        ext: fileExtensionOf(name),
+        content,
+      });
+      renderQueueDock();
+      syncComposerSendState();
+      showToast(`已附加文件：${name}`);
+      return true;
+    } catch (err) {
+      showToast(`读取文件失败: ${err.message}`, true);
+      return false;
+    }
+  }
+
+  function removeStagedTextAttachment(id) {
+    if (!Array.isArray(state.stagedTextAttachments)) return;
+    state.stagedTextAttachments = state.stagedTextAttachments.filter((a) => a && a.id !== id);
+    renderQueueDock();
+    syncComposerSendState();
+  }
+
+  function clearStagedTextAttachments() {
+    state.stagedTextAttachments = [];
+    renderQueueDock();
+    syncComposerSendState();
+  }
+
+  function safeCodeFenceFor(content) {
+    const matches = String(content || "").match(/`{3,}/g);
+    let maxLen = 2;
+    if (matches) {
+      for (const m of matches) {
+        if (m.length > maxLen) maxLen = m.length;
+      }
+    }
+    return "`".repeat(maxLen + 1);
+  }
+
+  function consumeStagedTextAttachments(userText) {
+    const cleanText = String(userText || "").trim();
+    const list = Array.isArray(state.stagedTextAttachments) ? state.stagedTextAttachments.slice() : [];
+    if (!list.length) return cleanText;
+    const blocks = list.map((att) => {
+      const fence = safeCodeFenceFor(att.content);
+      const lang = att.ext ? att.ext.replace(/[^a-z0-9_+-]/gi, "") : "";
+      return `[Attached file: ${att.name}]\n${fence}${lang}\n${att.content}\n${fence}`;
+    });
+    state.stagedTextAttachments = [];
+    renderQueueDock();
+    syncComposerSendState();
+    return cleanText ? `${blocks.join("\n\n")}\n\n${cleanText}` : blocks.join("\n\n");
+  }
+
+  function renderQueueDock() {
+    const dock = ensureQueueDockElement();
+    if (!dock) return;
+    const sid = state.activeSessionId;
+    const queue = getSessionQueue(sid);
+    const textAtts = Array.isArray(state.stagedTextAttachments) ? state.stagedTextAttachments : [];
+    dock.replaceChildren();
+    if (!queue.length && !textAtts.length) {
+      dock.classList.add("is-hidden");
+      return;
+    }
+    dock.classList.remove("is-hidden");
+
+    if (textAtts.length) {
+      const chips = textAtts.map((att) => {
+        const removeBtn = el("button", {
+          type: "button",
+          className: "text-att-remove",
+          text: "×",
+          title: `移除 ${att.name}`,
+          "aria-label": `移除 ${att.name}`,
+        });
+        removeBtn.addEventListener("click", () => removeStagedTextAttachment(att.id));
+        return el("span", { className: "text-att-chip" }, [
+          el("span", { className: "text-att-name mono", text: att.name }),
+          el("span", { className: "text-att-size mono", text: formatByteSize(att.size) }),
+          removeBtn,
+        ]);
+      });
+      dock.appendChild(
+        el("div", { className: "queue-dock-section text-att-strip", "aria-label": "已附加文本文件" }, chips)
+      );
+    }
+
+    if (queue.length) {
+      const header = el("div", { className: "queue-dock-header" }, [
+        el("span", { className: "queue-dock-title", text: `待发送队列 (${queue.length})` }),
+        el("span", {
+          className: "queue-dock-hint",
+          text: "当前回合结束后自动按序发送，或点击“立即纠偏”打断发送",
+        }),
+      ]);
+      const itemsWrap = el("div", { className: "queue-dock-list" });
+      for (const item of queue) {
+        const isSteering = Boolean(
+          item.steer ||
+            (state.pendingSteer && state.pendingSteer.item && state.pendingSteer.item.id === item.id)
+        );
+        const editBtn = el("button", {
+          type: "button",
+          className: "queue-action-btn",
+          text: "编辑",
+        });
+        editBtn.addEventListener("click", () => {
+          removeQueuedMessage(sid, item.id);
+          const input = $("studio-input");
+          if (input) {
+            input.value = item.text;
+            saveSessionDraft(sid, item.text);
+            syncComposerSendState();
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        });
+
+        const delBtn = el("button", {
+          type: "button",
+          className: "queue-action-btn is-danger",
+          text: "删除",
+        });
+        delBtn.addEventListener("click", () => {
+          removeQueuedMessage(sid, item.id);
+        });
+
+        const steerBtn = el("button", {
+          type: "button",
+          className: "queue-action-btn is-steer",
+          text: isSteering ? "纠偏中…" : "立即纠偏",
+          disabled: isSteering,
+        });
+        steerBtn.addEventListener("click", () => {
+          steerQueuedMessage(sid, item.id);
+        });
+
+        const previewText = item.text.replace(/\s+/g, " ").trim();
+        itemsWrap.appendChild(
+          el("div", { className: `queue-item${isSteering ? " is-steering" : ""}` }, [
+            el("span", { className: "queue-item-text", title: item.text, text: previewText }),
+            el("div", { className: "queue-item-actions" }, [editBtn, delBtn, steerBtn]),
+          ])
+        );
+      }
+      dock.appendChild(el("div", { className: "queue-dock-section" }, [header, itemsWrap]));
+    }
   }
 
   async function ensureDynamicSlashCommands() {
@@ -551,45 +958,58 @@
       );
     }
 
-    if (dock) {
-      dock.addEventListener("dragenter", (e) => {
-        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+    ensureQueueDockElement();
+    ensureStageDropOverlay();
+
+    const stage = document.querySelector(".center-stage");
+    const hasFileTransfer = (e) =>
+      Boolean(e && e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+
+    if (stage) {
+      stage.addEventListener("dragenter", (e) => {
+        if (state.viewMode === "geek_tui" || !hasFileTransfer(e)) return;
         e.preventDefault();
-        dragDepth += 1;
-        dock.classList.add("is-drag-over");
+        stageDragDepth += 1;
+        setStageDropOverlayVisible(true);
+        if (dock) dock.classList.add("is-drag-over");
       });
-      dock.addEventListener("dragover", (e) => {
-        if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes("Files")) return;
+      stage.addEventListener("dragover", (e) => {
+        if (state.viewMode === "geek_tui" || !hasFileTransfer(e)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
-        dock.classList.add("is-drag-over");
+        setStageDropOverlayVisible(true);
+        if (dock) dock.classList.add("is-drag-over");
       });
-      dock.addEventListener("dragleave", () => {
-        dragDepth = Math.max(0, dragDepth - 1);
-        if (dragDepth === 0) dock.classList.remove("is-drag-over");
+      stage.addEventListener("dragleave", (e) => {
+        if (!hasFileTransfer(e)) return;
+        stageDragDepth = Math.max(0, stageDragDepth - 1);
+        if (stageDragDepth === 0) {
+          setStageDropOverlayVisible(false);
+          if (dock) dock.classList.remove("is-drag-over");
+        }
       });
-      dock.addEventListener("drop", async (e) => {
+      stage.addEventListener("drop", async (e) => {
+        if (state.viewMode === "geek_tui" || !hasFileTransfer(e)) return;
         e.preventDefault();
-        dragDepth = 0;
-        dock.classList.remove("is-drag-over");
+        stageDragDepth = 0;
+        setStageDropOverlayVisible(false);
+        if (dock) dock.classList.remove("is-drag-over");
         const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
         if (!files.length) return;
-        const insertedNames = [];
         for (const file of files) {
           if (ALLOWED_IMAGE_TYPES.has(file.type)) {
-            await UI.uploadImageFile(file);
-          } else if (file.name && input) {
-            insertedNames.push(`@${file.name}`);
+            if (typeof UI.uploadImageFile === "function") {
+              await UI.uploadImageFile(file);
+            }
+          } else {
+            await addStagedTextAttachment(file);
           }
-        }
-        if (insertedNames.length && input) {
-          insertTextAtCaret(input, `${insertedNames.join(" ")} `);
-          showToast(`已引用文件：${insertedNames.join(" ")}`);
         }
         syncComposerSendState();
       });
     }
 
+    renderQueueDock();
     syncComposerSendState();
   }
 
@@ -603,5 +1023,16 @@
     closeComposerSuggest,
     refreshComposerSuggestions,
     bindComposerUxEvents,
+    getSessionQueue,
+    enqueueMessage,
+    dequeueNextMessage,
+    removeQueuedMessage,
+    steerQueuedMessage,
+    consumePendingSteer,
+    renderQueueDock,
+    addStagedTextAttachment,
+    removeStagedTextAttachment,
+    clearStagedTextAttachments,
+    consumeStagedTextAttachments,
   });
 })();

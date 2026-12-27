@@ -937,3 +937,222 @@ html[data-mode="studio"][data-empty="true"] .composer-wrap {
   padding: 3px 2px;
 }
 .tui-prompt input:focus { outline: none; }
+
+/* Busy-Enter Queue Dock & Staged Text File Chips */
+.composer-queue-dock {
+  width: 100%;
+  max-width: 816px;
+  margin: 0 auto;
+  padding: 0 28px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  z-index: 3;
+}
+
+.composer-queue-dock.is-hidden {
+  display: none;
+}
+
+.queue-dock-section {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  box-shadow: var(--shadow-soft);
+}
+
+.queue-dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.queue-dock-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.queue-dock-hint {
+  font-size: 11px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-dock-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-rail);
+  border: 1px solid var(--border);
+}
+
+.queue-item.is-steering {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft);
+}
+
+.queue-item-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.queue-action-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  border-radius: var(--radius-xs);
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.queue-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.queue-action-btn.is-steer {
+  border-color: var(--accent-border, var(--accent));
+  background: var(--accent-soft);
+  color: var(--accent-text, var(--accent));
+}
+
+.queue-action-btn.is-steer:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.queue-action-btn.is-danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--err) 45%, transparent);
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.queue-action-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.text-att-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+}
+
+.text-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-rail);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+
+.text-att-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.text-att-size {
+  color: var(--ink-dim);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+
+.text-att-remove {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.text-att-remove:hover {
+  color: var(--err);
+}
+
+/* Full-Stage File Drag-and-Drop Overlay */
+html[data-mode="studio"] .center-stage > .stage-drop-overlay,
+.stage-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg-canvas) 78%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.stage-drop-overlay.is-hidden {
+  display: none;
+}
+
+.stage-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 36px;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-focus);
+  text-align: center;
+}
+
+.stage-drop-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.stage-drop-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
