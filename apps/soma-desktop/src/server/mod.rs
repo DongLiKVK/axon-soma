@@ -4,6 +4,7 @@ mod native_desktop;
 mod proxy;
 mod route_handlers;
 mod secret_vault;
+mod ui_prefs;
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -84,6 +85,7 @@ pub(super) struct DesktopState {
     #[cfg_attr(not(feature = "embedded-bridge"), allow(dead_code))]
     pub(super) self_url: String,
     pub(super) engine_url: Option<String>,
+    pub(super) data_dir: std::path::PathBuf,
     pub(super) vault_path: std::path::PathBuf,
     pub(super) lifecycle: Arc<WindowLifecycle>,
     pub(super) security: DesktopSecurity,
@@ -162,6 +164,7 @@ pub async fn start_desktop_server(
         spawner,
         self_url: format!("http://{addr}"),
         engine_url: config.engine_url,
+        data_dir: config.data_dir,
         vault_path,
         lifecycle: Arc::clone(&lifecycle),
         security,
@@ -273,6 +276,8 @@ async fn route_desktop_request(
         (&Method::POST, "/desktop/window-closed") => {
             route_handlers::handle_window_event(state, req, true).await
         }
+        (&Method::GET, "/desktop/ui-prefs") => ui_prefs::handle_get_ui_prefs(state).await,
+        (&Method::POST, "/desktop/ui-prefs") => ui_prefs::handle_post_ui_prefs(state, req).await,
         _ => forward_to_backend(&state.backend, req).await,
     }
 }

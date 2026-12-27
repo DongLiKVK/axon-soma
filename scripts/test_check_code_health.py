@@ -324,6 +324,101 @@ class TestCheckCodeHealth(unittest.TestCase):
             self.assertTrue(any("budget_raised:" in v for v in res_budget["violations"]))
             self.assertTrue(any("budget_expanded:" in v for v in res_budget["violations"]))
 
+    def test_ui_file_line_ratchet_and_tighten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget_path = _make_mini_repo(root)
+            ui_js = root / "apps" / "soma-desktop" / "ui" / "feature.js"
+            _write(ui_js, "\n".join(f"const x{i} = {i};" for i in range(600)) + "\n")
+            self.assertTrue(health.evaluate_repo(root, health.load_budget(budget_path))["ok"])
+
+            _write(ui_js, "\n".join(f"const x{i} = {i};" for i in range(601)) + "\n")
+            res = health.evaluate_repo(root, health.load_budget(budget_path))
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("ui_file_lines (new_file):" in v for v in res["violations"]))
+
+            budget = health.load_budget(budget_path)
+            budget["limits"]["new_ui_file_hard_lines"] = 600
+            budget["ui_file_line_ceilings"] = {"apps/soma-desktop/ui/feature.js": 700}
+            _write(budget_path, health.format_budget_json(budget))
+
+            _write(ui_js, "\n".join(f"const x{i} = {i};" for i in range(701)) + "\n")
+            res_over = health.evaluate_repo(root, health.load_budget(budget_path))
+            self.assertFalse(res_over["ok"])
+            self.assertTrue(any("ui_file_lines (ratcheted):" in v for v in res_over["violations"]))
+
+            _write(ui_js, "\n".join(f"const x{i} = {i};" for i in range(650)) + "\n")
+            tight, changes = health.tighten_budget(root, health.load_budget(budget_path))
+            self.assertEqual(
+                tight["ui_file_line_ceilings"]["apps/soma-desktop/ui/feature.js"], 650
+            )
+            self.assertTrue(any("700 -> 650" in c for c in changes))
+
+            _write(ui_js, "\n".join(f"const x{i} = {i};" for i in range(590)) + "\n")
+            dropped, changes2 = health.tighten_budget(root, tight)
+            self.assertNotIn("apps/soma-desktop/ui/feature.js", dropped["ui_file_line_ceilings"])
+            self.assertTrue(any("drop ui_file_line_ceilings" in c for c in changes2))
+
+    def test_ui_diff_base_allows_initial_introduction_then_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget_path = _make_mini_repo(root, init_git=True)
+            _write(root / "apps" / "soma-desktop" / "ui" / "legacy.js", "const a = 1;\n")
+
+            # First introduction when absent in base commit succeeds.
+            b = json.loads(budget_path.read_text(encoding="utf-8"))
+            b["limits"]["new_ui_file_hard_lines"] = 600
+            b["ui_file_line_ceilings"] = {"apps/soma-desktop/ui/legacy.js": 650}
+            _write(budget_path, health.format_budget_json(b))
+            res_intro = health.evaluate_repo(
+                root, health.load_budget(budget_path), diff_base="HEAD"
+            )
+            self.assertTrue(res_intro["ok"], f"unexpected: {res_intro['violations']}")
+
+            # Commit UI budget, then verify raising or expanding fails.
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "chore: add ui ceilings")
+
+            b["limits"]["new_ui_file_hard_lines"] = 700
+            b["ui_file_line_ceilings"]["apps/soma-desktop/ui/legacy.js"] = 660
+            b["ui_file_line_ceilings"]["apps/soma-desktop/ui/new_one.js"] = 700
+            _write(budget_path, health.format_budget_json(b))
+            res_raise = health.evaluate_repo(
+                root, health.load_budget(budget_path), diff_base="HEAD"
+            )
+            self.assertFalse(res_raise["ok"])
+            self.assertTrue(
+                any("limits.new_ui_file_hard_lines" in v for v in res_raise["violations"])
+            )
+            self.assertTrue(
+                any("ui_file_line_ceilings[apps/soma-desktop/ui/legacy.js]" in v for v in res_raise["violations"])
+            )
+            self.assertTrue(
+                any("budget_expanded: new UI ceiling" in v for v in res_raise["violations"])
+            )
+
+    def test_ui_static_redline_scanner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget_path = _make_mini_repo(root)
+            ui_dir = root / "apps" / "soma-desktop" / "ui"
+            _write(ui_dir / "safe.js", "node.textContent = 'ok';\n")
+            _write(ui_dir / "safe.html", '<script src="/api.js"></script>\n')
+            self.assertTrue(health.evaluate_repo(root, health.load_budget(budget_path))["ok"])
+
+            _write(
+                ui_dir / "bad.js",
+                "a.innerHTML = 'x';\nb.outerHTML = 'y';\nc.insertAdjacentHTML('beforeend', 'z');\n",
+            )
+            _write(
+                ui_dir / "bad.html",
+                '<script src="https://cdn.example/a.js"></script>\n<link href="http://cdn.example/a.css" rel="stylesheet">\n',
+            )
+            res = health.evaluate_repo(root, health.load_budget(budget_path))
+            self.assertFalse(res["ok"])
+            redlines = [v for v in res["violations"] if v.startswith("ui_static_redline:")]
+            self.assertEqual(len(redlines), 5, f"got: {redlines}")
+
 
 if __name__ == "__main__":
     unittest.main()

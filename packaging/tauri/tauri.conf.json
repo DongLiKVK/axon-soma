@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-bgWAk+mxpVawhUAtjFdwNitWElZwRXO6NTPPWxh3DOM='; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data:"
+      "csp": "default-src 'self' http://127.0.0.1:* http://localhost:*; connect-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-bgWAk+mxpVawhUAtjFdwNitWElZwRXO6NTPPWxh3DOM='; img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; font-src 'self' data:; frame-src http: https:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {

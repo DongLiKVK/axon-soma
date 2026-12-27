@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST};
-use http::{Method, Request, Response};
+use http::{HeaderName, Method, Request, Response};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::client::conn::http1 as client_http1;
@@ -21,6 +21,19 @@ const UPSTREAM_BODY_TIMEOUT_MS: u64 = 90_000;
 const UPSTREAM_JSON_TIMEOUT_MS: u64 = 1_200;
 const PROXY_SSE_CHANNEL_CAPACITY: usize = 256;
 const PROXY_SSE_SEND_TIMEOUT_SECS: u64 = 30;
+const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
+const MAX_FORWARD_HEADER_LEN: usize = 256;
+
+fn is_safe_forward_header(val: &http::HeaderValue, require_non_empty: bool) -> bool {
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    if raw.len() > MAX_FORWARD_HEADER_LEN || raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    {
+        return false;
+    }
+    !require_non_empty || !raw.trim().is_empty()
+}
 
 pub(super) async fn fetch_upstream_json(base_url: &Url, path: &str) -> Option<serde_json::Value> {
     let host = base_url.host_str()?.trim_matches(['[', ']']);
@@ -144,6 +157,16 @@ pub(super) async fn proxy_to_bridge(
         .to_string();
     let req_content_type = req.headers().get(CONTENT_TYPE).cloned();
     let req_accept = req.headers().get(ACCEPT).cloned();
+    let req_last_event_id = req
+        .headers()
+        .get(&LAST_EVENT_ID_HEADER)
+        .filter(|v| is_safe_forward_header(v, true))
+        .cloned();
+    let req_cache_control = req
+        .headers()
+        .get(CACHE_CONTROL)
+        .filter(|v| is_safe_forward_header(v, false))
+        .cloned();
     let is_sse_path = effective_path.ends_with("/events");
     let max_body = max_body_bytes_for_path(&effective_path);
 
@@ -202,6 +225,12 @@ pub(super) async fn proxy_to_bridge(
     }
     if let Some(ac) = req_accept {
         builder = builder.header(ACCEPT, ac);
+    }
+    if let Some(last_id) = req_last_event_id {
+        builder = builder.header(LAST_EVENT_ID_HEADER, last_id);
+    }
+    if let Some(cc) = req_cache_control {
+        builder = builder.header(CACHE_CONTROL, cc);
     }
     let upstream_req = match builder.body(Full::new(body_bytes)) {
         Ok(r) => r,

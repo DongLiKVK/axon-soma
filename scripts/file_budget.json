@@ -162,7 +162,8 @@
   ],
   "limits": {
     "max_prod_crates": 13,
-    "new_prod_file_hard_lines": 400
+    "new_prod_file_hard_lines": 400,
+    "new_ui_file_hard_lines": 600
   },
   "scan_roots": [
     "crates",
@@ -182,5 +183,25 @@
     "axon-session"
   ],
   "test_harness_crate": "axon-client-tests",
-  "test_harness_dir": "tests"
+  "test_harness_dir": "tests",
+  "ui_file_line_ceilings": {
+    "apps/soma-desktop/ui/app.js": 1568,
+    "apps/soma-desktop/ui/companion_sidebar.js": 1617,
+    "apps/soma-desktop/ui/companion_terminal.js": 647,
+    "apps/soma-desktop/ui/companion_workspace.js": 1376,
+    "apps/soma-desktop/ui/composer_ux.js": 1038,
+    "apps/soma-desktop/ui/dom.js": 776,
+    "apps/soma-desktop/ui/events.js": 1342,
+    "apps/soma-desktop/ui/gateway_drawer.js": 1472,
+    "apps/soma-desktop/ui/index.html": 1918,
+    "apps/soma-desktop/ui/markdown.js": 801,
+    "apps/soma-desktop/ui/render_chat.js": 1231,
+    "apps/soma-desktop/ui/review_workbench.js": 890,
+    "apps/soma-desktop/ui/styles/01-tokens-shell.css": 1229,
+    "apps/soma-desktop/ui/styles/02-stream-chat.css": 1255,
+    "apps/soma-desktop/ui/styles/03-panels-controls.css": 1457,
+    "apps/soma-desktop/ui/styles/04-timeline-review.css": 1573,
+    "apps/soma-desktop/ui/styles/05-companion-polish.css": 1628,
+    "apps/soma-desktop/ui/timeline.js": 685
+  }
 }

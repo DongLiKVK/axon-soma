@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const STRICT = process.argv.includes("--strict");
+const ATTACHED = process.argv.includes("--attached");
 const TOTAL_CHUNKS = 25;
 
 function resolveBin() {
@@ -25,13 +26,57 @@ function resolveBin() {
   return path.join(REPO_ROOT, "target", "debug", exe);
 }
 
-function startDesktop(binPath, dataDir) {
+function resolveCoreBin() {
+  if (process.env.SOMA_CORE_BIN && fs.existsSync(process.env.SOMA_CORE_BIN)) return process.env.SOMA_CORE_BIN;
+  const exe = process.platform === "win32" ? "soma-core.exe" : "soma-core";
+  for (const dir of ["debug", "release"]) {
+    const p = path.join(REPO_ROOT, "target", dir, exe);
+    if (fs.existsSync(p)) return p;
+  }
+  spawnSync("cargo", ["build", "-p", "soma-core", "--bin", "soma-core", "--locked", "--offline"], {
+    cwd: REPO_ROOT,
+    stdio: "inherit",
+  });
+  return path.join(REPO_ROOT, "target", "debug", exe);
+}
+
+function startCoreBridge(coreBin, dataDir) {
   const env = { ...process.env, SOMA_DATA_DIR: dataDir };
   for (const k of Object.keys(env)) { if (/_API_KEY$/i.test(k) || /_TOKEN$/i.test(k)) delete env[k]; }
   return new Promise((resolve, reject) => {
     const proc = spawn(
+      coreBin,
+      ["serve", "--host", "127.0.0.1", "--port", "0", "--no-engine", "--data-dir", dataDir],
+      { cwd: REPO_ROOT, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
+    );
+    let buf = "";
+    const timer = setTimeout(() => { proc.kill(); reject(new Error("soma-core startup timeout")); }, 15000);
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (c) => {
+      buf += c;
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || "";
+      for (const l of lines) {
+        if (!l.trim().startsWith("{")) continue;
+        try {
+          const p = JSON.parse(l.trim());
+          if (p && p.listening) { clearTimeout(timer); resolve({ proc, baseUrl: p.listening }); }
+        } catch {}
+      }
+    });
+    proc.on("error", (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+function startDesktop(binPath, dataDir, bridgeUrl) {
+  const env = { ...process.env, SOMA_DATA_DIR: dataDir };
+  for (const k of Object.keys(env)) { if (/_API_KEY$/i.test(k) || /_TOKEN$/i.test(k)) delete env[k]; }
+  const args = ["--no-launch", "--no-engine", "--host", "127.0.0.1", "--port", "0", "--data-dir", dataDir];
+  if (bridgeUrl) args.push("--bridge-url", bridgeUrl);
+  return new Promise((resolve, reject) => {
+    const proc = spawn(
       binPath,
-      ["--no-launch", "--no-engine", "--host", "127.0.0.1", "--port", "0", "--data-dir", dataDir],
+      args,
       { cwd: REPO_ROOT, env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }
     );
     let buf = "";
@@ -149,8 +194,13 @@ async function readSse(url, cookie, lastEventId, maxEvents) {
 async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "soma-bench-sse-"));
   const mock = await startMockOpenAiSse();
-  const { proc, baseUrl } = await startDesktop(resolveBin(), dataDir);
+  let coreBridge = null;
+  let proc = null;
   try {
+    coreBridge = ATTACHED ? await startCoreBridge(resolveCoreBin(), dataDir) : null;
+    const desktop = await startDesktop(resolveBin(), dataDir, coreBridge ? coreBridge.baseUrl : null);
+    proc = desktop.proc;
+    const { baseUrl } = desktop;
     const bootRes = await fetch(`${baseUrl}/`);
     const cookie = (bootRes.headers.get("set-cookie") || "").split(";")[0];
     const reqJson = async (method, p, body) => {
@@ -220,6 +270,7 @@ async function main() {
     }
     const report = {
       bench: "stream_reconnect",
+      mode: ATTACHED ? "attached" : "embedded",
       strict: STRICT,
       firstLegEvents: firstLeg.length,
       secondLegEvents: secondLeg.length,
@@ -233,7 +284,25 @@ async function main() {
     console.log(JSON.stringify(report, null, 2));
     if (STRICT && (missingCount > 0 || duplicateCount > 0)) process.exit(1);
   } finally {
-    proc.kill();
+    if (proc) proc.kill();
+    if (coreBridge) {
+      await new Promise((resolve) => {
+        const killTimer = setTimeout(() => {
+          try { coreBridge.proc.kill(); } catch {}
+          resolve();
+        }, 500);
+        killTimer.unref();
+        coreBridge.proc.once("exit", () => {
+          clearTimeout(killTimer);
+          resolve();
+        });
+        try { coreBridge.proc.stdin.end(); } catch {
+          try { coreBridge.proc.kill(); } catch {}
+          clearTimeout(killTimer);
+          resolve();
+        }
+      });
+    }
     mock.server.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

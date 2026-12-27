@@ -264,7 +264,11 @@ pub(in crate::server) async fn handle_reveal_path(
             &RevealPathResponse {
                 ok: true,
                 revealed: false,
-                supported: cfg!(target_os = "windows"),
+                supported: cfg!(any(
+                    target_os = "windows",
+                    target_os = "macos",
+                    target_os = "linux"
+                )),
                 path: target_display,
                 error: None,
             },
@@ -304,7 +308,20 @@ fn reveal_path_blocking(target: &Path, display: String) -> RevealPathResponse {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn reveal_path_blocking(target: &Path, display: String) -> RevealPathResponse {
+    let (ok, revealed, supported, error) =
+        super::unix_dialogs::reveal_path_unix(target, display.clone());
+    RevealPathResponse {
+        ok,
+        revealed,
+        supported,
+        path: display,
+        error,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn reveal_path_blocking(_target: &Path, display: String) -> RevealPathResponse {
     RevealPathResponse {
         ok: false,

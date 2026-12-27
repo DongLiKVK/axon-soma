@@ -46,12 +46,34 @@
   }
 
   function writeExtSetting(extId, key, value) {
+    const next = readExtSettings(extId);
+    next[key] = value;
     try {
-      const next = readExtSettings(extId);
-      next[key] = value;
       window.localStorage.setItem(SETTINGS_PREFIX + extId, JSON.stringify(next));
     } catch {
       // ignore storage quota or privacy-mode errors
+    }
+    if (typeof UI.scheduleUiPrefsSync === "function") {
+      UI.scheduleUiPrefsSync({ extension_settings: { [extId]: next } });
+    }
+  }
+
+  function hydrateExtensionSettings(extMap) {
+    if (!extMap || typeof extMap !== "object" || Array.isArray(extMap)) return;
+    let changed = false;
+    for (const [extId, settings] of Object.entries(extMap)) {
+      if (!extId || !settings || typeof settings !== "object" || Array.isArray(settings)) continue;
+      const merged = { ...readExtSettings(extId), ...settings };
+      try {
+        window.localStorage.setItem(SETTINGS_PREFIX + extId, JSON.stringify(merged));
+        changed = true;
+      } catch {
+        // ignore storage quota or privacy-mode errors
+      }
+    }
+    if (changed) {
+      renderedOnce = false;
+      lastSlotEpoch = null;
     }
   }
 
@@ -258,5 +280,6 @@
   Object.assign(UI, {
     initExtensionSlots,
     renderExtensionSlots,
+    hydrateExtensionSettings,
   });
 })();

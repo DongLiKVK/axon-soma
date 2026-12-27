@@ -46,6 +46,8 @@
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
+    getUiPrefs: () => requestJson("GET", "/desktop/ui-prefs"),
+    saveUiPrefs: (payload) => requestJson("POST", "/desktop/ui-prefs", payload),
     listWorkspaceFiles: (query, limit) => {
       const params = new URLSearchParams();
       if (query) params.set("q", String(query));

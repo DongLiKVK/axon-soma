@@ -2,7 +2,7 @@
   "use strict";
 
   const UI = (window.SomaUI = window.SomaUI || {});
-  const { API, MAX_DOM_CARDS, ALLOWED_IMAGE_TYPES, state, el, $, nowTime, shortHash, showToast, appendInlineRich, copyCardText, buildCodeBlock, renderPlainBlocks, renderRichText } = UI;
+  const { API, MAX_DOM_CARDS, state, el, $, nowTime, shortHash, showToast, appendInlineRich, copyCardText, buildCodeBlock, renderPlainBlocks, renderRichText } = UI;
 
   function buildFeedActions(card, item) {
     const isAssistant = item.kind === "turn" || item.kind === "plan";
@@ -79,85 +79,11 @@
     return preview;
   }
 
-  function createThinkSparkleSvg() {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("width", "14");
-    svg.setAttribute("height", "14");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("fill", "none");
-    svg.setAttribute("stroke", "currentColor");
-    svg.setAttribute("stroke-width", "1.9");
-    svg.setAttribute("stroke-linecap", "round");
-    svg.setAttribute("stroke-linejoin", "round");
-    svg.setAttribute("aria-hidden", "true");
-    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    p.setAttribute(
-      "d",
-      "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"
-    );
-    svg.appendChild(p);
-    return svg;
-  }
-
-  function extractThinkBlocks(rawText) {
-    const src = String(rawText || "");
-    if (!/<think(?:ing)?>/i.test(src)) {
-      return { thinks: [], answer: src };
-    }
-    const thinks = [];
-    const answerParts = [];
-    const openRe = /<(think(?:ing)?)>/gi;
-    let cursor = 0;
-    let match = openRe.exec(src);
-    while (match) {
-      if (match.index > cursor) {
-        answerParts.push(src.slice(cursor, match.index));
-      }
-      const tag = match[1].toLowerCase();
-      const closeTag = `</${tag}>`;
-      const contentStart = match.index + match[0].length;
-      const lowerRest = src.slice(contentStart).toLowerCase();
-      const relClose = lowerRest.indexOf(closeTag);
-      if (relClose >= 0) {
-        const inner = src.slice(contentStart, contentStart + relClose).trim();
-        if (inner) thinks.push({ text: inner, closed: true });
-        cursor = contentStart + relClose + closeTag.length;
-        openRe.lastIndex = cursor;
-        match = openRe.exec(src);
-      } else {
-        const inner = src.slice(contentStart).trim();
-        thinks.push({ text: inner, closed: false });
-        cursor = src.length;
-        break;
-      }
-    }
-    if (cursor < src.length) {
-      answerParts.push(src.slice(cursor));
-    }
-    const answer = answerParts.join("\n").replace(/^\s*\n+/, "").trim();
-    return { thinks, answer };
-  }
-
-  function stripThinkBlocks(rawText) {
-    const { thinks, answer } = extractThinkBlocks(rawText);
-    if (!thinks.length) return String(rawText || "");
-    return answer;
-  }
-
-  function previewThinkLine(text) {
-    const lines = String(text || "").split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const trimmed = lines[i].trim();
-      if (trimmed) return trimmed.length > 64 ? `${trimmed.slice(0, 64)}…` : trimmed;
-    }
-    return "";
-  }
-
   function renderAssistantBody(bodyNode, rawText, opts) {
     if (!bodyNode) return;
     const options = opts || {};
     const streaming = Boolean(options.streaming);
-    const { thinks, answer } = extractThinkBlocks(rawText);
+    const { thinks, answer } = UI.extractThinkBlocks(rawText);
     if (!thinks.length) {
       if (streaming && typeof UI.renderRichTextIncremental === "function") {
         UI.renderRichTextIncremental(bodyNode, rawText);
@@ -194,14 +120,14 @@
         text: isLive ? "正在思考…" : "已深度思考",
       });
       const previewNode = isLive
-        ? el("span", { className: "reasoning-fold-preview", text: previewThinkLine(t.text) })
+        ? el("span", { className: "reasoning-fold-preview", text: UI.previewThinkLine(t.text) })
         : null;
       const metaNode = el("span", {
         className: "reasoning-fold-meta mono",
         text: `${t.text.length} 字`,
       });
       const iconNode = el("span", { className: "reasoning-fold-icon", "aria-hidden": "true" }, [
-        createThinkSparkleSvg(),
+        UI.createThinkSparkleSvg(),
       ]);
       const summary = el("summary", { className: "reasoning-fold-summary" }, [
         iconNode,
@@ -253,7 +179,7 @@
       state.viewMode !== "geek_tui" &&
       (item.kind === "turn" || item.kind === "plan");
     if (isRichAssistant) {
-      const { thinks, answer } = extractThinkBlocks(rawBody);
+      const { thinks, answer } = UI.extractThinkBlocks(rawBody);
       if (thinks.length > 0) {
         renderAssistantBody(bodyNode, rawBody, { streaming: false });
       } else if (answer.length > LARGE_CARD_COLLAPSE_CHARS) {
@@ -311,7 +237,7 @@
       bodyNode,
       techNode,
     ]);
-    card.dataset.rawText = isRichAssistant ? stripThinkBlocks(rawBody) || rawBody : rawBody;
+    card.dataset.rawText = isRichAssistant ? UI.stripThinkBlocks(rawBody) || rawBody : rawBody;
     card._feedItem = {
       kind: item.kind,
       title: item.title,
@@ -327,360 +253,6 @@
   }
 
   const HOT_WINDOW_CARDS = 24;
-  const HYDRATE_CHUNK_SIZE = 20;
-  const DEFERRED_KEEP_LIVE_CARDS = 6;
-
-  function setUntilFoundHidden(node, collapsed) {
-    if (!node) return;
-    if (collapsed) {
-      node.setAttribute("hidden", "until-found");
-    } else {
-      node.removeAttribute("hidden");
-    }
-  }
-
-  function attachUntilFoundCollapsible(toggleBtn, bodyNode, opts) {
-    const options = opts || {};
-    let isOpen = Boolean(options.expanded);
-
-    const sync = () => {
-      setUntilFoundHidden(bodyNode, !isOpen);
-      if (toggleBtn) {
-        toggleBtn.setAttribute("aria-expanded", String(isOpen));
-        toggleBtn.classList.toggle("is-expanded", isOpen);
-      }
-      if (typeof options.onToggle === "function") {
-        options.onToggle(isOpen);
-      }
-    };
-
-    if (toggleBtn) {
-      toggleBtn.addEventListener("click", () => {
-        isOpen = !isOpen;
-        sync();
-      });
-    }
-
-    if (bodyNode) {
-      bodyNode.addEventListener("beforematch", () => {
-        if (!isOpen) {
-          isOpen = true;
-          sync();
-        }
-      });
-    }
-
-    sync();
-    return {
-      isOpen: () => isOpen,
-      setOpen(next) {
-        isOpen = Boolean(next);
-        sync();
-      },
-    };
-  }
-
-  function createCollapsibleCard(opts) {
-    const options = opts || {};
-    const title = String(options.title || options.summary || "展开详情");
-    const expanded = Boolean(options.expanded);
-    const toggleBtn = el("button", {
-      type: "button",
-      className: options.toggleClassName || "collapsible-process-toggle",
-      text: title,
-      "aria-expanded": String(expanded),
-    });
-    const bodyNode = el(
-      "div",
-      { className: options.bodyClassName || "collapsible-process-body" },
-      Array.isArray(options.bodyChildren)
-        ? options.bodyChildren
-        : options.bodyNode
-          ? [options.bodyNode]
-          : []
-    );
-    const controller = attachUntilFoundCollapsible(toggleBtn, bodyNode, {
-      expanded,
-      onToggle(open) {
-        if (typeof options.formatLabel === "function") {
-          toggleBtn.textContent = options.formatLabel(open);
-        }
-        if (typeof options.onToggle === "function") {
-          options.onToggle(open);
-        }
-      },
-    });
-    const card = el(
-      "section",
-      { className: options.className ? `collapsible-process-card ${options.className}` : "collapsible-process-card" },
-      [toggleBtn, bodyNode]
-    );
-    return { card, toggleBtn, bodyNode, controller };
-  }
-
-  function isOlderTurnsBucket(node) {
-    return Boolean(node && node.classList && node.classList.contains("older-turns-bucket"));
-  }
-
-  function getOlderTurnsBucket(stream) {
-    if (!stream) return null;
-    const first = stream.firstElementChild;
-    return isOlderTurnsBucket(first) ? first : null;
-  }
-
-  function extractFeedItemSpec(node) {
-    if (node && node._feedItem) {
-      const src = node._feedItem;
-      return {
-        kind: src.kind,
-        title: src.title,
-        time: src.time,
-        body: src.body,
-        metaItems: Array.isArray(src.metaItems) ? src.metaItems.slice() : [],
-        rich: src.rich !== false,
-        isTechLog: Boolean(src.isTechLog),
-      };
-    }
-    let kind = "system";
-    if (node && node.classList) {
-      for (const cls of node.classList) {
-        if (cls.startsWith("kind-")) {
-          kind = cls.slice(5);
-          break;
-        }
-      }
-    }
-    const titleNode = node ? node.querySelector(".feed-title") : null;
-    const timeNode = node ? node.querySelector(".feed-time") : null;
-    const bodyNode = node ? node.querySelector(".feed-body") : null;
-    const metaNodes = node ? node.querySelectorAll(".tech-details-body span") : [];
-    const metaItems = [];
-    for (let i = 0; i < metaNodes.length; i += 1) {
-      const txt = metaNodes[i].textContent || "";
-      if (txt) metaItems.push(txt);
-    }
-    const body =
-      node && node.dataset && node.dataset.rawText !== undefined
-        ? node.dataset.rawText
-        : bodyNode
-          ? bodyNode.textContent || ""
-          : node
-            ? node.textContent || ""
-            : "";
-    return {
-      kind,
-      title: titleNode ? titleNode.textContent || "" : "",
-      time: timeNode ? timeNode.textContent || "" : nowTime(),
-      body,
-      metaItems,
-      rich: kind === "turn" || kind === "plan",
-      isTechLog: Boolean(node && node.classList && node.classList.contains("is-tech-log")),
-    };
-  }
-
-  function updateOlderTurnsBucketLabel(bucket) {
-    if (!bucket || !bucket._list) return;
-    const detachedCount = Array.isArray(bucket._detachedItems) ? bucket._detachedItems.length : 0;
-    const hydratedCount = bucket._list.children.length;
-    const totalCount = detachedCount + hydratedCount;
-    const isOpen = bucket._controller ? bucket._controller.isOpen() : false;
-
-    bucket.dataset.detachedCount = String(detachedCount);
-    bucket.dataset.foldedCount = String(totalCount);
-
-    if (bucket._statusLabel) {
-      if (detachedCount > 0) {
-        bucket._statusLabel.textContent = `已折叠更早 ${detachedCount} 条消息（未挂载 DOM，按需加载）`;
-      } else if (hydratedCount > 0) {
-        bucket._statusLabel.textContent = `已展开更早 ${hydratedCount} 条历史消息`;
-      } else {
-        bucket._statusLabel.textContent = "暂无更早历史消息";
-      }
-    }
-
-    if (bucket._loadMoreBtn) {
-      const nextChunk = Math.min(HYDRATE_CHUNK_SIZE, detachedCount);
-      bucket._loadMoreBtn.textContent = `加载更早 ${nextChunk} 条`;
-      bucket._loadMoreBtn.classList.toggle("is-hidden", detachedCount === 0);
-    }
-
-    if (bucket._expandAllBtn) {
-      bucket._expandAllBtn.textContent = "全部展开";
-      bucket._expandAllBtn.classList.toggle("is-hidden", detachedCount === 0);
-    }
-
-    if (bucket._toggleBtn) {
-      bucket._toggleBtn.classList.toggle("is-hidden", hydratedCount === 0);
-      bucket._toggleBtn.textContent = isOpen
-        ? `收起已加载 ${hydratedCount} 条`
-        : `展开已加载 ${hydratedCount} 条`;
-    }
-  }
-
-  function hydrateDetachedItems(stream, bucket, maxItems) {
-    if (!stream || !bucket || !Array.isArray(bucket._detachedItems) || !bucket._list) return 0;
-    const remaining = bucket._detachedItems.length;
-    if (remaining === 0) return 0;
-    const take = Math.min(maxItems, remaining);
-    const prevScrollHeight = stream.scrollHeight;
-    const items = bucket._detachedItems.splice(remaining - take, take);
-    const frag = document.createDocumentFragment();
-    for (const spec of items) {
-      const card = buildFeedCard(spec);
-      card.classList.add("is-deferred-render");
-      frag.appendChild(card);
-    }
-    bucket._list.insertBefore(frag, bucket._list.firstElementChild);
-    if (bucket._controller && !bucket._controller.isOpen()) {
-      bucket._controller.setOpen(true);
-    }
-    updateOlderTurnsBucketLabel(bucket);
-    const heightDelta = stream.scrollHeight - prevScrollHeight;
-    if (heightDelta > 0) {
-      stream.scrollTop += heightDelta;
-    }
-    UI.updateDomCap();
-    return items.length;
-  }
-
-  function hydrateAllDetachedItems(stream, bucket) {
-    if (!stream || !bucket || !Array.isArray(bucket._detachedItems) || !bucket._list) return 0;
-    const total = bucket._detachedItems.length;
-    if (total === 0) return 0;
-    const prevScrollHeight = stream.scrollHeight;
-    let hydrated = 0;
-    while (bucket._detachedItems.length > 0) {
-      const remaining = bucket._detachedItems.length;
-      const take = Math.min(HYDRATE_CHUNK_SIZE, remaining);
-      const items = bucket._detachedItems.splice(remaining - take, take);
-      const frag = document.createDocumentFragment();
-      for (const spec of items) {
-        const card = buildFeedCard(spec);
-        card.classList.add("is-deferred-render");
-        frag.appendChild(card);
-      }
-      bucket._list.insertBefore(frag, bucket._list.firstElementChild);
-      hydrated += items.length;
-    }
-    if (bucket._controller && !bucket._controller.isOpen()) {
-      bucket._controller.setOpen(true);
-    }
-    updateOlderTurnsBucketLabel(bucket);
-    const heightDelta = stream.scrollHeight - prevScrollHeight;
-    if (heightDelta > 0) {
-      stream.scrollTop += heightDelta;
-    }
-    UI.updateDomCap();
-    return hydrated;
-  }
-
-  function ensureOlderTurnsBucket(stream) {
-    const existing = getOlderTurnsBucket(stream);
-    if (existing) {
-      if (!Array.isArray(existing._detachedItems)) existing._detachedItems = [];
-      return existing;
-    }
-    const statusLabel = el("span", {
-      className: "older-turns-status",
-      text: "已折叠更早 0 条消息（未挂载 DOM，按需加载）",
-    });
-    const loadMoreBtn = el("button", {
-      type: "button",
-      className: "older-turns-btn is-hidden",
-      text: `加载更早 ${HYDRATE_CHUNK_SIZE} 条`,
-    });
-    const expandAllBtn = el("button", {
-      type: "button",
-      className: "older-turns-btn is-hidden",
-      text: "全部展开",
-    });
-    const toggleBtn = el("button", {
-      type: "button",
-      className: "older-turns-toggle is-hidden",
-      text: "展开已加载 0 条",
-      "aria-expanded": "false",
-    });
-    const actionsRow = el("div", { className: "older-turns-actions" }, [
-      loadMoreBtn,
-      expandAllBtn,
-    ]);
-    const barNode = el("div", { className: "older-turns-bar" }, [
-      statusLabel,
-      actionsRow,
-    ]);
-    const listNode = el("div", { className: "older-turns-list" });
-    const bucket = el(
-      "section",
-      {
-        className: "older-turns-bucket",
-        "data-older-turns-bucket": "true",
-        "data-detached-count": "0",
-        "data-folded-count": "0",
-      },
-      [barNode, toggleBtn, listNode]
-    );
-    const controller = attachUntilFoundCollapsible(toggleBtn, listNode, {
-      expanded: false,
-      onToggle() {
-        updateOlderTurnsBucketLabel(bucket);
-      },
-    });
-    bucket._detachedItems = [];
-    bucket._statusLabel = statusLabel;
-    bucket._loadMoreBtn = loadMoreBtn;
-    bucket._expandAllBtn = expandAllBtn;
-    bucket._toggleBtn = toggleBtn;
-    bucket._list = listNode;
-    bucket._controller = controller;
-
-    loadMoreBtn.addEventListener("click", () => {
-      hydrateDetachedItems(stream, bucket, HYDRATE_CHUNK_SIZE);
-    });
-    expandAllBtn.addEventListener("click", () => {
-      hydrateAllDetachedItems(stream, bucket);
-    });
-
-    stream.insertBefore(bucket, stream.firstElementChild);
-    return bucket;
-  }
-
-  function foldOverflowCards(stream) {
-    if (!stream) return 0;
-    const liveCap = Math.min(MAX_DOM_CARDS, HOT_WINDOW_CARDS);
-    const existingBucket = getOlderTurnsBucket(stream);
-    let activeCount = stream.children.length - (existingBucket ? 1 : 0);
-    if (activeCount <= liveCap) return 0;
-
-    const bucket = ensureOlderTurnsBucket(stream);
-    let moved = 0;
-    while (activeCount > liveCap) {
-      let oldest = stream.firstElementChild;
-      if (oldest === bucket) oldest = bucket.nextElementSibling;
-      if (!oldest) break;
-      const spec = extractFeedItemSpec(oldest);
-      bucket._detachedItems.push(spec);
-      oldest.remove();
-      activeCount -= 1;
-      moved += 1;
-    }
-    updateOlderTurnsBucketLabel(bucket);
-    return moved;
-  }
-
-  function syncDeferredFeedCards(stream) {
-    if (!stream) return;
-    const activeCards = [];
-    for (let i = 0; i < stream.children.length; i += 1) {
-      const child = stream.children[i];
-      if (!isOlderTurnsBucket(child)) activeCards.push(child);
-    }
-    const total = activeCards.length;
-    for (let i = 0; i < total; i += 1) {
-      const card = activeCards[i];
-      const shouldDefer = i < total - DEFERRED_KEEP_LIVE_CARDS;
-      card.classList.toggle("is-deferred-render", shouldDefer);
-    }
-  }
 
   function appendFeed(kind, title, body, metaItems, rich, isTechLog) {
     const item = {
@@ -701,8 +273,8 @@
     const stream = $("event-stream");
     const card = buildFeedCard(item);
     stream.appendChild(card);
-    foldOverflowCards(stream);
-    syncDeferredFeedCards(stream);
+    UI.foldOverflowCards(stream);
+    UI.syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(kind === "user");
     UI.updateDomCap();
     return card;
@@ -844,16 +416,16 @@
 
     if (stream) {
       if (coldItems.length > 0) {
-        const bucket = ensureOlderTurnsBucket(stream);
+        const bucket = UI.ensureOlderTurnsBucket(stream);
         bucket._detachedItems.push(...coldItems);
-        updateOlderTurnsBucketLabel(bucket);
+        UI.updateOlderTurnsBucketLabel(bucket);
       }
       const frag = document.createDocumentFragment();
       for (const item of hotItems) {
         frag.appendChild(buildFeedCard(item));
       }
       stream.appendChild(frag);
-      syncDeferredFeedCards(stream);
+      UI.syncDeferredFeedCards(stream);
       UI.scrollStreamToBottom(true);
     }
     UI.updateDomCap();
@@ -884,10 +456,10 @@
       if (olderItems.length > 0) {
         state.feedItems.unshift(...olderItems);
         if (stream) {
-          const bucket = ensureOlderTurnsBucket(stream);
+          const bucket = UI.ensureOlderTurnsBucket(stream);
           bucket._detachedItems.unshift(...olderItems);
-          updateOlderTurnsBucketLabel(bucket);
-          syncDeferredFeedCards(stream);
+          UI.updateOlderTurnsBucketLabel(bucket);
+          UI.syncDeferredFeedCards(stream);
         }
         UI.syncWelcomeVisibility(false);
       }
@@ -1625,437 +1197,6 @@
     bar.classList.remove("is-hidden");
   }
 
-  function updateApprovalsBadge() {
-    const count = state.pendingApprovals.size;
-    const badge = $("ribbon-approvals");
-    if (badge) {
-      badge.textContent = String(count);
-      badge.className = count > 0 ? "icon-dot" : "icon-dot is-hidden";
-    }
-    const bar = $("pending-approval-bar");
-    const barLabel = $("pending-approval-label");
-    if (bar) {
-      bar.classList.toggle("is-hidden", count === 0);
-    }
-    if (barLabel) {
-      barLabel.textContent = `有 ${count} 项操作等待确认 · 点击定位 (Alt+Y 批准 / Alt+N 拒绝)`;
-    }
-    if (typeof UI.refreshCompanionWaiting === "function") {
-      UI.refreshCompanionWaiting();
-    }
-  }
-
-  function scrollToLatestApproval() {
-    let lastId = null;
-    for (const id of state.pendingApprovals.keys()) lastId = id;
-    if (!lastId) return false;
-    const rec = state.approvalCards.get(lastId);
-    if (!rec || !rec.card) return false;
-    rec.card.scrollIntoView({ behavior: "smooth", block: "center" });
-    rec.card.classList.add("is-hotkey-target");
-    return true;
-  }
-
-  function friendlyApprovalTitle(approval) {
-    const tool = approval.call.tool_name;
-    const args = approval.call.arguments || {};
-    if (tool === "write_file" && args.path) return `需要你确认：准备修改 ${args.path}`;
-    if (tool === "run_command") return "需要你确认：准备运行命令";
-    if (typeof tool === "string" && tool.startsWith("ext.")) {
-      return `需要你确认：外部工具 ${tool}`;
-    }
-    return `需要你确认：${tool}`;
-  }
-
-  function syncApprovalHotkeyTarget() {
-    let lastId = null;
-    for (const id of state.pendingApprovals.keys()) lastId = id;
-    for (const [id, rec] of state.approvalCards.entries()) {
-      if (rec && rec.card) {
-        rec.card.classList.toggle("is-hotkey-target", id === lastId);
-      }
-    }
-  }
-
-  function resolveActiveApprovalByHotkey(approved) {
-    let targetId = null;
-    for (const id of state.pendingApprovals.keys()) targetId = id;
-    if (!targetId) return false;
-    const rec = state.approvalCards.get(targetId);
-    if (!rec || typeof rec.resolve !== "function") return false;
-    rec.resolve(Boolean(approved), "once");
-    return true;
-  }
-
-  const APPROVAL_SCOPE_LABELS = {
-    once: "允许一次",
-    session: "本会话允许",
-    always: "永久规则",
-    always_rule: "永久规则",
-  };
-
-  function renderApprovalCard(approval) {
-    if (!approval || state.approvalCards.has(approval.approval_id)) return;
-    state.hasConversation = true;
-    UI.syncWelcomeVisibility();
-    state.pendingApprovals.set(approval.approval_id, approval);
-    updateApprovalsBadge();
-
-    const stream = $("event-stream");
-    const sbInfo = UI.formatSandboxBadge(state.sandboxProbe, state.sandboxFailClosed);
-    const sandboxBadge = el("span", {
-      className: `badge ${sbInfo.cls}`,
-      text: sbInfo.text,
-      title: sbInfo.title,
-    });
-    const statusBadge = el("span", { className: "badge badge-amber", text: "等待确认" });
-    const body = el("div", { className: "feed-body" });
-    const hint =
-      approval.call.tool_name === "write_file"
-        ? "以下是将要应用的改动对比，确认后才会写入文件（Alt+Y 批准 / Alt+N 拒绝）。"
-        : "请确认以下操作内容是否安全，同意后才会执行（Alt+Y 批准 / Alt+N 拒绝）。";
-    body.appendChild(el("p", { className: "rich-p", text: hint }));
-
-    if (approval.unified_diff) {
-      let previewMode = "split";
-      const diffHost = el("div", { className: "approval-diff-host" });
-      const btnSplit = el("button", { type: "button", className: "btn btn-ghost btn-xs is-active", text: "Split" });
-      const btnUnified = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "Unified" });
-      const renderPreview = () => {
-        btnSplit.classList.toggle("is-active", previewMode === "split");
-        btnUnified.classList.toggle("is-active", previewMode === "unified");
-        if (typeof UI.buildSplitDiffView === "function") {
-          diffHost.replaceChildren(
-            UI.buildSplitDiffView(approval.unified_diff, {
-              mode: previewMode,
-              maxLines: 200,
-            })
-          );
-        } else {
-          diffHost.replaceChildren(buildCodeBlock("diff", approval.unified_diff));
-        }
-      };
-      btnSplit.addEventListener("click", () => {
-        previewMode = "split";
-        renderPreview();
-      });
-      btnUnified.addEventListener("click", () => {
-        previewMode = "unified";
-        renderPreview();
-      });
-      body.appendChild(
-        el("div", { className: "approval-diff-toolbar" }, [
-          el("span", { className: "mono", text: "改动预览" }),
-          el("div", { className: "approval-diff-switch" }, [btnSplit, btnUnified]),
-        ])
-      );
-      body.appendChild(diffHost);
-      renderPreview();
-    }
-
-    const approveOnceBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-approve",
-      text: "允许一次 (Alt+Y)",
-    });
-    const approveSessionBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-approve-scope",
-      text: "本会话允许",
-    });
-    const approveAlwaysBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-approve-scope",
-      text: "永久规则",
-    });
-    const rejectBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-reject",
-      text: "拒绝 (Alt+N)",
-    });
-    const allButtons = [approveOnceBtn, approveSessionBtn, approveAlwaysBtn, rejectBtn];
-    const actions = el("div", { className: "approval-actions" }, allButtons);
-
-    const doResolve = async (approved, scope) => {
-      if (allButtons.some((b) => b.disabled)) return;
-      const chosenScope = scope === "session" || scope === "always" ? scope : "once";
-      for (const b of allButtons) b.disabled = true;
-      try {
-        const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
-          approve: Boolean(approved),
-          scope: chosenScope,
-          reason: approved ? undefined : "已拒绝",
-          timestamp_ms: Date.now(),
-        });
-        if (res && res.continuation) {
-          showToast(approved ? "已确认执行并完成后续回复" : "已拒绝操作并同步后续回复");
-        }
-      } catch (err) {
-        showToast(`${approved ? "确认" : "拒绝"}失败: ${err.message}`, true);
-        for (const b of allButtons) b.disabled = false;
-      }
-    };
-
-    approveOnceBtn.addEventListener("click", () => doResolve(true, "once"));
-    approveSessionBtn.addEventListener("click", () => doResolve(true, "session"));
-    approveAlwaysBtn.addEventListener("click", () => doResolve(true, "always"));
-    rejectBtn.addEventListener("click", () => doResolve(false, "once"));
-
-    const card = el("article", { className: "feed-card kind-approval" }, [
-      el("div", { className: "feed-head approval-head" }, [
-        el("span", { className: "feed-title", text: friendlyApprovalTitle(approval) }),
-        el("div", { className: "approval-head-badges" }, [sandboxBadge, statusBadge]),
-      ]),
-      body,
-      actions,
-      el("details", { className: "tech-details" }, [
-        el("summary", { text: "查看技术详情" }),
-        el("div", { className: "tech-details-body" }, [
-          el("span", { text: `id=${approval.approval_id}` }),
-          el("span", { text: `tool=${approval.call.tool_name}` }),
-          el("span", { text: sbInfo.text }),
-        ]),
-      ]),
-    ]);
-    state.approvalCards.set(approval.approval_id, { card, statusBadge, actions, resolve: doResolve });
-    syncApprovalHotkeyTarget();
-    stream.appendChild(card);
-    foldOverflowCards(stream);
-    syncDeferredFeedCards(stream);
-    UI.scrollStreamToBottom(false);
-    UI.updateDomCap();
-  }
-
-  function markApprovalResolved(approvalId, approved, reason, scope) {
-    state.pendingApprovals.delete(approvalId);
-    updateApprovalsBadge();
-    const rec = state.approvalCards.get(approvalId);
-    if (!rec) {
-      syncApprovalHotkeyTarget();
-      return;
-    }
-    rec.card.classList.remove("is-hotkey-target");
-    const scopeLabel = scope && APPROVAL_SCOPE_LABELS[scope] ? `（${APPROVAL_SCOPE_LABELS[scope]}）` : "";
-    rec.statusBadge.textContent = approved
-      ? `已允许${scopeLabel}`
-      : `已拒绝${reason ? `（${reason}）` : ""}`;
-    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
-    rec.actions.remove();
-    syncApprovalHotkeyTarget();
-  }
-
-  function renderPlanReviewCard(plan) {
-    if (!plan || !plan.plan_id || state.planReviewCards.has(plan.plan_id)) return;
-    state.hasConversation = true;
-    UI.syncWelcomeVisibility();
-
-    const stream = $("event-stream");
-    const isPending = !plan.status || plan.status === "pending";
-    const statusBadge = el("span", {
-      className: isPending
-        ? "badge badge-amber"
-        : plan.status === "approved"
-          ? "badge badge-emerald"
-          : "badge badge-subtle",
-      text: isPending ? "待审计划" : plan.status === "approved" ? "已批准" : "已驳回",
-    });
-
-    const body = el("div", { className: "feed-body" });
-    if (plan.summary) {
-      body.appendChild(el("p", { className: "rich-p", text: plan.summary }));
-    }
-    const steps = Array.isArray(plan.steps) ? plan.steps : [];
-    if (steps.length) {
-      body.appendChild(
-        el(
-          "ol",
-          { className: "plan-review-steps" },
-          steps.map((step) => el("li", { text: String(step) }))
-        )
-      );
-    }
-    const feedbackNode = el("div", {
-      className: plan.feedback ? "plan-review-feedback" : "plan-review-feedback is-hidden",
-      text: plan.feedback ? `反馈：${plan.feedback}` : "",
-    });
-    body.appendChild(feedbackNode);
-
-    const approveBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-approve",
-      text: "批准并执行",
-    });
-    const rejectBtn = el("button", {
-      type: "button",
-      className: "btn btn-sm btn-reject",
-      text: "驳回计划",
-    });
-    const actions = el("div", { className: "approval-actions" }, [approveBtn, rejectBtn]);
-
-    const doResolvePlan = async (approve) => {
-      if (approveBtn.disabled || rejectBtn.disabled) return;
-      approveBtn.disabled = true;
-      rejectBtn.disabled = true;
-      try {
-        const res = await API.resolvePlanReview(state.activeSessionId, {
-          approve: Boolean(approve),
-          switch_to_mode: approve ? "safe_auto" : undefined,
-          timestamp_ms: Date.now(),
-        });
-        showToast(approve ? "已批准计划并切换至执行模式" : "已驳回计划");
-        markPlanReviewResolved(
-          plan.plan_id,
-          Boolean(approve),
-          approve ? "safe_auto" : undefined,
-          res && res.feedback
-        );
-      } catch (err) {
-        showToast(`${approve ? "批准" : "驳回"}计划失败: ${err.message}`, true);
-        approveBtn.disabled = false;
-        rejectBtn.disabled = false;
-      }
-    };
-
-    approveBtn.addEventListener("click", () => doResolvePlan(true));
-    rejectBtn.addEventListener("click", () => doResolvePlan(false));
-
-    const card = el("article", { className: "feed-card kind-plan-review" }, [
-      el("div", { className: "feed-head approval-head" }, [
-        el("span", { className: "feed-title", text: `计划评审：${plan.title || plan.plan_id}` }),
-        statusBadge,
-      ]),
-      body,
-      isPending ? actions : null,
-      el("details", { className: "tech-details" }, [
-        el("summary", { text: "查看技术详情" }),
-        el("div", { className: "tech-details-body" }, [
-          el("span", { text: `plan_id=${plan.plan_id}` }),
-          el("span", { text: `steps=${steps.length}` }),
-        ]),
-      ]),
-    ]);
-    state.planReviewCards.set(plan.plan_id, {
-      card,
-      statusBadge,
-      actions: isPending ? actions : null,
-      feedbackNode,
-    });
-    stream.appendChild(card);
-    foldOverflowCards(stream);
-    syncDeferredFeedCards(stream);
-    UI.scrollStreamToBottom(false);
-    UI.updateDomCap();
-  }
-
-  function markPlanReviewResolved(planId, approved, permissionMode, feedback) {
-    const rec = state.planReviewCards.get(planId);
-    if (!rec) return;
-    const modeNote = approved && permissionMode ? ` · ${permissionMode}` : "";
-    rec.statusBadge.textContent = approved ? `已批准${modeNote}` : "已驳回";
-    rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
-    if (rec.actions) {
-      rec.actions.remove();
-      rec.actions = null;
-    }
-    if (feedback && rec.feedbackNode) {
-      rec.feedbackNode.textContent = `反馈：${feedback}`;
-      rec.feedbackNode.classList.remove("is-hidden");
-    }
-  }
-
-  function clearStagedAttachments() {
-    state.stagedAttachments = [];
-    renderStagedAttachments();
-  }
-
-  function renderStagedAttachments() {
-    const strip = $("composer-attachments");
-    if (!strip) {
-      if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-      return;
-    }
-    strip.replaceChildren();
-    if (!state.stagedAttachments.length) {
-      strip.classList.add("is-hidden");
-      if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-      return;
-    }
-    strip.classList.remove("is-hidden");
-    for (const att of state.stagedAttachments) {
-      const thumb = document.createElement("img");
-      thumb.className = "attachment-thumb";
-      thumb.setAttribute("src", att.data_url || "");
-      thumb.setAttribute("alt", att.filename || "attachment");
-      const removeBtn = el("button", {
-        type: "button",
-        className: "attachment-remove",
-        text: "×",
-      });
-      removeBtn.setAttribute("aria-label", `移除 ${att.filename || "附件"}`);
-      removeBtn.addEventListener("click", () => {
-        state.stagedAttachments = state.stagedAttachments.filter((item) => item.id !== att.id);
-        renderStagedAttachments();
-      });
-      strip.appendChild(
-        el("div", { className: "attachment-chip" }, [
-          thumb,
-          el("span", { className: "attachment-name", text: att.filename || att.id }),
-          removeBtn,
-        ])
-      );
-    }
-    if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-  }
-
-  function readFileAsDataUrl(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ""));
-      reader.onerror = () => reject(new Error("读取图片失败"));
-      reader.readAsDataURL(file);
-    });
-  }
-
-  async function uploadImageFile(file) {
-    if (!file) return;
-    const mediaType = file.type || "image/png";
-    if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
-      showToast(`不支持的图片格式: ${mediaType}（仅支持 PNG/JPEG/WebP）`, true);
-      return;
-    }
-    try {
-      const localDataUrl = await readFileAsDataUrl(file);
-      const commaIdx = localDataUrl.indexOf(",");
-      const dataBase64 = commaIdx >= 0 ? localDataUrl.slice(commaIdx + 1) : localDataUrl;
-      const filename =
-        file.name && file.name.trim()
-          ? file.name.trim()
-          : `paste-${Date.now()}.${mediaType.split("/")[1] || "png"}`;
-      const meta = await API.uploadAttachment({
-        filename,
-        media_type: mediaType,
-        data_base64: dataBase64,
-      });
-      let dataUrl = localDataUrl;
-      try {
-        const detail = await API.getAttachment(meta.id);
-        if (detail && detail.data_url) dataUrl = detail.data_url;
-      } catch {
-        // Fallback to local data URL if detail fetch fails.
-      }
-      state.stagedAttachments.push({
-        id: meta.id,
-        filename: meta.filename || filename,
-        media_type: meta.media_type || mediaType,
-        data_url: dataUrl,
-      });
-      renderStagedAttachments();
-      showToast(`已附加图片：${meta.filename || filename}`);
-    } catch (err) {
-      showToast(`上传图片失败: ${err.message}`, true);
-    }
-  }
-
   Object.assign(UI, {
     PERMISSION_LABELS_ZH,
     formatPermissionLabel,
@@ -2066,14 +1207,9 @@
     buildCodeBlock,
     renderRichText,
     renderPlainBlocks,
-    extractThinkBlocks,
-    stripThinkBlocks,
     renderAssistantBody,
     buildFeedCard,
     appendFeed,
-    attachUntilFoundCollapsible,
-    createCollapsibleCard,
-    foldOverflowCards,
     updatePagingBar,
     recordToFeedItem,
     resetFeed,
@@ -2085,18 +1221,6 @@
     setTurnRunning,
     hidePrefillHeartbeat,
     showPrefillHeartbeat,
-    updateApprovalsBadge,
-    scrollToLatestApproval,
-    friendlyApprovalTitle,
-    renderApprovalCard,
-    markApprovalResolved,
-    renderPlanReviewCard,
-    markPlanReviewResolved,
-    resolveActiveApprovalByHotkey,
-    clearStagedAttachments,
-    renderStagedAttachments,
-    readFileAsDataUrl,
-    uploadImageFile,
   });
 
   if (document.readyState === "loading") {

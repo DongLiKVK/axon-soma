@@ -12,8 +12,7 @@ use crate::security::WINDOW_EVENT_MAX_BODY_BYTES;
 use super::super::{DesktopBody, error_response, json_response, read_body_with_limit};
 
 const MAX_PICK_INITIAL_DIR_LEN: usize = 4096;
-#[cfg(target_os = "windows")]
-const MAX_CAPTURE_PNG_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CAPTURE_PNG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTIFY_TITLE_CHARS: usize = 120;
 const MAX_NOTIFY_BODY_CHARS: usize = 400;
 const MAX_NOTIFY_TAG_CHARS: usize = 64;
@@ -25,13 +24,13 @@ struct PickFolderRequest {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct PickFolderResponse {
-    ok: bool,
-    supported: bool,
-    cancelled: bool,
-    path: Option<String>,
+pub(super) struct PickFolderResponse {
+    pub(super) ok: bool,
+    pub(super) supported: bool,
+    pub(super) cancelled: bool,
+    pub(super) path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,22 +40,22 @@ struct CaptureScreenshotRequest {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct CaptureScreenshotResponse {
-    ok: bool,
-    supported: bool,
-    cancelled: bool,
+pub(super) struct CaptureScreenshotResponse {
+    pub(super) ok: bool,
+    pub(super) supported: bool,
+    pub(super) cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    media_type: Option<String>,
+    pub(super) media_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    filename: Option<String>,
+    pub(super) filename: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    width: Option<u32>,
+    pub(super) width: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    height: Option<u32>,
+    pub(super) height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    data_base64: Option<String>,
+    pub(super) data_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,14 +70,14 @@ struct NotifyRequest {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct NotifyResponse {
-    ok: bool,
-    dispatched: bool,
-    supported: bool,
+pub(super) struct NotifyResponse {
+    pub(super) ok: bool,
+    pub(super) dispatched: bool,
+    pub(super) supported: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tag: Option<String>,
+    pub(super) tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 async fn read_json_or_default<T: DeserializeOwned + Default>(
@@ -179,7 +178,12 @@ fn pick_folder_blocking(initial_dir: Option<String>) -> PickFolderResponse {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn pick_folder_blocking(initial_dir: Option<String>) -> PickFolderResponse {
+    super::unix_dialogs::pick_folder_unix(initial_dir)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn pick_folder_blocking(_initial_dir: Option<String>) -> PickFolderResponse {
     PickFolderResponse {
         error: Some("native folder picker unavailable on this platform".into()),
@@ -273,7 +277,12 @@ fn capture_screenshot_blocking(mode: &str) -> CaptureScreenshotResponse {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn capture_screenshot_blocking(mode: &str) -> CaptureScreenshotResponse {
+    super::unix_dialogs::capture_screenshot_unix(mode)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn capture_screenshot_blocking(_mode: &str) -> CaptureScreenshotResponse {
     CaptureScreenshotResponse {
         error: Some("native screenshot capture unavailable on this platform".into()),
@@ -310,7 +319,11 @@ pub(in crate::server) async fn handle_notify(req: Request<Incoming>) -> Response
             StatusCode::OK,
             &NotifyResponse {
                 ok: true,
-                supported: cfg!(target_os = "windows"),
+                supported: cfg!(any(
+                    target_os = "windows",
+                    target_os = "macos",
+                    target_os = "linux"
+                )),
                 tag,
                 ..Default::default()
             },
@@ -357,7 +370,12 @@ fn notify_blocking(title: String, body: String, tag: Option<String>) -> NotifyRe
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn notify_blocking(title: String, body: String, tag: Option<String>) -> NotifyResponse {
+    super::unix_dialogs::notify_unix(title, body, tag)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn notify_blocking(_title: String, _body: String, tag: Option<String>) -> NotifyResponse {
     NotifyResponse {
         tag,

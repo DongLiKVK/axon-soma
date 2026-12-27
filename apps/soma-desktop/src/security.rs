@@ -249,7 +249,8 @@ pub fn max_body_bytes_for_path(path: &str) -> usize {
         | "/desktop/reveal-path"
         | "/desktop/vault/delete"
         | "/desktop/gateway/activate"
-        | "/desktop/gateway/test" => WINDOW_EVENT_MAX_BODY_BYTES,
+        | "/desktop/gateway/test"
+        | "/desktop/ui-prefs" => WINDOW_EVENT_MAX_BODY_BYTES,
         "/v1/attachments" => ATTACHMENT_MAX_BODY_BYTES,
         _ => DEFAULT_MAX_BODY_BYTES,
     }

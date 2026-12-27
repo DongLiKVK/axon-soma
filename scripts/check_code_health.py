@@ -38,6 +38,15 @@ DEFAULT_LIMITS: dict[str, int] = {
 
 DEFAULT_SCAN_ROOTS: list[str] = ["crates", "apps"]
 DEFAULT_TEST_HARNESS_DIR = "tests"
+DEFAULT_UI_DIR = "apps/soma-desktop/ui"
+DEFAULT_NEW_UI_FILE_HARD_LINES = 600
+UI_LINE_EXTS: tuple[str, ...] = (".js", ".css", ".html")
+UI_SCAN_EXTS: tuple[str, ...] = (".js", ".html")
+UI_DOM_SINK_RE = re.compile(r"\.(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
+UI_EXTERNAL_TAG_RE = re.compile(
+    r"""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["']https?://""",
+    re.IGNORECASE,
+)
 
 DEFAULT_FORBIDDEN_FILENAMES: list[str] = [
     "utils.rs",
@@ -541,6 +550,25 @@ def discover_all_rs_files(
     return files
 
 
+def discover_ui_files(
+    repo: Path, ui_dir_rel: str = DEFAULT_UI_DIR
+) -> list[tuple[str, Path]]:
+    """Return sorted (rel_posix, abs_path) for UI .js/.css/.html files."""
+    ui_dir = repo / ui_dir_rel
+    if not ui_dir.is_dir():
+        return []
+    files: list[tuple[str, Path]] = []
+    for path in ui_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.relative_to(ui_dir).parts):
+            continue
+        if path.suffix.lower() in UI_LINE_EXTS:
+            files.append((path.relative_to(repo).as_posix(), path))
+    files.sort(key=lambda item: item[0])
+    return files
+
+
 def count_lines(text: str) -> int:
     return len(text.splitlines())
 
@@ -826,6 +854,25 @@ def check_diff_base(
                 violations.append(
                     f"budget_raised: file_line_ceilings[{rel}] increased {base_ceil[rel]} -> {ceil_val}"
                 )
+        if "new_ui_file_hard_lines" in base_limits:
+            base_ui_hard = base_limits["new_ui_file_hard_lines"]
+            cur_ui_hard = cur_limits.get("new_ui_file_hard_lines", 0)
+            if cur_ui_hard > base_ui_hard:
+                violations.append(
+                    f"budget_raised: limits.new_ui_file_hard_lines increased {base_ui_hard} -> {cur_ui_hard}"
+                )
+        if "ui_file_line_ceilings" in base_budget:
+            base_ui_ceil = base_budget.get("ui_file_line_ceilings", {})
+            cur_ui_ceil = budget.get("ui_file_line_ceilings", {})
+            for rel, ceil_val in sorted(cur_ui_ceil.items()):
+                if rel not in base_ui_ceil:
+                    violations.append(
+                        f"budget_expanded: new UI ceiling added for '{rel}' ({ceil_val})"
+                    )
+                elif ceil_val > base_ui_ceil[rel]:
+                    violations.append(
+                        f"budget_raised: ui_file_line_ceilings[{rel}] increased {base_ui_ceil[rel]} -> {ceil_val}"
+                    )
 
     info = {
         "base_rev": rev,
@@ -924,6 +971,31 @@ def tighten_budget(repo: Path, budget: dict[str, Any]) -> tuple[dict[str, Any], 
         else:
             new_ceilings[rel] = ceiling
     updated["file_line_ceilings"] = new_ceilings
+
+    if "ui_file_line_ceilings" in budget:
+        ui_hard = int(limits.get("new_ui_file_hard_lines", DEFAULT_NEW_UI_FILE_HARD_LINES))
+        ui_files = discover_ui_files(repo)
+        ui_lines_by_rel = {
+            rel: count_lines(path.read_text(encoding="utf-8")) for rel, path in ui_files
+        }
+        new_ui_ceilings: dict[str, int] = {}
+        for rel, ceiling in sorted(budget.get("ui_file_line_ceilings", {}).items()):
+            actual = ui_lines_by_rel.get(rel)
+            if actual is None:
+                changes.append(
+                    f"drop ui_file_line_ceilings[{rel}] (was {ceiling}, file removed/split)"
+                )
+            elif actual <= ui_hard:
+                changes.append(
+                    f"drop ui_file_line_ceilings[{rel}] (was {ceiling}, now {actual} <= {ui_hard})"
+                )
+            elif actual < ceiling:
+                new_ui_ceilings[rel] = actual
+                changes.append(f"lower ui_file_line_ceilings[{rel}]: {ceiling} -> {actual}")
+            else:
+                new_ui_ceilings[rel] = ceiling
+        updated["ui_file_line_ceilings"] = new_ui_ceilings
+
     return updated, changes
 
 
@@ -1067,6 +1139,43 @@ def evaluate_repo(
         for line_no, snippet in find_unsafe_occurrences(text):
             violations.append(f"unsafe_code: {rel}:{line_no}: {snippet}")
 
+    # 4b. UI file line ratchet and zero-DOM-sink / zero-CDN static scan.
+    ui_files = discover_ui_files(repo)
+    ui_ceilings: dict[str, int] = budget.get("ui_file_line_ceilings", {})
+    if ui_files:
+        new_ui_hard = int(limits.get("new_ui_file_hard_lines", DEFAULT_NEW_UI_FILE_HARD_LINES))
+        ui_lines_by_rel: dict[str, int] = {}
+        for rel, path in ui_files:
+            text = path.read_text(encoding="utf-8")
+            lines = count_lines(text)
+            ui_lines_by_rel[rel] = lines
+            ceiling = int(ui_ceilings.get(rel, new_ui_hard))
+            if lines > ceiling:
+                kind = "ratcheted" if rel in ui_ceilings else "new_file"
+                violations.append(
+                    f"ui_file_lines ({kind}): {rel} has {lines} lines (ceiling {ceiling})"
+                )
+            if path.suffix.lower() in UI_SCAN_EXTS:
+                for line_no, raw_line in enumerate(text.splitlines(), 1):
+                    if UI_DOM_SINK_RE.search(raw_line):
+                        violations.append(
+                            f"ui_static_redline: {rel}:{line_no}: forbidden DOM HTML sink"
+                        )
+                    if UI_EXTERNAL_TAG_RE.search(raw_line):
+                        violations.append(
+                            f"ui_static_redline: {rel}:{line_no}: forbidden external script/link URL"
+                        )
+        for rel, ceiling in sorted(ui_ceilings.items()):
+            actual = ui_lines_by_rel.get(rel)
+            if actual is None:
+                ratchet_warnings.append(
+                    f"stale ui_file_line_ceilings[{rel}]={ceiling} (file removed/split; run --tighten)"
+                )
+            elif actual < ceiling:
+                ratchet_warnings.append(
+                    f"shrunk ui_file_line_ceilings[{rel}]: {actual} < {ceiling} (run --tighten)"
+                )
+
     # 5. Optional --diff-base anti-weakening checks.
     diff_info: dict[str, Any] = {}
     if diff_base:
@@ -1081,6 +1190,8 @@ def evaluate_repo(
             "prod_rs_files_scanned": len(prod_files),
             "all_rs_files_scanned": len(all_rs),
             "ceilings_count": len(ceilings),
+            "ui_files_scanned": len(ui_files),
+            "ui_ceilings_count": len(ui_ceilings),
             "violations_count": len(violations),
             "ratchet_warnings_count": len(ratchet_warnings),
             **diff_info,

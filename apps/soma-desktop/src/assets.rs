@@ -9,19 +9,30 @@ const STYLES_CSS: &str = concat!(
     include_str!("../ui/styles/04-timeline-review.css"),
     "\n",
     include_str!("../ui/styles/05-companion-polish.css"),
+    "\n",
+    include_str!("../ui/styles/05-companion-layout.css"),
+    "\n",
+    include_str!("../ui/styles/06-modals-onboarding-polish.css"),
+    "\n",
+    include_str!("../ui/styles/07-model-hub-preview.css"),
 );
 const API_JS: &str = include_str!("../ui/api.js");
 const DOM_JS: &str = include_str!("../ui/dom.js");
 const UI_UTILS_JS: &str = include_str!("../ui/ui_utils.js");
+const MARKDOWN_TOKENS_JS: &str = include_str!("../ui/markdown_tokens.js");
+const MARKDOWN_MERMAID_JS: &str = include_str!("../ui/markdown_mermaid.js");
 const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const TIMELINE_JS: &str = include_str!("../ui/timeline.js");
 const REVIEW_WORKBENCH_JS: &str = include_str!("../ui/review_workbench.js");
+const RENDER_THINKING_JS: &str = include_str!("../ui/render_thinking.js");
+const RENDER_APPROVALS_JS: &str = include_str!("../ui/render_approvals.js");
 const RENDER_CHAT_JS: &str = include_str!("../ui/render_chat.js");
 const PANEL_DISPATCH_JS: &str = include_str!("../ui/panel_dispatch.js");
 const PANEL_EXTENSIONS_JS: &str = include_str!("../ui/panel_extensions.js");
 const PANEL_TOKENS_JS: &str = include_str!("../ui/panel_tokens.js");
 const PANEL_HARNESS_JS: &str = include_str!("../ui/panel_harness.js");
 const PANELS_JS: &str = include_str!("../ui/panels.js");
+const GATEWAY_CATALOG_JS: &str = include_str!("../ui/gateway_catalog.js");
 const GATEWAY_DRAWER_JS: &str = include_str!("../ui/gateway_drawer.js");
 const EVENTS_JS: &str = include_str!("../ui/events.js");
 const COMPOSER_UX_JS: &str = include_str!("../ui/composer_ux.js");
@@ -34,6 +45,8 @@ const PANEL_CONTEXT_METER_JS: &str = include_str!("../ui/panel_context_meter.js"
 const PANEL_AUTOMATION_JS: &str = include_str!("../ui/panel_automation.js");
 const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
 const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
+const WORKSPACE_SWITCHER_JS: &str = include_str!("../ui/workspace_switcher.js");
+const SESSION_CONTROLLER_JS: &str = include_str!("../ui/session_controller.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 const TITLEBAR_BLANK_SVG: &str =
@@ -108,6 +121,9 @@ pub const CSS_SLICE_FILES: &[&str] = &[
     "styles/03-panels-controls.css",
     "styles/04-timeline-review.css",
     "styles/05-companion-polish.css",
+    "styles/05-companion-layout.css",
+    "styles/06-modals-onboarding-polish.css",
+    "styles/07-model-hub-preview.css",
 ];
 
 /// Ordered list of all embedded JavaScript static asset routes.
@@ -115,15 +131,20 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/api.js",
     "/dom.js",
     "/ui_utils.js",
+    "/markdown_tokens.js",
+    "/markdown_mermaid.js",
     "/markdown.js",
     "/timeline.js",
     "/review_workbench.js",
+    "/render_thinking.js",
+    "/render_approvals.js",
     "/render_chat.js",
     "/panel_dispatch.js",
     "/panel_extensions.js",
     "/panel_tokens.js",
     "/panel_harness.js",
     "/panels.js",
+    "/gateway_catalog.js",
     "/gateway_drawer.js",
     "/events.js",
     "/composer_ux.js",
@@ -136,6 +157,8 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/panel_automation.js",
     "/onboarding.js",
     "/extension_slots.js",
+    "/workspace_switcher.js",
+    "/session_controller.js",
     "/app.js",
 ];
 
@@ -151,6 +174,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             UI_UTILS_JS.as_bytes(),
         )),
+        "/markdown_tokens.js" => Some((
+            "application/javascript; charset=utf-8",
+            MARKDOWN_TOKENS_JS.as_bytes(),
+        )),
+        "/markdown_mermaid.js" => Some((
+            "application/javascript; charset=utf-8",
+            MARKDOWN_MERMAID_JS.as_bytes(),
+        )),
         "/markdown.js" => Some((
             "application/javascript; charset=utf-8",
             MARKDOWN_JS.as_bytes(),
@@ -162,6 +193,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/review_workbench.js" => Some((
             "application/javascript; charset=utf-8",
             REVIEW_WORKBENCH_JS.as_bytes(),
+        )),
+        "/render_thinking.js" => Some((
+            "application/javascript; charset=utf-8",
+            RENDER_THINKING_JS.as_bytes(),
+        )),
+        "/render_approvals.js" => Some((
+            "application/javascript; charset=utf-8",
+            RENDER_APPROVALS_JS.as_bytes(),
         )),
         "/render_chat.js" => Some((
             "application/javascript; charset=utf-8",
@@ -186,6 +225,10 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/panels.js" => Some((
             "application/javascript; charset=utf-8",
             PANELS_JS.as_bytes(),
+        )),
+        "/gateway_catalog.js" => Some((
+            "application/javascript; charset=utf-8",
+            GATEWAY_CATALOG_JS.as_bytes(),
         )),
         "/gateway_drawer.js" => Some((
             "application/javascript; charset=utf-8",
@@ -234,6 +277,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/extension_slots.js" => Some((
             "application/javascript; charset=utf-8",
             EXTENSION_SLOTS_JS.as_bytes(),
+        )),
+        "/workspace_switcher.js" => Some((
+            "application/javascript; charset=utf-8",
+            WORKSPACE_SWITCHER_JS.as_bytes(),
+        )),
+        "/session_controller.js" => Some((
+            "application/javascript; charset=utf-8",
+            SESSION_CONTROLLER_JS.as_bytes(),
         )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),

@@ -740,3 +740,60 @@ async fn model_hub_vault_and_discovery_routes_require_session_auth() {
 
     handle.shutdown();
 }
+
+#[test]
+fn tauri_conf_csp_stays_aligned_with_index_html_and_frame_policy() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tauri_cargo_path = manifest_dir.join("../../packaging/tauri/Cargo.toml");
+    let tauri_conf_path = manifest_dir.join("../../packaging/tauri/tauri.conf.json");
+
+    let cargo_toml =
+        std::fs::read_to_string(&tauri_cargo_path).expect("read packaging/tauri/Cargo.toml");
+    let soma_desktop_line = cargo_toml
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("soma-desktop"))
+        .expect("missing soma-desktop dependency in packaging/tauri/Cargo.toml");
+    assert!(
+        soma_desktop_line.contains("\"embedded-bridge\""),
+        "packaging/tauri/Cargo.toml must enable embedded-bridge feature: {soma_desktop_line}"
+    );
+
+    let conf_raw =
+        std::fs::read_to_string(&tauri_conf_path).expect("read packaging/tauri/tauri.conf.json");
+    let conf: serde_json::Value =
+        serde_json::from_str(&conf_raw).expect("parse packaging/tauri/tauri.conf.json");
+    let csp = conf
+        .pointer("/app/security/csp")
+        .and_then(serde_json::Value::as_str)
+        .expect("missing app.security.csp in tauri.conf.json");
+
+    let hashes = soma_desktop::security::inline_script_csp_hashes(include_str!("../ui/index.html"));
+    assert!(
+        !hashes.is_empty(),
+        "expected inline script CSP hashes for apps/soma-desktop/ui/index.html"
+    );
+    let script_src = script_src_directive(csp);
+    assert!(
+        script_src.contains(&hashes[0]),
+        "expected {} in tauri.conf.json script-src: {script_src}",
+        hashes[0]
+    );
+    assert!(
+        !script_src.contains("'unsafe-inline'"),
+        "tauri.conf.json script-src must not allow 'unsafe-inline': {script_src}"
+    );
+
+    for required in [
+        "frame-src http: https:",
+        "frame-ancestors 'none'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+    ] {
+        assert!(
+            csp.contains(required),
+            "tauri.conf.json CSP missing required directive '{required}': {csp}"
+        );
+    }
+}

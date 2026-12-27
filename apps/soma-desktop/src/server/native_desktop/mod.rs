@@ -1,4 +1,5 @@
 mod os_dialogs;
+mod unix_dialogs;
 #[cfg(target_os = "windows")]
 mod win_scripts;
 mod workspace_git;

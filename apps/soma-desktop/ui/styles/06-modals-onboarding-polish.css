@@ -1,0 +1,448 @@
+/* ============================================================================
+   Workspace Overview Card, Recent Workspaces, Worktrees & Collapsible File Tree
+   ============================================================================ */
+
+html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview-card {
+  grid-column: 1 / -1;
+}
+
+.ws-overview-head {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ws-overview-title-group {
+  min-width: 0;
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ws-overview-path {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ws-overview-actions,
+.ws-quick-launch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.ws-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .ws-overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ws-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.ws-recent-chips,
+.quick-ws-recent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ws-recent-pill {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.ws-recent-chip {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  padding: 4px 8px 4px 10px;
+  cursor: pointer;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-recent-chip:hover {
+  background: var(--bg-hover);
+}
+
+.ws-recent-chip.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.ws-recent-del {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 12px;
+  padding: 3px 7px 3px 2px;
+  cursor: pointer;
+}
+
+.ws-recent-del:hover {
+  color: var(--err);
+}
+
+.ws-worktrees-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ws-worktree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-wrap: wrap;
+}
+
+.ws-worktree-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 200px;
+  gap: 2px;
+}
+
+.ws-worktree-branch {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ws-worktree-path {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.ws-fold-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 7px 10px;
+  background: light-dark(rgba(27, 27, 31, 0.015), rgba(255, 255, 255, 0.02));
+}
+
+.ws-fold-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.ws-fold-details[open] > summary {
+  margin-bottom: 8px;
+  color: var(--ink);
+}
+
+.tree-node-row .tree-row-act {
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+
+.tree-node-row:hover .tree-row-act,
+.tree-node-row:focus-within .tree-row-act {
+  opacity: 0.82;
+}
+
+.tree-dir-row {
+  gap: 5px;
+  font-weight: 600;
+}
+
+.tree-chevron {
+  width: 11px;
+  display: inline-block;
+  text-align: center;
+  color: var(--ink-dim);
+  flex-shrink: 0;
+}
+
+.tree-dir-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tree-ext-tag {
+  font-size: 10px;
+  color: var(--ink-dim);
+  flex-shrink: 0;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: light-dark(rgba(27, 27, 31, 0.05), rgba(255, 255, 255, 0.07));
+}
+
+/* ============================================================================
+   DSH-Style Left Sidebar Multi-Workspace Manager
+   ============================================================================ */
+
+.rail-ws-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.session-group-header-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+  padding-right: 2px;
+}
+
+.session-group-header-wrap:hover,
+.session-group-header-wrap:focus-within {
+  background: var(--bg-hover);
+}
+
+.session-group-header-wrap > .session-group-header {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 7px;
+  padding: 6px 6px 6px 8px;
+}
+
+.session-group-header-wrap > .session-group-header:hover {
+  background: transparent;
+}
+
+.ws-folder-icon {
+  flex-shrink: 0;
+  color: var(--ink-dim);
+}
+
+.ws-folder-icon.is-current-ws {
+  color: var(--accent);
+}
+
+.ws-group-hover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 130ms ease;
+}
+
+.session-group-header-wrap:hover .ws-group-hover-actions,
+.session-group-header-wrap:focus-within .ws-group-hover-actions {
+  opacity: 1;
+}
+
+.ws-group-act-btn {
+  width: 22px;
+  height: 22px;
+  font-size: 13px;
+}
+
+.ws-group-remove-btn:hover {
+  color: var(--err);
+}
+
+.session-item-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+}
+
+.session-item-row > .session-item {
+  padding: 6px 10px 6px 26px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.session-item-row:hover > .session-item {
+  background: var(--bg-hover);
+  padding-right: 76px;
+}
+
+.session-item-row.is-active-row > .session-item {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.session-item-row:focus-within > .session-item {
+  padding-right: 76px;
+}
+
+.session-rel-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+  margin-left: auto;
+  padding-left: 6px;
+}
+
+.session-hover-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.session-item-row:hover .session-hover-actions,
+.session-item-row:focus-within .session-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.session-item-row:hover .session-rel-time,
+.session-item-row:focus-within .session-rel-time {
+  opacity: 0;
+}
+
+.session-act-btn {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.session-act-btn:hover {
+  color: var(--ink);
+  background: var(--bg-surface);
+}
+
+.session-act-btn.is-pinned-on {
+  color: var(--accent);
+}
+
+.session-group-more-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 11.5px;
+  text-align: left;
+  padding: 4px 10px 4px 26px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.session-group-more-btn:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+
+/* Sidebar Popovers */
+.ws-sidebar-opts-anchor {
+  anchor-name: --ws-sidebar-opts-trigger;
+}
+
+.ws-add-path-anchor {
+  anchor-name: --ws-add-path-trigger;
+}
+
+.ws-sidebar-options-popover,
+.ws-add-path-popover {
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-rail);
+  color: var(--ink);
+  box-shadow: var(--shadow-focus);
+
+  &:is(:popover-open, .\:popover-open) {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+}
+
+.ws-sidebar-options-popover {
+  width: 210px;
+  @supports (position-area: block-end span-inline-end) {
+    position-anchor: --ws-sidebar-opts-trigger;
+    position-area: block-end span-inline-end;
+    inset: auto;
+    margin: 6px 0 0 0;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+  @supports not (position-area: block-end span-inline-end) {
+    position: fixed;
+    inset: 220px auto auto 16px;
+    margin: 0;
+  }
+}
+
+.ws-add-path-popover {
+  width: min(330px, 92vw);
+  @supports (position-area: block-end span-inline-end) {
+    position-anchor: --ws-add-path-trigger;
+    position-area: block-end span-inline-end;
+    inset: auto;
+    margin: 6px 0 0 0;
+    position-try-fallbacks: flip-block, flip-inline;
+  }
+  @supports not (position-area: block-end span-inline-end) {
+    position: fixed;
+    inset: 220px auto auto 16px;
+    margin: 0;
+  }
+}
+
+.ws-sidebar-options-popover .popover-item.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.session-more-popover {
+  position: fixed;
+  margin: 0;
+  inset: auto;
+  width: 248px;
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-rail);
+  color: var(--ink);
+  box-shadow: var(--shadow-focus);
+
+  &:is(:popover-open, .\:popover-open) {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+}

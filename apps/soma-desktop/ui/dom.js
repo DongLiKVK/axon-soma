@@ -35,6 +35,8 @@
       : `win-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   let windowClosedSent = false;
   let heartbeatFailCount = 0;
+  let pendingUiPrefsPatch = null;
+  let uiPrefsSyncTimer = null;
 
   const state = {
     meta: null,
@@ -379,6 +381,70 @@
     cap.textContent = `DOM: ${count}/${MAX_DOM_CARDS} · O(1)`;
   }
 
+  function scheduleUiPrefsSync(patch) {
+    if (!patch || typeof patch !== "object") return;
+    if (!pendingUiPrefsPatch) pendingUiPrefsPatch = {};
+    if (Object.prototype.hasOwnProperty.call(patch, "color_scheme")) {
+      const cs = patch.color_scheme;
+      if (cs === "light" || cs === "dark" || cs === null) {
+        pendingUiPrefsPatch.color_scheme = cs;
+      }
+    }
+    if (Array.isArray(patch.terminal_history)) {
+      pendingUiPrefsPatch.terminal_history = patch.terminal_history
+        .filter((x) => typeof x === "string" && x.trim())
+        .slice(-40);
+    }
+    if (
+      patch.extension_settings &&
+      typeof patch.extension_settings === "object" &&
+      !Array.isArray(patch.extension_settings)
+    ) {
+      if (!pendingUiPrefsPatch.extension_settings) pendingUiPrefsPatch.extension_settings = {};
+      for (const [extId, extSettings] of Object.entries(patch.extension_settings)) {
+        if (!extId || !extSettings || typeof extSettings !== "object" || Array.isArray(extSettings)) {
+          continue;
+        }
+        pendingUiPrefsPatch.extension_settings[extId] = {
+          ...(pendingUiPrefsPatch.extension_settings[extId] || {}),
+          ...extSettings,
+        };
+      }
+    }
+    if (Object.keys(pendingUiPrefsPatch).length === 0) return;
+    if (uiPrefsSyncTimer !== null) clearTimeout(uiPrefsSyncTimer);
+    uiPrefsSyncTimer = setTimeout(() => {
+      uiPrefsSyncTimer = null;
+      const merged = pendingUiPrefsPatch;
+      pendingUiPrefsPatch = null;
+      if (merged && API && typeof API.saveUiPrefs === "function") {
+        Promise.resolve(API.saveUiPrefs(merged)).catch(() => {});
+      }
+    }, 250);
+  }
+
+  function hydrateUiPrefs(prefs) {
+    if (!prefs || typeof prefs !== "object") return;
+    const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
+    if (prefs.color_scheme === "light" || prefs.color_scheme === "dark") {
+      try { localStorage.setItem("color-scheme", prefs.color_scheme); } catch {}
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.content = prefs.color_scheme;
+      syncThemeControls(prefs.color_scheme, osDark);
+    }
+    if (Array.isArray(prefs.terminal_history) && typeof UI.hydrateTerminalHistory === "function") {
+      UI.hydrateTerminalHistory(prefs.terminal_history);
+    }
+    if (
+      prefs.extension_settings &&
+      typeof prefs.extension_settings === "object" &&
+      !Array.isArray(prefs.extension_settings) &&
+      typeof UI.hydrateExtensionSettings === "function"
+    ) {
+      UI.hydrateExtensionSettings(prefs.extension_settings);
+    }
+  }
+
   function setThemeOverride(choice) {
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (!meta) return;
@@ -391,6 +457,9 @@
       meta.content = choice;
     }
     syncThemeControls(choice, osDark);
+    if (choice === "system" || choice === "light" || choice === "dark") {
+      scheduleUiPrefsSync({ color_scheme: choice === "system" ? null : choice });
+    }
   }
 
   function currentThemeChoice() {
@@ -410,15 +479,16 @@
     const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
     const target = effectiveIsDark() ? "light" : "dark";
     const meta = document.querySelector('meta[name="color-scheme"]');
-    if ((target === "dark") === osDark) {
+    const effectiveChoice = (target === "dark") === osDark ? "system" : target;
+    if (effectiveChoice === "system") {
       try { localStorage.removeItem("color-scheme"); } catch {}
       if (meta) meta.content = "light dark";
-      syncThemeControls("system", osDark);
     } else {
-      try { localStorage.setItem("color-scheme", target); } catch {}
-      if (meta) meta.content = target;
-      syncThemeControls(target, osDark);
+      try { localStorage.setItem("color-scheme", effectiveChoice); } catch {}
+      if (meta) meta.content = effectiveChoice;
     }
+    syncThemeControls(effectiveChoice, osDark);
+    scheduleUiPrefsSync({ color_scheme: effectiveChoice === "system" ? null : effectiveChoice });
   }
 
   function syncThemeControls(choice, osDark) {
@@ -690,6 +760,8 @@
     effectiveIsDark,
     toggleThemeComfort,
     syncThemeControls,
+    scheduleUiPrefsSync,
+    hydrateUiPrefs,
     closeSettingsPopover,
     setSidebarCollapsed,
     toggleSidebar,

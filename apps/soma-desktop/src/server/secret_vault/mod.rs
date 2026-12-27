@@ -2,6 +2,8 @@ mod linux_secret;
 mod local_discovery;
 mod macos_keychain;
 mod windows_dpapi;
+#[cfg(target_os = "windows")]
+mod windows_dpapi_cs;
 
 use std::path::{Path, PathBuf};
 

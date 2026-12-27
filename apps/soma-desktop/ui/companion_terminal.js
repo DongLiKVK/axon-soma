@@ -64,6 +64,26 @@
     }
   }
 
+  function hydrateTerminalHistory(list) {
+    if (!Array.isArray(list)) return;
+    const cleaned = list
+      .filter((x) => typeof x === "string" && x.trim())
+      .map((x) => x.trim())
+      .slice(-MAX_HISTORY);
+    if (!cleaned.length) {
+      if (!history.length) loadHistory();
+      return;
+    }
+    history = cleaned;
+    historyIdx = -1;
+    draftStash = "";
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
+
   function pushHistory(cmd) {
     const clean = String(cmd || "").trim();
     if (!clean) return;
@@ -75,6 +95,9 @@
       localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
     } catch {
       // Ignore storage quota errors.
+    }
+    if (typeof UI.scheduleUiPrefsSync === "function") {
+      UI.scheduleUiPrefsSync({ terminal_history: history.slice() });
     }
   }
 
@@ -619,5 +642,6 @@
     appendTerminalResult,
     runTerminalCommand,
     bindCompanionTerminalEvents,
+    hydrateTerminalHistory,
   });
 })();
