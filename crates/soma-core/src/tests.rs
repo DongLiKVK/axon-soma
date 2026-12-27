@@ -5660,3 +5660,62 @@ async fn delete_empty_session_removes_unused_and_protects_default_and_non_empty(
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn axon_mission_rejects_recursive_subagent_depth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bridge = SessionBridge::open_with_depth(
+        BridgeConfig {
+            data_dir: tmp.path().join("data"),
+            workspace_root: Some(tmp.path().to_path_buf()),
+            gateway: None,
+            engine: Some(AxonEngineConfig {
+                base_url: "http://127.0.0.1:4771".to_string(),
+                mcp_token: None,
+                timeout_ms: 1_000,
+            }),
+            budget_limits: BudgetLimits::default(),
+        },
+        1,
+    )
+    .unwrap();
+    bridge
+        .save_permission_rules(crate::WorkspacePermissionRules {
+            allow_tools: vec!["axon_mission".to_string()],
+            ..crate::WorkspacePermissionRules::default()
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "rec-depth".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    for tool in ["axon_mission", "axon_mission_watch"] {
+        let args = if tool == "axon_mission" {
+            serde_json::json!({ "action": "run", "prompt": "nested" })
+        } else {
+            serde_json::json!({ "mission_id": "m-1" })
+        };
+        let res = bridge
+            .invoke_tool_async(
+                "rec-depth",
+                crate::InvokeToolRequest {
+                    tool_name: tool.to_string(),
+                    arguments: args,
+                    timestamp_ms: 2,
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .expect("recursive result");
+        assert!(!res.ok);
+        assert!(
+            res.error.unwrap_or_default().contains("recursive"),
+            "expected recursive rejection for {tool}"
+        );
+    }
+}

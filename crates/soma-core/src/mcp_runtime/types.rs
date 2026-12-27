@@ -52,6 +52,8 @@ pub(super) const BUILTIN_TOOL_NAMES: &[&str] = &[
     "submit_plan",
     "delegate_subagent",
     "subagent_status",
+    "axon_mission",
+    "axon_mission_watch",
 ];
 
 /// Crash restart backoff and circuit-breaker policy for MCP stdio extensions.

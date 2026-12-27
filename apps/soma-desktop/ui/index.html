@@ -620,7 +620,7 @@
             </div>
             <div class="standalone-banner" id="engine-standalone-banner">
               <strong id="engine-standalone-title">独立单机模式（可选接入 Axon 算力池）</strong>
-              <span class="standalone-banner-desc">未检测到本机 :4771 守护进程；普通对话、文件读写与工具审批均可独立正常使用。</span>
+              <span class="standalone-banner-desc">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</span>
             </div>
             <div class="engine-grid" id="engine-metrics">
               <div class="metric-card">
@@ -648,9 +648,13 @@
                 <span class="metric-value mono" id="eng-queued">0</span>
               </div>
             </div>
+            <div class="subhead">Mission 编排</div>
+            <div class="jobs-list" id="engine-missions-list">
+              <div class="empty-hint">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</div>
+            </div>
             <div class="subhead">近期任务</div>
             <div class="jobs-list" id="engine-jobs-list">
-              <div class="empty-hint">独立单机模式 · 无需 :4771 即可正常对话与使用工作区工具。</div>
+              <div class="empty-hint">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</div>
             </div>
           </div>
 

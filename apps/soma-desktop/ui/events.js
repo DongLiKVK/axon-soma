@@ -772,6 +772,19 @@
         scheduleRefreshEngine();
         scheduleRefreshCompanionWaiting();
         break;
+      case "engine_mission_updated":
+        UI.appendFeed(
+          "dispatch",
+          `MISSION ${String(ev.action || "update").toUpperCase()} · ${ev.mission_id || "mission"}`,
+          `state=${ev.state || "unknown"}${ev.phase ? ` · phase=${ev.phase}` : ""}`,
+          [`session=${ev.session_id}`]
+        );
+        scheduleRefreshEngine();
+        scheduleRefreshCompanionWaiting();
+        if (ev.needs_action) {
+          showToast(`Mission ${ev.mission_id || ""} 需要澄清或确认`);
+        }
+        break;
       case "session_created":
         scheduleRefreshSessions();
         break;

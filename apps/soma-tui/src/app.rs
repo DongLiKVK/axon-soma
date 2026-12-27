@@ -1209,13 +1209,12 @@ impl AppState {
                 role,
                 max_cost_tier,
                 ..
-            } => {
-                self.push_feed(
-                    FeedKind::Engine,
-                    "AXON-RS DISPATCH",
-                    format!("job={job_id} role={role} tier={max_cost_tier}"),
-                );
-            }
+            } => self.push_feed(
+                FeedKind::Engine,
+                "AXON-RS DISPATCH",
+                format!("job={job_id} role={role} tier={max_cost_tier}"),
+            ),
+            BridgeEvent::EngineMissionUpdated { .. } => {}
             BridgeEvent::ToolCallProposed {
                 call_id,
                 tool_name,
@@ -1309,8 +1308,8 @@ impl AppState {
                         ToolCardStatus::Failed
                     };
                     card.elapsed_ms = card.started_at.map(|t| t.elapsed().as_millis() as u64);
-                    if badge.is_some() {
-                        card.sandbox_badge = badge;
+                    if let Some(badge) = badge {
+                        card.sandbox_badge = Some(badge);
                     }
                     if card.stream_output.is_empty() && !output_preview.is_empty() {
                         card.append_chunk(&output_preview);

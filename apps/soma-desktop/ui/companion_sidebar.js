@@ -920,7 +920,10 @@
       container.replaceChildren();
       if (!ov || !ov.available) {
         container.appendChild(
-          el("div", { className: "empty-hint", text: "独立单机模式（未连接 :4771 算力池）。" })
+          el("div", {
+            className: "empty-hint",
+            text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
+          })
         );
         return 0;
       }
@@ -930,14 +933,42 @@
         : Array.isArray(jobsPayload && jobsPayload.jobs)
           ? jobsPayload.jobs.filter((j) => j.status === "running" || j.status === "queued")
           : [];
+      const missions = Array.isArray(ov.missions) ? ov.missions : [];
+      const activeMissions = missions.filter(
+        (m) =>
+          m.state === "running" ||
+          m.state === "queued" ||
+          m.state === "needs_action" ||
+          Boolean(m.needs_action_reason)
+      );
       const workers = Array.isArray(ov.swarm && ov.swarm.workers) ? ov.swarm.workers : [];
       const needsHumanWorkers = workers.filter((w) => w.state === "needs_human");
 
-      if (!activeJobs.length && !needsHumanWorkers.length) {
+      if (!activeJobs.length && !needsHumanWorkers.length && !activeMissions.length) {
         container.appendChild(
           el("div", { className: "empty-hint", text: "当前无排队或等待人工的异步任务。" })
         );
         return 0;
+      }
+      for (const m of activeMissions) {
+        const needsAction = m.state === "needs_action" || Boolean(m.needs_action_reason);
+        container.appendChild(
+          el("article", { className: `companion-card${needsAction ? " is-waiting" : ""}` }, [
+            el("div", { className: "companion-card-head" }, [
+              el("span", {
+                className: "companion-card-title mono truncate",
+                text: `mission:${m.mission_id || "unknown"}`,
+              }),
+              el("span", {
+                className: `badge ${needsAction ? "badge-amber" : "badge-cyan"}`,
+                text: needsAction ? "需要澄清/确认" : String(m.state || "running"),
+              }),
+            ]),
+            m.needs_action_reason
+              ? el("div", { className: "companion-card-desc", text: String(m.needs_action_reason) })
+              : null,
+          ])
+        );
       }
       for (const w of needsHumanWorkers) {
         container.appendChild(
@@ -962,7 +993,7 @@
           ])
         );
       }
-      return activeJobs.length + needsHumanWorkers.length;
+      return activeJobs.length + needsHumanWorkers.length + activeMissions.length;
     } catch {
       container.replaceChildren(
         el("div", { className: "empty-hint", text: "独立单机模式（未连接 :4771 算力池）。" })

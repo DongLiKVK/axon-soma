@@ -455,6 +455,8 @@ fn standalone_overview(engine_configured: bool) -> EngineOverviewResponse {
         status: None,
         jobs: None,
         swarm: None,
+        require_axon_engine_for_subagents: true,
+        missions: Vec::new(),
     }
 }
 

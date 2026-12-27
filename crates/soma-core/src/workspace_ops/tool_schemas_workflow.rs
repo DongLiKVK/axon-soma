@@ -165,6 +165,102 @@ pub(super) fn workflow_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
         ),
         (
             ToolSchema {
+                name: "axon_mission".to_string(),
+                description: "Orchestrate a multi-step mission on the local Axon compute pool (:4771) with automatic DAG decomposition and dynamic model selection. Supports run, steer, pause, resume, rework, undo, and cancel. Restricted to free_pool by default; never falls back to local in-process subagents.".to_string(),
+                access_mode: ToolAccessMode::Mutating,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["run", "steer", "pause", "resume", "rework", "undo", "cancel"],
+                            "description": "Mission lifecycle action (defaults to 'run')."
+                        },
+                        "prompt": {
+                            "type": "string",
+                            "description": "Goal or steering instruction (required for 'run' and 'steer')."
+                        },
+                        "mission_id": {
+                            "type": "string",
+                            "description": "Target mission ID (required for all actions except 'run')."
+                        },
+                        "focus_files": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "maxItems": 32,
+                            "description": "Optional repo-relative focus file hints (max 32)."
+                        },
+                        "verify_command": {
+                            "type": "string",
+                            "description": "Optional verification command for the mission."
+                        },
+                        "clarification_reply": {
+                            "type": "string",
+                            "description": "User reply when resuming a mission waiting for clarification."
+                        },
+                        "approval": {
+                            "type": "string",
+                            "enum": ["once", "today", "deny"],
+                            "description": "Approval decision when responding to needs_action."
+                        },
+                        "steer_mode": {
+                            "type": "string",
+                            "enum": ["amend", "restart"],
+                            "description": "Steering mode for action='steer' (default 'amend')."
+                        },
+                        "max_cost_tier": {
+                            "type": "string",
+                            "description": "Maximum allowed cost tier (defaults to 'free_pool'; paid tiers are blocked)."
+                        },
+                        "workspace_key": {
+                            "type": "string",
+                            "description": "Optional absolute repository root path (defaults to active workspace)."
+                        }
+                    }
+                }),
+                idempotent: false,
+            },
+            vec![
+                "mission".to_string(),
+                "orchestrate".to_string(),
+                "subagent".to_string(),
+                "axon".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
+                name: "axon_mission_watch".to_string(),
+                description: "Wait via Condvar wakeup on Axon (:4771) until a mission reaches needs_action, a terminal state (completed/failed/cancelled), or timeout_ms elapses.".to_string(),
+                access_mode: ToolAccessMode::ReadOnly,
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["mission_id"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "mission_id": {
+                            "type": "string",
+                            "description": "Mission ID returned by axon_mission."
+                        },
+                        "timeout_ms": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 120000,
+                            "description": "Maximum wait duration in milliseconds (default 30000, max 120000)."
+                        }
+                    }
+                }),
+                idempotent: true,
+            },
+            vec![
+                "mission".to_string(),
+                "watch".to_string(),
+                "wait".to_string(),
+                "axon".to_string(),
+            ],
+        ),
+        (
+            ToolSchema {
                 name: "glob_files".to_string(),
                 description: "Find by glob.".to_string(),
                 access_mode: ToolAccessMode::ReadOnly,

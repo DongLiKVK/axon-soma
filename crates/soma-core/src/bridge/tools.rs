@@ -719,15 +719,14 @@ impl SessionBridge {
             "lsp_diagnostics" | "lsp_definition" | "lsp_references" => Some(
                 exec_lsp_tool_blocking(self.lsp.as_ref(), &call.tool_name, &call.arguments),
             ),
-            "delegate_subagent" | "subagent_status" | "wait_subagent" | "review_subagent_diff" => {
+            name if super::swarm_engine::is_async_subagent_tool_name(name) => {
                 Some(Ok(ToolExecutionOutput {
                     ok: false,
                     output_preview: String::new(),
                     offloaded_handle: None,
                     unified_diff: None,
                     error: Some(format!(
-                        "tool '{}' requires async execution via invoke_tool_async",
-                        call.tool_name
+                        "tool '{name}' requires async execution via invoke_tool_async"
                     )),
                     duration_ms: 0,
                     sandbox_probe: None,
@@ -1773,16 +1772,12 @@ pub(super) fn is_session_builtin_tool(tool_name: &str) -> bool {
             | "submit_plan"
             | "plan_validate_dag"
             | "race_worktree_candidates"
-            | "delegate_subagent"
-            | "subagent_status"
-            | "wait_subagent"
-            | "review_subagent_diff"
             | "load_skill"
             | "web_fetch"
             | "start_background_command"
             | "background_command_status"
             | "stop_background_command"
-    )
+    ) || super::swarm_engine::is_async_subagent_tool_name(tool_name)
 }
 
 fn parse_race_worktree_request(

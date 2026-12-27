@@ -168,8 +168,9 @@ fn build_backend(cli: &Cli) -> Result<(DesktopBackend, u16), Box<dyn std::error:
         gateway: None,
         engine,
         budget_limits: BudgetLimits::default(),
-    })?
-    .into_shared();
+    })?;
+    bridge.set_require_axon_engine_for_subagents(true);
+    let bridge = bridge.into_shared();
     let port = cli.port.unwrap_or(DEFAULT_BRIDGE_PORT);
     Ok((DesktopBackend::Embedded(bridge), port))
 }
@@ -191,8 +192,9 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         gateway: None,
         engine,
         budget_limits: BudgetLimits::default(),
-    })?
-    .into_shared();
+    })?;
+    bridge.set_require_axon_engine_for_subagents(true);
+    let bridge = bridge.into_shared();
     let mut rx = bridge.subscribe();
 
     let spawner: Arc<dyn TuiSpawner> = Arc::new(DryRunTuiSpawner);
@@ -444,5 +446,36 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "runtime drop must not hang on blocked stdin thread"
         );
+    }
+
+    #[test]
+    fn build_backend_enforces_axon_only_subagents_even_with_no_engine() {
+        let tmp = std::env::temp_dir().join(format!("axon-soma-axon-only-{}", now_ms()));
+        for no_engine in [false, true] {
+            let cli = Cli {
+                host: DEFAULT_BRIDGE_HOST.to_string(),
+                port: Some(0),
+                bridge_url: None,
+                engine_url: DEFAULT_AXON_ENGINE_URL.to_string(),
+                no_engine,
+                data_dir: tmp.join(if no_engine { "no-eng" } else { "with-eng" }),
+                workspace: Some(tmp.clone()),
+                session: "default".to_string(),
+                no_launch: true,
+                auto_exit: true,
+                check: false,
+            };
+            let (backend, _) = build_backend(&cli).expect("build_backend");
+            match backend {
+                DesktopBackend::Embedded(bridge) => {
+                    assert!(
+                        bridge.require_axon_engine_for_subagents(),
+                        "expected Axon-only subagent enforcement for no_engine={no_engine}"
+                    );
+                }
+                DesktopBackend::Attached { .. } => panic!("expected embedded backend"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

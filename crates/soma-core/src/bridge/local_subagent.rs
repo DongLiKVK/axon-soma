@@ -775,14 +775,9 @@ fn build_child_rules(
 ) -> WorkspacePermissionRules {
     let mut rules = parent_rules.clone();
     // Defense-in-depth against recursive subagent spawning.
-    for tool in [
-        "delegate_subagent",
-        "wait_subagent",
-        "subagent_status",
-        "review_subagent_diff",
-    ] {
+    for tool in super::swarm_engine::ASYNC_SUBAGENT_TOOL_NAMES {
         if !rules.deny_tools.iter().any(|t| t == tool) {
-            rules.deny_tools.push(tool.to_string());
+            rules.deny_tools.push((*tool).to_string());
         }
     }
     if role == "writer" {
@@ -1042,8 +1037,5 @@ impl SessionBridge {
 
 #[allow(dead_code)]
 pub(super) fn is_subagent_tool_call(call: &ToolCallRequest) -> bool {
-    matches!(
-        call.tool_name.as_str(),
-        "delegate_subagent" | "wait_subagent" | "subagent_status" | "review_subagent_diff"
-    )
+    super::swarm_engine::is_async_subagent_tool_name(&call.tool_name)
 }

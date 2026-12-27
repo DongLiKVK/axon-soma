@@ -119,6 +119,8 @@ impl LocalWorkspaceOps {
             | "subagent_status"
             | "wait_subagent"
             | "review_subagent_diff"
+            | "axon_mission"
+            | "axon_mission_watch"
             | "load_skill"
             | "web_fetch"
             | "start_background_command"

@@ -25,6 +25,10 @@ pub struct EngineOverviewResponse {
     pub jobs: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<serde_json::Value>,
+    #[serde(default)]
+    pub require_axon_engine_for_subagents: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missions: Vec<crate::AxonMissionSnapshot>,
 }
 
 /// Redacted core diagnostics snapshot returned by `GET /v1/diagnostics`.
@@ -101,6 +105,8 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandCatalogItem> {
 impl SessionBridge {
     /// Collects a calm, never-failing overview of the optional Axon compute pool.
     pub async fn engine_overview(&self) -> EngineOverviewResponse {
+        let require_axon = self.require_axon_engine_for_subagents();
+        let missions = self.list_tracked_missions();
         let standalone = |engine_configured: bool| EngineOverviewResponse {
             available: false,
             mode: "standalone".to_string(),
@@ -109,6 +115,8 @@ impl SessionBridge {
             status: None,
             jobs: None,
             swarm: None,
+            require_axon_engine_for_subagents: require_axon,
+            missions: missions.clone(),
         };
         if !self.has_engine() {
             return standalone(false);
@@ -152,6 +160,8 @@ impl SessionBridge {
             status: serde_json::to_value(status).ok(),
             jobs,
             swarm,
+            require_axon_engine_for_subagents: require_axon,
+            missions,
         }
     }
 

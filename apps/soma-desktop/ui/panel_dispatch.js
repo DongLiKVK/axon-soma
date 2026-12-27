@@ -28,10 +28,11 @@
         jobsContainer.replaceChildren(
           el("div", {
             className: "empty-hint",
-            text: "独立单机模式 · 无需 :4771 即可正常对话与使用工作区工具。",
+            text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
           })
         );
       }
+      renderEngineMissions([], false);
       renderSwarmProjection({
         workers: [],
         needs_human_count: 0,
@@ -99,6 +100,7 @@
         }
       }
 
+      renderEngineMissions(Array.isArray(ov.missions) ? ov.missions : [], true);
       if (ov.swarm) {
         renderSwarmProjection(ov.swarm);
       }
@@ -492,8 +494,64 @@
   }
 
 
+  function renderEngineMissions(missions, engineOnline) {
+    const list = $("engine-missions-list");
+    if (!list) return;
+    list.replaceChildren();
+    const items = Array.isArray(missions) ? missions : [];
+    if (!engineOnline && !items.length) {
+      list.appendChild(
+        el("div", {
+          className: "empty-hint",
+          text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
+        })
+      );
+      return;
+    }
+    if (!items.length) {
+      list.appendChild(el("div", { className: "empty-hint", text: "当前无活跃 Mission 编排。" }));
+      return;
+    }
+    for (const m of items.slice(0, 8)) {
+      const id = String(m.mission_id || m.missionId || "mission");
+      const st = String(m.state || "unknown");
+      const phase = m.phase ? String(m.phase) : "";
+      const jobCount = Array.isArray(m.job_ids || m.jobIds) ? (m.job_ids || m.jobIds).length : 0;
+      const reason = m.needs_action_reason || m.needsActionReason || "";
+      const needsAction = st === "needs_action" || Boolean(reason);
+      const badgeCls = needsAction
+        ? "badge-amber"
+        : st === "completed"
+          ? "badge-emerald"
+          : st === "failed" || st === "cancelled"
+            ? "badge-rose"
+            : st === "running"
+              ? "badge-cyan"
+              : "badge-subtle";
+      const badgeText = needsAction ? "需要澄清/确认" : phase ? `${st} · ${phase}` : st;
+      const children = [
+        el("div", { className: "card-head-inline" }, [
+          el("span", { className: "mono", text: id.slice(0, 22) }),
+          el("span", { className: `badge ${badgeCls}`, text: badgeText }),
+        ]),
+        el("div", { className: "mono", text: `subtasks: ${jobCount}` }),
+      ];
+      if (reason) {
+        children.push(el("div", { className: "ext-diag", text: `待处理: ${String(reason)}` }));
+      }
+      list.appendChild(
+        el(
+          "article",
+          { className: `swarm-worker-card${needsAction ? " swarm-state-needs-human" : ""}` },
+          children
+        )
+      );
+    }
+  }
+
   Object.assign(UI, {
     refreshEngine,
+    renderEngineMissions,
     refreshHealthySlots,
     renderHealthySlots,
     refreshLatestRace,

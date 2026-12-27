@@ -898,6 +898,27 @@ pub async fn route_bridge_request(
             Ok(projection) => json_response(StatusCode::OK, &projection),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "engine", "missions"]) => {
+            json_response(StatusCode::OK, &bridge.list_tracked_missions())
+        }
+        (Method::POST, ["v1", "engine", "mission"]) => {
+            match read_json::<serde_json::Value>(req).await {
+                Ok(body) => match bridge.engine_mission_http(&body).await {
+                    Ok(snap) => json_response(StatusCode::OK, &snap),
+                    Err(err) => error_response(err),
+                },
+                Err(err) => error_response(err),
+            }
+        }
+        (Method::GET, ["v1", "engine", "mission", mission_id]) => {
+            match bridge
+                .engine_mission_watch_http(mission_id, &query_str)
+                .await
+            {
+                Ok(snap) => json_response(StatusCode::OK, &snap),
+                Err(err) => error_response(err),
+            }
+        }
         (Method::GET, ["v1", "engine", "healthy-slots"]) => {
             let (role, task_profile) = parse_healthy_slots_query(&query_str);
             let resp = bridge

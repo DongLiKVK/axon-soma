@@ -15,12 +15,11 @@ use crate::SomaError;
 use crate::engine::{
     AxonApplyBatchRequest, AxonApplyBatchResult, AxonDispatchParams, AxonDispatchReceipt,
     AxonEngineAvailability, AxonEngineConfig, AxonEngineDegradeMode, AxonEngineHealth,
-    AxonEngineStatus, AxonMissionAction, AxonMissionRequest, AxonMissionSnapshot,
-    AxonPoolRaceHints, AxonRaceOutcome, AxonSteerMode, AxonWaitMode, AxonWaitResult,
+    AxonEngineStatus, AxonPoolRaceHints, AxonRaceOutcome, AxonWaitMode, AxonWaitResult,
     FREE_POOL_COST_TIER, GuardedDispatchOutcome, SubagentBudgetGuard, SubagentDispatchProposal,
     SubagentGateDecision, SwarmProjection, SwarmWorkerState, is_free_pool_tier,
-    parse_apply_batch_result, parse_dispatch_receipt, parse_mission_snapshot, parse_wait_result,
-    project_swarm_state, swarm_job_id, validate_pool_race_hints, validate_safe_engine_id,
+    parse_apply_batch_result, parse_dispatch_receipt, parse_wait_result, project_swarm_state,
+    swarm_job_id, validate_pool_race_hints, validate_safe_engine_id,
 };
 
 /// Pure-Rust HTTP/1.1 + MCP client connecting `soma-core` directly to `axon-rs` (4771).
@@ -160,6 +159,16 @@ impl AxonEngineClient {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, SomaError> {
+        self.call_mcp_tool_with_timeout(tool_name, arguments, self.config.timeout_ms)
+            .await
+    }
+
+    pub(super) async fn call_mcp_tool_with_timeout(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, SomaError> {
         let rpc_req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -171,7 +180,9 @@ impl AxonEngineClient {
         });
         let body = serde_json::to_vec(&rpc_req)
             .map_err(|err| SomaError::Serialization(err.to_string()))?;
-        let (status, bytes) = self.http_request(Method::POST, "/mcp", Some(body)).await?;
+        let (status, bytes) = self
+            .http_request_with_timeout(Method::POST, "/mcp", Some(body), timeout_ms)
+            .await?;
         let rpc: serde_json::Value = decode_json_response(status, &bytes, "axon-rs /mcp")?;
 
         if let Some(err) = rpc.get("error") {
@@ -585,130 +596,22 @@ impl AxonEngineClient {
         }
     }
 
-    /// Submits an end-to-end mission via `axon_mission`.
-    pub async fn dispatch_mission(
-        &self,
-        goal: &str,
-        workspace_key: &str,
-        max_cost_tier: &str,
-    ) -> Result<serde_json::Value, SomaError> {
-        self.call_mcp_tool(
-            "axon_mission",
-            serde_json::json!({
-                "goal": goal,
-                "workspaceKey": workspace_key,
-                "maxCostTier": max_cost_tier,
-            }),
-        )
-        .await
-    }
-
-    /// Submits a typed Stage-2 mission (`POST /api/mission`, `action: "run"`).
-    pub async fn submit_mission(
-        &self,
-        goal: &str,
-        workspace_key: Option<&str>,
-        max_cost_tier: Option<&str>,
-        pool_hints: Option<AxonPoolRaceHints>,
-    ) -> Result<AxonMissionSnapshot, SomaError> {
-        let tier = max_cost_tier
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(FREE_POOL_COST_TIER);
-        if let Some(hints) = &pool_hints {
-            let race_or_hedge =
-                hints.race.is_some_and(|r| r > 1) || hints.hedge_after_ms.is_some_and(|ms| ms > 0);
-            if race_or_hedge {
-                validate_pool_race_hints(hints, tier)?;
-            } else {
-                validate_pool_race_hints(hints, FREE_POOL_COST_TIER)?;
-            }
-        }
-        let req = AxonMissionRequest {
-            action: AxonMissionAction::Run,
-            mission_id: None,
-            goal: Some(goal.to_string()),
-            instruction: None,
-            steer_mode: None,
-            workspace_key: workspace_key.map(str::to_string),
-            max_cost_tier: Some(tier.to_string()),
-            pool_hints,
-        };
-        let raw = self.mission(&req).await?;
-        Ok(parse_mission_snapshot(raw))
-    }
-
-    /// Fetches the current snapshot of a Stage-2 mission (`GET /api/mission/{mission_id}`).
-    pub async fn mission_status(&self, mission_id: &str) -> Result<AxonMissionSnapshot, SomaError> {
-        let raw = self.mission_watch(mission_id).await?;
-        Ok(parse_mission_snapshot(raw))
-    }
-
-    /// Steers an active Stage-2 mission (`POST /api/mission`, `action: "steer"`).
-    pub async fn steer_mission(
-        &self,
-        mission_id: &str,
-        instruction: &str,
-        steer_mode: AxonSteerMode,
-    ) -> Result<AxonMissionSnapshot, SomaError> {
-        let req = AxonMissionRequest {
-            action: AxonMissionAction::Steer,
-            mission_id: Some(mission_id.to_string()),
-            goal: None,
-            instruction: Some(instruction.to_string()),
-            steer_mode: Some(steer_mode),
-            workspace_key: None,
-            max_cost_tier: None,
-            pool_hints: None,
-        };
-        let raw = self.mission(&req).await?;
-        Ok(parse_mission_snapshot(raw))
-    }
-
-    /// Cancels an active Stage-2 mission (`POST /api/mission`, `action: "cancel"`).
-    pub async fn cancel_mission(
-        &self,
-        mission_id: &str,
-        reason: Option<&str>,
-    ) -> Result<AxonMissionSnapshot, SomaError> {
-        let req = AxonMissionRequest {
-            action: AxonMissionAction::Cancel,
-            mission_id: Some(mission_id.to_string()),
-            goal: None,
-            instruction: reason.map(str::to_string),
-            steer_mode: None,
-            workspace_key: None,
-            max_cost_tier: None,
-            pool_hints: None,
-        };
-        let raw = self.mission(&req).await?;
-        Ok(parse_mission_snapshot(raw))
-    }
-
-    /// Sends a strongly typed Stage-2 mission control request to `POST /api/mission`.
-    pub async fn mission(&self, req: &AxonMissionRequest) -> Result<serde_json::Value, SomaError> {
-        req.validate()?;
-        let body =
-            serde_json::to_vec(req).map_err(|err| SomaError::Serialization(err.to_string()))?;
-        let (status, bytes) = self
-            .http_request(Method::POST, "/api/mission", Some(body))
-            .await?;
-        decode_json_response(status, &bytes, "axon-rs /api/mission")
-    }
-
-    /// Watches a Stage-2 mission snapshot via `GET /api/mission/{mission_id}`.
-    pub async fn mission_watch(&self, mission_id: &str) -> Result<serde_json::Value, SomaError> {
-        let trimmed = validate_safe_engine_id(mission_id, "mission_id")?;
-        let path = format!("/api/mission/{trimmed}");
-        let (status, bytes) = self.http_request(Method::GET, &path, None).await?;
-        decode_json_response(status, &bytes, "axon-rs /api/mission/{id}")
-    }
-
-    async fn http_request(
+    pub(super) async fn http_request(
         &self,
         method: Method,
         path: &str,
         json_body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, Bytes), SomaError> {
+        self.http_request_with_timeout(method, path, json_body, self.config.timeout_ms)
+            .await
+    }
+
+    pub(super) async fn http_request_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        timeout_ms: u64,
     ) -> Result<(StatusCode, Bytes), SomaError> {
         let host = self
             .base_url
@@ -718,7 +621,7 @@ impl AxonEngineClient {
         let port = self.base_url.port_or_known_default().unwrap_or(4771);
         let connect_host = host.trim_matches(['[', ']']).to_string();
         let host_header = format!("{host}:{port}");
-        let deadline = Duration::from_millis(self.config.timeout_ms);
+        let deadline = Duration::from_millis(timeout_ms);
 
         let mut builder = Request::builder()
             .method(method)
@@ -773,8 +676,7 @@ impl AxonEngineClient {
         .await
         .map_err(|_| {
             SomaError::Io(format!(
-                "axon-rs engine request timed out after {}ms",
-                self.config.timeout_ms
+                "axon-rs engine request timed out after {timeout_ms}ms"
             ))
         })?
     }
@@ -815,7 +717,7 @@ fn find_raw_job_entry(raw: &Value, job_id: &str) -> Option<Value> {
     None
 }
 
-fn decode_json_response<T: serde::de::DeserializeOwned>(
+pub(super) fn decode_json_response<T: serde::de::DeserializeOwned>(
     status: StatusCode,
     bytes: &[u8],
     label: &str,

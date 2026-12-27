@@ -1,9 +1,6 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use axon_protocol::ToolCallRequest;
-
 use super::super::SessionBridge;
 use super::super::{MAX_SUBAGENT_DEPTH, SubagentExecutionMode, TrackedSubagentJob};
+use super::mission_tool::tool_err;
 use crate::{AxonDispatchParams, SomaError, ToolExecutionOutput};
 
 type BoxedToolExecFuture<'a> = std::pin::Pin<
@@ -31,7 +28,7 @@ impl SessionBridge {
     pub(in crate::bridge) fn execute_async_subagent_tool<'a>(
         &'a self,
         session_id: &'a str,
-        call: &'a ToolCallRequest,
+        call: &'a axon_protocol::ToolCallRequest,
     ) -> Option<BoxedToolExecFuture<'a>> {
         match call.tool_name.as_str() {
             "delegate_subagent" => Some(Box::pin(
@@ -46,6 +43,12 @@ impl SessionBridge {
             "review_subagent_diff" => Some(Box::pin(
                 self.exec_review_subagent_diff(session_id, &call.arguments),
             )),
+            "axon_mission" => Some(Box::pin(
+                self.exec_axon_mission(session_id, &call.arguments),
+            )),
+            "axon_mission_watch" => Some(Box::pin(
+                self.exec_axon_mission_watch(session_id, &call.arguments),
+            )),
             _ => None,
         }
     }
@@ -57,18 +60,9 @@ impl SessionBridge {
     ) -> Result<ToolExecutionOutput, SomaError> {
         // Hard anti-recursion gate: subagents may never spawn nested subagents.
         if self.subagent_depth >= MAX_SUBAGENT_DEPTH {
-            return Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some(format!(
-                    "recursive subagent delegation forbidden (max_depth={})",
-                    MAX_SUBAGENT_DEPTH
-                )),
-                duration_ms: 0,
-                sandbox_probe: None,
-            });
+            return Ok(tool_err(format!(
+                "recursive subagent delegation forbidden (max_depth={MAX_SUBAGENT_DEPTH})"
+            )));
         }
         let prompt = args
             .get("prompt")
@@ -76,15 +70,7 @@ impl SessionBridge {
             .map(str::trim)
             .unwrap_or("");
         if prompt.is_empty() {
-            return Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some("delegate_subagent requires non-empty 'prompt'".to_string()),
-                duration_ms: 0,
-                sandbox_probe: None,
-            });
+            return Ok(tool_err("delegate_subagent requires non-empty 'prompt'"));
         }
         let role = args
             .get("role")
@@ -93,17 +79,9 @@ impl SessionBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or("readonly");
         if role != "readonly" && role != "writer" {
-            return Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some(format!(
-                    "invalid role '{role}'; expected 'readonly' or 'writer'"
-                )),
-                duration_ms: 0,
-                sandbox_probe: None,
-            });
+            return Ok(tool_err(format!(
+                "invalid role '{role}'; expected 'readonly' or 'writer'"
+            )));
         }
         let max_cost_tier = args
             .get("max_cost_tier")
@@ -112,18 +90,9 @@ impl SessionBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or("free_pool");
         if max_cost_tier != "free_pool" {
-            return Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some(
-                    "paid cost tiers are blocked by default; only 'free_pool' is permitted"
-                        .to_string(),
-                ),
-                duration_ms: 0,
-                sandbox_probe: None,
-            });
+            return Ok(tool_err(
+                "paid cost tiers are blocked by default; only 'free_pool' is permitted",
+            ));
         }
         let owned_files: Vec<String> = args
             .get("owned_files")
@@ -137,17 +106,9 @@ impl SessionBridge {
             })
             .unwrap_or_default();
         if role == "writer" && (owned_files.is_empty() || owned_files.len() > 32) {
-            return Ok(ToolExecutionOutput {
-                ok: false,
-                output_preview: String::new(),
-                offloaded_handle: None,
-                unified_diff: None,
-                error: Some(
-                    "writer subagent requires 1..=32 non-empty owned_files entries".to_string(),
-                ),
-                duration_ms: 0,
-                sandbox_probe: None,
-            });
+            return Ok(tool_err(
+                "writer subagent requires 1..=32 non-empty owned_files entries",
+            ));
         }
         let workspace_key = args
             .get("workspace_key")
@@ -202,9 +163,22 @@ impl SessionBridge {
             });
         }
 
+        let require_axon = self.require_axon_engine_for_subagents();
+        if self.engine.is_none() && require_axon {
+            self.subagent_guard.write().record_failure(
+                1,
+                0,
+                0,
+                Some("axon_engine_not_configured".to_string()),
+            );
+            return Ok(tool_err(
+                "delegate_subagent requires an active Axon compute engine (:4771); local in-process fallback is disabled. Start/connect Axon :4771 and retry.",
+            ));
+        }
+
         // Dual-mode selection: attempt :4771 directly when configured (avoids an extra probe RTT
-        // and preserves /mcp-only mock compatibility). Fall back seamlessly to a local in-process
-        // subagent when :4771 is disabled, offline, or rejects dispatch (e.g. no free slots).
+        // and preserves /mcp-only mock compatibility). When `require_axon` is false, fall back
+        // seamlessly to a local in-process subagent if :4771 is disabled, offline, or rejects dispatch.
         if self.engine.is_some() {
             let (isolation, keep_worktree) = if role == "writer" {
                 (Some("worktree".to_string()), Some(true))
@@ -274,12 +248,12 @@ impl SessionBridge {
                         output_text: None,
                         error: None,
                         total_tokens: 0,
-                        created_at_ms: SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
+                        created_at_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis() as u64),
                         finished_at_ms: is_terminal.then(|| {
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(0, |d| d.as_millis() as u64)
                         }),
                         stop_hook_fired: false,
@@ -305,7 +279,15 @@ impl SessionBridge {
                         sandbox_probe: None,
                     });
                 }
-                Err(_) => {
+                Err(err) => {
+                    if require_axon {
+                        self.subagent_guard
+                            .write()
+                            .record_failure(1, 0, 0, Some(err.to_string()));
+                        return Ok(tool_err(format!(
+                            "delegate_subagent failed on Axon compute engine (:4771); local in-process fallback is disabled: {err}"
+                        )));
+                    }
                     // Fall through cleanly to local in-process subagent (slot stays acquired).
                 }
             }

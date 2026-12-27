@@ -65,6 +65,20 @@
     getEngineStatus: () => requestJson("GET", "/v1/engine/status"),
     getEngineJobs: () => requestJson("GET", "/v1/engine/jobs"),
     getSwarmProjection: () => requestJson("GET", "/v1/engine/swarm"),
+    listEngineMissions: () => requestJson("GET", "/v1/engine/missions"),
+    controlEngineMission: (payload) => requestJson("POST", "/v1/engine/mission", payload),
+    watchEngineMission: (missionId, sessionId, timeoutMs) => {
+      const params = new URLSearchParams();
+      if (sessionId) params.set("session_id", String(sessionId));
+      if (timeoutMs !== undefined && timeoutMs !== null) {
+        params.set("timeout_ms", String(timeoutMs));
+      }
+      const qs = params.toString();
+      return requestJson(
+        "GET",
+        `/v1/engine/mission/${encodeURIComponent(missionId)}${qs ? `?${qs}` : ""}`
+      );
+    },
     listSubagents: () => requestJson("GET", "/v1/subagents"),
     getHealthySlots: (role, taskProfile) => {
       const params = new URLSearchParams();

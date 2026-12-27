@@ -1,11 +1,13 @@
 mod budget_guard;
 mod client;
+mod mission_mcp;
 mod swarm;
 mod types;
 pub mod v022_bridge;
 
 pub use budget_guard::*;
 pub use client::*;
+pub use mission_mcp::*;
 pub use swarm::*;
 pub use types::*;
 pub use v022_bridge::*;

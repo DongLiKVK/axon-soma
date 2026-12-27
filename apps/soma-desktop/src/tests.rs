@@ -1215,6 +1215,18 @@ async fn standalone_engine_overview_and_redacted_diagnostics_endpoints() {
     assert_eq!(ov["available"], false);
     assert_eq!(ov["mode"], "standalone");
     assert_eq!(ov["label"], crate::STANDALONE_POOL_LABEL);
+    bridge.set_require_axon_engine_for_subagents(true);
+    let (st_ao, _, ov_ao_bytes) =
+        send_http(addr, Method::GET, "/desktop/engine-overview", None).await;
+    assert_eq!(st_ao, StatusCode::OK);
+    let ov_ao: serde_json::Value = serde_json::from_slice(&ov_ao_bytes).expect("parse overview ao");
+    assert_eq!(ov_ao["require_axon_engine_for_subagents"], true);
+    let (st_m, _, m_bytes) = send_http(addr, Method::GET, "/v1/engine/missions", None).await;
+    assert_eq!(st_m, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&m_bytes).expect("parse missions"),
+        serde_json::json!([])
+    );
 
     // 2. Configure gateway with a private IP + secret token to verify diagnostics redaction
     let fake_key = format!("{}{}", concat!("sk", "-"), "secret1234567890abcdef");

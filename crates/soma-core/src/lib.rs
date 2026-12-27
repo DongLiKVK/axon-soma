@@ -419,6 +419,15 @@ pub enum BridgeEvent {
         role: String,
         max_cost_tier: String,
     },
+    EngineMissionUpdated {
+        session_id: String,
+        mission_id: String,
+        action: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
+        needs_action: bool,
+    },
     ToolCallProposed {
         session_id: String,
         call_id: String,
@@ -568,6 +577,7 @@ impl BridgeEvent {
             | Self::TurnFailed { session_id, .. }
             | Self::ToolOutputDelta { session_id, .. }
             | Self::EngineDispatched { session_id, .. }
+            | Self::EngineMissionUpdated { session_id, .. }
             | Self::ToolCallProposed { session_id, .. }
             | Self::ApprovalRequested { session_id, .. }
             | Self::ApprovalResolved { session_id, .. }
