@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::hardening::{
-    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
-    parse_optional_u64, parse_tool_arguments_object, validate_inline_image_attachments,
+    MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value, parse_optional_u64,
+    parse_tool_arguments_object, validate_inline_image_attachments,
 };
+use crate::model_limits::{SseAttempt, adapt_max_tokens_on_400, resolve_max_output_tokens};
 use crate::{
-    CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, SseDecoder, extract_retry_after,
-    http_status_error, is_retryable_error, is_retryable_status, preserve_tools_append_only,
-    sleep_with_cancel,
+    CancelToken, GatewayClient, GatewayError, OpenAiStreamDelta, SseDecoder,
+    preserve_tools_append_only, sleep_with_cancel,
 };
 
 #[derive(Debug, Default)]
@@ -51,18 +51,25 @@ impl GatewayClient {
         req.plan.validate_tools()?;
         validate_inline_image_attachments(&req.plan)?;
 
-        let payload = build_gemini_payload(req);
-        let body_bytes = Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
-            GatewayError::Decode(format!("failed to serialize Gemini request: {err}"))
-        })?);
-
-        let suffix = gemini_stream_suffix(self.base_url.path(), &req.model);
-        let url = self.endpoint_url(&suffix, Some(("alt", "sse")))?;
+        let mut current_max =
+            resolve_max_output_tokens(&self.config.endpoint_url, &req.model, req.max_output_tokens);
+        let serialize = |max_tok: u64| -> Result<Bytes, GatewayError> {
+            let p = build_gemini_payload(req, max_tok);
+            serde_json::to_vec(&p).map(Bytes::from).map_err(|e| {
+                GatewayError::Decode(format!("failed to serialize Gemini request: {e}"))
+            })
+        };
+        let mut body_bytes = serialize(current_max)?;
+        let url = self.endpoint_url(
+            &gemini_stream_suffix(self.base_url.path(), &req.model),
+            Some(("alt", "sse")),
+        )?;
         let max_attempts = self.retry_policy.max_retries.saturating_add(1);
         let seed = req.request_id.as_u128() as u64;
         let deadline = Duration::from_millis(self.config.timeout_ms);
+        let (mut attempt, mut adapt_retries) = (0usize, 0usize);
 
-        for attempt in 0..max_attempts {
+        while attempt < max_attempts {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GatewayError::Cancelled);
             }
@@ -74,44 +81,33 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-
-            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(active) => active.into_parts(),
-                Err(err) => {
-                    if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                        let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                        sleep_with_cancel(delay, cancel).await?;
-                        continue;
+            let (resp, _conn_guard) = match self
+                .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
+                    if let Some(cap) = adapt_max_tokens_on_400(
+                        &self.config.endpoint_url,
+                        &req.model,
+                        http::StatusCode::BAD_REQUEST,
+                        b,
+                        current_max,
+                        &mut adapt_retries,
+                    ) {
+                        current_max = cap;
+                        return serialize(current_max).map(Some);
                     }
-                    return Err(err);
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after = extract_retry_after(&resp);
-                let bytes = match self
-                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                            sleep_with_cancel(delay, cancel).await?;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-                let err = http_status_error(status, &bytes);
-                if attempt + 1 < max_attempts && is_retryable_status(status) {
-                    let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                    sleep_with_cancel(delay, cancel).await?;
+                    Ok(None)
+                })
+                .await?
+            {
+                SseAttempt::Ok(active) => active.into_parts(),
+                SseAttempt::RetryNow(new_body) => {
+                    body_bytes = new_body;
                     continue;
                 }
-                return Err(err);
-            }
+                SseAttempt::RetryNextAttempt => {
+                    attempt += 1;
+                    continue;
+                }
+            };
 
             let mut body_stream = resp.into_body();
             let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
@@ -176,6 +172,7 @@ impl GatewayClient {
             }
 
             if retry_stream {
+                attempt += 1;
                 continue;
             }
 
@@ -225,7 +222,7 @@ fn gemini_stream_suffix(base_path: &str, model: &str) -> String {
     }
 }
 
-pub(crate) fn build_gemini_payload(req: &GatewayRequest) -> Value {
+pub(crate) fn build_gemini_payload(req: &GatewayRequest, max_output_tokens: u64) -> Value {
     let all_segments: Vec<CanonicalSegment> = req
         .plan
         .stable_prefix_segments
@@ -358,9 +355,7 @@ pub(crate) fn build_gemini_payload(req: &GatewayRequest) -> Value {
     }
 
     let mut gen_cfg = serde_json::Map::new();
-    if let Some(max_out) = req.max_output_tokens {
-        gen_cfg.insert("maxOutputTokens".to_string(), json!(max_out));
-    }
+    gen_cfg.insert("maxOutputTokens".to_string(), json!(max_output_tokens));
     if let Some(temp) = req.temperature {
         gen_cfg.insert("temperature".to_string(), json!(temp));
     }

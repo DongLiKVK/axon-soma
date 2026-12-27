@@ -15,13 +15,17 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::hardening::{
-    MAX_ERROR_BODY_BYTES, MAX_TOOL_CALL_INDEX, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum,
-    canonicalize_json_value, parse_nested_u64, parse_optional_u64, parse_tool_arguments_object,
-    parse_tool_index, validate_inline_image_attachments,
+    MAX_TOOL_CALL_INDEX, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
+    parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
+    validate_inline_image_attachments,
+};
+use crate::model_limits::{
+    SseAttempt, adapt_max_tokens_on_400, is_max_tokens_param_unsupported,
+    resolve_max_output_tokens, uses_max_completion_tokens,
 };
 use crate::{
-    CancelToken, GatewayClient, GatewayError, SseDecoder, extract_retry_after, http_status_error,
-    is_retryable_error, is_retryable_status, preserve_tools_append_only, sleep_with_cancel,
+    CancelToken, GatewayClient, GatewayError, SseDecoder, preserve_tools_append_only,
+    sleep_with_cancel,
 };
 
 /// Derives a deterministic OpenAI `prompt_cache_key` from `plan.session_id` and the first
@@ -134,6 +138,8 @@ struct OpenAiChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
@@ -223,42 +229,46 @@ impl GatewayClient {
         }
         req.plan.validate_tools()?;
         validate_inline_image_attachments(&req.plan)?;
-        let messages = build_openai_messages(
-            &req.plan.stable_prefix_segments,
-            &req.plan.dynamic_suffix_segments,
-        );
-        let tools = build_openai_tools(&req.plan.active_tools);
-        let payload = OpenAiChatRequest {
-            model: &req.model,
-            messages,
-            tools,
-            stream: true,
-            stream_options: OpenAiStreamOptions {
-                include_usage: true,
-            },
-            max_tokens: req.max_output_tokens,
-            temperature: req.temperature,
-            reasoning_effort: req
-                .reasoning_effort
-                .as_deref()
-                .filter(|s| !s.trim().is_empty()),
-            prompt_cache_key: self
-                .prompt_cache_key_enabled
-                .then(|| derive_prompt_cache_key(&req.plan))
-                .flatten(),
+        let mut current_max =
+            resolve_max_output_tokens(&self.config.endpoint_url, &req.model, req.max_output_tokens);
+        let mut use_completion_field = uses_max_completion_tokens(&req.model);
+        let mut flipped_completion_field = false;
+        let serialize = |max_tok: u64, completion: bool| -> Result<Bytes, GatewayError> {
+            let p = OpenAiChatRequest {
+                model: &req.model,
+                messages: build_openai_messages(
+                    &req.plan.stable_prefix_segments,
+                    &req.plan.dynamic_suffix_segments,
+                ),
+                tools: build_openai_tools(&req.plan.active_tools),
+                stream: true,
+                stream_options: OpenAiStreamOptions {
+                    include_usage: true,
+                },
+                max_tokens: (!completion).then_some(max_tok),
+                max_completion_tokens: completion.then_some(max_tok),
+                temperature: req.temperature,
+                reasoning_effort: req
+                    .reasoning_effort
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()),
+                prompt_cache_key: self
+                    .prompt_cache_key_enabled
+                    .then(|| derive_prompt_cache_key(&req.plan))
+                    .flatten(),
+            };
+            serde_json::to_vec(&p)
+                .map(Bytes::from)
+                .map_err(|e| GatewayError::Decode(format!("failed to serialize request: {e}")))
         };
-        let body_bytes =
-            Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
-                GatewayError::Decode(format!("failed to serialize request: {err}"))
-            })?);
-
-        let suffix = openai_chat_suffix(self.base_url.path());
-        let url = self.endpoint_url(suffix, None)?;
+        let mut body_bytes = serialize(current_max, use_completion_field)?;
+        let url = self.endpoint_url(openai_chat_suffix(self.base_url.path()), None)?;
         let max_attempts = self.retry_policy.max_retries.saturating_add(1);
         let seed = req.request_id.as_u128() as u64;
         let deadline = Duration::from_millis(self.config.timeout_ms);
+        let (mut attempt, mut adapt_retries) = (0usize, 0usize);
 
-        for attempt in 0..max_attempts {
+        while attempt < max_attempts {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GatewayError::Cancelled);
             }
@@ -270,44 +280,41 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-
-            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(active) => active.into_parts(),
-                Err(err) => {
-                    if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                        let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                        sleep_with_cancel(delay, cancel).await?;
-                        continue;
+            let (resp, _conn_guard) = match self
+                .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
+                    if !use_completion_field
+                        && !flipped_completion_field
+                        && is_max_tokens_param_unsupported(b)
+                    {
+                        use_completion_field = true;
+                        flipped_completion_field = true;
+                        return serialize(current_max, true).map(Some);
                     }
-                    return Err(err);
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after = extract_retry_after(&resp);
-                let bytes = match self
-                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                            sleep_with_cancel(delay, cancel).await?;
-                            continue;
-                        }
-                        return Err(err);
+                    if let Some(cap) = adapt_max_tokens_on_400(
+                        &self.config.endpoint_url,
+                        &req.model,
+                        http::StatusCode::BAD_REQUEST,
+                        b,
+                        current_max,
+                        &mut adapt_retries,
+                    ) {
+                        current_max = cap;
+                        return serialize(current_max, use_completion_field).map(Some);
                     }
-                };
-                let err = http_status_error(status, &bytes);
-                if attempt + 1 < max_attempts && is_retryable_status(status) {
-                    let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                    sleep_with_cancel(delay, cancel).await?;
+                    Ok(None)
+                })
+                .await?
+            {
+                SseAttempt::Ok(active) => active.into_parts(),
+                SseAttempt::RetryNow(new_body) => {
+                    body_bytes = new_body;
                     continue;
                 }
-                return Err(err);
-            }
+                SseAttempt::RetryNextAttempt => {
+                    attempt += 1;
+                    continue;
+                }
+            };
 
             let mut body_stream = resp.into_body();
             let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
@@ -359,6 +366,7 @@ impl GatewayClient {
             }
 
             if retry_stream {
+                attempt += 1;
                 continue;
             }
 
@@ -416,18 +424,22 @@ impl GatewayClient {
         req.plan.validate_tools()?;
         validate_inline_image_attachments(&req.plan)?;
 
-        let payload = build_openai_responses_payload(req, self.prompt_cache_key_enabled);
-        let body_bytes = Bytes::from(serde_json::to_vec(&payload).map_err(|err| {
-            GatewayError::Decode(format!("failed to serialize Responses request: {err}"))
-        })?);
-
-        let suffix = openai_responses_suffix(self.base_url.path());
-        let url = self.endpoint_url(suffix, None)?;
+        let mut current_max =
+            resolve_max_output_tokens(&self.config.endpoint_url, &req.model, req.max_output_tokens);
+        let serialize = |max_tok: u64| -> Result<Bytes, GatewayError> {
+            let p = build_openai_responses_payload(req, self.prompt_cache_key_enabled, max_tok);
+            serde_json::to_vec(&p).map(Bytes::from).map_err(|e| {
+                GatewayError::Decode(format!("failed to serialize Responses request: {e}"))
+            })
+        };
+        let mut body_bytes = serialize(current_max)?;
+        let url = self.endpoint_url(openai_responses_suffix(self.base_url.path()), None)?;
         let max_attempts = self.retry_policy.max_retries.saturating_add(1);
         let seed = req.request_id.as_u128() as u64;
         let deadline = Duration::from_millis(self.config.timeout_ms);
+        let (mut attempt, mut adapt_retries) = (0usize, 0usize);
 
-        for attempt in 0..max_attempts {
+        while attempt < max_attempts {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GatewayError::Cancelled);
             }
@@ -439,44 +451,33 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-
-            let (resp, _conn_guard) = match self.send_http_cancellable(http_req, cancel).await {
-                Ok(active) => active.into_parts(),
-                Err(err) => {
-                    if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                        let delay = self.retry_policy.backoff_delay(attempt, seed, None);
-                        sleep_with_cancel(delay, cancel).await?;
-                        continue;
+            let (resp, _conn_guard) = match self
+                .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
+                    if let Some(cap) = adapt_max_tokens_on_400(
+                        &self.config.endpoint_url,
+                        &req.model,
+                        http::StatusCode::BAD_REQUEST,
+                        b,
+                        current_max,
+                        &mut adapt_retries,
+                    ) {
+                        current_max = cap;
+                        return serialize(current_max).map(Some);
                     }
-                    return Err(err);
-                }
-            };
-
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after = extract_retry_after(&resp);
-                let bytes = match self
-                    .collect_body_cancellable(resp.into_body(), cancel, MAX_ERROR_BODY_BYTES)
-                    .await
-                {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        if attempt + 1 < max_attempts && is_retryable_error(&err) {
-                            let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                            sleep_with_cancel(delay, cancel).await?;
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                };
-                let err = http_status_error(status, &bytes);
-                if attempt + 1 < max_attempts && is_retryable_status(status) {
-                    let delay = self.retry_policy.backoff_delay(attempt, seed, retry_after);
-                    sleep_with_cancel(delay, cancel).await?;
+                    Ok(None)
+                })
+                .await?
+            {
+                SseAttempt::Ok(active) => active.into_parts(),
+                SseAttempt::RetryNow(new_body) => {
+                    body_bytes = new_body;
                     continue;
                 }
-                return Err(err);
-            }
+                SseAttempt::RetryNextAttempt => {
+                    attempt += 1;
+                    continue;
+                }
+            };
 
             let mut body_stream = resp.into_body();
             let mut decoder = SseDecoder::with_max_frame_bytes(self.max_sse_frame_bytes);
@@ -531,6 +532,7 @@ impl GatewayClient {
             }
 
             if retry_stream {
+                attempt += 1;
                 continue;
             }
 
@@ -956,7 +958,11 @@ where
     Ok(())
 }
 
-fn build_openai_responses_payload(req: &GatewayRequest, prompt_cache_key_enabled: bool) -> Value {
+fn build_openai_responses_payload(
+    req: &GatewayRequest,
+    prompt_cache_key_enabled: bool,
+    max_output_tokens: u64,
+) -> Value {
     let all_segments: Vec<CanonicalSegment> = req
         .plan
         .stable_prefix_segments
@@ -984,32 +990,18 @@ fn build_openai_responses_payload(req: &GatewayRequest, prompt_cache_key_enabled
     for seg in &all_segments {
         match seg.kind {
             SegmentKind::System | SegmentKind::Developer => {
-                input.push(json!({
-                    "role": "system",
-                    "content": seg.content,
-                }));
+                input.push(json!({ "role": "system", "content": seg.content }));
             }
             SegmentKind::UserMessage => {
-                input.push(json!({
-                    "role": "user",
-                    "content": build_responses_user_content(&seg.content, seg),
-                }));
+                input.push(json!({ "role": "user", "content": build_responses_user_content(&seg.content, seg) }));
             }
             SegmentKind::AssistantMessage => {
                 if !seg.content.is_empty() {
-                    input.push(json!({
-                        "role": "assistant",
-                        "content": seg.content,
-                    }));
+                    input.push(json!({ "role": "assistant", "content": seg.content }));
                 }
                 for tc in &seg.tool_calls {
                     if answered_call_ids.contains(tc.call_id.as_str()) {
-                        input.push(json!({
-                            "type": "function_call",
-                            "call_id": tc.call_id,
-                            "name": tc.tool_name,
-                            "arguments": tc.arguments_json,
-                        }));
+                        input.push(json!({ "type": "function_call", "call_id": tc.call_id, "name": tc.tool_name, "arguments": tc.arguments_json }));
                     }
                 }
             }
@@ -1017,17 +1009,10 @@ fn build_openai_responses_payload(req: &GatewayRequest, prompt_cache_key_enabled
                 if let Some(cid) = seg.tool_call_id.as_deref()
                     && declared_call_ids.contains(cid)
                 {
-                    input.push(json!({
-                        "type": "function_call_output",
-                        "call_id": cid,
-                        "output": seg.content,
-                    }));
+                    input.push(json!({ "type": "function_call_output", "call_id": cid, "output": seg.content }));
                 } else {
                     let source = seg.segment_id.as_str();
-                    input.push(json!({
-                        "role": "user",
-                        "content": format!("[{:?}|{:?}|{source}]\n{}", seg.kind, seg.trust_tier, seg.content),
-                    }));
+                    input.push(json!({ "role": "user", "content": format!("[{:?}|{:?}|{source}]\n{}", seg.kind, seg.trust_tier, seg.content) }));
                 }
             }
             SegmentKind::MemoryRecall
@@ -1064,9 +1049,7 @@ fn build_openai_responses_payload(req: &GatewayRequest, prompt_cache_key_enabled
             .collect();
         obj.insert("tools".to_string(), Value::Array(tools));
     }
-    if let Some(max_out) = req.max_output_tokens {
-        obj.insert("max_output_tokens".to_string(), json!(max_out));
-    }
+    obj.insert("max_output_tokens".to_string(), json!(max_output_tokens));
     if let Some(temp) = req.temperature {
         obj.insert("temperature".to_string(), json!(temp));
     }

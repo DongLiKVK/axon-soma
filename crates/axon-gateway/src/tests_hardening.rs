@@ -1853,3 +1853,273 @@ async fn anthropic_message_stop_completes_without_waiting_for_eof() {
     assert!(started.elapsed() < Duration::from_millis(500));
     server.abort();
 }
+
+#[test]
+fn model_limits_resolves_all_major_families_and_namespaces() {
+    use crate::model_limits::{default_max_output_tokens_for_model, uses_max_completion_tokens};
+
+    let cases = [
+        ("deepseek-chat", 8_192),
+        ("deepseek-reasoner", 65_536),
+        ("deepseek/deepseek-r1-0528", 65_536),
+        ("claude-opus-4-6", 128_000),
+        ("us.anthropic.claude-opus-4-6-v1:0", 128_000),
+        ("claude-sonnet-4-5-20250929", 64_000),
+        ("claude-haiku-4-5", 64_000),
+        ("claude-3-7-sonnet-20250219", 64_000),
+        ("claude-opus-4-1", 32_000),
+        ("claude-3-5-sonnet-20241022", 8_192),
+        ("claude-3-opus-20240229", 4_096),
+        ("gpt-5.4", 128_000),
+        ("openai/o3", 100_000),
+        ("o4-mini", 100_000),
+        ("gpt-4.1", 32_768),
+        ("gpt-4o", 16_384),
+        ("models/gemini-2.5-pro", 65_536),
+        ("gemini-2.0-flash", 8_192),
+        ("qwen3-coder", 32_768),
+        ("glm-4.7", 32_768),
+        ("kimi-k2", 32_768),
+        ("custom-local-llm", 8_192),
+    ];
+    for (model, expected) in cases {
+        assert_eq!(
+            default_max_output_tokens_for_model(model),
+            expected,
+            "model={model}"
+        );
+    }
+    assert!(uses_max_completion_tokens("gpt-5.4"));
+    assert!(uses_max_completion_tokens("openai/o3-mini"));
+    assert!(!uses_max_completion_tokens("gpt-4o"));
+    assert!(!uses_max_completion_tokens("deepseek-chat"));
+}
+
+#[test]
+fn model_limits_parses_provider_400_ceiling_messages() {
+    use crate::model_limits::parse_max_tokens_rejection;
+
+    assert_eq!(
+        parse_max_tokens_rejection(
+            br#"{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"}}"#,
+            65_536
+        ),
+        Some(8_192)
+    );
+    assert_eq!(
+        parse_max_tokens_rejection(
+            br#"max_tokens: 65536 > 8192, which is the maximum allowed"#,
+            65_536
+        ),
+        Some(8_192)
+    );
+    assert_eq!(
+        parse_max_tokens_rejection(br#"max_output_tokens must be at most 16384"#, 65_536),
+        Some(16_384)
+    );
+    assert_eq!(
+        parse_max_tokens_rejection(br#"max_tokens must be <= 4096"#, 16_384),
+        Some(4_096)
+    );
+    assert_eq!(
+        parse_max_tokens_rejection(br#"max_tokens is too large for this model"#, 65_536),
+        Some(32_768)
+    );
+    assert_eq!(
+        parse_max_tokens_rejection(br#"{"error":{"message":"invalid api key"}}"#, 8_192),
+        None
+    );
+}
+
+async fn spawn_json_mock<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+where
+    F: Fn(serde_json::Value) -> Response<Full<Bytes>> + Send + Sync + 'static,
+{
+    use http_body_util::BodyExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    let handler = Arc::new(handler);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let h = Arc::clone(&h);
+                    async move {
+                        let bytes = req.into_body().collect().await.expect("body").to_bytes();
+                        let val: serde_json::Value =
+                            serde_json::from_slice(&bytes).expect("json body");
+                        Ok::<_, Infallible>(h(val))
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), server)
+}
+
+#[tokio::test]
+async fn anthropic_dynamic_max_tokens_and_400_clamp_learns_ceiling() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, u64)>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (url, server) = spawn_json_mock(move |body| {
+        let model = body["model"].as_str().unwrap_or("").to_string();
+        let max_tok = body["max_tokens"].as_u64().unwrap_or(0);
+        seen_srv.lock().expect("lock").push((model.clone(), max_tok));
+        if model == "deepseek-reasoner" && max_tok > 32_768 {
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(
+                    r#"{"error":{"message":"Invalid max_tokens value, valid range is [1, 32768]"}}"#,
+                )))
+                .expect("resp")
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                )))
+                .expect("resp")
+        }
+    })
+    .await;
+
+    let client = GatewayClient::new(cfg(url, UsageProvenance::SimulatedMockServer))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+    let mut req_chat = mk_req(&[]);
+    req_chat.model = "deepseek-chat".to_string();
+    req_chat.max_output_tokens = None;
+    let resp = client
+        .send_anthropic_messages_stream_cancellable(&req_chat, None, |_| {})
+        .await
+        .expect("chat ok");
+    assert_eq!(resp.output_text, "ok");
+
+    let mut req_r = mk_req(&[]);
+    req_r.model = "deepseek-reasoner".to_string();
+    req_r.max_output_tokens = None;
+    let resp2 = client
+        .send_anthropic_messages_stream_cancellable(&req_r, None, |_| {})
+        .await
+        .expect("reasoner should clamp and recover even with retries disabled");
+    assert_eq!(resp2.output_text, "ok");
+
+    let resp3 = client
+        .send_anthropic_messages_stream_cancellable(&req_r, None, |_| {})
+        .await
+        .expect("subsequent call uses learned cap");
+    assert_eq!(resp3.output_text, "ok");
+
+    let recorded = seen.lock().expect("lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("deepseek-chat".to_string(), 8_192),
+            ("deepseek-reasoner".to_string(), 65_536),
+            ("deepseek-reasoner".to_string(), 32_768),
+            ("deepseek-reasoner".to_string(), 32_768),
+        ]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn openai_chat_dynamic_max_tokens_completion_param_flip_and_400_clamp() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (url, server) = spawn_json_mock(move |body| {
+        seen_srv.lock().expect("lock").push(body.clone());
+        if body["model"].as_str() == Some("future-reasoning-x") && body.get("max_tokens").is_some()
+        {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(
+                    r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"#,
+                )))
+                .expect("resp");
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(
+                "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )))
+            .expect("resp")
+    })
+    .await;
+
+    let client = GatewayClient::new(cfg(url, UsageProvenance::SimulatedMockServer))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+    for model in ["gpt-5.4", "deepseek-chat", "future-reasoning-x"] {
+        let mut req = mk_req(&[]);
+        req.model = model.to_string();
+        req.max_output_tokens = None;
+        let resp = client
+            .send_openai_chat_stream_cancellable(&req, None, |_| {})
+            .await
+            .expect("openai chat ok");
+        assert_eq!(resp.output_text, "ok");
+    }
+
+    let recorded = seen.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0]["max_completion_tokens"], 128_000);
+    assert!(recorded[0].get("max_tokens").is_none());
+    assert_eq!(recorded[1]["max_tokens"], 8_192);
+    assert!(recorded[1].get("max_completion_tokens").is_none());
+    assert!(recorded[2].get("max_tokens").is_some());
+    assert_eq!(recorded[3]["max_completion_tokens"], 8_192);
+    assert!(recorded[3].get("max_tokens").is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn gemini_dynamic_max_output_tokens_and_400_clamp() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (url, server) = spawn_json_mock(move |body| {
+        let max_tok = body["generationConfig"]["maxOutputTokens"]
+            .as_u64()
+            .unwrap_or(0);
+        seen_srv.lock().expect("lock").push(max_tok);
+        if max_tok > 8_192 {
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Full::new(Bytes::from(
+                    r#"{"error":{"message":"maxOutputTokens exceeds limit of 8192"}}"#,
+                )))
+                .expect("resp")
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Full::new(Bytes::from(
+                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+                )))
+                .expect("resp")
+        }
+    })
+    .await;
+
+    let client = GatewayClient::new(cfg(url, UsageProvenance::SimulatedMockServer))
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+    let mut req = mk_req(&[]);
+    req.model = "gemini-2.5-pro".to_string();
+    req.max_output_tokens = None;
+    let resp = client
+        .send_gemini_stream_cancellable(&req, None, |_| {})
+        .await
+        .expect("gemini should clamp and recover");
+    assert_eq!(resp.output_text, "ok");
+    assert_eq!(*seen.lock().expect("lock"), vec![65_536, 8_192]);
+    server.abort();
+}

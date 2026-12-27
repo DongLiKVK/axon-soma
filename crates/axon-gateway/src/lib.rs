@@ -7,6 +7,7 @@ mod anthropic;
 mod gemini;
 #[allow(dead_code)]
 mod hardening;
+pub mod model_limits;
 mod openai;
 mod router;
 mod transport;
@@ -19,6 +20,7 @@ mod tests_hardening;
 mod tests_router_cache;
 
 pub use hardening::extract_reasoning_tokens;
+pub use model_limits::{default_max_output_tokens_for_model, resolve_max_output_tokens};
 pub use openai::{OpenAiStreamDelta, derive_prompt_cache_key};
 pub use router::*;
 pub use rustls;
@@ -31,20 +33,18 @@ pub(crate) fn preserve_tools_append_only(
     schemas: &[axon_protocol::ToolSchema],
 ) -> Vec<&axon_protocol::ToolSchema> {
     let mut seen = std::collections::HashSet::with_capacity(schemas.len());
-    let mut out = Vec::with_capacity(schemas.len());
-    for schema in schemas {
-        if seen.insert(schema.name.as_str()) {
-            out.push(schema);
-        }
-    }
+    let mut out: Vec<_> = schemas
+        .iter()
+        .filter(|s| seen.insert(s.name.as_str()))
+        .collect();
+    let _ = &mut out;
     out
 }
 
 /// Default upper bound (in bytes) for a single SSE line or accumulated SSE frame payload.
 pub const DEFAULT_MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-use std::fmt;
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use axon_budget::BudgetError;
 use axon_observability::ObservabilityError;
