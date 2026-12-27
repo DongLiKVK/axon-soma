@@ -9,14 +9,40 @@
     UI.renderSessions();
   }
 
+  let globalErrorBoundaryInstalled = false;
+
   async function refreshActiveDetail() {
-    if (!state.activeSessionId) return;
+    const targetSession = state.activeSessionId;
+    if (!targetSession) return;
+    const mySeq = state.selectionSeq;
     try {
-      const detail = await API.resumeSession(state.activeSessionId);
+      const detail = await API.resumeSession(targetSession);
+      if (mySeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
       state.activeDetail = detail;
       UI.renderHeaderAndRibbon(detail);
-    } catch {
-      // Keep last known UI state on transient error.
+      if (!state.sseWasDisconnected && !state.turnRunning) {
+        const summarySeq = Number(detail && detail.summary && detail.summary.last_seq);
+        if (Number.isFinite(summarySeq) && summarySeq > (state.lastRenderedSeq || 0)) {
+          state.lastRenderedSeq = summarySeq;
+        }
+      }
+    } catch (err) {
+      if (mySeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
+      UI.recordRuntimeError("refreshActiveDetail", err);
+    }
+  }
+
+  async function refreshAnnotationsGuarded(expectedSessionId, expectedSeq) {
+    const targetSession = expectedSessionId || state.activeSessionId;
+    if (!targetSession) return;
+    const targetSeq = expectedSeq !== undefined ? expectedSeq : state.selectionSeq;
+    try {
+      const list = await API.listAnnotations(targetSession);
+      if (targetSeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
+      UI.renderAnnotations(Array.isArray(list) ? list : []);
+    } catch (err) {
+      if (targetSeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
+      UI.recordRuntimeError("refreshAnnotations", err);
     }
   }
 
@@ -26,21 +52,51 @@
     if (prevSessionId && prevSessionId !== sessionId && typeof UI.saveSessionDraft === "function") {
       UI.saveSessionDraft(prevSessionId);
     }
+    if (state.activeSessionAbort && typeof state.activeSessionAbort.abort === "function") {
+      try { state.activeSessionAbort.abort(); } catch {}
+    }
+    const abortCtrl = typeof AbortController === "function" ? new AbortController() : null;
+    state.activeSessionAbort = abortCtrl;
+    const mySeq = ++state.selectionSeq;
+    const isStale = () =>
+      mySeq !== state.selectionSeq ||
+      state.activeSessionId !== sessionId ||
+      Boolean(abortCtrl && abortCtrl.signal.aborted);
+
     state.activeSessionId = sessionId;
+    state.lastRenderedSeq = 0;
+    state.sseWasDisconnected = false;
     state.streamAutoScroll = true;
     state.streamHasUnread = false;
-    const detail = await API.attachClient(sessionId, {
-      client_id: CLIENT_ID,
-      surface: state.viewMode,
-      attached_at_ms: Date.now(),
-      switch_view_mode: !adoptSessionMode,
-    });
+
+    let detail = null;
+    try {
+      detail = await API.attachClient(sessionId, {
+        client_id: CLIENT_ID,
+        surface: state.viewMode,
+        attached_at_ms: Date.now(),
+        switch_view_mode: !adoptSessionMode,
+      });
+    } catch (err) {
+      if (isStale()) return;
+      UI.recordRuntimeError("selectSession.attachClient", err, {
+        toast: true,
+        toastPrefix: "切换会话失败",
+      });
+      return;
+    }
+    if (isStale()) return;
     state.activeDetail = detail;
     UI.renderHeaderAndRibbon(detail);
+
     let page = null;
+    let recordsFetched = false;
     try {
       page = await API.listSessionRecords(sessionId, { limit: 50 });
-    } catch {
+      recordsFetched = true;
+    } catch (err) {
+      if (isStale()) return;
+      UI.recordRuntimeError("selectSession.listSessionRecords", err);
       page = {
         records: (detail.records || []).slice(-50),
         has_more: false,
@@ -48,21 +104,39 @@
         total_records: (detail.records || []).length,
       };
     }
+    if (isStale()) return;
     UI.resetFeed(detail, page, animate);
+    {
+      const recs = page && Array.isArray(page.records) ? page.records : [];
+      let maxSeq = 0;
+      for (const rec of recs) {
+        const s = Number(rec && rec.seq);
+        if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
+      }
+      if (recordsFetched && recs.length === 0) {
+        const summarySeq = Number(detail && detail.summary && detail.summary.last_seq);
+        if (Number.isFinite(summarySeq) && summarySeq > maxSeq) maxSeq = summarySeq;
+      }
+      state.lastRenderedSeq = maxSeq;
+    }
+
     state.pendingApprovals.clear();
     state.approvalCards.clear();
     state.planReviewCards.clear();
     UI.updateApprovalsBadge();
     try {
       const approvals = await API.listApprovals(sessionId);
-      const list = approvals || [];
+      if (isStale()) return;
+      const list = Array.isArray(approvals) ? approvals : [];
       UI.getSessionMeta(sessionId).pendingApprovals = list.length;
       for (const appr of list) UI.renderApprovalCard(appr);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (isStale()) return;
+      UI.recordRuntimeError("selectSession.listApprovals", err);
     }
     API.getUsageCalls(sessionId)
       .then((data) => {
+        if (isStale()) return;
         const b = (data && data.breakdown) || {};
         const calls = Array.isArray(data && data.calls) ? data.calls : [];
         const meta = UI.getSessionMeta(sessionId);
@@ -79,7 +153,10 @@
         }
         UI.renderSessions();
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (isStale()) return;
+        UI.recordRuntimeError("selectSession.getUsageCalls", err);
+      });
     if (
       adoptSessionMode &&
       (detail.summary.view_mode === "studio" || detail.summary.view_mode === "geek_tui")
@@ -87,7 +164,9 @@
       UI.applyViewMode(detail.summary.view_mode, true);
     }
     await refreshSessions();
-    await UI.refreshAnnotations();
+    if (isStale()) return;
+    await refreshAnnotationsGuarded(sessionId, mySeq);
+    if (isStale()) return;
     if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
       UI.refreshUsageCalls();
     }
@@ -105,11 +184,16 @@
     if (typeof UI.refreshLatestRace === "function") UI.refreshLatestRace();
     API.getPlanReview(sessionId)
       .then((plan) => {
+        if (isStale()) return;
         if (plan && plan.status === "pending") {
           UI.renderPlanReviewCard(plan);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (isStale()) return;
+        UI.recordRuntimeError("selectSession.getPlanReview", err);
+      });
+    if (isStale()) return;
     UI.connectSse(sessionId);
     if (typeof UI.restoreSessionDraft === "function") {
       UI.restoreSessionDraft(sessionId);
@@ -191,7 +275,9 @@
         UI.refreshGatewayStatus(),
         UI.refreshLspStatus(),
         UI.refreshEngine(),
-        API.getConfig().then((cfg) => UI.renderConfigAndSandbox(cfg)),
+        API.getConfig()
+          .then((cfg) => UI.renderConfigAndSandbox(cfg))
+          .catch((err) => UI.recordRuntimeError("refreshClientAndPlugins.getConfig", err)),
       ]);
 
       if (state.activeSessionId) {
@@ -1624,7 +1710,27 @@
     }
   }
 
+  function installGlobalErrorBoundary() {
+    if (globalErrorBoundaryInstalled) return;
+    globalErrorBoundaryInstalled = true;
+    window.addEventListener("error", (event) => {
+      UI.recordRuntimeError(
+        "window.error",
+        (event && (event.error || event.message)) || "未知页面错误",
+        { toast: true, toastPrefix: "页面运行异常" }
+      );
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      UI.recordRuntimeError(
+        "window.unhandledrejection",
+        (event && event.reason) || "未处理的异步异常",
+        { toast: true, toastPrefix: "异步任务异常" }
+      );
+    });
+  }
+
   async function bootstrap() {
+    installGlobalErrorBoundary();
     bindEvents();
     UI.sendWindowHeartbeat();
     setInterval(UI.sendWindowHeartbeat, 3000);
@@ -1650,7 +1756,10 @@
 
     API.getConfig()
       .then((cfg) => UI.renderConfigAndSandbox(cfg))
-      .catch(() => UI.renderSandboxPill(null));
+      .catch((err) => {
+        UI.recordRuntimeError("bootstrap.getConfig", err);
+        UI.renderSandboxPill(null);
+      });
 
     try {
       await refreshSessions();
@@ -1691,12 +1800,14 @@
   Object.assign(UI, {
     refreshSessions,
     refreshActiveDetail,
+    refreshAnnotations: refreshAnnotationsGuarded,
     selectSession,
     createQuickSession,
     refreshClientAndPlugins,
     switchViewModeRemote,
     switchPermissionModeRemote,
     openCommandPalette,
+    installGlobalErrorBoundary,
     bindEvents,
     bootstrap,
   });

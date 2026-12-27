@@ -5,6 +5,8 @@
   const API = window.SomaAPI;
   const CLIENT_ID = "soma-desktop-ui";
   const MAX_DOM_CARDS = 80;
+  const MAX_RUNTIME_ERRORS = 20;
+  const ERROR_TOAST_MIN_INTERVAL_MS = 4000;
   const ALLOWED_THEME_TOKENS = [
     "--accent",
     "--accent-soft",
@@ -38,7 +40,13 @@
     sessions: [],
     sessionMeta: new Map(),
     activeSessionId: null,
+    selectionSeq: 0,
+    activeSessionAbort: null,
     activeDetail: null,
+    lastRenderedSeq: 0,
+    sseWasDisconnected: false,
+    runtimeErrors: [],
+    lastErrorToastAt: 0,
     viewMode: "studio",
     studioIntent: "chat",
     sessionFilter: "",
@@ -242,6 +250,59 @@
         studioToast.classList.remove("is-shown");
       }
     }, 3200);
+  }
+
+  function recordRuntimeError(source, err, opts) {
+    let message = "未知错误";
+    let stack = null;
+    if (err instanceof Error) {
+      message = err.message || err.name || "Error";
+      if (typeof err.stack === "string" && err.stack) {
+        stack = err.stack.split("\n").slice(0, 3).join("\n");
+      }
+    } else if (typeof err === "string" && err.trim()) {
+      message = err.trim();
+    } else if (err && typeof err === "object") {
+      if (typeof err.message === "string" && err.message.trim()) {
+        message = err.message.trim();
+      } else {
+        try {
+          message = JSON.stringify(err);
+        } catch {
+          message = String(err);
+        }
+      }
+    } else if (err !== null && err !== undefined) {
+      message = String(err);
+    }
+
+    const entry = {
+      time: new Date().toISOString(),
+      source: String(source || "runtime"),
+      message,
+      sessionId: state.activeSessionId || null,
+      stack,
+    };
+    state.runtimeErrors.push(entry);
+    while (state.runtimeErrors.length > MAX_RUNTIME_ERRORS) {
+      state.runtimeErrors.shift();
+    }
+    if (typeof console !== "undefined" && typeof console.error === "function") {
+      console.error("[SomaUI]", entry.source, entry.message);
+    }
+    if (opts && opts.toast) {
+      const now = Date.now();
+      if (now - (state.lastErrorToastAt || 0) >= ERROR_TOAST_MIN_INTERVAL_MS) {
+        state.lastErrorToastAt = now;
+        const text = opts.toastPrefix ? `${opts.toastPrefix}: ${message}` : message;
+        showToast(text, true);
+      }
+    }
+    return entry;
+  }
+
+  function getRuntimeErrors() {
+    return state.runtimeErrors.slice();
   }
 
   function syncWelcomeVisibility(animate) {
@@ -579,6 +640,7 @@
     API,
     CLIENT_ID,
     MAX_DOM_CARDS,
+    MAX_RUNTIME_ERRORS,
     ALLOWED_THEME_TOKENS,
     ALLOWED_IMAGE_TYPES,
     PANEL_LABELS,
@@ -591,6 +653,8 @@
     nowTime,
     shortHash,
     showToast,
+    recordRuntimeError,
+    getRuntimeErrors,
     syncWelcomeVisibility,
     updateDomCap,
     isStreamNearBottom,

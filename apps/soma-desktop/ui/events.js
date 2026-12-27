@@ -4,21 +4,251 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, state, $, shortHash, showToast } = UI;
 
+  const SSE_COALESCE_MS = 400;
+  const sseCoalesceMap = new Map();
+  let backfillInFlight = false;
+
+  function scheduleCoalesced(key, fn, delayMs = SSE_COALESCE_MS) {
+    let entry = sseCoalesceMap.get(key);
+    if (!entry) {
+      entry = { timer: null, fn };
+      sseCoalesceMap.set(key, entry);
+    } else {
+      entry.fn = fn;
+    }
+    if (entry.timer !== null) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      const run = entry.fn;
+      try {
+        const res = run();
+        if (res && typeof res.then === "function") {
+          res.catch((err) => {
+            if (typeof UI.recordRuntimeError === "function") {
+              UI.recordRuntimeError(`sse.coalesce.${key}`, err);
+            }
+          });
+        }
+      } catch (err) {
+        if (typeof UI.recordRuntimeError === "function") {
+          UI.recordRuntimeError(`sse.coalesce.${key}`, err);
+        }
+      }
+    }, delayMs);
+  }
+
+  function cancelCoalesced(key) {
+    const entry = sseCoalesceMap.get(key);
+    if (!entry) return;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  function scheduleRefreshSessions() {
+    scheduleCoalesced("refreshSessions", () => UI.refreshSessions(), SSE_COALESCE_MS);
+  }
+
+  function scheduleRenderSessions() {
+    scheduleCoalesced("renderSessions", () => UI.renderSessions(), SSE_COALESCE_MS);
+  }
+
+  function scheduleRefreshEngine() {
+    scheduleCoalesced("refreshEngine", () => UI.refreshEngine(), SSE_COALESCE_MS);
+  }
+
+  function scheduleRefreshCompanionWaiting() {
+    scheduleCoalesced(
+      "refreshCompanionWaiting",
+      () => {
+        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+          return UI.refreshCompanionWaiting();
+        }
+      },
+      SSE_COALESCE_MS
+    );
+  }
+
+  function advanceLastRenderedSeq(seq) {
+    const n = Number(seq);
+    if (Number.isFinite(n) && n > (state.lastRenderedSeq || 0)) {
+      state.lastRenderedSeq = n;
+    }
+  }
+
+  async function backfillSessionAfterReconnect(sessionId, expectedSeq) {
+    const isStale = () =>
+      expectedSeq !== state.selectionSeq || state.activeSessionId !== sessionId;
+    if (backfillInFlight || isStale()) return;
+    backfillInFlight = true;
+    try {
+      const page = await API.listSessionRecords(sessionId, { limit: 50 });
+      if (isStale()) return;
+
+      const recs = page && Array.isArray(page.records) ? page.records : [];
+      const sinceSeq = state.lastRenderedSeq || 0;
+      const missed = recs
+        .filter((rec) => {
+          const s = Number(rec && rec.seq);
+          return Number.isFinite(s) && s > sinceSeq;
+        })
+        .sort((a, b) => Number(a.seq) - Number(b.seq));
+
+      let appendedCount = 0;
+      for (const rec of missed) {
+        const item = UI.recordToFeedItem(rec);
+        if (item) {
+          UI.appendFeed(
+            item.kind,
+            item.title,
+            item.body,
+            item.metaItems,
+            item.rich,
+            Boolean(item.isTechLog)
+          );
+          appendedCount += 1;
+        }
+        advanceLastRenderedSeq(rec.seq);
+      }
+
+      if (page && typeof page.total_records === "number") {
+        state.totalRecords = page.total_records;
+      }
+      if (page && typeof page.has_more === "boolean") {
+        state.hasMore = page.has_more;
+      }
+      if (page && page.oldest_seq !== undefined && state.oldestSeq === null) {
+        state.oldestSeq = page.oldest_seq;
+      }
+      if (typeof UI.updatePagingBar === "function") {
+        UI.updatePagingBar();
+      }
+
+      try {
+        const approvals = await API.listApprovals(sessionId);
+        if (isStale()) return;
+        const list = Array.isArray(approvals) ? approvals : [];
+        const serverIds = new Set(list.map((a) => a && a.approval_id).filter(Boolean));
+        for (const appr of list) {
+          if (appr && appr.approval_id && !state.approvalCards.has(appr.approval_id)) {
+            UI.renderApprovalCard(appr);
+          }
+        }
+        for (const [existingId] of Array.from(state.pendingApprovals.entries())) {
+          if (!serverIds.has(existingId)) {
+            state.pendingApprovals.delete(existingId);
+            const rec = state.approvalCards.get(existingId);
+            if (rec) {
+              if (rec.card) rec.card.classList.remove("is-hotkey-target");
+              if (rec.statusBadge) {
+                rec.statusBadge.textContent = "已同步";
+                rec.statusBadge.className = "badge badge-subtle";
+              }
+              if (rec.actions) {
+                rec.actions.remove();
+                rec.actions = null;
+              }
+            }
+          }
+        }
+        UI.getSessionMeta(sessionId).pendingApprovals = list.length;
+        UI.updateApprovalsBadge();
+      } catch (err) {
+        if (isStale()) return;
+        if (typeof UI.recordRuntimeError === "function") {
+          UI.recordRuntimeError("sse.reconnectBackfill.approvals", err);
+        }
+      }
+
+      try {
+        const plan = await API.getPlanReview(sessionId);
+        if (isStale()) return;
+        if (plan && plan.status === "pending") {
+          UI.renderPlanReviewCard(plan);
+        }
+      } catch (err) {
+        if (isStale()) return;
+        if (typeof UI.recordRuntimeError === "function") {
+          UI.recordRuntimeError("sse.reconnectBackfill.planReview", err);
+        }
+      }
+
+      UI.refreshActiveDetail();
+      scheduleRenderSessions();
+      scheduleRefreshCompanionWaiting();
+      showToast(
+        appendedCount > 0
+          ? `连接已恢复，已补齐 ${appendedCount} 条缺失记录`
+          : "连接已恢复"
+      );
+    } catch (err) {
+      if (isStale()) return;
+      if (typeof UI.recordRuntimeError === "function") {
+        UI.recordRuntimeError("sse.reconnectBackfill", err, {
+          toast: true,
+          toastPrefix: "连接已恢复，但补拉失败",
+        });
+      } else {
+        showToast(`连接已恢复，但补拉失败: ${err.message}`, true);
+      }
+    } finally {
+      backfillInFlight = false;
+    }
+  }
+
   function connectSse(sessionId) {
     if (state.sse) {
       state.sse.close();
       state.sse = null;
     }
+    cancelCoalesced("refreshCompanionWaiting");
+    state.sseWasDisconnected = false;
+    const mySeq = state.selectionSeq;
     UI.setSseIndicator("warn", "SSE…");
-    state.sse = API.connectSessionEvents(sessionId, {
-      onOpen: () => UI.setSseIndicator("ok", "SSE Live"),
-      onError: () => UI.setSseIndicator("err", "SSE Retry"),
-      onEvent: handleBridgeEvent,
+    const es = API.connectSessionEvents(sessionId, {
+      onOpen: () => {
+        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
+          return;
+        }
+        const wasDisconnected = Boolean(state.sseWasDisconnected);
+        state.sseWasDisconnected = false;
+        if (wasDisconnected) {
+          UI.setSseIndicator("ok", "连接已恢复");
+          backfillSessionAfterReconnect(sessionId, mySeq);
+        } else {
+          UI.setSseIndicator("ok", "SSE Live");
+        }
+      },
+      onError: (err) => {
+        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
+          return;
+        }
+        if (err instanceof Error) {
+          if (typeof UI.recordRuntimeError === "function") {
+            UI.recordRuntimeError("sse.parse", err);
+          }
+        }
+        if (!(err instanceof Error) || es.readyState !== EventSource.OPEN) {
+          state.sseWasDisconnected = true;
+          UI.setSseIndicator("err", "SSE Retry");
+        }
+      },
+      onEvent: (ev) => {
+        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
+          return;
+        }
+        handleBridgeEvent(ev);
+      },
     });
+    state.sse = es;
   }
 
   function handleBridgeEvent(ev) {
     if (!ev || !ev.type) return;
+    if (ev.seq !== undefined && (!ev.session_id || ev.session_id === state.activeSessionId)) {
+      advanceLastRenderedSeq(ev.seq);
+    }
     switch (ev.type) {
       case "view_mode_switched": {
         if (ev.session_id && ev.session_id !== state.activeSessionId) break;
@@ -30,7 +260,7 @@
         UI.appendFeed("system", "VIEW MODE SWITCHED", `Session switched to ${ev.view_mode}.`, [
           `session=${ev.session_id}`,
         ], false, true);
-        UI.refreshSessions();
+        scheduleRefreshSessions();
         break;
       }
       case "client_attached":
@@ -44,7 +274,7 @@
       case "prompt_planned": {
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = true;
-          UI.renderSessions();
+          scheduleRenderSessions();
         }
         if (typeof UI.recordPromptPlanned === "function") {
           UI.recordPromptPlanned(ev);
@@ -136,7 +366,7 @@
           state.gatewayReachable = true;
           if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
         }
-        UI.renderSessions();
+        scheduleRenderSessions();
         UI.refreshActiveDetail();
         if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
           UI.refreshUsageCalls();
@@ -153,7 +383,7 @@
         }
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = false;
-          UI.renderSessions();
+          scheduleRenderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
@@ -191,7 +421,7 @@
         }
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = false;
-          UI.renderSessions();
+          scheduleRenderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
@@ -224,7 +454,7 @@
       case "tool_call_started":
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = true;
-          UI.renderSessions();
+          scheduleRenderSessions();
         }
         if (typeof UI.recordToolStarted === "function") {
           UI.recordToolStarted(ev);
@@ -236,7 +466,7 @@
           meta.pendingApprovals = Math.max(meta.pendingApprovals + 1, state.pendingApprovals.size + 1);
         }
         UI.renderApprovalCard(ev.approval);
-        UI.renderSessions();
+        scheduleRenderSessions();
         break;
       case "approval_resolved":
         UI.markApprovalResolved(ev.approval_id, ev.approved, ev.reason, ev.scope);
@@ -247,7 +477,7 @@
               ? state.pendingApprovals.size
               : Math.max(0, meta.pendingApprovals - 1);
         }
-        UI.renderSessions();
+        scheduleRenderSessions();
         break;
       case "model_tier_switched": {
         if (ev.session_id === state.activeSessionId) {
@@ -348,13 +578,11 @@
           `role=${ev.role} · max_cost_tier=${ev.max_cost_tier}`,
           [`session=${ev.session_id}`]
         );
-        UI.refreshEngine();
-        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
-          UI.refreshCompanionWaiting();
-        }
+        scheduleRefreshEngine();
+        scheduleRefreshCompanionWaiting();
         break;
       case "session_created":
-        UI.refreshSessions();
+        scheduleRefreshSessions();
         break;
       case "extension_state_changed":
         UI.refreshExtensions();
@@ -387,7 +615,7 @@
           true
         );
         showToast(`权限模式已切换：${ev.permission_mode}`);
-        UI.renderSessions();
+        scheduleRenderSessions();
         UI.refreshActiveDetail();
         break;
       }
@@ -400,9 +628,7 @@
           false,
           true
         );
-        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
-          UI.refreshCompanionWaiting();
-        }
+        scheduleRefreshCompanionWaiting();
         break;
       case "hook_executed": {
         const verdict = ev.allowed ? "allow" : "deny";
@@ -475,7 +701,7 @@
           const cachedTok = Number(ev.record.cached_input_tokens || 0);
           if (ev.session_id && inputTok > 0) {
             UI.getSessionMeta(ev.session_id).cacheHitRatePct = (cachedTok / inputTok) * 100;
-            UI.renderSessions();
+            scheduleRenderSessions();
           }
           UI.renderUsageFilterBar(state.usageCallsCache);
           UI.renderUsageCallsList();
@@ -771,7 +997,9 @@
   }
 
   Object.assign(UI, {
+    SSE_COALESCE_MS,
     connectSse,
+    backfillSessionAfterReconnect,
     handleBridgeEvent,
     runLiveTurn,
     runDryTurn,

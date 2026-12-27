@@ -9,9 +9,14 @@
   const URL_STORAGE_KEY = "soma.companionUrl";
   const VALID_TABS = new Set(["browser", "plugins", "waiting"]);
   const MIN_WIDTH = 320;
+  const BROWSER_LOAD_TIMEOUT_MS = 6000;
 
   let activeTab = "browser";
   let currentBrowserUrl = "";
+  let browserLoadSeq = 0;
+  let browserLoadTimer = null;
+  let lastNormalizeError = null;
+  let browserBannerDismissed = false;
 
   function isCompanionOpen() {
     const elSide = $("companion-sidebar");
@@ -28,28 +33,183 @@
     }
   }
 
-  function normalizePreviewUrl(raw) {
+  function effectivePort(parsed) {
+    if (parsed.port) return parsed.port;
+    return parsed.protocol === "https:" ? "443" : "80";
+  }
+
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
+  }
+
+  function isSomaSelfOrigin(parsed) {
+    try {
+      const selfUrl = new URL(window.location.href);
+      if (parsed.origin === window.location.origin || parsed.origin === selfUrl.origin) {
+        return true;
+      }
+      if (
+        parsed.protocol === selfUrl.protocol &&
+        effectivePort(parsed) === effectivePort(selfUrl) &&
+        isLoopbackHost(parsed.hostname) &&
+        isLoopbackHost(selfUrl.hostname)
+      ) {
+        return true;
+      }
+    } catch {
+      if (parsed.origin === window.location.origin) return true;
+    }
+    return false;
+  }
+
+  function normalizePreviewUrl(raw, opts) {
     const text = String(raw || "").trim();
-    if (!text) return null;
+    if (!text) {
+      lastNormalizeError = "empty";
+      return null;
+    }
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text);
+    if (hasScheme && !/^https?:\/\//i.test(text)) {
+      lastNormalizeError = "scheme";
+      return null;
+    }
     const candidate = /^https?:\/\//i.test(text) ? text : `http://${text}`;
     try {
       const parsed = new URL(candidate);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        lastNormalizeError = "scheme";
+        return null;
+      }
+      if (isSomaSelfOrigin(parsed)) {
+        lastNormalizeError = "same_origin";
+        if (!(opts && opts.silent)) {
+          showToast("禁止嵌套 Soma 自身页面", true);
+        }
+        return null;
+      }
+      lastNormalizeError = null;
       return parsed.href;
     } catch {
+      lastNormalizeError = "invalid";
       return null;
     }
+  }
+
+  function clearBrowserLoadTimer() {
+    if (browserLoadTimer !== null) {
+      clearTimeout(browserLoadTimer);
+      browserLoadTimer = null;
+    }
+  }
+
+  function ensureBrowserStatusBanner() {
+    let banner = $("companion-browser-status");
+    if (banner) return banner;
+    const pane = $("companion-pane-browser");
+    const stage = $("companion-browser-stage");
+    if (!pane || !stage) return null;
+
+    const textNode = el("span", {
+      id: "companion-browser-status-text",
+      className: "companion-card-desc",
+      text: "",
+    });
+    const extBtn = el("button", {
+      type: "button",
+      id: "btn-browser-banner-external",
+      className: "btn btn-primary btn-xs",
+      text: "外部打开 ↗",
+    });
+    extBtn.addEventListener("click", () => {
+      const urlInput = $("companion-browser-url");
+      const target = currentBrowserUrl || normalizePreviewUrl(urlInput && urlInput.value);
+      if (!target) {
+        if (lastNormalizeError !== "same_origin") {
+          showToast("请先输入有效的预览网址", true);
+        }
+        return;
+      }
+      window.open(target, "_blank", "noopener,noreferrer");
+    });
+
+    const retryBtn = el("button", {
+      type: "button",
+      id: "btn-browser-banner-retry",
+      className: "btn btn-ghost btn-xs",
+      text: "重试",
+    });
+    retryBtn.addEventListener("click", () => {
+      const urlInput = $("companion-browser-url");
+      if (currentBrowserUrl) loadBrowserUrl(currentBrowserUrl);
+      else if (urlInput && urlInput.value.trim()) loadBrowserUrl(urlInput.value);
+    });
+
+    const dismissBtn = el("button", {
+      type: "button",
+      id: "btn-browser-banner-dismiss",
+      className: "icon-btn icon-btn-xs",
+      text: "×",
+      "aria-label": "关闭提示",
+      title: "关闭提示",
+    });
+    dismissBtn.addEventListener("click", () => {
+      browserBannerDismissed = true;
+      banner.classList.add("is-hidden");
+    });
+
+    banner = el("div", {
+      id: "companion-browser-status",
+      className: "companion-card is-hidden",
+      role: "status",
+      "aria-live": "polite",
+    }, [
+      textNode,
+      el("div", { className: "companion-card-actions" }, [extBtn, retryBtn, dismissBtn]),
+    ]);
+    banner.style.gap = "6px";
+    banner.style.marginBottom = "8px";
+    pane.insertBefore(banner, stage);
+    return banner;
+  }
+
+  function showBrowserBanner(kind, message) {
+    const banner = ensureBrowserStatusBanner();
+    if (!banner) return;
+    const textNode = $("companion-browser-status-text");
+    const extBtn = $("btn-browser-banner-external");
+    const retryBtn = $("btn-browser-banner-retry");
+    if (textNode) textNode.textContent = message;
+    if (extBtn) {
+      extBtn.textContent =
+        kind === "warn" || kind === "error" ? "在外部浏览器打开 ↗" : "外部打开 ↗";
+    }
+    if (retryBtn) {
+      retryBtn.classList.toggle("is-hidden", kind === "loading");
+    }
+    banner.style.borderColor =
+      kind === "error"
+        ? "var(--err)"
+        : kind === "warn"
+          ? "var(--accent)"
+          : "";
+    banner.classList.remove("is-hidden");
   }
 
   function loadBrowserUrl(rawUrl) {
     const normalized = normalizePreviewUrl(rawUrl);
     if (!normalized) {
-      showToast("仅支持 http:// 或 https:// 地址", true);
+      if (lastNormalizeError !== "same_origin") {
+        showToast("仅支持 http:// 或 https:// 地址", true);
+      }
       return false;
     }
     const input = $("companion-browser-url");
     const frame = $("companion-browser-frame");
     const empty = $("companion-browser-empty");
+    const myLoadSeq = ++browserLoadSeq;
+    clearBrowserLoadTimer();
+    browserBannerDismissed = false;
     currentBrowserUrl = normalized;
     if (input) input.value = normalized;
     try {
@@ -57,11 +217,23 @@
     } catch {
       // Ignore storage errors.
     }
+    showBrowserBanner(
+      "loading",
+      "正在加载预览… 若目标站点设置了 X-Frame-Options / CSP 禁止嵌入或加载缓慢，可点击右侧外部打开。"
+    );
     if (frame) {
       frame.setAttribute("src", normalized);
       frame.classList.remove("is-hidden");
     }
     if (empty) empty.classList.add("is-hidden");
+    browserLoadTimer = setTimeout(() => {
+      browserLoadTimer = null;
+      if (myLoadSeq !== browserLoadSeq) return;
+      showBrowserBanner(
+        "warn",
+        "页面加载超时或外站禁止内嵌（X-Frame-Options / CSP），请确认服务已启动或直接外部打开。"
+      );
+    }, BROWSER_LOAD_TIMEOUT_MS);
     return true;
   }
 
@@ -464,10 +636,39 @@
       try {
         const lastUrl = localStorage.getItem(URL_STORAGE_KEY);
         if (lastUrl) {
-          currentBrowserUrl = lastUrl;
-          urlInput.value = lastUrl;
+          const validated = normalizePreviewUrl(lastUrl, { silent: true });
+          if (validated) {
+            currentBrowserUrl = validated;
+            urlInput.value = validated;
+          } else {
+            localStorage.removeItem(URL_STORAGE_KEY);
+          }
         }
       } catch {}
+    }
+
+    const previewFrame = $("companion-browser-frame");
+    if (previewFrame) {
+      previewFrame.addEventListener("load", () => {
+        if (!currentBrowserUrl) return;
+        clearBrowserLoadTimer();
+        if (!browserBannerDismissed) {
+          showBrowserBanner(
+            "info",
+            "若页面显示空白或提示拒绝连接，通常因目标站点禁止 iframe 嵌入，可一键外部打开。"
+          );
+        }
+      });
+      previewFrame.addEventListener("error", () => {
+        if (!currentBrowserUrl) return;
+        clearBrowserLoadTimer();
+        browserBannerDismissed = false;
+        showBrowserBanner(
+          "error",
+          "无法内嵌加载该页面（可能服务未启动或外站禁止嵌入）。"
+        );
+        showToast("页面无法内嵌加载，可点右上角 ↗ 在外部浏览器打开", true);
+      });
     }
 
     const browserForm = $("companion-browser-form");
@@ -485,8 +686,7 @@
     const reloadBtn = $("btn-browser-reload");
     if (reloadBtn) {
       reloadBtn.addEventListener("click", () => {
-        const frame = $("companion-browser-frame");
-        if (frame && currentBrowserUrl) frame.setAttribute("src", currentBrowserUrl);
+        if (currentBrowserUrl) loadBrowserUrl(currentBrowserUrl);
         else if (urlInput && urlInput.value.trim()) loadBrowserUrl(urlInput.value);
       });
     }
@@ -496,7 +696,9 @@
       extBtn.addEventListener("click", () => {
         const target = currentBrowserUrl || normalizePreviewUrl(urlInput && urlInput.value);
         if (!target) {
-          showToast("请先输入有效的预览网址", true);
+          if (lastNormalizeError !== "same_origin") {
+            showToast("请先输入有效的预览网址", true);
+          }
           return;
         }
         window.open(target, "_blank", "noopener,noreferrer");
