@@ -11,12 +11,11 @@ pub use capability::*;
 pub use env::*;
 pub use guard::*;
 pub use managed::*;
-pub use unix::*;
-
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+pub use unix::*;
 
 use serde::{Deserialize, Serialize};
 

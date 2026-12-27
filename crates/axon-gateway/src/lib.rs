@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L4 pure-Rust HTTP/1.1 + `rustls` gateway transport, incremental SSE decoder,
-//! and 6-probe prompt-cache capability discovery.
+//! L4 pure-Rust HTTP/1.1 + `rustls` gateway transport, SSE decoder, and cache probes.
 
 mod anthropic;
 mod gemini;
