@@ -253,7 +253,7 @@ impl SessionBridge {
 
             let remaining_after_round = max_rounds.saturating_sub(round + 1);
             let round_budget_hint = if !any_pending_approval {
-                super::round_budget_convergence_hint(max_rounds, remaining_after_round)
+                doom_guard.round_hint(max_rounds, remaining_after_round)
             } else {
                 None
             };

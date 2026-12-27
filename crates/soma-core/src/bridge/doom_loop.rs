@@ -78,15 +78,48 @@ pub(super) struct DoomLoopGuard {
     consecutive_all_fail_rounds: usize,
     last_fail_round_sig: Option<String>,
     consecutive_stalled_fail_rounds: usize,
+    had_any_edit: bool,
+    post_edit_cmd_spin_rounds: usize,
 }
 
 impl DoomLoopGuard {
+    pub(super) fn round_hint(&self, max_rounds: usize, remaining_rounds: usize) -> Option<String> {
+        if let Some(budget) = round_budget_convergence_hint(max_rounds, remaining_rounds) {
+            return Some(budget);
+        }
+        if self.had_any_edit
+            && self.post_edit_cmd_spin_rounds >= 5
+            && (self.post_edit_cmd_spin_rounds - 5).is_multiple_of(3)
+        {
+            return Some(format!(
+                "[Hint] {} consecutive post-edit command rounds without source edits; stop repeating inline probes — either fix the root cause in source files with `edit_file` (or keep reusable checks in one temp file and clean with `rm -f`), or conclude now if existing tests pass.",
+                self.post_edit_cmd_spin_rounds
+            ));
+        }
+        None
+    }
+
     pub(super) fn record_round(
         &mut self,
         calls: &[(String, String, bool, Option<String>)],
     ) -> Option<String> {
         if calls.is_empty() {
             return None;
+        }
+        let has_edit_tool = calls.iter().any(|(name, _, _, _)| {
+            matches!(name.as_str(), "edit_file" | "write_file" | "multi_replace")
+        });
+        let has_edit_ok = calls.iter().any(|(name, _, ok, _)| {
+            *ok && matches!(name.as_str(), "edit_file" | "write_file" | "multi_replace")
+        });
+        let has_cmd = calls.iter().any(|(name, _, _, _)| name == "run_command");
+        if has_edit_ok {
+            self.had_any_edit = true;
+        }
+        if has_edit_tool {
+            self.post_edit_cmd_spin_rounds = 0;
+        } else if self.had_any_edit && has_cmd {
+            self.post_edit_cmd_spin_rounds += 1;
         }
         let all_failed = calls.iter().all(|(_, _, ok, _)| !*ok);
         if all_failed {

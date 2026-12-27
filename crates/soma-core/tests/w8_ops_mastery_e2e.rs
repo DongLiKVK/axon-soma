@@ -2758,3 +2758,140 @@ async fn w12_01_edit_file_multi_hunk_schema_and_large_repo_batching() {
     }
     srv_l.abort();
 }
+
+// ============================================================================
+// W12b: N11 post-edit command spin hint & reusable temp-check guidance
+// ============================================================================
+
+#[tokio::test]
+async fn w12_02_post_edit_command_spin_emits_convergence_hint_and_resets_on_edit() {
+    let ws = tempdir().expect("ws");
+    fs::write(ws.path().join("a.txt"), "line one\n").expect("write a.txt");
+    let soma_dir = ws.path().join(".soma");
+    fs::create_dir_all(&soma_dir).expect("soma dir");
+    fs::write(
+        soma_dir.join("permissions.json"),
+        json!({ "allow_tools": ["edit_file", "run_command"] }).to_string(),
+    )
+    .expect("write permissions");
+
+    let data = tempdir().expect("data");
+    let (url, cap, srv) = spawn_mock_openai(vec![
+        multi_tool_call_sse(&[(
+            "e1",
+            "edit_file",
+            json!({ "path": "a.txt", "old_str": "line one", "new_str": "line two" }),
+        )]),
+        multi_tool_call_sse(&[("c1", "run_command", json!({ "command": "echo p1" }))]),
+        multi_tool_call_sse(&[("c2", "run_command", json!({ "command": "echo p2" }))]),
+        multi_tool_call_sse(&[("c3", "run_command", json!({ "command": "echo p3" }))]),
+        multi_tool_call_sse(&[("c4", "run_command", json!({ "command": "echo p4" }))]),
+        multi_tool_call_sse(&[("c5", "run_command", json!({ "command": "echo p5" }))]),
+        multi_tool_call_sse(&[("c6", "run_command", json!({ "command": "echo p6" }))]),
+        multi_tool_call_sse(&[(
+            "e2",
+            "edit_file",
+            json!({ "path": "a.txt", "old_str": "line two", "new_str": "line three" }),
+        )]),
+        multi_tool_call_sse(&[("c7", "run_command", json!({ "command": "echo after_edit" }))]),
+        stop_sse("converged"),
+    ])
+    .await;
+
+    let bridge = open_bridge(data.path(), ws.path(), &url);
+    bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge, "w12b-spin");
+    bridge
+        .set_permission_mode("w12b-spin", PermissionMode::AutoEdit)
+        .expect("auto_edit");
+    let out = bridge
+        .submit_turn(
+            "w12b-spin",
+            SubmitTurnRequest {
+                content: "edit and verify".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(15),
+                timestamp_ms: 12_000,
+            },
+        )
+        .await
+        .expect("w12b turn");
+    assert_eq!(out.output_text.as_deref(), Some("converged"));
+    {
+        let reqs = cap.lock();
+        assert_eq!(reqs.len(), 10, "expected 10 LLM requests");
+        let last_msg = |i: usize| {
+            reqs[i].1["messages"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        for i in 1..=6 {
+            assert!(
+                !last_msg(i).contains("consecutive post-edit command rounds"),
+                "req {i} must not emit spin hint before 5 rounds: {}",
+                last_msg(i)
+            );
+        }
+        assert!(
+            last_msg(7)
+                .contains("[Hint] 5 consecutive post-edit command rounds without source edits"),
+            "req 7 must carry post-edit spin hint after 5 command rounds: {}",
+            last_msg(7)
+        );
+        assert!(
+            !last_msg(9).contains("consecutive post-edit command rounds"),
+            "req 9 must reset spin hint after edit_file: {}",
+            last_msg(9)
+        );
+        // Small repo must NOT include large-repo temp-file rule.
+        let sys_small = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(!sys_small.contains("one temp file"));
+    }
+    srv.abort();
+
+    // Large repo (>25 files) MUST include reusable single-file temp-check rule.
+    let ws_large = tempdir().expect("ws_large");
+    for i in 0..26 {
+        fs::write(ws_large.path().join(format!("m_{i:02}.rs")), "fn m() {}\n").expect("write");
+    }
+    let data_l = tempdir().expect("data_l");
+    let (url_l, cap_l, srv_l) = spawn_mock_openai(vec![stop_sse("ok")]).await;
+    let bridge_l = open_bridge(data_l.path(), ws_large.path(), &url_l);
+    bridge_l.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge_l, "w12b-large-prompt");
+    let _ = bridge_l
+        .submit_turn(
+            "w12b-large-prompt",
+            SubmitTurnRequest {
+                content: "check".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(4),
+                timestamp_ms: 13_000,
+            },
+        )
+        .await
+        .expect("large prompt turn");
+    {
+        let reqs = cap_l.lock();
+        let sys_large = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys_large.contains("one temp file"), "sys={sys_large}");
+        assert!(
+            sys_large.contains("tweak with `edit_file`"),
+            "sys={sys_large}"
+        );
+        assert!(sys_large.contains("inline `-e`/`-c`"), "sys={sys_large}");
+        assert!(sys_large.contains("rm -f"), "sys={sys_large}");
+    }
+    srv_l.abort();
+}
