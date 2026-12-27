@@ -1,14 +1,19 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HOST};
+use http::header::{
+    ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, HeaderValue, SET_COOKIE,
+    WWW_AUTHENTICATE,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -21,16 +26,59 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use url::Url;
 
+use crate::security::{
+    DesktopSecurity, SecurityRejection, apply_security_headers, max_body_bytes_for_path,
+};
 use crate::{
-    DesktopBackend, DesktopError, DesktopMeta, DesktopServerConfig, DiagnosticsResponse,
-    EngineOverviewResponse, OpenTuiRequest, SOMA_DESKTOP_VERSION, STANDALONE_POOL_LABEL,
-    TuiSpawner, assets, detect_app_shell, parse_loopback_http_url, redact_diagnostics_text,
-    redact_endpoint_url, validate_desktop_session_id,
+    DEFAULT_MAX_BODY_BYTES, DesktopBackend, DesktopError, DesktopMeta, DesktopServerConfig,
+    DiagnosticsResponse, EngineOverviewResponse, OpenTuiRequest, SOMA_DESKTOP_VERSION,
+    STANDALONE_POOL_LABEL, TuiSpawner, WINDOW_EVENT_MAX_BODY_BYTES, assets, detect_app_shell,
+    parse_loopback_http_url, redact_diagnostics_text, redact_endpoint_url,
+    validate_desktop_session_id,
 };
 
 const UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const UPSTREAM_BODY_TIMEOUT_MS: u64 = 90_000;
 const ENGINE_PROBE_TIMEOUT_MS: u64 = 1_200;
+const PROXY_SSE_CHANNEL_CAPACITY: usize = 256;
+const PROXY_SSE_SEND_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Debug)]
+enum DesktopBody {
+    Single(Option<Bytes>),
+    BoundedSse(mpsc::Receiver<Bytes>),
+    Bridge(BridgeBody),
+}
+
+impl DesktopBody {
+    fn single_body(bytes: Bytes) -> Self {
+        Self::Single(Some(bytes))
+    }
+
+    fn bounded_sse(rx: mpsc::Receiver<Bytes>) -> Self {
+        Self::BoundedSse(rx)
+    }
+}
+
+impl Body for DesktopBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Single(slot) => Poll::Ready(slot.take().map(|bytes| Ok(Frame::data(bytes)))),
+            Self::BoundedSse(rx) => match rx.poll_recv(cx) {
+                Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Bridge(inner) => Pin::new(inner).poll_frame(cx),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct WindowLifecycle {
@@ -89,6 +137,7 @@ struct WindowLifecyclePayload {
 #[derive(Debug)]
 pub struct DesktopServerHandle {
     addr: SocketAddr,
+    auth_token: String,
     lifecycle: Arc<WindowLifecycle>,
     task: JoinHandle<()>,
 }
@@ -104,6 +153,12 @@ impl DesktopServerHandle {
     #[must_use]
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Returns the per-launch session token accepted for `/v1/*` and `/desktop/*`.
+    #[must_use]
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     /// Resolves once at least one desktop window has connected and all windows remain closed
@@ -143,6 +198,7 @@ struct DesktopState {
     self_url: String,
     engine_url: Option<String>,
     lifecycle: Arc<WindowLifecycle>,
+    security: DesktopSecurity,
 }
 
 impl DesktopState {
@@ -206,6 +262,8 @@ pub async fn start_desktop_server(
         .local_addr()
         .map_err(|err| DesktopError::Io(err.to_string()))?;
 
+    let security = DesktopSecurity::new(addr.port(), !cfg!(test));
+    let auth_token = security.auth_token().to_string();
     let lifecycle = Arc::new(WindowLifecycle::default());
     let state = Arc::new(DesktopState {
         backend,
@@ -213,6 +271,7 @@ pub async fn start_desktop_server(
         self_url: format!("http://{addr}"),
         engine_url: config.engine_url,
         lifecycle: Arc::clone(&lifecycle),
+        security,
     });
 
     let task = tokio::spawn(async move {
@@ -231,6 +290,7 @@ pub async fn start_desktop_server(
 
     Ok(DesktopServerHandle {
         addr,
+        auth_token,
         lifecycle,
         task,
     })
@@ -239,23 +299,49 @@ pub async fn start_desktop_server(
 async fn route_desktop_request(
     state: Arc<DesktopState>,
     req: Request<Incoming>,
-) -> Response<BridgeBody> {
+) -> Response<DesktopBody> {
+    if let Err(rej) = state.security.validate_request(&req) {
+        return security_error_response(rej);
+    }
+
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let max_body = max_body_bytes_for_path(&path);
+    if req.body().size_hint().lower() > max_body as u64 {
+        return error_response(DesktopError::PayloadTooLarge(format!(
+            "request body exceeds limit of {max_body} bytes"
+        )));
+    }
 
     if method == Method::GET
         && let Some((content_type, body)) = assets::lookup_asset(&path)
     {
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, content_type)
-            .header(CACHE_CONTROL, "no-store")
-            .body(BridgeBody::single_body(Bytes::from_static(body)))
-            .expect("build static asset response");
+            .header(CACHE_CONTROL, "no-store");
+        if (path == "/" || path == "/index.html")
+            && let Ok(cookie_val) = HeaderValue::from_str(&state.security.session_cookie_header())
+        {
+            builder = builder.header(SET_COOKIE, cookie_val);
+        }
+        return match builder.body(DesktopBody::single_body(Bytes::from_static(body))) {
+            Ok(mut resp) => {
+                apply_security_headers(resp.headers_mut(), Some(state.security.csp_header()));
+                resp
+            }
+            Err(_) => fallback_internal_error(),
+        };
     }
 
     if method == Method::GET && path == "/desktop/meta" {
-        return json_response(StatusCode::OK, &state.meta());
+        let state_bg = Arc::clone(&state);
+        return match tokio::task::spawn_blocking(move || state_bg.meta()).await {
+            Ok(meta) => json_response(StatusCode::OK, &meta),
+            Err(_) => error_response(DesktopError::Io(
+                "desktop metadata probe task failed".to_string(),
+            )),
+        };
     }
 
     if method == Method::GET && path == "/desktop/engine-overview" {
@@ -285,10 +371,16 @@ async fn route_desktop_request(
 
     if method == Method::GET && path == "/v1/workspace/git/diff" {
         return match &state.backend {
-            DesktopBackend::Embedded(bridge) => match bridge.workspace_diff() {
-                Ok(diff) => json_response(StatusCode::OK, &diff),
-                Err(err) => error_response(DesktopError::from(err)),
-            },
+            DesktopBackend::Embedded(bridge) => {
+                let bridge_bg = Arc::clone(bridge);
+                match tokio::task::spawn_blocking(move || bridge_bg.workspace_diff()).await {
+                    Ok(Ok(diff)) => json_response(StatusCode::OK, &diff),
+                    Ok(Err(err)) => error_response(DesktopError::from(err)),
+                    Err(_) => {
+                        error_response(DesktopError::Io("workspace diff task failed".to_string()))
+                    }
+                }
+            }
             DesktopBackend::Attached { bridge_url } => {
                 proxy_to_bridge_with_path(bridge_url, req, Some("/v1/workspace/diff")).await
             }
@@ -296,12 +388,18 @@ async fn route_desktop_request(
     }
 
     match &state.backend {
-        DesktopBackend::Embedded(bridge) => route_bridge_request(Arc::clone(bridge), req).await,
+        DesktopBackend::Embedded(bridge) => {
+            let mut resp = route_bridge_request(Arc::clone(bridge), req)
+                .await
+                .map(DesktopBody::Bridge);
+            apply_security_headers(resp.headers_mut(), None);
+            resp
+        }
         DesktopBackend::Attached { bridge_url } => proxy_to_bridge(bridge_url, req).await,
     }
 }
 
-async fn handle_engine_overview(state: Arc<DesktopState>) -> Response<BridgeBody> {
+async fn handle_engine_overview(state: Arc<DesktopState>) -> Response<DesktopBody> {
     let overview = collect_engine_overview(&state).await;
     json_response(StatusCode::OK, &overview)
 }
@@ -440,15 +538,34 @@ async fn fetch_upstream_json(base_url: &Url, path: &str) -> Option<serde_json::V
     serde_json::from_slice(&bytes).ok()
 }
 
-async fn handle_diagnostics(state: Arc<DesktopState>) -> Response<BridgeBody> {
-    let meta = state.meta();
+async fn handle_diagnostics(state: Arc<DesktopState>) -> Response<DesktopBody> {
+    let state_meta = Arc::clone(&state);
+    let meta = match tokio::task::spawn_blocking(move || state_meta.meta()).await {
+        Ok(m) => m,
+        Err(_) => {
+            return error_response(DesktopError::Io(
+                "diagnostics metadata task failed".to_string(),
+            ));
+        }
+    };
     let engine_ov = collect_engine_overview(&state).await;
 
     let (gateway_json, config_json, session_count, extensions_json) = match &state.backend {
         DesktopBackend::Embedded(bridge) => {
-            let gw = bridge.gateway_status();
-            let cfg = bridge.config_view();
-            let ext_ov = bridge.extensions_overview();
+            let bridge_bg = Arc::clone(bridge);
+            let snapshot = tokio::task::spawn_blocking(move || {
+                let gw = bridge_bg.gateway_status();
+                let cfg = bridge_bg.config_view();
+                let ext_ov = bridge_bg.extensions_overview();
+                let sessions = bridge_bg.active_session_count();
+                (gw, cfg, ext_ov, sessions)
+            })
+            .await;
+            let Ok((gw, cfg, ext_ov, session_count)) = snapshot else {
+                return error_response(DesktopError::Io(
+                    "diagnostics snapshot task failed".to_string(),
+                ));
+            };
             let ext_summary: Vec<serde_json::Value> = ext_ov
                 .extensions
                 .iter()
@@ -493,7 +610,7 @@ async fn handle_diagnostics(state: Arc<DesktopState>) -> Response<BridgeBody> {
             (
                 gw_redacted,
                 cfg_redacted,
-                bridge.active_session_count(),
+                session_count,
                 serde_json::Value::Array(ext_summary),
             )
         }
@@ -588,16 +705,38 @@ async fn handle_diagnostics(state: Arc<DesktopState>) -> Response<BridgeBody> {
     )
 }
 
+async fn read_body_with_limit(mut body: Incoming, max_bytes: usize) -> Result<Bytes, DesktopError> {
+    if body.size_hint().lower() > max_bytes as u64 {
+        return Err(DesktopError::PayloadTooLarge(format!(
+            "request body exceeds limit of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| {
+            DesktopError::InvalidRequest(format!("failed reading request body: {err}"))
+        })?;
+        if let Ok(data) = frame.into_data() {
+            if buf.len().saturating_add(data.len()) > max_bytes {
+                return Err(DesktopError::PayloadTooLarge(format!(
+                    "request body exceeds limit of {max_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(buf))
+}
+
 async fn handle_window_event(
     state: Arc<DesktopState>,
     req: Request<Incoming>,
     closed: bool,
-) -> Response<BridgeBody> {
-    let bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map_or_else(|_| Bytes::new(), |c| c.to_bytes());
+) -> Response<DesktopBody> {
+    let bytes = match read_body_with_limit(req.into_body(), WINDOW_EVENT_MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
+    };
     let window_id = serde_json::from_slice::<WindowLifecyclePayload>(&bytes)
         .ok()
         .map(|p| p.window_id.trim().to_string())
@@ -611,14 +750,13 @@ async fn handle_window_event(
     json_response(StatusCode::OK, &serde_json::json!({ "ok": true }))
 }
 
-async fn handle_open_tui(state: Arc<DesktopState>, req: Request<Incoming>) -> Response<BridgeBody> {
-    let bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) => {
-            return error_response(DesktopError::InvalidRequest(format!(
-                "failed reading request body: {err}"
-            )));
-        }
+async fn handle_open_tui(
+    state: Arc<DesktopState>,
+    req: Request<Incoming>,
+) -> Response<DesktopBody> {
+    let bytes = match read_body_with_limit(req.into_body(), DEFAULT_MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
     };
     let parsed: OpenTuiRequest = match serde_json::from_slice(&bytes) {
         Ok(val) => val,
@@ -632,13 +770,18 @@ async fn handle_open_tui(state: Arc<DesktopState>, req: Request<Incoming>) -> Re
         return error_response(err);
     }
     let bridge_url = state.effective_bridge_url();
-    match state.spawner.spawn_tui(&bridge_url, &parsed.session_id) {
-        Ok(res) => json_response(StatusCode::OK, &res),
-        Err(err) => error_response(err),
+    let spawner = Arc::clone(&state.spawner);
+    let session_id = parsed.session_id;
+    match tokio::task::spawn_blocking(move || spawner.spawn_tui(&bridge_url, &session_id)).await {
+        Ok(Ok(res)) => json_response(StatusCode::OK, &res),
+        Ok(Err(err)) => error_response(err),
+        Err(_) => error_response(DesktopError::Launcher(
+            "spawn TUI task failed unexpectedly".to_string(),
+        )),
     }
 }
 
-async fn proxy_to_bridge(base_url: &Url, req: Request<Incoming>) -> Response<BridgeBody> {
+async fn proxy_to_bridge(base_url: &Url, req: Request<Incoming>) -> Response<DesktopBody> {
     proxy_to_bridge_with_path(base_url, req, None).await
 }
 
@@ -646,7 +789,7 @@ async fn proxy_to_bridge_with_path(
     base_url: &Url,
     req: Request<Incoming>,
     path_override: Option<&str>,
-) -> Response<BridgeBody> {
+) -> Response<DesktopBody> {
     let method = req.method().clone();
     let path_and_query = match path_override {
         Some(override_path) => match req.uri().query() {
@@ -658,19 +801,17 @@ async fn proxy_to_bridge_with_path(
             .path_and_query()
             .map_or_else(|| "/".to_string(), |pq| pq.as_str().to_string()),
     };
+    let effective_path = path_override
+        .unwrap_or_else(|| req.uri().path())
+        .to_string();
     let req_content_type = req.headers().get(CONTENT_TYPE).cloned();
     let req_accept = req.headers().get(ACCEPT).cloned();
-    let is_sse_path = path_override
-        .unwrap_or_else(|| req.uri().path())
-        .ends_with("/events");
+    let is_sse_path = effective_path.ends_with("/events");
+    let max_body = max_body_bytes_for_path(&effective_path);
 
-    let body_bytes = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(err) => {
-            return error_response(DesktopError::InvalidRequest(format!(
-                "failed reading request body: {err}"
-            )));
-        }
+    let body_bytes = match read_body_with_limit(req.into_body(), max_body).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err),
     };
 
     let host = match base_url.host_str() {
@@ -759,27 +900,39 @@ async fn proxy_to_bridge_with_path(
 
     if is_sse {
         let mut body = resp.into_body();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel::<Bytes>(PROXY_SSE_CHANNEL_CAPACITY);
         tokio::spawn(async move {
             while let Some(frame_res) = body.frame().await {
                 match frame_res {
                     Ok(frame) => {
-                        if let Ok(data) = frame.into_data()
-                            && tx.send(data).is_err()
-                        {
-                            break;
+                        if let Ok(data) = frame.into_data() {
+                            match timeout(
+                                Duration::from_secs(PROXY_SSE_SEND_TIMEOUT_SECS),
+                                tx.send(data),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) | Err(_) => break,
+                            }
                         }
                     }
                     Err(_) => break,
                 }
             }
         });
-        return Response::builder()
+        return match Response::builder()
             .status(status)
             .header(CONTENT_TYPE, "text/event-stream")
             .header(CACHE_CONTROL, "no-store")
-            .body(BridgeBody::sse_body(rx))
-            .expect("build proxied SSE response");
+            .body(DesktopBody::bounded_sse(rx))
+        {
+            Ok(mut out) => {
+                apply_security_headers(out.headers_mut(), None);
+                out
+            }
+            Err(_) => fallback_internal_error(),
+        };
     }
 
     let bytes = match timeout(
@@ -797,38 +950,93 @@ async fn proxy_to_bridge_with_path(
         }
     };
 
-    Response::builder()
+    match Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
-        .body(BridgeBody::single_body(bytes))
-        .expect("build proxied response")
+        .body(DesktopBody::single_body(bytes))
+    {
+        Ok(mut out) => {
+            apply_security_headers(out.headers_mut(), None);
+            out
+        }
+        Err(_) => fallback_internal_error(),
+    }
 }
 
-fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<BridgeBody> {
-    let bytes = serde_json::to_vec(payload).expect("serialize JSON response");
-    Response::builder()
+fn fallback_internal_error() -> Response<DesktopBody> {
+    let mut resp = Response::new(DesktopBody::single_body(Bytes::from_static(
+        br#"{"ok":false,"error":"internal response build error"}"#,
+    )));
+    *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_security_headers(resp.headers_mut(), None);
+    resp
+}
+
+fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<DesktopBody> {
+    let bytes = match serde_json::to_vec(payload) {
+        Ok(b) => b,
+        Err(_) => return fallback_internal_error(),
+    };
+    match Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
         .header(CACHE_CONTROL, "no-store")
-        .body(BridgeBody::single_body(Bytes::from(bytes)))
-        .expect("build JSON response")
+        .body(DesktopBody::single_body(Bytes::from(bytes)))
+    {
+        Ok(mut resp) => {
+            apply_security_headers(resp.headers_mut(), None);
+            resp
+        }
+        Err(_) => fallback_internal_error(),
+    }
 }
 
-fn error_response(err: DesktopError) -> Response<BridgeBody> {
+fn security_error_response(rej: SecurityRejection) -> Response<DesktopBody> {
+    let mut resp = json_response(
+        rej.status,
+        &serde_json::json!({
+            "ok": false,
+            "error": rej.message,
+        }),
+    );
+    if rej.www_authenticate {
+        resp.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"axon-soma\""),
+        );
+    }
+    if rej.status == StatusCode::PAYLOAD_TOO_LARGE {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
+}
+
+fn error_response(err: DesktopError) -> Response<DesktopBody> {
     let status = match &err {
         DesktopError::NonLoopbackForbidden(_) => StatusCode::FORBIDDEN,
         DesktopError::InvalidRequest(_) | DesktopError::InvalidUrl(_) => StatusCode::BAD_REQUEST,
+        DesktopError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
         DesktopError::Upstream(_) => StatusCode::BAD_GATEWAY,
         DesktopError::Launcher(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    json_response(
+    let mut resp = json_response(
         status,
         &serde_json::json!({
             "ok": false,
             "error": err.to_string(),
         }),
-    )
+    );
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    resp
 }
 
 #[derive(Debug, Serialize)]
@@ -1030,45 +1238,65 @@ fn collect_workspace_files(
     (files, truncated)
 }
 
-async fn handle_workspace_files(state: Arc<DesktopState>, query: &str) -> Response<BridgeBody> {
+async fn handle_workspace_files(state: Arc<DesktopState>, query: &str) -> Response<DesktopBody> {
     let (q, limit) = parse_workspace_files_query(query);
-    let workspace_root = match &state.backend {
-        DesktopBackend::Embedded(bridge) => match bridge.tools_overview() {
-            Ok(ov) => ov.workspace_root,
-            Err(err) => return error_response(DesktopError::from(err)),
-        },
+    match &state.backend {
+        DesktopBackend::Embedded(bridge) => {
+            let bridge_bg = Arc::clone(bridge);
+            let q_owned = q;
+            let res = tokio::task::spawn_blocking(move || {
+                let ov = bridge_bg.tools_overview()?;
+                let root_path = std::path::PathBuf::from(&ov.workspace_root);
+                let (files, truncated) = collect_workspace_files(&root_path, &q_owned, limit);
+                Ok::<_, soma_core::SomaError>(WorkspaceFilesResponse {
+                    workspace_root: ov.workspace_root,
+                    files,
+                    truncated,
+                })
+            })
+            .await;
+            match res {
+                Ok(Ok(payload)) => json_response(StatusCode::OK, &payload),
+                Ok(Err(err)) => error_response(DesktopError::from(err)),
+                Err(_) => error_response(DesktopError::Io(
+                    "workspace file indexing task failed".to_string(),
+                )),
+            }
+        }
         DesktopBackend::Attached { bridge_url } => {
             let Some(ov) = fetch_upstream_json(bridge_url, "/v1/tools").await else {
                 return error_response(DesktopError::Upstream(
                     "failed to query upstream workspace root".to_string(),
                 ));
             };
-            let Some(root) = ov.get("workspace_root").and_then(serde_json::Value::as_str) else {
+            let Some(workspace_root) = ov
+                .get("workspace_root")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            else {
                 return error_response(DesktopError::Upstream(
                     "upstream workspace root missing".to_string(),
                 ));
             };
-            root.to_string()
-        }
-    };
-
-    let root_path = std::path::PathBuf::from(&workspace_root);
-    let q_owned = q;
-    let Ok((files, truncated)) =
-        tokio::task::spawn_blocking(move || collect_workspace_files(&root_path, &q_owned, limit))
+            let root_path = std::path::PathBuf::from(&workspace_root);
+            let q_owned = q;
+            let Ok((files, truncated)) = tokio::task::spawn_blocking(move || {
+                collect_workspace_files(&root_path, &q_owned, limit)
+            })
             .await
-    else {
-        return error_response(DesktopError::Io(
-            "workspace file indexing task failed".to_string(),
-        ));
-    };
-
-    json_response(
-        StatusCode::OK,
-        &WorkspaceFilesResponse {
-            workspace_root,
-            files,
-            truncated,
-        },
-    )
+            else {
+                return error_response(DesktopError::Io(
+                    "workspace file indexing task failed".to_string(),
+                ));
+            };
+            json_response(
+                StatusCode::OK,
+                &WorkspaceFilesResponse {
+                    workspace_root,
+                    files,
+                    truncated,
+                },
+            )
+        }
+    }
 }

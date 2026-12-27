@@ -212,24 +212,25 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     )
     .await?;
     let addr = handle.addr();
+    let token = handle.auth_token().to_string();
 
-    let ui_html = http_call(addr, Method::GET, "/", None).await?;
-    let ui_css = http_call(addr, Method::GET, "/styles.css", None).await?;
-    let ui_js = http_call(addr, Method::GET, "/app.js", None).await?;
+    let ui_html = http_call(addr, Method::GET, "/", None, None).await?;
+    let ui_css = http_call(addr, Method::GET, "/styles.css", None, None).await?;
+    let ui_js = http_call(addr, Method::GET, "/app.js", None, None).await?;
     let ui_assets_ok = ui_html.0 == 200
         && String::from_utf8_lossy(&ui_html.1).contains("Axon Soma")
         && ui_css.0 == 200
         && ui_js.0 == 200;
 
-    let meta_bytes = http_call(addr, Method::GET, "/desktop/meta", None).await?;
+    let meta_bytes = http_call(addr, Method::GET, "/desktop/meta", None, Some(&token)).await?;
     let meta: DesktopMeta = serde_json::from_slice(&meta_bytes.1)?;
-    let health_bytes = http_call(addr, Method::GET, "/health", None).await?;
+    let health_bytes = http_call(addr, Method::GET, "/health", None, None).await?;
     let health: serde_json::Value = serde_json::from_slice(&health_bytes.1)?;
 
     let (engine_online, engine_pid) = if cli.no_engine {
         (false, None)
     } else {
-        match http_call(addr, Method::GET, "/v1/engine/status", None).await {
+        match http_call(addr, Method::GET, "/v1/engine/status", None, Some(&token)).await {
             Ok((200, bytes)) => {
                 let status: serde_json::Value = serde_json::from_slice(&bytes)?;
                 (
@@ -248,7 +249,14 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         provider_id: "axon-local".to_string(),
         timestamp_ms: now_ms(),
     })?;
-    let _ = http_call(addr, Method::POST, "/v1/sessions", Some(create_req)).await?;
+    let _ = http_call(
+        addr,
+        Method::POST,
+        "/v1/sessions",
+        Some(create_req),
+        Some(&token),
+    )
+    .await?;
 
     let attach_req = serde_json::to_vec(&AttachClientRequest {
         client_id: "soma-desktop-check".to_string(),
@@ -261,6 +269,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{session_id}/attach"),
         Some(attach_req),
+        Some(&token),
     )
     .await?;
 
@@ -272,6 +281,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{session_id}/view-mode"),
         Some(to_geek),
+        Some(&token),
     )
     .await?;
 
@@ -297,13 +307,21 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{session_id}/view-mode"),
         Some(to_studio),
+        Some(&token),
     )
     .await?;
 
     let tui_req = serde_json::to_vec(&OpenTuiRequest {
         session_id: session_id.to_string(),
     })?;
-    let tui_res_raw = http_call(addr, Method::POST, "/desktop/open-tui", Some(tui_req)).await?;
+    let tui_res_raw = http_call(
+        addr,
+        Method::POST,
+        "/desktop/open-tui",
+        Some(tui_req),
+        Some(&token),
+    )
+    .await?;
     let tui_res: OpenTuiResponse = serde_json::from_slice(&tui_res_raw.1)?;
 
     handle.shutdown();
@@ -328,6 +346,7 @@ async fn http_call(
     method: Method,
     path: &str,
     body: Option<Vec<u8>>,
+    auth_token: Option<&str>,
 ) -> Result<(u16, Bytes), Box<dyn std::error::Error>> {
     let stream = TcpStream::connect(addr).await?;
     let io = TokioIo::new(stream);
@@ -339,6 +358,9 @@ async fn http_call(
         .method(method)
         .uri(path)
         .header(HOST, addr.to_string());
+    if let Some(token) = auth_token {
+        builder = builder.header(soma_desktop::TOKEN_HEADER_NAME, token);
+    }
     let payload = if let Some(raw) = body {
         builder = builder.header(CONTENT_TYPE, "application/json");
         Bytes::from(raw)
@@ -387,15 +409,30 @@ mod tests {
             .await
             .expect("start desktop server");
             let addr = handle.addr();
+            let token = handle.auth_token().to_string();
 
             let hb = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
-            let _ = http_call(addr, Method::POST, "/desktop/heartbeat", Some(hb))
-                .await
-                .unwrap();
+            let (st, _) = http_call(
+                addr,
+                Method::POST,
+                "/desktop/heartbeat",
+                Some(hb),
+                Some(&token),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 200);
             let cl = serde_json::to_vec(&serde_json::json!({ "window_id": "w1" })).unwrap();
-            let _ = http_call(addr, Method::POST, "/desktop/window-closed", Some(cl))
-                .await
-                .unwrap();
+            let (st, _) = http_call(
+                addr,
+                Method::POST,
+                "/desktop/window-closed",
+                Some(cl),
+                Some(&token),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 200);
 
             wait_for_desktop_exit(&handle, Duration::from_millis(120), Duration::from_secs(5))
                 .await;

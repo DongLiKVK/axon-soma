@@ -4,12 +4,17 @@
 
 pub mod assets;
 mod launcher;
+pub mod security;
 mod server;
 
 #[cfg(test)]
 mod tests;
 
 pub use launcher::*;
+pub use security::{
+    ATTACHMENT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES, SESSION_COOKIE_NAME, TOKEN_HEADER_NAME,
+    WINDOW_EVENT_MAX_BODY_BYTES,
+};
 pub use server::*;
 
 use std::path::PathBuf;
@@ -43,6 +48,9 @@ pub enum DesktopError {
 
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
 
     #[error("desktop I/O error: {0}")]
     Io(String),

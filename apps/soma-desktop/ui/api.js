@@ -4,7 +4,11 @@
   async function requestJson(method, path, body) {
     const opts = {
       method,
-      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "X-Soma-Client": "desktop-ui",
+      },
     };
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
