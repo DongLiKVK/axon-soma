@@ -4,16 +4,17 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, state, el, $, showToast } = UI;
 
-  const TAB_STORAGE_KEY = "soma.companionTab";
+  const TAB_STORAGE_KEY = "soma.companionTab.v2";
   const SPLIT_STORAGE_KEY = "soma.companionSplit";
   const SECONDARY_TAB_STORAGE_KEY = "soma.companionSecondaryTab";
   const WIDTH_STORAGE_KEY = "soma.companionWidth";
   const URL_STORAGE_KEY = "soma.companionUrl";
   const SESSION_STATE_KEY = "soma.companionSessions.v1";
   const MAX_SESSION_STATES = 30;
-  const VALID_TABS = new Set(["files", "terminal", "subagents", "browser", "plugins", "waiting"]);
+  const VALID_TABS = new Set(["start", "files", "terminal", "subagents", "browser", "plugins", "waiting"]);
   const TAB_ORDER = ["files", "terminal", "subagents", "browser", "waiting", "plugins"];
   const TAB_LABELS = {
+    start: "开始",
     files: "文件",
     terminal: "终端",
     subagents: "子任务",
@@ -24,7 +25,7 @@
   const MIN_WIDTH = 320;
   const BROWSER_LOAD_TIMEOUT_MS = 6000;
 
-  let activeTab = "browser";
+  let activeTab = "start";
   let splitMode = false;
   let secondaryTab = "files";
   let currentBrowserUrl = "";
@@ -71,7 +72,7 @@
   function saveCurrentSessionState() {
     const sid = String(currentSessionId || state.activeSessionId || "").trim();
     if (!sid) return;
-    const primary = VALID_TABS.has(activeTab) ? activeTab : "browser";
+    const primary = VALID_TABS.has(activeTab) ? activeTab : "start";
     sessionStates[sid] = {
       tab: primary,
       split: Boolean(splitMode),
@@ -362,7 +363,12 @@
 
   function refreshCompanionTabIfVisible(tabName) {
     if (!isCompanionTabVisible(tabName)) return;
-    if (tabName === "files" && typeof UI.refreshCompanionFiles === "function") {
+    if (tabName === "start") {
+      refreshCompanionWaiting();
+      if (typeof UI.refreshCompanionSubagents === "function") {
+        UI.refreshCompanionSubagents();
+      }
+    } else if (tabName === "files" && typeof UI.refreshCompanionFiles === "function") {
       UI.refreshCompanionFiles();
     } else if (tabName === "terminal" && typeof UI.refreshCompanionTerminal === "function") {
       UI.refreshCompanionTerminal();
@@ -568,7 +574,7 @@
   }
 
   function setCompanionTab(tabName) {
-    const tab = VALID_TABS.has(tabName) ? tabName : "browser";
+    const tab = VALID_TABS.has(tabName) ? tabName : "start";
     const prevPrimary = activeTab;
     activeTab = tab;
     let secondaryChanged = false;
@@ -589,6 +595,64 @@
       }
     }
     notifyTerminalVisibility();
+  }
+
+  function handleLauncherAction(action) {
+    const key = String(action || "").trim();
+    if (!key) return;
+    if (key === "files") {
+      setCompanionTab("files");
+      if (typeof UI.refreshCompanionFiles === "function") {
+        UI.refreshCompanionFiles("files");
+      }
+      return;
+    }
+    if (key === "diff") {
+      setCompanionTab("files");
+      if (typeof UI.refreshCompanionFiles === "function") {
+        UI.refreshCompanionFiles("diff");
+      }
+      return;
+    }
+    if (key === "subagents") {
+      setCompanionTab("subagents");
+      return;
+    }
+    if (key === "waiting") {
+      setCompanionTab("waiting");
+      return;
+    }
+    if (key === "terminal") {
+      setCompanionTab("terminal");
+      const input = $("companion-terminal-input");
+      if (input) input.focus();
+      return;
+    }
+    if (key === "browser") {
+      setCompanionTab("browser");
+      if (!currentBrowserUrl) {
+        const input = $("companion-browser-url");
+        if (input) input.focus();
+      }
+      return;
+    }
+    if (key === "plugins") {
+      setCompanionTab("plugins");
+      return;
+    }
+    if (key === "tokens" || key === "memory" || key === "checkpoints" || key === "dispatch" || key === "harness") {
+      if (isCompanionFullscreen()) setCompanionFullscreen(false);
+      if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(true, key);
+      return;
+    }
+    if (key === "review") {
+      if (isCompanionFullscreen()) setCompanionFullscreen(false);
+      if (typeof UI.openReviewWorkbench === "function") UI.openReviewWorkbench();
+      return;
+    }
+    if (key === "gateway") {
+      if (typeof UI.openGatewayDialog === "function") UI.openGatewayDialog();
+    }
   }
 
   function openSubagentInCompanion(jobId) {
@@ -673,7 +737,7 @@
       if (window.innerWidth <= 1160 && typeof UI.setSidebarCollapsed === "function") {
         UI.setSidebarCollapsed(true);
       }
-      setCompanionTab(tabName || activeTab || "browser");
+      setCompanionTab(tabName || activeTab || "start");
       if (splitMode) {
         refreshCompanionTabIfVisible(secondaryTab);
       }
@@ -806,10 +870,12 @@
   }
 
   function updateWaitingBadge(totalCount) {
-    const badge = $("companion-waiting-badge");
-    if (!badge) return;
-    badge.textContent = String(totalCount);
-    badge.classList.toggle("is-hidden", totalCount <= 0);
+    for (const id of ["companion-waiting-badge", "companion-start-waiting-badge"]) {
+      const badge = $(id);
+      if (!badge) continue;
+      badge.textContent = String(totalCount);
+      badge.classList.toggle("is-hidden", totalCount <= 0);
+    }
   }
 
   function renderWaitingApprovals(container) {
@@ -1079,6 +1145,22 @@
       btn.addEventListener("click", () => setCompanionTab(btn.dataset.companionTab));
     });
 
+    document.querySelectorAll("#companion-pane-start [data-launcher-action]").forEach((btn) => {
+      btn.addEventListener("click", () => handleLauncherAction(btn.dataset.launcherAction));
+    });
+
+    const moreToggleBtn = $("btn-companion-launcher-more");
+    const moreGrid = $("companion-launcher-more-grid");
+    const moreLabel = $("companion-launcher-more-label");
+    if (moreToggleBtn && moreGrid) {
+      moreToggleBtn.addEventListener("click", () => {
+        const expanded = moreGrid.classList.contains("is-hidden");
+        moreGrid.classList.toggle("is-hidden", !expanded);
+        moreToggleBtn.setAttribute("aria-expanded", String(expanded));
+        if (moreLabel) moreLabel.textContent = expanded ? "收起更多" : "更多";
+      });
+    }
+
     const closeBtn = $("btn-close-companion");
     if (closeBtn) closeBtn.addEventListener("click", () => setCompanionOpen(false));
 
@@ -1228,6 +1310,7 @@
     setCompanionSecondaryTab,
     isLoopbackPreviewUrl,
     setCompanionTab,
+    handleLauncherAction,
     setCompanionOpen,
     toggleCompanionSidebar,
     openSubagentInCompanion,

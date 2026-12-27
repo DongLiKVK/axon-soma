@@ -79,11 +79,200 @@
     return preview;
   }
 
+  function createThinkSparkleSvg() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute(
+      "d",
+      "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"
+    );
+    svg.appendChild(p);
+    return svg;
+  }
+
+  function extractThinkBlocks(rawText) {
+    const src = String(rawText || "");
+    if (!/<think(?:ing)?>/i.test(src)) {
+      return { thinks: [], answer: src };
+    }
+    const thinks = [];
+    const answerParts = [];
+    const openRe = /<(think(?:ing)?)>/gi;
+    let cursor = 0;
+    let match = openRe.exec(src);
+    while (match) {
+      if (match.index > cursor) {
+        answerParts.push(src.slice(cursor, match.index));
+      }
+      const tag = match[1].toLowerCase();
+      const closeTag = `</${tag}>`;
+      const contentStart = match.index + match[0].length;
+      const lowerRest = src.slice(contentStart).toLowerCase();
+      const relClose = lowerRest.indexOf(closeTag);
+      if (relClose >= 0) {
+        const inner = src.slice(contentStart, contentStart + relClose).trim();
+        if (inner) thinks.push({ text: inner, closed: true });
+        cursor = contentStart + relClose + closeTag.length;
+        openRe.lastIndex = cursor;
+        match = openRe.exec(src);
+      } else {
+        const inner = src.slice(contentStart).trim();
+        thinks.push({ text: inner, closed: false });
+        cursor = src.length;
+        break;
+      }
+    }
+    if (cursor < src.length) {
+      answerParts.push(src.slice(cursor));
+    }
+    const answer = answerParts.join("\n").replace(/^\s*\n+/, "").trim();
+    return { thinks, answer };
+  }
+
+  function stripThinkBlocks(rawText) {
+    const { thinks, answer } = extractThinkBlocks(rawText);
+    if (!thinks.length) return String(rawText || "");
+    return answer;
+  }
+
+  function previewThinkLine(text) {
+    const lines = String(text || "").split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const trimmed = lines[i].trim();
+      if (trimmed) return trimmed.length > 64 ? `${trimmed.slice(0, 64)}…` : trimmed;
+    }
+    return "";
+  }
+
+  function renderAssistantBody(bodyNode, rawText, opts) {
+    if (!bodyNode) return;
+    const options = opts || {};
+    const streaming = Boolean(options.streaming);
+    const { thinks, answer } = extractThinkBlocks(rawText);
+    if (!thinks.length) {
+      if (streaming && typeof UI.renderRichTextIncremental === "function") {
+        UI.renderRichTextIncremental(bodyNode, rawText);
+      } else {
+        renderRichText(bodyNode, rawText);
+      }
+      return;
+    }
+
+    const preservedState = new Map();
+    const existingFolds = bodyNode.querySelectorAll("details.reasoning-fold[data-think-idx]");
+    for (let i = 0; i < existingFolds.length; i += 1) {
+      const node = existingFolds[i];
+      if (node.dataset.userToggled === "true") {
+        preservedState.set(node.dataset.thinkIdx, Boolean(node.open));
+      }
+    }
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < thinks.length; i += 1) {
+      const t = thinks[i];
+      const idxKey = String(i);
+      const isLive = streaming && !t.closed;
+      const details = el("details", {
+        className: `reasoning-fold is-inline-think${isLive ? " is-thinking" : " is-done"}`,
+        "data-think-idx": idxKey,
+      });
+      if (preservedState.has(idxKey)) {
+        details.open = preservedState.get(idxKey);
+        details.dataset.userToggled = "true";
+      }
+      const titleNode = el("span", {
+        className: "reasoning-fold-title",
+        text: isLive ? "正在思考…" : "已深度思考",
+      });
+      const previewNode = isLive
+        ? el("span", { className: "reasoning-fold-preview", text: previewThinkLine(t.text) })
+        : null;
+      const metaNode = el("span", {
+        className: "reasoning-fold-meta mono",
+        text: `${t.text.length} 字`,
+      });
+      const iconNode = el("span", { className: "reasoning-fold-icon", "aria-hidden": "true" }, [
+        createThinkSparkleSvg(),
+      ]);
+      const summary = el("summary", { className: "reasoning-fold-summary" }, [
+        iconNode,
+        titleNode,
+        previewNode,
+        metaNode,
+      ]);
+      const body = el("div", { className: "reasoning-fold-body" }, [
+        el("div", { className: "reasoning-fold-text", text: t.text || "…" }),
+      ]);
+      details.appendChild(summary);
+      details.appendChild(body);
+      details.addEventListener("toggle", () => {
+        details.dataset.userToggled = "true";
+      });
+      frag.appendChild(details);
+    }
+
+    if (answer) {
+      const answerNode = el("div", { className: "assistant-answer-content" });
+      if (!streaming && answer.length > LARGE_CARD_COLLAPSE_CHARS) {
+        renderRichText(answerNode, makeCollapsedPreviewText(answer));
+        const expandBtn = el("button", {
+          type: "button",
+          className: "feed-expand-full-btn",
+          text: `展开完整内容（共 ${answer.length} 字符）`,
+        });
+        expandBtn.addEventListener("click", () => {
+          answerNode.replaceChildren();
+          renderRichText(answerNode, answer);
+          expandBtn.remove();
+        });
+        answerNode.appendChild(expandBtn);
+      } else {
+        renderRichText(answerNode, answer);
+      }
+      frag.appendChild(answerNode);
+    }
+
+    bodyNode.replaceChildren(frag);
+  }
+
   function buildFeedCard(item) {
     const metaItems = item.metaItems || [];
     const rawBody = String(item.body || "");
     const bodyNode = el("div", { className: "feed-body" });
-    if (item.rich !== false && state.viewMode !== "geek_tui") {
+    const isRichAssistant =
+      item.rich !== false &&
+      state.viewMode !== "geek_tui" &&
+      (item.kind === "turn" || item.kind === "plan");
+    if (isRichAssistant) {
+      const { thinks, answer } = extractThinkBlocks(rawBody);
+      if (thinks.length > 0) {
+        renderAssistantBody(bodyNode, rawBody, { streaming: false });
+      } else if (answer.length > LARGE_CARD_COLLAPSE_CHARS) {
+        renderRichText(bodyNode, makeCollapsedPreviewText(answer));
+        const expandBtn = el("button", {
+          type: "button",
+          className: "feed-expand-full-btn",
+          text: `展开完整内容（共 ${answer.length} 字符）`,
+        });
+        expandBtn.addEventListener("click", () => {
+          bodyNode.replaceChildren();
+          renderRichText(bodyNode, answer);
+          expandBtn.remove();
+        });
+        bodyNode.appendChild(expandBtn);
+      } else {
+        renderRichText(bodyNode, answer);
+      }
+    } else if (item.rich !== false && state.viewMode !== "geek_tui") {
       if (rawBody.length > LARGE_CARD_COLLAPSE_CHARS) {
         renderRichText(bodyNode, makeCollapsedPreviewText(rawBody));
         const expandBtn = el("button", {
@@ -122,7 +311,7 @@
       bodyNode,
       techNode,
     ]);
-    card.dataset.rawText = rawBody;
+    card.dataset.rawText = isRichAssistant ? stripThinkBlocks(rawBody) || rawBody : rawBody;
     card._feedItem = {
       kind: item.kind,
       title: item.title,
@@ -555,10 +744,14 @@
         };
       }
       if (segs.length > 0 && segs.every((s) => isAssistantKind(s.kind))) {
+        const text = segs.map((s) => s.content || "").join("\n");
+        if (!text.trim() && state.viewMode !== "geek_tui") {
+          return null;
+        }
         return {
           kind: "turn",
           title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Axon Soma",
-          body: segs.map((s) => s.content).join("\n"),
+          body: text,
           metaItems,
           time: nowTime(),
           rich: true,
@@ -1873,6 +2066,9 @@
     buildCodeBlock,
     renderRichText,
     renderPlainBlocks,
+    extractThinkBlocks,
+    stripThinkBlocks,
+    renderAssistantBody,
     buildFeedCard,
     appendFeed,
     attachUntilFoundCollapsible,

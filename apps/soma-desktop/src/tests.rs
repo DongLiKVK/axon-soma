@@ -3230,3 +3230,117 @@ async fn model_hub_vault_discovery_and_gateway_proxy_e2e() {
     handle.shutdown();
     mock_task.abort();
 }
+
+#[test]
+fn companion_start_launcher_capsules_contract() {
+    let (_, html_bytes) = crate::assets::lookup_asset("/").expect("index.html asset");
+    let html = String::from_utf8_lossy(html_bytes);
+    let (_, css_bytes) = crate::assets::lookup_asset("/styles.css").expect("styles.css asset");
+    let css = String::from_utf8_lossy(css_bytes);
+
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (_, bytes) = crate::assets::lookup_asset(path).expect("js asset");
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("innerHTML"),
+            "{path} must not contain innerHTML"
+        );
+        all_js.push_str(&text);
+        all_js.push('\n');
+    }
+
+    assert!(!html.contains("innerHTML"));
+
+    for marker in [
+        "id=\"tab-companion-start\"",
+        "id=\"companion-pane-start\"",
+        "id=\"companion-launcher-grid\"",
+        "id=\"btn-companion-launcher-more\"",
+        "id=\"companion-launcher-more-grid\"",
+        "data-companion-tab=\"start\"",
+        "data-launcher-action=\"files\"",
+        "data-launcher-action=\"diff\"",
+        "data-launcher-action=\"subagents\"",
+        "data-launcher-action=\"waiting\"",
+        "data-launcher-action=\"terminal\"",
+        "data-launcher-action=\"browser\"",
+        "data-launcher-action=\"plugins\"",
+        "data-launcher-action=\"tokens\"",
+    ] {
+        assert!(
+            html.contains(marker),
+            "index.html missing companion start launcher marker: {marker}"
+        );
+    }
+
+    for marker in [
+        ".companion-launcher-grid",
+        ".companion-capsule-btn",
+        ".companion-capsule-btn.is-more-toggle",
+        "@container companion-pane",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing companion start launcher class: {marker}"
+        );
+    }
+
+    for marker in [
+        "handleLauncherAction",
+        "companion-start-waiting-badge",
+        "companion-start-subagents-badge",
+    ] {
+        assert!(
+            all_js.contains(marker),
+            "embedded UI JS missing companion start launcher marker: {marker}"
+        );
+    }
+}
+
+#[test]
+fn chat_timeline_and_reasoning_fold_contract() {
+    let (_, css_bytes) = crate::assets::lookup_asset("/styles.css").expect("styles.css asset");
+    let css = String::from_utf8_lossy(css_bytes);
+
+    let mut all_js = String::new();
+    for path in crate::assets::JS_ASSET_PATHS {
+        let (_, bytes) = crate::assets::lookup_asset(path).expect("js asset");
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("innerHTML"),
+            "{path} must not contain innerHTML"
+        );
+        all_js.push_str(&text);
+        all_js.push('\n');
+    }
+
+    for marker in [
+        ".timeline-fold",
+        ".timeline-fold-summary",
+        ".reasoning-fold",
+        ".reasoning-fold-summary",
+        ".reasoning-fold-body",
+        ".reasoning-fold-text",
+    ] {
+        assert!(
+            css.contains(marker),
+            "styles.css missing fold contract class: {marker}"
+        );
+    }
+
+    for marker in [
+        "finalizeReasoningFold",
+        "finalizePendingTimeline",
+        "markTimelineTurnEmptyComplete",
+        "extractThinkBlocks",
+        "renderAssistantBody",
+        "reasoning-fold",
+        "timeline-fold",
+    ] {
+        assert!(
+            all_js.contains(marker),
+            "embedded UI JS missing fold contract marker: {marker}"
+        );
+    }
+}

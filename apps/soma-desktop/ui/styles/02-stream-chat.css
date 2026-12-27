@@ -124,6 +124,16 @@ html[data-mode="geek_tui"] .stream-container > .feed-card {
   color: var(--ink-dim);
 }
 
+html[data-mode="studio"] .tech-details {
+  opacity: 0.42;
+  transition: opacity 140ms ease;
+}
+
+html[data-mode="studio"] .feed-card:is(:hover, :focus-within) .tech-details,
+html[data-mode="studio"] .tech-details[open] {
+  opacity: 1;
+}
+
 .tech-details summary {
   list-style: none;
   cursor: pointer;

@@ -958,18 +958,26 @@
         </div>
       </aside>
 
-      <!-- Dedicated Right Companion Sidebar (Files / Subagents / Browser / Plugins / Waiting) -->
-      <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="browser" aria-label="右侧会话工作台">
+      <!-- Dedicated Right Companion Sidebar (Start / Files / Terminal / Subagents / Browser / Waiting / Plugins) -->
+      <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="start" aria-label="右侧会话工作台">
         <div class="companion-resizer" id="companion-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节右侧边栏宽度" tabindex="0"></div>
         <div class="companion-header">
           <div class="companion-tabs" role="tablist" aria-label="右侧边栏视图">
+            <button type="button" class="companion-tab companion-start-tab is-active" role="tab" aria-selected="true" data-companion-tab="start" id="tab-companion-start" title="返回右侧工作台开始页">
+              <svg class="companion-start-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/>
+                <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>
+              </svg>
+              <span>开始</span>
+            </button>
+            <span class="companion-tab-sep companion-start-sep" aria-hidden="true"></span>
             <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="files" id="tab-companion-files">文件</button>
             <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="terminal" id="tab-companion-terminal">终端</button>
             <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="subagents" id="tab-companion-subagents">
               <span>子任务</span>
               <span class="badge badge-cyan is-hidden" id="companion-subagents-badge">0</span>
             </button>
-            <button type="button" class="companion-tab is-active" role="tab" aria-selected="true" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
             <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="waiting" id="tab-companion-waiting">
               <span>等待</span>
               <span class="badge badge-amber is-hidden" id="companion-waiting-badge">0</span>
@@ -980,6 +988,256 @@
           <div class="companion-header-actions">
             <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-fullscreen" title="全屏展开或还原右侧工作台" aria-label="全屏展开右侧工作台" aria-pressed="false">⤢</button>
             <button type="button" class="icon-btn icon-btn-xs" id="btn-close-companion" title="收起右侧边栏 (Ctrl+.)" aria-label="收起右侧边栏">×</button>
+          </div>
+        </div>
+
+        <div class="companion-pane companion-start-pane is-active" id="companion-pane-start" role="tabpanel" aria-labelledby="tab-companion-start">
+          <div class="companion-launcher-wrap">
+            <div class="companion-launcher-grid" id="companion-launcher-grid">
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-files" data-launcher-action="files">
+                <span class="companion-capsule-icon is-tone-amber" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">文件</span>
+                  </span>
+                  <span class="companion-capsule-desc">浏览工作区文件树，点开即预览与 @ 引用</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-diff" data-launcher-action="diff">
+                <span class="companion-capsule-icon is-tone-emerald" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="18" cy="18" r="3"/>
+                    <circle cx="6" cy="6" r="3"/>
+                    <path d="M13 6h3a2 2 0 0 1 2 2v7"/>
+                    <line x1="6" y1="9" x2="6" y2="21"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">Git 变更</span>
+                  </span>
+                  <span class="companion-capsule-desc">查看未提交 Diff 与改动统计，直达评审台</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-subagents" data-launcher-action="subagents">
+                <span class="companion-capsule-icon is-tone-violet" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+                    <polyline points="2 12 12 17 22 12"/>
+                    <polyline points="2 17 12 22 22 17"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">子任务</span>
+                    <span class="badge badge-cyan is-hidden" id="companion-start-subagents-badge">0</span>
+                  </span>
+                  <span class="companion-capsule-desc">中控派发子任务与算力池实时进度</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-waiting" data-launcher-action="waiting">
+                <span class="companion-capsule-icon is-tone-orange" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"/>
+                    <polyline points="12 7 12 12 15 14"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">等待与后台</span>
+                    <span class="badge badge-amber is-hidden" id="companion-start-waiting-badge">0</span>
+                  </span>
+                  <span class="companion-capsule-desc">待确认审批、后台进程与异步队列</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-terminal" data-launcher-action="terminal">
+                <span class="companion-capsule-icon is-tone-blue" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="4 17 10 11 4 5"/>
+                    <line x1="12" y1="19" x2="20" y2="19"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">新建终端</span>
+                  </span>
+                  <span class="companion-capsule-desc">在会话工作区运行命令，支持历史与快捷项</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-browser" data-launcher-action="browser">
+                <span class="companion-capsule-icon is-tone-sky" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"/>
+                    <path d="M3 12h18"/>
+                    <path d="M12 3a14 14 0 0 1 0 18"/>
+                    <path d="M12 3a14 14 0 0 0 0 18"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">浏览器</span>
+                  </span>
+                  <span class="companion-capsule-desc">内嵌预览本地开发服务或外部网页</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-plugins" data-launcher-action="plugins">
+                <span class="companion-capsule-icon is-tone-teal" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="8" height="8" rx="1.5"/>
+                    <rect x="13" y="3" width="8" height="8" rx="1.5"/>
+                    <rect x="3" y="13" width="8" height="8" rx="1.5"/>
+                    <path d="M17 13v8"/>
+                    <path d="M13 17h8"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">插件扩展</span>
+                  </span>
+                  <span class="companion-capsule-desc">查看已安装扩展、MCP 服务与工具能力</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" id="btn-launcher-tokens" data-launcher-action="tokens">
+                <span class="companion-capsule-icon is-tone-rose" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="20" x2="18" y2="10"/>
+                    <line x1="12" y1="20" x2="12" y2="4"/>
+                    <line x1="6" y1="20" x2="6" y2="14"/>
+                    <line x1="3" y1="20" x2="21" y2="20"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">上下文与用量</span>
+                  </span>
+                  <span class="companion-capsule-desc">查看 Token 构成、开销与统计演变</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn is-more-toggle" id="btn-companion-launcher-more" aria-expanded="false" aria-controls="companion-launcher-more-grid">
+                <span class="companion-capsule-icon is-tone-muted" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="5" cy="12" r="1"/>
+                    <circle cx="12" cy="12" r="1"/>
+                    <circle cx="19" cy="12" r="1"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title" id="companion-launcher-more-label">更多</span>
+                  </span>
+                </span>
+              </button>
+            </div>
+
+            <div class="companion-launcher-grid companion-launcher-more-grid is-hidden" id="companion-launcher-more-grid">
+              <button type="button" class="companion-capsule-btn" data-launcher-action="review">
+                <span class="companion-capsule-icon is-tone-emerald" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 11l3 3L22 4"/>
+                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">代码评审台</span>
+                  </span>
+                  <span class="companion-capsule-desc">逐行 Diff 审阅、批注与回放</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" data-launcher-action="memory">
+                <span class="companion-capsule-icon is-tone-rose" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">记忆与进化</span>
+                  </span>
+                  <span class="companion-capsule-desc">检索长期记忆、知识图谱与反思候选</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" data-launcher-action="checkpoints">
+                <span class="companion-capsule-icon is-tone-amber" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                    <path d="M3 3v5h5"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">快照 / Fork</span>
+                  </span>
+                  <span class="companion-capsule-desc">创建检查点、时间线回滚或分支续聊</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" data-launcher-action="dispatch">
+                <span class="companion-capsule-icon is-tone-violet" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="4" y="4" width="16" height="16" rx="2"/>
+                    <rect x="9" y="9" width="6" height="6"/>
+                    <line x1="9" y1="1" x2="9" y2="4"/>
+                    <line x1="15" y1="1" x2="15" y2="4"/>
+                    <line x1="9" y1="20" x2="9" y2="23"/>
+                    <line x1="15" y1="20" x2="15" y2="23"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">算力池调度</span>
+                  </span>
+                  <span class="companion-capsule-desc">管理 :4771 算力槽位与并行任务队列</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" data-launcher-action="harness">
+                <span class="companion-capsule-icon is-tone-blue" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">Skills 与规则</span>
+                  </span>
+                  <span class="companion-capsule-desc">配置技能清单、权限护栏与后台进程</span>
+                </span>
+              </button>
+
+              <button type="button" class="companion-capsule-btn" data-launcher-action="gateway">
+                <span class="companion-capsule-icon is-tone-sky" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="3"/>
+                    <path d="M12 2v3"/><path d="M12 19v3"/>
+                    <path d="m4.93 4.93 2.12 2.12"/><path d="m16.95 16.95 2.12 2.12"/>
+                    <path d="M2 12h3"/><path d="M19 12h3"/>
+                    <path d="m4.93 19.07 2.12-2.12"/><path d="m16.95 7.05 2.12-2.12"/>
+                  </svg>
+                </span>
+                <span class="companion-capsule-body">
+                  <span class="companion-capsule-head">
+                    <span class="companion-capsule-title">模型中心</span>
+                  </span>
+                  <span class="companion-capsule-desc">切换服务商、本地模型与四档路由</span>
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1057,7 +1315,7 @@
           </div>
         </div>
 
-        <div class="companion-pane is-active" id="companion-pane-browser" role="tabpanel">
+        <div class="companion-pane" id="companion-pane-browser" role="tabpanel">
           <form class="companion-browser-bar" id="companion-browser-form">
             <button type="button" class="icon-btn icon-btn-xs" id="btn-browser-reload" title="刷新预览" aria-label="刷新预览">↻</button>
             <input type="url" id="companion-browser-url" class="mono" placeholder="http://127.0.0.1:3000" aria-label="预览网址">

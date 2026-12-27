@@ -5,37 +5,42 @@
   const { MAX_DOM_CARDS, state, el, $, nowTime, shortHash } = UI;
 
   const MAX_TIMELINE_STEPS = 40;
+  const EMPTY_TURN_SETTLE_MS = 1500;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
-  function resetTimelineState() {
-    state.activeTurnTimeline = null;
+  function createSparkleIcon() {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const p1 = document.createElementNS(SVG_NS, "path");
+    p1.setAttribute(
+      "d",
+      "M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3Z"
+    );
+    svg.appendChild(p1);
+    return svg;
   }
 
-  function updateTimelineHeader(tl) {
-    if (!tl) return;
-    const count = tl.stepsCount || 0;
-    if (tl.stepCountBadge) {
-      tl.stepCountBadge.textContent = `${count} 步`;
+  function clearEmptyCompleteTimer(tl) {
+    if (tl && tl.emptyCompleteTimer !== null && tl.emptyCompleteTimer !== undefined) {
+      clearTimeout(tl.emptyCompleteTimer);
+      tl.emptyCompleteTimer = null;
     }
-    if (tl.status === "completed") {
-      tl.statusBadge.textContent = "✓ 已完成";
-      tl.statusBadge.className = "badge badge-emerald";
-      tl.card.classList.remove("is-running", "is-failed", "is-cancelled");
-      tl.card.classList.add("is-completed");
-    } else if (tl.status === "failed") {
-      tl.statusBadge.textContent = "✕ 已失败";
-      tl.statusBadge.className = "badge badge-rose";
-      tl.card.classList.remove("is-running", "is-completed", "is-cancelled");
-      tl.card.classList.add("is-failed");
-    } else if (tl.status === "cancelled") {
-      tl.statusBadge.textContent = "■ 已取消";
-      tl.statusBadge.className = "badge badge-subtle";
-      tl.card.classList.remove("is-running", "is-completed", "is-failed");
-      tl.card.classList.add("is-cancelled");
-    } else {
-      tl.statusBadge.textContent = "● 运行中";
-      tl.statusBadge.className = "badge badge-cyan";
-      tl.card.classList.add("is-running");
+  }
+
+  function resetTimelineState() {
+    if (state.activeTurnTimeline) {
+      clearEmptyCompleteTimer(state.activeTurnTimeline);
     }
+    state.activeTurnTimeline = null;
+    state.activeReasoningFold = null;
   }
 
   function enforceStreamCap() {
@@ -48,12 +53,96 @@
     UI.updateDomCap();
   }
 
+  function formatDurationLabel(startedAtMs) {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const elapsedSec = Math.max(0, (now - startedAtMs) / 1000);
+    if (elapsedSec < 0.05) return "";
+    return `${elapsedSec.toFixed(1)}s`;
+  }
+
+  function formatToolPreviewNames(toolNames) {
+    const uniq = [];
+    for (const raw of toolNames || []) {
+      const name = String(raw || "").trim();
+      if (name && !uniq.includes(name)) uniq.push(name);
+    }
+    if (!uniq.length) return "";
+    if (uniq.length <= 2) return uniq.join("、");
+    return `${uniq.slice(0, 2).join("、")} 等`;
+  }
+
+  function buildTimelineSummaryText(tl) {
+    const toolCount = tl.toolSteps ? tl.toolSteps.size : 0;
+    let doneTools = 0;
+    if (tl.toolSteps) {
+      for (const step of tl.toolSteps.values()) {
+        if (step.done) doneTools += 1;
+      }
+    }
+    const planCount = tl.planSteps ? tl.planSteps.size : 0;
+    const totalCount = tl.stepsCount || 0;
+    const toolPreview = formatToolPreviewNames(tl.toolNames);
+
+    if (tl.status === "completed") {
+      if (toolCount > 0) {
+        return toolPreview
+          ? `已完成 · ${toolCount} 次工具调用（${toolPreview}）`
+          : `已完成 · ${toolCount} 次工具调用`;
+      }
+      if (planCount > 0) return "已完成 · 上下文规划";
+      return `已完成 · ${totalCount} 步执行`;
+    }
+    if (tl.status === "failed") {
+      return `执行失败 · ${toolCount || totalCount} 步`;
+    }
+    if (tl.status === "cancelled") {
+      return `已停止 · ${toolCount || totalCount} 步`;
+    }
+    if (tl.lastActiveTool) {
+      return `正在执行 · ${tl.lastActiveTool}…`;
+    }
+    if (toolCount > 0) {
+      return `执行中 · 已完成 ${doneTools}/${toolCount} 步…`;
+    }
+    if (planCount > 0) {
+      return "正在规划上下文…";
+    }
+    return "正在执行…";
+  }
+
+  function updateTimelineHeader(tl) {
+    if (!tl) return;
+    if (tl.summaryLabel) {
+      tl.summaryLabel.textContent = buildTimelineSummaryText(tl);
+    }
+    if (tl.metaNode) {
+      const parts = [];
+      if (tl.elapsedLabel) parts.push(tl.elapsedLabel);
+      if (tl.usageSummary) parts.push(tl.usageSummary);
+      tl.metaNode.textContent = parts.join(" · ");
+      tl.metaNode.classList.toggle("is-hidden", parts.length === 0);
+    }
+    if (tl.card) {
+      tl.card.classList.toggle("is-running", tl.status === "running");
+      tl.card.classList.toggle("is-completed", tl.status === "completed");
+      tl.card.classList.toggle("is-failed", tl.status === "failed");
+      tl.card.classList.toggle("is-cancelled", tl.status === "cancelled");
+    }
+  }
+
+  function setFoldOpen(tl, nextOpen) {
+    if (!tl || !tl.fold) return;
+    tl.programmaticToggle = true;
+    tl.fold.open = Boolean(nextOpen);
+    setTimeout(() => {
+      tl.programmaticToggle = false;
+    }, 0);
+  }
+
   function ensureTurnTimeline(turnIndex) {
     const idx = turnIndex !== undefined && turnIndex !== null ? turnIndex : "active";
-    if (
-      state.activeTurnTimeline &&
-      (state.activeTurnTimeline.turnIndex === idx || idx === "active")
-    ) {
+    if (state.activeTurnTimeline) {
+      clearEmptyCompleteTimer(state.activeTurnTimeline);
       return state.activeTurnTimeline;
     }
 
@@ -61,25 +150,56 @@
     state.hasConversation = true;
     UI.syncWelcomeVisibility(wasEmpty);
 
-    const statusBadge = el("span", { className: "badge badge-cyan", text: "● 运行中" });
-    const stepCountBadge = el("span", { className: "badge badge-subtle", text: "0 步" });
-    const usageBadge = el("span", { className: "badge badge-subtle is-hidden", text: "" });
-    const titleText =
-      idx === "active" ? "执行时间轴 · 当前轮次" : `执行时间轴 · Turn #${idx}`;
+    const statusDot = el("span", { className: "timeline-fold-dot", "aria-hidden": "true" });
+    const summaryLabel = el("span", { className: "timeline-fold-label", text: "正在执行…" });
+    const metaNode = el("span", { className: "timeline-fold-meta mono is-hidden", text: "" });
     const stepsWrap = el("div", { className: "timeline-steps" });
 
-    const card = el("article", { className: "feed-card kind-timeline is-running" }, [
-      el("div", { className: "feed-head timeline-head" }, [
-        el("span", { className: "feed-title", text: titleText }),
-        el("div", { className: "timeline-head-badges" }, [
-          stepCountBadge,
-          usageBadge,
-          statusBadge,
-          el("span", { className: "feed-time", text: nowTime() }),
-        ]),
+    const fold = el("details", { className: "timeline-fold" }, [
+      el("summary", { className: "timeline-fold-summary" }, [
+        statusDot,
+        summaryLabel,
+        metaNode,
       ]),
       stepsWrap,
     ]);
+
+    if (state.viewMode === "geek_tui") {
+      fold.open = true;
+    }
+
+    const titleText =
+      idx === "active" ? "执行过程" : `执行过程 · Turn #${idx}`;
+    const card = el("article", { className: "feed-card kind-timeline is-running" }, [fold]);
+
+    const tl = {
+      turnIndex: idx,
+      card,
+      fold,
+      statusDot,
+      summaryLabel,
+      metaNode,
+      stepsWrap,
+      status: "running",
+      stepsCount: 0,
+      startedAt: typeof performance !== "undefined" ? performance.now() : Date.now(),
+      elapsedLabel: "",
+      usageSummary: "",
+      lastUsage: null,
+      planSteps: new Map(),
+      toolSteps: new Map(),
+      toolNames: [],
+      lastActiveTool: "",
+      userToggled: false,
+      programmaticToggle: false,
+      emptyCompleteTimer: null,
+    };
+
+    fold.addEventListener("toggle", () => {
+      if (!tl.programmaticToggle) {
+        tl.userToggled = true;
+      }
+    });
 
     const stream = $("event-stream");
     if (stream) {
@@ -89,19 +209,6 @@
     state.feedItems.push({ kind: "timeline", title: titleText, time: nowTime(), isTechLog: false });
     enforceStreamCap();
 
-    const tl = {
-      turnIndex: idx,
-      card,
-      stepsWrap,
-      statusBadge,
-      stepCountBadge,
-      usageBadge,
-      status: "running",
-      stepsCount: 0,
-      planStep: null,
-      reasoningStep: null,
-      toolSteps: new Map(),
-    };
     state.activeTurnTimeline = tl;
     return tl;
   }
@@ -120,19 +227,23 @@
   function recordPromptPlanned(ev) {
     if (!ev) return;
     const tl = ensureTurnTimeline(ev.turn_index);
+    const planKey = ev.turn_index !== undefined && ev.turn_index !== null ? String(ev.turn_index) : "active";
     const metaItems = [
       `prefix=${shortHash(ev.prefix_sha256)}`,
       `bytes=${ev.prefix_bytes ?? 0}`,
       `compacted=${Boolean(ev.compacted)}`,
       `folded=${ev.folded_segments ?? 0}`,
     ];
+    const prefix = planKey !== "active" ? `Turn #${planKey} · ` : "";
     const summaryLabel = ev.compacted
-      ? `Prompt Planned · 已压缩 (${ev.folded_segments ?? 0} 段)`
-      : `Prompt Planned · ${ev.prefix_bytes ?? 0}B`;
+      ? `${prefix}Prompt Planned · 已压缩 (${ev.folded_segments ?? 0} 段)`
+      : `${prefix}Prompt Planned · ${ev.prefix_bytes ?? 0}B`;
 
-    if (tl.planStep) {
-      tl.planStep.label.textContent = summaryLabel;
-      tl.planStep.body.textContent = `Prefix SHA-256: ${ev.prefix_sha256 || "none"}\n${metaItems.join(" · ")}`;
+    const existing = tl.planSteps.get(planKey);
+    if (existing) {
+      existing.label.textContent = summaryLabel;
+      existing.body.textContent = `Prefix SHA-256: ${ev.prefix_sha256 || "none"}\n${metaItems.join(" · ")}`;
+      updateTimelineHeader(tl);
       return;
     }
 
@@ -149,31 +260,120 @@
       ]),
       el("div", { className: "timeline-step-body" }, [body]),
     ]);
-    tl.planStep = { details, label, body };
+    tl.planSteps.set(planKey, { details, label, body });
     appendStepNode(tl, details);
+  }
+
+  function extractReasoningPreview(text) {
+    const lines = String(text || "").split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const trimmed = lines[i].trim();
+      if (trimmed) {
+        return trimmed.length > 72 ? `${trimmed.slice(0, 72)}…` : trimmed;
+      }
+    }
+    return "";
+  }
+
+  function ensureReasoningFold(turnIndex) {
+    if (state.activeReasoningFold) return state.activeReasoningFold;
+
+    const wasEmpty = !state.hasConversation;
+    state.hasConversation = true;
+    UI.syncWelcomeVisibility(wasEmpty);
+
+    const iconNode = el("span", { className: "reasoning-fold-icon", "aria-hidden": "true" }, [
+      createSparkleIcon(),
+    ]);
+    const titleNode = el("span", { className: "reasoning-fold-title", text: "正在思考…" });
+    const previewNode = el("span", { className: "reasoning-fold-preview", text: "" });
+    const metaNode = el("span", { className: "reasoning-fold-meta mono", text: "" });
+    const textNode = el("div", { className: "reasoning-fold-text" });
+
+    const details = el("details", { className: "reasoning-fold" }, [
+      el("summary", { className: "reasoning-fold-summary" }, [
+        iconNode,
+        titleNode,
+        previewNode,
+        metaNode,
+      ]),
+      el("div", { className: "reasoning-fold-body" }, [textNode]),
+    ]);
+
+    const card = el("article", { className: "feed-card kind-reasoning is-thinking" }, [details]);
+
+    const rf = {
+      turnIndex: turnIndex !== undefined && turnIndex !== null ? turnIndex : "active",
+      card,
+      details,
+      titleNode,
+      previewNode,
+      metaNode,
+      textNode,
+      text: "",
+      startedAt: typeof performance !== "undefined" ? performance.now() : Date.now(),
+      userToggled: false,
+      programmaticToggle: false,
+    };
+
+    details.addEventListener("toggle", () => {
+      if (!rf.programmaticToggle) {
+        rf.userToggled = true;
+      }
+    });
+
+    const stream = $("event-stream");
+    if (stream) {
+      stream.appendChild(card);
+      UI.scrollStreamToBottom(false);
+    }
+    state.feedItems.push({ kind: "reasoning", title: "思考过程", time: nowTime(), isTechLog: false });
+    enforceStreamCap();
+
+    state.activeReasoningFold = rf;
+    return rf;
   }
 
   function appendReasoningDelta(ev) {
     if (!ev || !ev.delta) return;
-    const tl = ensureTurnTimeline(ev.turn_index);
-    if (!tl.reasoningStep) {
-      const label = el("span", { className: "timeline-step-label", text: "思考过程" });
-      const meta = el("span", { className: "timeline-step-meta mono", text: "0 chars" });
-      const body = el("pre", { className: "timeline-step-pre", text: "" });
-      const details = el("details", { className: "timeline-step step-reasoning" }, [
-        el("summary", { className: "timeline-step-summary" }, [
-          el("span", { className: "timeline-step-tag badge badge-violet", text: "THINK" }),
-          label,
-          meta,
-        ]),
-        el("div", { className: "timeline-step-body" }, [body]),
-      ]);
-      tl.reasoningStep = { details, label, meta, body, text: "" };
-      appendStepNode(tl, details);
+    if (state.activeTurnTimeline) {
+      clearEmptyCompleteTimer(state.activeTurnTimeline);
     }
-    tl.reasoningStep.text += ev.delta;
-    tl.reasoningStep.body.textContent = tl.reasoningStep.text;
-    tl.reasoningStep.meta.textContent = `${tl.reasoningStep.text.length} chars`;
+    const rf = ensureReasoningFold(ev.turn_index);
+    rf.text += ev.delta;
+    rf.textNode.textContent = rf.text;
+    rf.previewNode.textContent = extractReasoningPreview(rf.text);
+    const dur = formatDurationLabel(rf.startedAt);
+    rf.metaNode.textContent = dur || `${rf.text.length} 字`;
+    UI.scrollStreamToBottom(false);
+  }
+
+  function finalizeReasoningFold(status) {
+    const rf = state.activeReasoningFold;
+    if (!rf) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const secs = Math.max(0, (now - rf.startedAt) / 1000);
+    rf.card.classList.remove("is-thinking");
+    rf.card.classList.add("is-done");
+    if (status === "failed") {
+      rf.titleNode.textContent = "思考已中断";
+    } else if (status === "cancelled") {
+      rf.titleNode.textContent = "已停止思考";
+    } else if (secs >= 0.1) {
+      rf.titleNode.textContent = `已深度思考（用时 ${secs.toFixed(1)} 秒）`;
+    } else {
+      rf.titleNode.textContent = "思考过程";
+    }
+    rf.previewNode.textContent = "";
+    rf.metaNode.textContent = `${rf.text.length} 字`;
+    if (!rf.userToggled && state.viewMode !== "geek_tui") {
+      rf.programmaticToggle = true;
+      rf.details.open = false;
+      setTimeout(() => {
+        rf.programmaticToggle = false;
+      }, 0);
+    }
+    state.activeReasoningFold = null;
   }
 
   const FILE_TOOLS = new Set([
@@ -295,6 +495,7 @@
     const step = {
       key,
       toolName: toolName || "tool",
+      done: false,
       details,
       statusBadge,
       sandboxBadge,
@@ -310,6 +511,7 @@
       outputText: "",
     };
     tl.toolSteps.set(key, step);
+    if (toolName) tl.toolNames.push(toolName);
     appendStepNode(tl, details);
     return step;
   }
@@ -333,8 +535,11 @@
       step.filePath = inferredPath;
       syncStepActions(step);
     }
+    step.done = false;
     step.statusBadge.textContent = "执行中";
     step.statusBadge.className = "badge badge-cyan";
+    tl.lastActiveTool = ev.tool_name || "tool";
+    updateTimelineHeader(tl);
   }
 
   function appendToolOutputDelta(ev) {
@@ -351,6 +556,7 @@
     if (!ev) return;
     const tl = ensureTurnTimeline(ev.turn_index);
     const step = ensureToolStep(tl, ev.call_id, ev.tool_name, "", "");
+    step.done = true;
 
     step.statusBadge.textContent = ev.ok ? "✓ 完成" : "✕ 失败";
     step.statusBadge.className = ev.ok ? "badge badge-emerald" : "badge badge-rose";
@@ -393,34 +599,74 @@
     const diffPath = extractToolFilePath(step.toolName, "", ev.unified_diff || "");
     if (diffPath) step.filePath = diffPath;
     syncStepActions(step);
+
+    if (tl.lastActiveTool === (ev.tool_name || step.toolName)) {
+      tl.lastActiveTool = "";
+    }
+    updateTimelineHeader(tl);
+  }
+
+  function formatUsageSummary(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    const inputTok = Number(meta.input_tokens || 0);
+    const cachedTok = Number(meta.cached_input_tokens || 0);
+    if (inputTok > 0) {
+      return `缓存 ${((cachedTok / inputTok) * 100).toFixed(0)}%`;
+    }
+    return "";
   }
 
   function completeTurnTimeline(turnIndex, status, meta) {
-    const tl =
-      state.activeTurnTimeline &&
-      (turnIndex === undefined ||
-        turnIndex === null ||
-        state.activeTurnTimeline.turnIndex === turnIndex ||
-        state.activeTurnTimeline.turnIndex === "active")
-        ? state.activeTurnTimeline
-        : null;
+    const finalStatus = status || "completed";
+    finalizeReasoningFold(finalStatus);
+    const tl = state.activeTurnTimeline;
     if (!tl) return;
-    tl.status = status || "completed";
-    if (status === "completed" && meta && typeof meta === "object") {
-      const parts = [];
-      if (meta.provenance) parts.push(UI.provenanceBadgeInfo(meta.provenance).text);
-      const inputTok = Number(meta.input_tokens || 0);
-      const cachedTok = Number(meta.cached_input_tokens || 0);
-      if (inputTok > 0) {
-        parts.push(`缓存 ${((cachedTok / inputTok) * 100).toFixed(1)}%`);
-      }
-      if (parts.length) {
-        tl.usageBadge.textContent = parts.join(" · ");
-        tl.usageBadge.className = "badge badge-subtle";
+    clearEmptyCompleteTimer(tl);
+    tl.status = finalStatus;
+    tl.lastActiveTool = "";
+    tl.elapsedLabel = formatDurationLabel(tl.startedAt);
+    if (finalStatus === "completed" && meta && typeof meta === "object") {
+      tl.usageSummary = formatUsageSummary(meta);
+    } else if (finalStatus === "completed" && tl.lastUsage) {
+      tl.usageSummary = formatUsageSummary(tl.lastUsage);
+    }
+    if (tl.toolSteps) {
+      for (const step of tl.toolSteps.values()) {
+        if (!step.done && finalStatus === "completed") {
+          step.done = true;
+          step.statusBadge.textContent = "✓ 完成";
+          step.statusBadge.className = "badge badge-emerald";
+        }
       }
     }
     updateTimelineHeader(tl);
+    if (!tl.userToggled && state.viewMode !== "geek_tui") {
+      setFoldOpen(tl, false);
+    }
     state.activeTurnTimeline = null;
+  }
+
+  function markTimelineTurnEmptyComplete(usage) {
+    finalizeReasoningFold("completed");
+    const tl = state.activeTurnTimeline;
+    if (!tl) return;
+    if (usage && typeof usage === "object") {
+      tl.lastUsage = usage;
+    }
+    clearEmptyCompleteTimer(tl);
+    tl.emptyCompleteTimer = setTimeout(() => {
+      tl.emptyCompleteTimer = null;
+      if (state.activeTurnTimeline === tl) {
+        completeTurnTimeline(undefined, "completed", tl.lastUsage);
+      }
+    }, EMPTY_TURN_SETTLE_MS);
+  }
+
+  function finalizePendingTimeline() {
+    finalizeReasoningFold("completed");
+    if (state.activeTurnTimeline) {
+      completeTurnTimeline(undefined, "completed", state.activeTurnTimeline.lastUsage);
+    }
   }
 
   Object.assign(UI, {
@@ -428,9 +674,12 @@
     ensureTurnTimeline,
     recordPromptPlanned,
     appendReasoningDelta,
+    finalizeReasoningFold,
     recordToolStarted,
     appendToolOutputDelta,
     recordToolFinished,
     completeTurnTimeline,
+    markTimelineTurnEmptyComplete,
+    finalizePendingTimeline,
   });
 })();

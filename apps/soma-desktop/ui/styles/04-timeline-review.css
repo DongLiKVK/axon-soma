@@ -45,40 +45,256 @@
   margin-left: auto;
 }
 
-/* Real-Time Execution Timeline Card */
+/* Real-Time Execution Timeline Card (DSH-style quiet collapsible fold in Studio) */
 .feed-card.kind-timeline {
-  padding: 12px 14px 12px 14px;
-  padding-left: 14px;
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  gap: 8px;
+  padding: 0 0 0 38px;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  gap: 0;
+  position: relative;
 }
 
 .feed-card.kind-timeline::before {
   display: none;
 }
 
-.feed-card.kind-timeline.is-failed {
-  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+.timeline-fold {
+  display: block;
+  min-width: 0;
 }
 
-.timeline-head {
-  justify-content: space-between;
-  flex-wrap: wrap;
-}
-
-.timeline-head-badges {
+.timeline-fold-summary {
+  list-style: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 10px 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.timeline-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.timeline-fold-summary::before {
+  content: "▸";
+  font-size: 10px;
+  color: var(--ink-dim);
+  flex-shrink: 0;
+  transition: transform var(--dur-fast) ease;
+}
+
+.timeline-fold[open] > .timeline-fold-summary::before {
+  transform: rotate(90deg);
+}
+
+.timeline-fold-summary:hover,
+.timeline-fold[open] > .timeline-fold-summary {
+  background: light-dark(rgba(27, 27, 31, 0.045), rgba(255, 255, 255, 0.05));
+  color: var(--ink);
+}
+
+.timeline-fold-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.timeline-fold-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--ink-dim);
+}
+
+.feed-card.kind-timeline.is-running .timeline-fold-dot {
+  background: var(--accent);
+  animation: soma-pulse 1.1s ease-in-out infinite;
+}
+
+.feed-card.kind-timeline.is-completed .timeline-fold-dot {
+  background: var(--ok);
+}
+
+.feed-card.kind-timeline.is-failed .timeline-fold-dot {
+  background: var(--err);
+}
+
+.timeline-fold-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.timeline-fold-meta {
+  font-size: 11px;
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .timeline-steps {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+
+.timeline-fold[open] > .timeline-steps {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: light-dark(rgba(255, 255, 255, 0.7), rgba(255, 255, 255, 0.025));
+}
+
+.feed-card.kind-timeline.is-failed .timeline-fold[open] > .timeline-steps {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+}
+
+html[data-mode="geek_tui"] .feed-card.kind-timeline {
+  display: block;
+  padding: 4px 8px;
+  border-left: 2px solid var(--border-strong);
+}
+
+/* DSH-Style Reasoning / Chain-of-Thought Collapsible Fold */
+.feed-card.kind-reasoning {
+  padding: 0 0 0 38px;
+  gap: 0;
+  position: relative;
+}
+
+.reasoning-fold {
+  display: block;
+  min-width: 0;
+  margin: 0 0 4px;
+}
+
+.reasoning-fold.is-inline-think {
+  margin: 0 0 10px;
+}
+
+.reasoning-fold-summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 10px 5px 8px;
+  border-radius: var(--radius-sm);
+  background: light-dark(rgba(27, 27, 31, 0.035), rgba(255, 255, 255, 0.04));
+  border: 1px solid light-dark(rgba(27, 27, 31, 0.07), rgba(240, 240, 243, 0.07));
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.reasoning-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.reasoning-fold-summary::before {
+  content: "▸";
+  font-size: 10px;
+  color: var(--ink-dim);
+  flex-shrink: 0;
+  transition: transform var(--dur-fast) ease;
+}
+
+.reasoning-fold[open] > .reasoning-fold-summary::before {
+  transform: rotate(90deg);
+}
+
+.reasoning-fold-summary:hover {
+  background: light-dark(rgba(27, 27, 31, 0.065), rgba(255, 255, 255, 0.075));
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.reasoning-fold-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.reasoning-fold-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: light-dark(#7c3aed, #a78bfa);
+}
+
+.feed-card.kind-reasoning.is-thinking .reasoning-fold-icon,
+.reasoning-fold.is-thinking .reasoning-fold-icon {
+  animation: soma-pulse 1.2s ease-in-out infinite;
+}
+
+.reasoning-fold-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.reasoning-fold-preview {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  font-weight: 400;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reasoning-fold[open] .reasoning-fold-preview,
+.feed-card.kind-reasoning.is-done .reasoning-fold-preview,
+.reasoning-fold.is-done .reasoning-fold-preview {
+  display: none;
+}
+
+.reasoning-fold-meta {
+  font-size: 11px;
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.reasoning-fold-body {
+  margin: 8px 0 4px 10px;
+  padding: 2px 0 2px 14px;
+  border-left: 2px solid light-dark(rgba(124, 58, 237, 0.28), rgba(167, 139, 250, 0.32));
+  color: var(--ink-muted);
+}
+
+.reasoning-fold-text {
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 360px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.assistant-answer-content {
   min-width: 0;
 }
 
@@ -188,10 +404,18 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .timeline-step::details-content {
+  .timeline-step::details-content,
+  .timeline-fold::details-content,
+  .reasoning-fold::details-content {
     interpolate-size: allow-keywords;
+    overflow: clip;
     contain: layout;
     transition: block-size 180ms ease, content-visibility 180ms allow-discrete;
+  }
+  .timeline-step:not([open])::details-content,
+  .timeline-fold:not([open])::details-content,
+  .reasoning-fold:not([open])::details-content {
+    block-size: 0;
   }
 }
 

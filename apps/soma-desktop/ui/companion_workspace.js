@@ -912,10 +912,12 @@
   }
 
   function updateSubagentsBadge(runningCount) {
-    const badge = $("companion-subagents-badge");
-    if (!badge) return;
-    badge.textContent = String(runningCount);
-    badge.classList.toggle("is-hidden", runningCount <= 0);
+    for (const id of ["companion-subagents-badge", "companion-start-subagents-badge"]) {
+      const badge = $(id);
+      if (!badge) continue;
+      badge.textContent = String(runningCount);
+      badge.classList.toggle("is-hidden", runningCount <= 0);
+    }
   }
 
   function subagentStatusBadgeClass(status) {

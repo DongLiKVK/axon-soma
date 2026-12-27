@@ -429,6 +429,9 @@
         break;
       case "turn_delta": {
         UI.hidePrefillHeartbeat();
+        if (typeof UI.finalizeReasoningFold === "function") {
+          UI.finalizeReasoningFold("completed");
+        }
         if (!state.streamingCard || state.streamingCard.turnIndex !== ev.turn_index) {
           const streamTitle =
             state.viewMode === "geek_tui"
@@ -438,6 +441,12 @@
           card.classList.add("is-streaming");
           card.dataset.rawText = ev.delta || "";
           state.streamingCard = { turnIndex: ev.turn_index, card, text: ev.delta || "", rafPending: false };
+          if (state.viewMode !== "geek_tui" && typeof UI.renderAssistantBody === "function") {
+            const firstBody = card.querySelector(".feed-body");
+            if (firstBody) {
+              UI.renderAssistantBody(firstBody, state.streamingCard.text, { streaming: true });
+            }
+          }
         } else {
           state.streamingCard.text += ev.delta || "";
           state.streamingCard.card.dataset.rawText = state.streamingCard.text;
@@ -449,7 +458,9 @@
               const bodyNode = sc.card.querySelector(".feed-body");
               if (bodyNode) {
                 if (state.viewMode !== "geek_tui") {
-                  if (typeof UI.renderRichTextIncremental === "function") {
+                  if (typeof UI.renderAssistantBody === "function") {
+                    UI.renderAssistantBody(bodyNode, sc.text, { streaming: true });
+                  } else if (typeof UI.renderRichTextIncremental === "function") {
                     UI.renderRichTextIncremental(bodyNode, sc.text);
                   } else {
                     UI.renderRichText(bodyNode, sc.text);
@@ -464,16 +475,43 @@
         }
         break;
       }
-      case "turn_completed":
+      case "turn_completed": {
         UI.hidePrefillHeartbeat();
+        const hasStreamingForTurn =
+          Boolean(state.streamingCard && state.streamingCard.turnIndex === ev.turn_index);
+        const rawOut = String(
+          ev.output_text || (hasStreamingForTurn ? state.streamingCard.text : "") || ""
+        );
+        const hasVisibleOutput = rawOut.trim().length > 0;
+        if (!hasVisibleOutput && !hasStreamingForTurn) {
+          if (typeof UI.markTimelineTurnEmptyComplete === "function") {
+            UI.markTimelineTurnEmptyComplete(ev.usage);
+          }
+          if (ev.session_id && ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+            const meta = UI.getSessionMeta(ev.session_id);
+            meta.cacheHitRatePct =
+              (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
+          }
+          state.reasoningCard = null;
+          state.toolOutputCard = null;
+          if (typeof UI.refreshContextMeter === "function") {
+            UI.refreshContextMeter(state.activeSessionId);
+          }
+          if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
+            UI.refreshUsageCalls();
+          }
+          break;
+        }
         if (typeof UI.completeTurnTimeline === "function") {
           UI.completeTurnTimeline(ev.turn_index, "completed", ev.usage);
         }
-        if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+        const cleanCopyText =
+          typeof UI.stripThinkBlocks === "function" ? UI.stripThinkBlocks(rawOut) || rawOut : rawOut;
+        if (hasStreamingForTurn) {
           const card = state.streamingCard.card;
-          const finalText = ev.output_text || state.streamingCard.text || "";
+          const finalText = rawOut;
           card.classList.remove("is-streaming");
-          card.dataset.rawText = finalText;
+          card.dataset.rawText = cleanCopyText;
           const titleNode = card.querySelector(".feed-title");
           if (titleNode) {
             titleNode.textContent =
@@ -483,8 +521,15 @@
           }
           const bodyNode = card.querySelector(".feed-body");
           if (bodyNode) {
-            if (state.viewMode !== "geek_tui") UI.renderRichText(bodyNode, finalText);
-            else bodyNode.textContent = finalText;
+            if (state.viewMode !== "geek_tui") {
+              if (typeof UI.renderAssistantBody === "function") {
+                UI.renderAssistantBody(bodyNode, finalText, { streaming: false });
+              } else {
+                UI.renderRichText(bodyNode, finalText);
+              }
+            } else {
+              bodyNode.textContent = finalText;
+            }
           }
           state.streamingCard = null;
           UI.scrollStreamToBottom(false);
@@ -493,9 +538,12 @@
             state.viewMode === "geek_tui"
               ? `TURN COMPLETED #${ev.turn_index}`
               : "Axon Soma";
-          UI.appendFeed("turn", doneTitle, ev.output_text || "(empty)", [
+          const doneCard = UI.appendFeed("turn", doneTitle, rawOut, [
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
+          if (doneCard) {
+            doneCard.dataset.rawText = cleanCopyText;
+          }
         }
         if (ev.session_id) {
           const meta = UI.getSessionMeta(ev.session_id);
@@ -509,7 +557,7 @@
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
         if (typeof UI.notifyDesktopIfBackground === "function") {
-          const snippet = String(ev.output_text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+          const snippet = String(cleanCopyText || "").replace(/\s+/g, " ").trim().slice(0, 120);
           UI.notifyDesktopIfBackground("Axon Soma 回复完成", snippet || "当前回合已完成", "turn_completed");
         }
         if (state.gateway && state.gateway.configured) {
@@ -527,6 +575,7 @@
         }
         scheduleQueueDrainAfterTurn(ev.session_id, true);
         break;
+      }
       case "turn_failed": {
         const rawErr = String(ev.error || "unknown error");
         const authErr = isAuthErrorMessage(rawErr);
@@ -942,6 +991,9 @@
     const attachmentIds = state.stagedAttachments.map((a) => a.id);
     const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
     UI.appendFeed("user", "你", content.trim(), attMeta, false, false);
+    if (typeof UI.resetTimelineState === "function") {
+      UI.resetTimelineState();
+    }
     UI.scrollStreamToBottom(true);
     UI.clearStagedAttachments();
     UI.setTurnRunning(true);
@@ -957,6 +1009,9 @@
       });
       await UI.refreshActiveDetail();
     } finally {
+      if (typeof UI.finalizePendingTimeline === "function") {
+        UI.finalizePendingTimeline();
+      }
       UI.setTurnRunning(false);
     }
   }
