@@ -859,6 +859,7 @@ def run_multi_harness_arena(
     openai_base_url: str = DEFAULT_OPENAI_BASE_URL,
     auth_env: str = "DEEPSEEK_API_KEY",
     soma_sandbox_profile: str = "off",
+    soma_max_rounds: int | None = None,
     resume: bool = False,
     soma_bin: Path | None = None,
     claude_bin: Path | None = None,
@@ -1011,6 +1012,12 @@ def run_multi_harness_arena(
                         ):
                             merged_env["RUSTC_WRAPPER"] = ""
                             merged_env["CARGO_BUILD_RUSTC_WRAPPER"] = ""
+                        if soma_max_rounds is not None:
+                            effective_soma_max_rounds = soma_max_rounds if soma_max_rounds > 0 else None
+                        elif security_task:
+                            effective_soma_max_rounds = max_rounds
+                        else:
+                            effective_soma_max_rounds = None
                         m = run_harbor_task(
                             task_id=task_id,
                             instruction=task["_instruction"],
@@ -1019,8 +1026,8 @@ def run_multi_harness_arena(
                             soma_bin=resolved_soma,
                             permission_mode=str(task.get("permission_mode") or "auto_edit"),
                             model=model,
-                            max_rounds=max_rounds,
-                            timeout_secs=timeout_secs,
+                            max_rounds=effective_soma_max_rounds,
+                            timeout_secs=timeout_secs + 45,
                             verify_cmd=task.get("verify_cmd"),
                             hidden_verify_dir=hv_dir,
                             expected_exit_code=int(task.get("expected_exit_code", 0)),
@@ -1189,6 +1196,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--openai-base-url", default=DEFAULT_OPENAI_BASE_URL)
     p.add_argument("--auth-env", default="DEEPSEEK_API_KEY")
     p.add_argument("--soma-sandbox-profile", default="off")
+    p.add_argument(
+        "--soma-max-rounds",
+        type=int,
+        default=None,
+        help="Optional Soma max tool-rounds override (0 or omitted uses soma-core default for non-security tasks to match Pi/DSH/OpenCode parity).",
+    )
     p.add_argument("--resume", action="store_true", help="Reuse completed real_provider_receipt metrics.json cells in output-dir.")
     p.add_argument("--soma-bin")
     p.add_argument("--claude-bin")
@@ -1214,6 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
             openai_base_url=args.openai_base_url,
             auth_env=args.auth_env,
             soma_sandbox_profile=args.soma_sandbox_profile,
+            soma_max_rounds=args.soma_max_rounds,
             resume=bool(args.resume),
             soma_bin=Path(args.soma_bin) if args.soma_bin else None,
             claude_bin=Path(args.claude_bin) if args.claude_bin else None,

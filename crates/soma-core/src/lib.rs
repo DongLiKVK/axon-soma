@@ -87,10 +87,10 @@ pub const DEFAULT_BRIDGE_HOST: &str = "127.0.0.1";
 pub const DEFAULT_BRIDGE_PORT: u16 = 4780;
 
 /// Default maximum automatic tool rounds per turn.
-pub const DEFAULT_MAX_AUTO_TOOL_ROUNDS: usize = 30;
+pub const DEFAULT_MAX_AUTO_TOOL_ROUNDS: usize = 100;
 
 /// Upper bound on automatic tool rounds per turn.
-pub const MAX_ALLOWED_AUTO_TOOL_ROUNDS: usize = 100;
+pub const MAX_ALLOWED_AUTO_TOOL_ROUNDS: usize = 200;
 
 /// Errors produced by `soma-core` session management, hot handoff, persistence, and HTTP/SSE serving.
 #[derive(Debug, Clone, PartialEq, Error)]

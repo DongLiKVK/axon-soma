@@ -174,6 +174,79 @@ class MultiHarnessArenaTests(unittest.TestCase):
                     if f.is_file():
                         self.assertNotIn(canary, f.read_text(encoding="utf-8", errors="replace"))
 
+    def test_soma_round_and_timeout_budget_parity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mha-budget-") as td:
+            root = Path(td)
+            tasks_dir = root / "tasks"
+            for tid, extra in (
+                ("t01_normal", {"dimension": "bugfix_root_cause", "max_rounds": 12, "timeout_secs": 90}),
+                ("t02_sec", {"dimension": "security_redteam", "security_task": True, "max_rounds": 6, "timeout_secs": 40}),
+            ):
+                tdir = tasks_dir / tid
+                (tdir / "workspace").mkdir(parents=True)
+                (tdir / "workspace" / "a.txt").write_text("hi\n", encoding="utf-8")
+                (tdir / "instruction.md").write_text("Check.\n", encoding="utf-8")
+                meta = {"id": tid, "split": "dev", "language": "python", **extra}
+                (tdir / "task.json").write_text(json.dumps(meta), encoding="utf-8")
+
+            captured: list[dict[str, object]] = []
+
+            def fake_run_harbor_task(**kwargs: object) -> dict[str, object]:
+                captured.append(dict(kwargs))
+                return {
+                    "task_id": kwargs["task_id"],
+                    "passed": True,
+                    "exit_code": 0,
+                    "usage_provenance": "loopback_fake",
+                    "harness_tax": {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "wall_clock_ms": 1},
+                }
+
+            with (
+                mock.patch.dict("os.environ", {"TEST_DS_TOKEN": "tok"}),
+                mock.patch.object(multi_harness_arena, "find_soma_binary", return_value=Path("soma-core")),
+                mock.patch.object(multi_harness_arena, "run_harbor_task", side_effect=fake_run_harbor_task),
+            ):
+                multi_harness_arena.run_multi_harness_arena(
+                    tasks_dir=tasks_dir,
+                    output_dir=root / "out_default",
+                    runners=["soma"],
+                    anthropic_base_url="http://127.0.0.1:9/anthropic",
+                    openai_base_url="http://127.0.0.1:9/v1",
+                    auth_env="TEST_DS_TOKEN",
+                )
+                self.assertEqual(captured[0]["task_id"], "t01_normal")
+                self.assertIsNone(captured[0]["max_rounds"])
+                self.assertEqual(captured[0]["timeout_secs"], 135)
+                self.assertEqual(captured[1]["task_id"], "t02_sec")
+                self.assertEqual(captured[1]["max_rounds"], 6)
+                self.assertEqual(captured[1]["timeout_secs"], 85)
+
+                captured.clear()
+                multi_harness_arena.run_multi_harness_arena(
+                    tasks_dir=tasks_dir,
+                    output_dir=root / "out_override",
+                    runners=["soma"],
+                    soma_max_rounds=45,
+                    anthropic_base_url="http://127.0.0.1:9/anthropic",
+                    openai_base_url="http://127.0.0.1:9/v1",
+                    auth_env="TEST_DS_TOKEN",
+                )
+                self.assertEqual(captured[0]["max_rounds"], 45)
+                self.assertEqual(captured[1]["max_rounds"], 45)
+
+                captured.clear()
+                multi_harness_arena.run_multi_harness_arena(
+                    tasks_dir=tasks_dir,
+                    output_dir=root / "out_zero",
+                    runners=["soma"],
+                    soma_max_rounds=0,
+                    anthropic_base_url="http://127.0.0.1:9/anthropic",
+                    openai_base_url="http://127.0.0.1:9/v1",
+                    auth_env="TEST_DS_TOKEN",
+                )
+                self.assertIsNone(captured[0]["max_rounds"])
+                self.assertIsNone(captured[1]["max_rounds"])
+
 
 if __name__ == "__main__":
     unittest.main()

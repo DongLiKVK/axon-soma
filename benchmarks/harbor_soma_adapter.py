@@ -305,7 +305,7 @@ def run_harbor_task(
     soma_bin: Path | None = None,
     permission_mode: str = "auto_edit",
     model: str | None = None,
-    max_rounds: int = 30,
+    max_rounds: int | None = None,
     timeout_secs: int = 300,
     verify_cmd: str | None = None,
     hidden_verify_dir: Path | None = None,
@@ -340,8 +340,6 @@ def run_harbor_task(
         safe_session_id,
         "--permission-mode",
         permission_mode,
-        "--max-rounds",
-        str(max_rounds),
         "--timeout-secs",
         str(timeout_secs),
         "--no-engine",
@@ -350,6 +348,8 @@ def run_harbor_task(
         "--prompt-file",
         str(prompt_path),
     ]
+    if max_rounds is not None:
+        cmd.extend(["--max-rounds", str(max_rounds)])
     if model:
         cmd.extend(["--model", model])
 
@@ -506,7 +506,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--soma-bin", help="Explicit path to `soma-core` executable.")
     parser.add_argument("--permission-mode", default="auto_edit", help="Permission mode (plan_only, safe_auto, auto_edit, ask_all).")
     parser.add_argument("--model", help="Optional model override.")
-    parser.add_argument("--max-rounds", type=int, default=30, help="Maximum automatic tool rounds.")
+    parser.add_argument("--max-rounds", type=int, default=None, help="Optional maximum automatic tool rounds override (defaults to soma-core built-in limit).")
     parser.add_argument("--timeout-secs", type=int, default=300, help="Per-task timeout in seconds.")
     parser.add_argument("--verify-cmd", help="Optional shell command to grade the workspace after completion.")
     parser.add_argument("--hidden-verify-dir", help="Optional directory copied into workspace after agent exit, before --verify-cmd.")
