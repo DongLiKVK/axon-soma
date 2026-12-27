@@ -29,3 +29,17 @@ node apps/soma-desktop/e2e/smoke.mjs
 - 启动 `soma-desktop` 时会自动剥离常见 LLM API Key/Token 环境变量，并在第 5 项前确保切换为离线 Dry-Run 预览，绝不意外消耗真实模型额度。
 - 若本机缺少 Playwright 或 Chromium 二进制，脚本会明确打印诊断信息并以非零状态码退出，不会跳过或伪造通过。
 - 测试完全兼容 `GET /` 下发的 `SameSite=Strict` 同源 Cookie 鉴权方案。
+
+## 性能与断线重连基准套件（Wave 1 · W1-E）
+
+```powershell
+# 1) 长会话滚动帧率与 DOM 规模基准（支持 --turns N，默认 120）
+node apps/soma-desktop/e2e/bench_long_session.mjs --turns 120
+
+# 2) 右侧栏拖拽分隔条流畅度基准
+node apps/soma-desktop/e2e/bench_rightbar_drag.mjs
+
+# 3) 活跃流中途断线与 Last-Event-ID 游标续传基准（--strict 时丢帧/重复返回非零退出码）
+node apps/soma-desktop/e2e/bench_stream_reconnect.mjs --strict
+```
+
