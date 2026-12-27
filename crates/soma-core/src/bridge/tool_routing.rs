@@ -59,8 +59,8 @@ Rules:
 
 const LARGE_REPO_DISCIPLINE_SUFFIX: &str = "\n\
 - Large-repo focus: trace active imports/exports from entry files; skip legacy/deprecated/v1/docs/fixture/changelog dirs unless referenced by the task or a failing test.\n\
-- Batch reads/edits: use `read_file(paths=[...])`, combine same-file hunks into `edit_file(edits=[...])`, and emit independent cross-file `edit_file` calls in parallel (never shell/python slicing, never re-read read/edited files; Preserve existing public APIs/exports).\n\
-- Fail-all verification: run existing tests plus at most one script covering edge/null/zero/cycle/export cases that collects and prints ALL failures in one run (no fail-fast bare asserts or repeated micro-probes); once green, conclude immediately.";
+- Batch reads/edits: use `read_file(paths=[...])`, combine same-file hunks into `edit_file(path=..., edits=[...])`, and emit independent cross-file `edit_file` calls in parallel (never shell/python slicing, never oversized multi-file `write_file` in one round, never re-read read/edited files; Preserve existing public APIs/exports).\n\
+- Concise verification: run existing tests plus at most 1-2 short targeted checks (avoid elaborate custom harness scripts, repeated micro-probes, or `cargo clean`); once verification passes, conclude immediately.";
 
 /// Scans a small workspace (up to 25 regular files, max depth 4, max 900 bytes joined)
 /// and returns a compact sorted relative-path snapshot such as `"(3) README.md, src/a.py, src/b.py"`.

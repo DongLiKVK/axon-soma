@@ -2691,7 +2691,7 @@ async fn w12_01_edit_file_multi_hunk_schema_and_large_repo_batching() {
             .expect("sys str");
         assert!(sys_small.contains("edit_file` (supports `edits[]`)"));
         assert!(!sys_small.contains("Large-repo focus"));
-        assert!(!sys_small.contains("Fail-all verification"));
+        assert!(!sys_small.contains("Concise verification"));
 
         let tools_arr = reqs[0].1["tools"].as_array().expect("tools array");
         assert_eq!(tools_arr.len(), 4, "Minimal4 must expose 4 tools");
@@ -2752,9 +2752,9 @@ async fn w12_01_edit_file_multi_hunk_schema_and_large_repo_batching() {
             .as_str()
             .expect("sys str");
         assert!(sys_large.contains("Large-repo focus"));
-        assert!(sys_large.contains("edit_file(edits=[...])"));
-        assert!(sys_large.contains("parallel"));
-        assert!(sys_large.contains("Fail-all verification"));
+        assert!(sys_large.contains("edit_file(path=..., edits=[...])"));
+        assert!(sys_large.contains("Concise verification"));
+        assert!(sys_large.contains("repeated micro-probes"));
     }
     srv_l.abort();
 }

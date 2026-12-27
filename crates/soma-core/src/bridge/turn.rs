@@ -1386,7 +1386,7 @@ impl SessionBridge {
                         TrustTier::User,
                         false,
                         format!(
-                            "[Retry] Your previous tool call arguments contained malformed or truncated JSON ({err}). Re-emit valid complete JSON arguments (for large edits, split into smaller `edit_file` calls)."
+                            "[Retry] Tool call JSON was truncated/malformed ({err}). Do NOT emit a large `write_file` or multiple huge calls in one round; emit ONE smaller `edit_file` (or short `write_file` <120 lines) per round."
                         ),
                         Vec::new(),
                     ));
