@@ -8,6 +8,8 @@ mod gemini;
 mod hardening;
 pub mod model_limits;
 mod openai;
+mod proxy;
+mod proxy_match;
 mod router;
 mod transport;
 mod transport_probe;
@@ -16,6 +18,8 @@ mod transport_probe;
 mod tests;
 #[cfg(test)]
 mod tests_hardening;
+#[cfg(test)]
+mod tests_proxy;
 #[cfg(test)]
 mod tests_router_cache;
 
@@ -33,12 +37,10 @@ pub(crate) fn preserve_tools_append_only(
     schemas: &[axon_protocol::ToolSchema],
 ) -> Vec<&axon_protocol::ToolSchema> {
     let mut seen = std::collections::HashSet::with_capacity(schemas.len());
-    let mut out: Vec<_> = schemas
+    schemas
         .iter()
         .filter(|s| seen.insert(s.name.as_str()))
-        .collect();
-    let _ = &mut out;
-    out
+        .collect()
 }
 
 /// Default upper bound (in bytes) for a single SSE line or accumulated SSE frame payload.
@@ -58,28 +60,20 @@ use url::Url;
 pub enum GatewayError {
     #[error("invalid gateway configuration: {0}")]
     InvalidConfig(String),
-
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
-
     #[error("budget error: {0}")]
     Budget(String),
-
     #[error("observability error: {0}")]
     Observability(#[from] ObservabilityError),
-
     #[error("transport error: {0}")]
     Transport(String),
-
     #[error("tls error: {0}")]
     Tls(String),
-
     #[error("unexpected HTTP status {status}: {body}")]
     HttpStatus { status: u16, body: String },
-
     #[error("decode error: {0}")]
     Decode(String),
-
     #[error("request cancelled")]
     Cancelled,
 }
@@ -493,13 +487,13 @@ pub fn build_rustls_client_config() -> Result<ClientConfig, GatewayError> {
             "failed to load any root certificates from webpki-root-certs".to_string(),
         ));
     }
-
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| GatewayError::Tls(format!("TLS protocol version config failed: {err}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }

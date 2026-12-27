@@ -224,7 +224,7 @@ impl GatewayClient {
                 return Err(GatewayError::Cancelled);
             }
             let http_req = self.build_anthropic_http_request(&url, body_bytes.clone())?;
-            let (resp, _conn_guard) = match self
+            let (resp, conn_guard) = match self
                 .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
                     if let Some(cap) = adapt_max_tokens_on_400(
                         &self.config.endpoint_url,
@@ -335,6 +335,10 @@ impl GatewayClient {
                     &mut emitted_any_delta,
                     &mut on_event,
                 )?;
+            }
+            if !acc.message_stopped {
+                drop(body_stream);
+                conn_guard.release_if_reusable();
             }
 
             let usage = acc.usage.finalize(

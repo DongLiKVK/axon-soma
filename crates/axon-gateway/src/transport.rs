@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_budget::BudgetLedger;
@@ -271,6 +271,42 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+const IDLE_CONN_TTL: Duration = Duration::from_secs(45);
+const MAX_IDLE_CONNS: usize = 4;
+const POOLED_READY_TIMEOUT: Duration = Duration::from_millis(500);
+
+type PoolKey = (String, String, u16, Option<(String, u16)>);
+
+pub(crate) fn is_transient_tls_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    for fatal in [
+        "certificate",
+        "unknown issuer",
+        "invalid tls server name",
+        "protocol version config",
+        "root certificates",
+        "bad certificate",
+        "notvalidforname",
+        "expired",
+    ] {
+        if lc.contains(fatal) {
+            return false;
+        }
+    }
+    [
+        "handshake eof",
+        "unexpected eof",
+        "connection reset",
+        "connection aborted",
+        "broken pipe",
+        "timed out",
+        "closed before message",
+        "close_notify",
+    ]
+    .iter()
+    .any(|pat| lc.contains(pat))
+}
+
 pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
@@ -279,11 +315,11 @@ pub(crate) fn is_retryable_error(err: &GatewayError) -> bool {
     match err {
         GatewayError::HttpStatus { status, .. } => matches!(*status, 429 | 502 | 503 | 504),
         GatewayError::Transport(_) => true,
+        GatewayError::Tls(msg) => is_transient_tls_error(msg),
         GatewayError::InvalidConfig(_)
         | GatewayError::Protocol(_)
         | GatewayError::Budget(_)
         | GatewayError::Observability(_)
-        | GatewayError::Tls(_)
         | GatewayError::Decode(_)
         | GatewayError::Cancelled => false,
     }
@@ -326,26 +362,124 @@ pub(crate) async fn sleep_with_cancel(
     }
 }
 
+#[derive(Debug)]
+struct IdleConnection {
+    key: PoolKey,
+    sender: http1::SendRequest<Full<Bytes>>,
+    handle: tokio::task::JoinHandle<()>,
+    returned_at: Instant,
+}
+
+#[derive(Debug)]
+struct ReusableConn {
+    key: PoolKey,
+    sender: http1::SendRequest<Full<Bytes>>,
+    pool: Arc<Mutex<Vec<IdleConnection>>>,
+}
+
 /// Abort-on-drop guard for the spawned hyper HTTP/1.1 connection driver task.
 #[derive(Debug)]
 pub(crate) struct ConnectionGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
+    reusable: Option<ReusableConn>,
 }
 
 impl ConnectionGuard {
-    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+    fn new(handle: tokio::task::JoinHandle<()>, reusable: Option<ReusableConn>) -> Self {
         Self {
             handle: Some(handle),
+            reusable,
+        }
+    }
+
+    /// Returns a healthy keep-alive HTTP/1.1 connection to the idle pool after
+    /// the caller has finished reading the entire response body.
+    pub(crate) fn release_if_reusable(mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let Some(reusable) = self.reusable.take() else {
+            handle.abort();
+            return;
+        };
+        if handle.is_finished() || reusable.sender.is_closed() {
+            handle.abort();
+            return;
+        }
+        let idle = IdleConnection {
+            key: reusable.key,
+            sender: reusable.sender,
+            handle,
+            returned_at: Instant::now(),
+        };
+        if let Ok(mut guard) = reusable.pool.lock() {
+            prune_idle_conns(&mut guard);
+            guard.push(idle);
+            while guard.len() > MAX_IDLE_CONNS {
+                guard.remove(0).handle.abort();
+            }
+        } else {
+            idle.handle.abort();
         }
     }
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
+        self.reusable = None;
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
     }
+}
+
+fn prune_idle_conns(conns: &mut Vec<IdleConnection>) {
+    let mut i = 0usize;
+    while i < conns.len() {
+        let expired = conns[i].returned_at.elapsed() > IDLE_CONN_TTL;
+        let dead = conns[i].handle.is_finished() || conns[i].sender.is_closed();
+        if expired || dead {
+            conns.swap_remove(i).handle.abort();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn checkout_idle_conn(
+    pool: &Arc<Mutex<Vec<IdleConnection>>>,
+    key: &PoolKey,
+) -> Option<IdleConnection> {
+    let mut guard = pool.lock().ok()?;
+    prune_idle_conns(&mut guard);
+    let idx = guard.iter().rposition(|c| &c.key == key)?;
+    Some(guard.swap_remove(idx))
+}
+
+fn is_connection_close(resp: &Response<Incoming>) -> bool {
+    if resp.version() == http::Version::HTTP_10 {
+        return true;
+    }
+    resp.headers()
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+}
+
+fn clone_http_request(req: &Request<Full<Bytes>>) -> Request<Full<Bytes>> {
+    let mut out = Request::builder()
+        .method(req.method().clone())
+        .uri(req.uri().clone())
+        .version(req.version());
+    if let Some(headers) = out.headers_mut() {
+        *headers = req.headers().clone();
+    }
+    out.body(req.body().clone())
+        .expect("cloning validated Request<Full<Bytes>> must succeed")
 }
 
 /// HTTP response paired with its owning connection driver guard so cancellation
@@ -369,6 +503,7 @@ pub struct GatewayClient {
     pub(crate) config: GatewayConfig,
     pub(crate) base_url: Url,
     tls_config: Arc<ClientConfig>,
+    conn_pool: Arc<Mutex<Vec<IdleConnection>>>,
     pub(crate) retry_policy: RetryPolicy,
     pub(crate) max_sse_frame_bytes: usize,
     pub(crate) prompt_cache_key_enabled: bool,
@@ -383,6 +518,7 @@ impl GatewayClient {
             config,
             base_url,
             tls_config,
+            conn_pool: Arc::new(Mutex::new(Vec::new())),
             retry_policy: RetryPolicy::default(),
             max_sse_frame_bytes: DEFAULT_MAX_SSE_FRAME_BYTES,
             prompt_cache_key_enabled: true,
@@ -813,7 +949,7 @@ impl GatewayClient {
 
     pub(crate) async fn execute_http_guarded(
         &self,
-        request: Request<Full<Bytes>>,
+        mut request: Request<Full<Bytes>>,
     ) -> Result<ActiveResponse, GatewayError> {
         let host = self
             .base_url
@@ -826,15 +962,54 @@ impl GatewayClient {
             .ok_or_else(|| GatewayError::InvalidConfig("missing port".to_string()))?;
         let is_https = self.base_url.scheme() == "https";
         let deadline = Duration::from_millis(self.config.timeout_ms);
+        let proxy = crate::proxy::resolve_proxy_for_url(&self.base_url).await;
+        if !is_https && let Some(ref p) = proxy {
+            crate::proxy::rewrite_request_for_http_proxy(&mut request, &self.base_url, p)?;
+        }
+        let pool_key: PoolKey = (
+            self.base_url.scheme().to_string(),
+            host.to_ascii_lowercase(),
+            port,
+            proxy
+                .as_ref()
+                .map(crate::proxy::ProxyEndpoint::host_port_key),
+        );
+        let conn_pool = Arc::clone(&self.conn_pool);
 
         timeout(deadline, async move {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|err| {
-                    GatewayError::Transport(format!("TCP connect to {host}:{port} failed: {err}"))
-                })?;
+            while let Some(mut idle) = checkout_idle_conn(&conn_pool, &pool_key) {
+                let ready = timeout(POOLED_READY_TIMEOUT, idle.sender.ready()).await;
+                if matches!(ready, Ok(Ok(())))
+                    && let Ok(response) =
+                        idle.sender.send_request(clone_http_request(&request)).await
+                {
+                    let reusable = (!is_connection_close(&response)).then(|| ReusableConn {
+                        key: pool_key.clone(),
+                        sender: idle.sender,
+                        pool: Arc::clone(&conn_pool),
+                    });
+                    return Ok(ActiveResponse {
+                        response,
+                        conn_guard: ConnectionGuard::new(idle.handle, reusable),
+                    });
+                }
+                idle.handle.abort();
+            }
 
             if is_https {
+                let tcp = if let Some(ref p) = proxy {
+                    crate::proxy::connect_http_tunnel(p, &host, port).await?
+                } else {
+                    let s = TcpStream::connect((host.as_str(), port))
+                        .await
+                        .map_err(|err| {
+                            GatewayError::Transport(format!(
+                                "TCP connect to {host}:{port} failed: {err}"
+                            ))
+                        })?;
+                    let _ = s.set_nodelay(true);
+                    s
+                };
                 let server_name = ServerName::try_from(host.clone()).map_err(|err| {
                     GatewayError::Tls(format!("invalid TLS server name '{host}': {err}"))
                 })?;
@@ -843,9 +1018,22 @@ impl GatewayClient {
                     .connect(server_name, tcp)
                     .await
                     .map_err(|err| GatewayError::Tls(format!("TLS handshake failed: {err}")))?;
-                send_http1(tls_stream, request).await
+                send_http1(tls_stream, request, pool_key, conn_pool).await
             } else {
-                send_http1(tcp, request).await
+                let (conn_host, conn_port) = if let Some(ref p) = proxy {
+                    (p.host.as_str(), p.port)
+                } else {
+                    (host.as_str(), port)
+                };
+                let tcp = TcpStream::connect((conn_host, conn_port))
+                    .await
+                    .map_err(|err| {
+                        GatewayError::Transport(format!(
+                            "TCP connect to {conn_host}:{conn_port} failed: {err}"
+                        ))
+                    })?;
+                let _ = tcp.set_nodelay(true);
+                send_http1(tcp, request, pool_key, conn_pool).await
             }
         })
         .await
@@ -940,6 +1128,8 @@ impl GatewayClient {
 async fn send_http1<S>(
     stream: S,
     request: Request<Full<Bytes>>,
+    pool_key: PoolKey,
+    conn_pool: Arc<Mutex<Vec<IdleConnection>>>,
 ) -> Result<ActiveResponse, GatewayError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -948,16 +1138,26 @@ where
     let (mut sender, conn) = http1::handshake(io)
         .await
         .map_err(|err| GatewayError::Transport(format!("HTTP/1.1 handshake failed: {err}")))?;
-    let conn_guard = ConnectionGuard::new(tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = conn.await;
-    }));
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|err| GatewayError::Transport(format!("HTTP/1.1 request failed: {err}")))?;
+    });
+    let response = match sender.send_request(request).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            handle.abort();
+            return Err(GatewayError::Transport(format!(
+                "HTTP/1.1 request failed: {err}"
+            )));
+        }
+    };
+    let reusable = (!is_connection_close(&response)).then(|| ReusableConn {
+        key: pool_key,
+        sender,
+        pool: conn_pool,
+    });
     Ok(ActiveResponse {
         response,
-        conn_guard,
+        conn_guard: ConnectionGuard::new(handle, reusable),
     })
 }
 

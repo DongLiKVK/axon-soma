@@ -280,7 +280,7 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-            let (resp, _conn_guard) = match self
+            let (resp, conn_guard) = match self
                 .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
                     if !use_completion_field
                         && !flipped_completion_field
@@ -373,6 +373,8 @@ impl GatewayClient {
             if let Some(sse) = decoder.finish()? {
                 apply_openai_sse_data(&sse.data, &mut acc, &mut emitted_any_delta, &mut on_event)?;
             }
+            drop(body_stream);
+            conn_guard.release_if_reusable();
             if !acc.saw_done && acc.finish_reason.is_none() {
                 return Err(GatewayError::Transport(
                     "OpenAI SSE stream ended prematurely without [DONE] or finish_reason".into(),
@@ -451,7 +453,7 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-            let (resp, _conn_guard) = match self
+            let (resp, conn_guard) = match self
                 .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
                     if let Some(cap) = adapt_max_tokens_on_400(
                         &self.config.endpoint_url,
@@ -545,6 +547,8 @@ impl GatewayClient {
                     &mut on_event,
                 )?;
             }
+            drop(body_stream);
+            conn_guard.release_if_reusable();
 
             let usage = acc.usage.finalize(
                 self.config.expected_provenance,

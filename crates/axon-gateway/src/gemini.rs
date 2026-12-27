@@ -78,7 +78,7 @@ impl GatewayClient {
                 Some("text/event-stream"),
                 body_bytes.clone(),
             )?;
-            let (resp, _conn_guard) = match self
+            let (resp, conn_guard) = match self
                 .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
                     if let Some(cap) = adapt_max_tokens_on_400(
                         &self.config.endpoint_url,
@@ -172,6 +172,8 @@ impl GatewayClient {
                 attempt += 1;
                 continue;
             }
+            drop(body_stream);
+            conn_guard.release_if_reusable();
 
             if let Some(sse) = decoder.finish()? {
                 apply_gemini_sse_data(
