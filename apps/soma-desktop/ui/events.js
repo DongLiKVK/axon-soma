@@ -5,8 +5,52 @@
   const { API, state, $, shortHash, showToast } = UI;
 
   const SSE_COALESCE_MS = 400;
+  const TURN_FAILURE_DEDUPE_MS = 4000;
   const sseCoalesceMap = new Map();
   let backfillInFlight = false;
+
+  function isAuthErrorMessage(msg) {
+    const lower = String(msg || "").toLowerCase();
+    return (
+      lower.includes("401") ||
+      lower.includes("invalid_api_key") ||
+      lower.includes("authentication_error") ||
+      lower.includes("unauthorized")
+    );
+  }
+
+  function normalizeFailureText(msg) {
+    return String(msg || "").replace(/\s+/g, " ").trim().toLowerCase();
+  }
+
+  function recordTurnFailure(sessionId, message) {
+    state.lastTurnFailure = {
+      sessionId: String(sessionId || ""),
+      message: String(message || "").trim(),
+      at: Date.now(),
+    };
+  }
+
+  function isDuplicateTurnFailure(sessionId, message) {
+    const prev = state.lastTurnFailure;
+    if (!prev) return false;
+    if (Date.now() - prev.at > TURN_FAILURE_DEDUPE_MS) return false;
+    const sid = String(sessionId || "");
+    if (prev.sessionId && sid && prev.sessionId !== sid) return false;
+    const a = normalizeFailureText(prev.message);
+    const b = normalizeFailureText(message);
+    if (!a || !b) return false;
+    return a === b || a.includes(b) || b.includes(a);
+  }
+
+  function formatFailureToast(message) {
+    if (isAuthErrorMessage(message)) {
+      return "模型鉴权失败 (401)：请点击模型配置重新填入 API Key";
+    }
+    const singleLine = String(message || "").replace(/\s+/g, " ").trim();
+    if (singleLine.length <= 140) return singleLine;
+    return `${singleLine.slice(0, 140)}…`;
+  }
 
   function scheduleCoalesced(key, fn, delayMs = SSE_COALESCE_MS) {
     let entry = sseCoalesceMap.get(key);
@@ -362,8 +406,13 @@
         state.reasoningCard = null;
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
+        if (typeof UI.notifyDesktopIfBackground === "function") {
+          const snippet = String(ev.output_text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+          UI.notifyDesktopIfBackground("Axon Soma 回复完成", snippet || "当前回合已完成", "turn_completed");
+        }
         if (state.gateway && state.gateway.configured) {
           state.gatewayReachable = true;
+          state.gatewayAuthError = false;
           if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
         }
         scheduleRenderSessions();
@@ -372,10 +421,16 @@
           UI.refreshUsageCalls();
         }
         break;
-      case "turn_failed":
+      case "turn_failed": {
+        const rawErr = String(ev.error || "unknown error");
+        const authErr = isAuthErrorMessage(rawErr);
+        if (authErr) {
+          state.gatewayAuthError = true;
+          state.allowUnauthenticatedGateway = false;
+        }
         UI.hidePrefillHeartbeat();
         if (typeof UI.completeTurnTimeline === "function") {
-          UI.completeTurnTimeline(ev.turn_index, "failed", { error: ev.error });
+          UI.completeTurnTimeline(ev.turn_index, "failed", { error: rawErr });
         }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
           state.streamingCard.card.classList.remove("is-streaming");
@@ -389,7 +444,7 @@
         state.toolOutputCard = null;
         UI.setTurnRunning(false);
         {
-          const errStr = String(ev.error || "").toLowerCase();
+          const errStr = rawErr.toLowerCase();
           const looksLikeGatewayError =
             errStr.includes("gateway") ||
             errStr.includes("connect") ||
@@ -406,8 +461,25 @@
             if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
           }
         }
-        UI.appendFeed("error", `TURN FAILED #${ev.turn_index}`, ev.error || "unknown error");
+        if (!isDuplicateTurnFailure(ev.session_id, rawErr)) {
+          recordTurnFailure(ev.session_id, rawErr);
+          UI.appendFeed("error", `TURN FAILED #${ev.turn_index}`, rawErr);
+          if (authErr) {
+            showToast(formatFailureToast(rawErr), true);
+          }
+        }
+        if (authErr && typeof UI.refreshGatewayStatus === "function") {
+          UI.refreshGatewayStatus();
+        }
+        if (typeof UI.notifyDesktopIfBackground === "function") {
+          UI.notifyDesktopIfBackground(
+            "Axon Soma 执行失败",
+            rawErr.slice(0, 120),
+            "turn_failed"
+          );
+        }
         break;
+      }
       case "turn_cancelled":
         UI.hidePrefillHeartbeat();
         if (typeof UI.completeTurnTimeline === "function") {
@@ -448,6 +520,9 @@
         if (typeof UI.appendToolOutputDelta === "function") {
           UI.appendToolOutputDelta(ev);
         }
+        if (typeof UI.appendTerminalStreamChunk === "function" && ev.tool_name === "run_command") {
+          UI.appendTerminalStreamChunk(ev.chunk);
+        }
         break;
       }
       case "tool_call_proposed":
@@ -466,6 +541,13 @@
           meta.pendingApprovals = Math.max(meta.pendingApprovals + 1, state.pendingApprovals.size + 1);
         }
         UI.renderApprovalCard(ev.approval);
+        if (typeof UI.notifyDesktopIfBackground === "function") {
+          const t =
+            typeof UI.friendlyApprovalTitle === "function" && ev.approval
+              ? UI.friendlyApprovalTitle(ev.approval)
+              : "有操作等待你的确认";
+          UI.notifyDesktopIfBackground("Axon Soma 等待你的审批", t, "approval_requested");
+        }
         scheduleRenderSessions();
         break;
       case "approval_resolved":
@@ -514,10 +596,9 @@
           UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
         }
         if (ev.session_id === state.activeSessionId && ev.permission_mode) {
-          const topPerm = $("topbar-permission-pill-label");
-          if (topPerm) topPerm.textContent = String(ev.permission_mode);
-          const geekPerm = $("geek-permission-pill-label");
-          if (geekPerm) geekPerm.textContent = String(ev.permission_mode);
+          if (typeof UI.syncPermissionUi === "function") {
+            UI.syncPermissionUi(ev.permission_mode);
+          }
         }
         UI.refreshActiveDetail();
         break;
@@ -569,6 +650,9 @@
         if (typeof UI.recordToolFinished === "function") {
           UI.recordToolFinished(ev);
         }
+        if (typeof UI.appendTerminalResult === "function" && ev.tool_name === "run_command") {
+          UI.appendTerminalResult(ev);
+        }
         break;
       }
       case "engine_dispatched":
@@ -598,13 +682,8 @@
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
         }
-        const topPerm = $("topbar-permission-pill-label");
-        if (topPerm && ev.session_id === state.activeSessionId) {
-          topPerm.textContent = String(ev.permission_mode || "safe_auto");
-        }
-        const geekPerm = $("geek-permission-pill-label");
-        if (geekPerm && ev.session_id === state.activeSessionId) {
-          geekPerm.textContent = String(ev.permission_mode || "safe_auto");
+        if (ev.session_id === state.activeSessionId && typeof UI.syncPermissionUi === "function") {
+          UI.syncPermissionUi(ev.permission_mode);
         }
         UI.appendFeed(
           "system",
@@ -614,12 +693,19 @@
           false,
           true
         );
-        showToast(`权限模式已切换：${ev.permission_mode}`);
+        const permLabel =
+          typeof UI.formatPermissionLabel === "function"
+            ? UI.formatPermissionLabel(ev.permission_mode)
+            : String(ev.permission_mode);
+        showToast(`权限模式已切换：${permLabel}`);
         scheduleRenderSessions();
         UI.refreshActiveDetail();
         break;
       }
       case "subagent_status_updated":
+        if (typeof UI.upsertInlineSubagentCard === "function") {
+          UI.upsertInlineSubagentCard(ev);
+        }
         UI.appendFeed(
           "dispatch",
           `SUBAGENT · ${ev.job_id}`,
@@ -628,6 +714,9 @@
           false,
           true
         );
+        if (typeof UI.refreshCompanionSubagents === "function" && typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+          scheduleCoalesced("refreshCompanionSubagents", () => UI.refreshCompanionSubagents(), SSE_COALESCE_MS);
+        }
         scheduleRefreshCompanionWaiting();
         break;
       case "hook_executed": {
@@ -720,6 +809,11 @@
     if (!state.gateway || !state.gateway.configured) {
       showToast("请先连接模型", true);
       UI.openGatewayDialog();
+      return;
+    }
+    if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
+      state.pendingFirstMessage = content.trim();
+      UI.openGatewayDialog({ reason: "missing_auth" });
       return;
     }
     const attachmentIds = state.stagedAttachments.map((a) => a.id);
@@ -869,7 +963,7 @@
             "system",
             "GATEWAY STATUS",
             state.gateway && state.gateway.configured
-              ? `${state.gateway.api_format} · ${state.gateway.provider_id} @ ${state.gateway.endpoint_url} (${state.gateway.default_model})`
+              ? `${state.gateway.api_format} · ${state.gateway.provider_id} @ ${state.gateway.endpoint_url} (${state.gateway.default_model})${state.gateway.has_auth ? " · auth=ok" : " · auth=none"}`
               : "Not configured. Open the Gateway tab in Studio mode to set endpoint/key.",
             [],
             false
@@ -998,6 +1092,10 @@
 
   Object.assign(UI, {
     SSE_COALESCE_MS,
+    isAuthErrorMessage,
+    recordTurnFailure,
+    isDuplicateTurnFailure,
+    formatFailureToast,
     connectSse,
     backfillSessionAfterReconnect,
     handleBridgeEvent,

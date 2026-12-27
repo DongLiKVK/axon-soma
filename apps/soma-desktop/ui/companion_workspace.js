@@ -1,0 +1,1293 @@
+(() => {
+  "use strict";
+
+  const UI = (window.SomaUI = window.SomaUI || {});
+  const { API, state, el, $, showToast } = UI;
+
+  const FILE_TABS_STORAGE_KEY = "soma.companionFileTabs.v1";
+  const MAX_TAB_SESSIONS = 30;
+  const MAX_TABS_PER_SESSION = 12;
+
+  let filesMode = "files";
+  let previewPath = "";
+  let cachedDiffFiles = [];
+  let filesFilterTimer = null;
+  let lastSubagentJobs = [];
+  let expandedDirs = new Set([""]);
+  let activeFileSessionId = "";
+  const dirTreeCache = new Map();
+  const sessionFileTabs = new Map();
+
+  function loadPersistedFileTabs() {
+    try {
+      const raw = localStorage.getItem(FILE_TABS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      for (const [sid, entry] of Object.entries(parsed)) {
+        if (!sid || !entry || typeof entry !== "object") continue;
+        const tabs = Array.isArray(entry.tabs)
+          ? entry.tabs
+              .filter((t) => t && typeof t.path === "string" && t.path.trim())
+              .slice(0, MAX_TABS_PER_SESSION)
+              .map((t) => ({
+                key: String(t.key || `${t.kind === "diff" ? "diff" : "file"}:${t.path}`),
+                path: String(t.path),
+                kind: t.kind === "diff" ? "diff" : "file",
+                title: String(t.title || t.path),
+                content: "",
+                isDiff: Boolean(t.isDiff || t.kind === "diff"),
+                loaded: false,
+                loading: false,
+              }))
+          : [];
+        sessionFileTabs.set(sid, {
+          filesMode: entry.filesMode === "diff" ? "diff" : "files",
+          tabs,
+          activeKey: typeof entry.activeKey === "string" ? entry.activeKey : "",
+          updatedAt: Number(entry.updatedAt || 0),
+        });
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function persistFileTabs() {
+    try {
+      const sorted = Array.from(sessionFileTabs.entries())
+        .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+        .slice(0, MAX_TAB_SESSIONS);
+      const out = {};
+      for (const [sid, entry] of sorted) {
+        out[sid] = {
+          filesMode: entry.filesMode === "diff" ? "diff" : "files",
+          activeKey: entry.activeKey || "",
+          updatedAt: Number(entry.updatedAt || Date.now()),
+          tabs: entry.tabs.slice(0, MAX_TABS_PER_SESSION).map((t) => ({
+            key: t.key,
+            path: t.path,
+            kind: t.kind,
+            title: t.title,
+            isDiff: t.isDiff,
+          })),
+        };
+      }
+      localStorage.setItem(FILE_TABS_STORAGE_KEY, JSON.stringify(out));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function getSessionTabsBucket(sidOverride) {
+    const sid = String(sidOverride || activeFileSessionId || state.activeSessionId || "_global");
+    let bucket = sessionFileTabs.get(sid);
+    if (!bucket) {
+      bucket = {
+        filesMode: "files",
+        tabs: [],
+        activeKey: "",
+        updatedAt: Date.now(),
+      };
+      sessionFileTabs.set(sid, bucket);
+    }
+    return bucket;
+  }
+
+  function normalizeWorkspaceFilePath(raw) {
+    let text = String(raw || "").trim();
+    text = text.replace(/^@+/, "");
+    let line = 0;
+    const hashMatch = /#L(\d+)(?:C\d+)?$/i.exec(text);
+    if (hashMatch) {
+      line = Number(hashMatch[1]) || 0;
+      text = text.slice(0, hashMatch.index);
+    } else {
+      const colonMatch = /:(\d+)(?::\d+|-\d+)?$/.exec(text);
+      if (colonMatch) {
+        line = Number(colonMatch[1]) || 0;
+        text = text.slice(0, colonMatch.index);
+      }
+    }
+    text = text.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
+    return { path: text, line };
+  }
+
+  function tabBasename(relPath) {
+    const clean = String(relPath || "").replace(/\\/g, "/");
+    const parts = clean.split("/").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : clean || "file";
+  }
+
+  function renderFileTabsBar() {
+    const bar = $("companion-file-tabs-bar");
+    const strip = $("companion-file-tabs");
+    const clearAllBtn = $("btn-companion-file-close-all");
+    if (!bar || !strip) return;
+    const bucket = getSessionTabsBucket();
+    strip.replaceChildren();
+    if (!bucket.tabs.length) {
+      bar.classList.add("is-hidden");
+      if (clearAllBtn) clearAllBtn.classList.add("is-hidden");
+      return;
+    }
+    bar.classList.remove("is-hidden");
+    if (clearAllBtn) clearAllBtn.classList.toggle("is-hidden", bucket.tabs.length < 2);
+
+    for (const tab of bucket.tabs) {
+      const isActive = tab.key === bucket.activeKey;
+      const selectBtn = el(
+        "button",
+        {
+          type: "button",
+          className: "companion-file-tab-btn",
+          role: "tab",
+          "aria-selected": String(isActive),
+          title: tab.title || tab.path,
+        },
+        [
+          el("span", { className: "mono truncate", text: tabBasename(tab.path) }),
+          tab.kind === "diff"
+            ? el("span", { className: "companion-file-tab-kind", text: "DIFF" })
+            : null,
+        ]
+      );
+      selectBtn.addEventListener("click", () => {
+        activateFileTab(tab.key);
+      });
+
+      const closeBtn = el("button", {
+        type: "button",
+        className: "companion-file-tab-close",
+        title: `关闭 ${tab.path}`,
+        "aria-label": `关闭 ${tab.path}`,
+        text: "×",
+      });
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeFileTab(tab.key);
+      });
+
+      strip.appendChild(
+        el(
+          "div",
+          { className: `companion-file-tab${isActive ? " is-active" : ""}` },
+          [selectBtn, closeBtn]
+        )
+      );
+    }
+  }
+
+  async function loadTabContent(tab) {
+    if (!tab || tab.loading) return;
+    const expectedSid = String(activeFileSessionId || state.activeSessionId || "_global");
+    tab.loading = true;
+    try {
+      if (tab.kind === "diff") {
+        const res = await API.getWorkspaceDiff();
+        const files = Array.isArray(res && res.files) ? res.files : [];
+        const match = files.find((f) => String(f.path || "") === tab.path);
+        if (match) {
+          const addCount = Number(match.additions ?? match.added ?? 0);
+          const delCount = Number(match.deletions ?? match.removed ?? 0);
+          tab.title = `${match.path} (+${addCount}/-${delCount})`;
+          tab.content = renderDiffFileContent(match);
+        } else {
+          tab.content = "（未找到该文件的当前工作区差异）";
+        }
+        tab.isDiff = true;
+        tab.loaded = true;
+      } else {
+        if (!state.activeSessionId) {
+          tab.content = "（当前无活跃会话，无法读取文件）";
+          tab.loaded = false;
+          return;
+        }
+        const res = await API.invokeTool(state.activeSessionId, {
+          tool_name: "read_file",
+          arguments: { path: tab.path },
+          timestamp_ms: Date.now(),
+        });
+        if (res && res.status === "approval_required") {
+          tab.content = "读取该文件需要审批，请在对话流中确认。";
+          tab.loaded = false;
+        } else {
+          tab.content = extractToolText(res);
+          tab.loaded = true;
+        }
+      }
+    } catch (err) {
+      tab.content = `读取失败：${err.message}`;
+      tab.loaded = false;
+    } finally {
+      tab.loading = false;
+      const curSid = String(activeFileSessionId || state.activeSessionId || "_global");
+      if (curSid === expectedSid) {
+        const bucket = getSessionTabsBucket(curSid);
+        if (bucket.activeKey === tab.key) {
+          showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+        }
+      }
+    }
+  }
+
+  function activateFileTab(key) {
+    const bucket = getSessionTabsBucket();
+    const tab = bucket.tabs.find((t) => t.key === key);
+    if (!tab) return;
+    bucket.activeKey = tab.key;
+    bucket.updatedAt = Date.now();
+    renderFileTabsBar();
+    persistFileTabs();
+    if (tab.loaded) {
+      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+    } else {
+      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff });
+      loadTabContent(tab);
+    }
+  }
+
+  function openFileTab(relPath, opts) {
+    const normalized = normalizeWorkspaceFilePath(relPath);
+    const cleanPath = normalized.path;
+    if (!cleanPath) return;
+    const kind = opts && opts.kind === "diff" ? "diff" : "file";
+    const key = `${kind}:${cleanPath}`;
+    const bucket = getSessionTabsBucket();
+    let tab = bucket.tabs.find((t) => t.key === key);
+    const hasProvidedContent = Boolean(opts && typeof opts.content === "string");
+    if (!tab) {
+      if (bucket.tabs.length >= MAX_TABS_PER_SESSION) {
+        const evictIdx = bucket.tabs.findIndex((t) => t.key !== bucket.activeKey);
+        bucket.tabs.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+      }
+      tab = {
+        key,
+        path: cleanPath,
+        kind,
+        title: (opts && opts.title) || (kind === "diff" ? `${cleanPath} · Diff` : cleanPath),
+        content: hasProvidedContent ? opts.content : "",
+        isDiff: kind === "diff",
+        loaded: hasProvidedContent,
+        loading: false,
+      };
+      bucket.tabs.push(tab);
+    } else {
+      if (opts && opts.title) tab.title = opts.title;
+      if (hasProvidedContent) {
+        tab.content = opts.content;
+        tab.loaded = true;
+      } else if (opts && opts.forceReload) {
+        tab.loaded = false;
+      }
+    }
+    bucket.activeKey = tab.key;
+    bucket.updatedAt = Date.now();
+    renderFileTabsBar();
+    persistFileTabs();
+    if (tab.loaded) {
+      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+    } else {
+      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff });
+      loadTabContent(tab);
+    }
+  }
+
+  function closeFileTab(key) {
+    const bucket = getSessionTabsBucket();
+    const idx = bucket.tabs.findIndex((t) => t.key === key);
+    if (idx < 0) return;
+    bucket.tabs.splice(idx, 1);
+    if (bucket.activeKey === key) {
+      const next = bucket.tabs[idx] || bucket.tabs[idx - 1] || null;
+      bucket.activeKey = next ? next.key : "";
+      bucket.updatedAt = Date.now();
+      renderFileTabsBar();
+      persistFileTabs();
+      if (next) {
+        if (next.loaded) {
+          showFilePreview(next.title, next.content, next.path, { isDiff: next.isDiff });
+        } else {
+          showFilePreview(next.title, "正在读取…", next.path, { isDiff: next.isDiff });
+          loadTabContent(next);
+        }
+      } else {
+        closeFilePreview();
+      }
+    } else {
+      bucket.updatedAt = Date.now();
+      renderFileTabsBar();
+      persistFileTabs();
+    }
+  }
+
+  function closeAllFileTabs() {
+    const bucket = getSessionTabsBucket();
+    bucket.tabs = [];
+    bucket.activeKey = "";
+    bucket.updatedAt = Date.now();
+    renderFileTabsBar();
+    persistFileTabs();
+    closeFilePreview();
+  }
+
+  function openFileInCompanion(rawPath, opts) {
+    const parsed = normalizeWorkspaceFilePath(rawPath);
+    if (!parsed.path) return;
+    if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+    if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(true, "files");
+    openFileTab(parsed.path, {
+      kind: (opts && opts.kind) || "file",
+      content: opts && opts.diffText,
+      title: opts && opts.title,
+      line: parsed.line || (opts && opts.line) || 0,
+    });
+  }
+
+  function restoreCompanionWorkspaceForSession(sessionId) {
+    activeFileSessionId = String(sessionId || state.activeSessionId || "_global");
+    const bucket = getSessionTabsBucket(activeFileSessionId);
+    filesMode = bucket.filesMode === "diff" ? "diff" : "files";
+    syncFilesModeButtons();
+    renderFileTabsBar();
+    if (!bucket.tabs.length) {
+      closeFilePreview();
+      return;
+    }
+    const activeTabObj =
+      bucket.tabs.find((t) => t.key === bucket.activeKey) || bucket.tabs[0];
+    bucket.activeKey = activeTabObj.key;
+    const cSide = $("companion-sidebar");
+    const filesVisible =
+      cSide &&
+      !cSide.classList.contains("is-collapsed") &&
+      cSide.getAttribute("data-companion-tab") === "files";
+    if (activeTabObj.loaded) {
+      showFilePreview(activeTabObj.title, activeTabObj.content, activeTabObj.path, {
+        isDiff: activeTabObj.isDiff,
+      });
+    } else if (filesVisible) {
+      showFilePreview(activeTabObj.title, "正在读取…", activeTabObj.path, {
+        isDiff: activeTabObj.isDiff,
+      });
+      loadTabContent(activeTabObj);
+    } else {
+      showFilePreview(
+        activeTabObj.title,
+        "切换到此标签或点击文件以载入内容。",
+        activeTabObj.path,
+        { isDiff: activeTabObj.isDiff }
+      );
+    }
+  }
+
+  function resetCompanionFileTree() {
+    dirTreeCache.clear();
+    expandedDirs = new Set([""]);
+  }
+
+  function langFromPath(relPath) {
+    const base = String(relPath || "").split("/").pop() || "";
+    const dot = base.lastIndexOf(".");
+    if (dot < 0) return "";
+    const ext = base.slice(dot + 1).toLowerCase();
+    const map = {
+      rs: "rust",
+      js: "js",
+      mjs: "js",
+      cjs: "js",
+      ts: "ts",
+      tsx: "tsx",
+      jsx: "jsx",
+      py: "python",
+      json: "json",
+      css: "css",
+      scss: "css",
+      html: "html",
+      xml: "xml",
+      svg: "xml",
+      toml: "toml",
+      yaml: "yaml",
+      yml: "yaml",
+      sh: "bash",
+      ps1: "pwsh",
+      sql: "sql",
+      go: "go",
+      c: "c",
+      h: "c",
+      cpp: "cpp",
+      hpp: "cpp",
+    };
+    return map[ext] || "";
+  }
+
+  function extBadgeText(name) {
+    const dot = String(name || "").lastIndexOf(".");
+    if (dot <= 0) return "";
+    const ext = String(name).slice(dot + 1).toUpperCase();
+    return ext.length <= 4 ? ext : "";
+  }
+
+  function showFilePreview(title, text, quotePath, opts) {
+    const box = $("companion-file-preview");
+    const titleEl = $("companion-file-preview-title");
+    const bodyEl = $("companion-file-preview-body");
+    const quoteBtn = $("btn-companion-file-quote");
+    const copyPathBtn = $("btn-companion-file-copy-path");
+    const revealBtn = $("btn-companion-file-reveal");
+    previewPath = quotePath || "";
+    if (titleEl) {
+      titleEl.textContent = title || "预览";
+      titleEl.title = quotePath || title || "";
+    }
+    if (bodyEl) {
+      const content = String(text || "（空内容）");
+      bodyEl.replaceChildren();
+      if (opts && opts.isDiff) {
+        for (const line of content.split("\n")) {
+          const cls = line.startsWith("+")
+            ? "diff-line diff-add"
+            : line.startsWith("-")
+              ? "diff-line diff-del"
+              : line.startsWith("@@")
+                ? "diff-line diff-hunk"
+                : "diff-line";
+          bodyEl.appendChild(el("span", { className: cls, text: line }));
+        }
+      } else {
+        const lang = langFromPath(quotePath);
+        if (lang && typeof UI.appendHighlightedCode === "function" && content.length <= 24000) {
+          UI.appendHighlightedCode(bodyEl, lang, content);
+        } else {
+          bodyEl.textContent = content;
+        }
+      }
+    }
+    const hasPath = Boolean(previewPath);
+    if (quoteBtn) quoteBtn.classList.toggle("is-hidden", !hasPath);
+    if (copyPathBtn) copyPathBtn.classList.toggle("is-hidden", !hasPath);
+    if (revealBtn) revealBtn.classList.toggle("is-hidden", !hasPath);
+    if (box) box.classList.remove("is-hidden");
+  }
+
+  function closeFilePreview() {
+    previewPath = "";
+    const box = $("companion-file-preview");
+    if (box) box.classList.add("is-hidden");
+  }
+
+  function extractToolText(res) {
+    if (!res) return "";
+    if (typeof res === "string") return res;
+    if (typeof res.output === "string") return res.output;
+    const inner = res.result;
+    if (inner) {
+      if (typeof inner === "string") return inner;
+      if (typeof inner.content === "string") return inner.content;
+      if (typeof inner.output === "string") return inner.output;
+      if (typeof inner.diff === "string") return inner.diff;
+    }
+    if (typeof res.error === "string" && res.error) return `错误：${res.error}`;
+    return JSON.stringify(res, null, 2);
+  }
+
+  async function ensureDirLoaded(dirPath) {
+    if (dirTreeCache.has(dirPath)) return dirTreeCache.get(dirPath);
+    const res = await API.getWorkspaceTree(dirPath, false);
+    const payload = {
+      entries: Array.isArray(res && res.entries) ? res.entries : [],
+      truncated: Boolean(res && res.truncated),
+    };
+    dirTreeCache.set(dirPath, payload);
+    return payload;
+  }
+
+  function renderTreeBranch(container, dirPath, depth) {
+    const cached = dirTreeCache.get(dirPath);
+    if (!cached) {
+      container.appendChild(
+        el("div", { className: "empty-hint tree-loading", text: "加载中…" })
+      );
+      return;
+    }
+    if (!cached.entries.length && depth === 0) {
+      container.appendChild(el("div", { className: "empty-hint", text: "当前目录为空。" }));
+      return;
+    }
+    for (const entry of cached.entries) {
+      const padLeft = 6 + depth * 14;
+      if (entry.is_dir) {
+        const isOpen = expandedDirs.has(entry.path);
+        const dirBtn = el(
+          "button",
+          {
+            type: "button",
+            className: `companion-file-row tree-dir-row${isOpen ? " is-open" : ""}`,
+            title: `展开/折叠 ${entry.path}`,
+          },
+          [
+            el("span", { className: "tree-chevron", text: isOpen ? "▾" : "▸", "aria-hidden": "true" }),
+            el("span", { className: "tree-dir-name truncate", text: entry.name }),
+          ]
+        );
+        dirBtn.style.paddingLeft = `${padLeft}px`;
+        dirBtn.addEventListener("click", async () => {
+          if (expandedDirs.has(entry.path)) {
+            expandedDirs.delete(entry.path);
+          } else {
+            expandedDirs.add(entry.path);
+            if (!dirTreeCache.has(entry.path)) {
+              try {
+                await ensureDirLoaded(entry.path);
+              } catch (err) {
+                showToast(`读取目录失败: ${err.message}`, true);
+                expandedDirs.delete(entry.path);
+              }
+            }
+          }
+          renderTreeFromCache();
+        });
+        const revealBtn = el("button", {
+          type: "button",
+          className: "icon-btn icon-btn-xs tree-row-act",
+          title: `在资源管理器打开 ${entry.path}`,
+          "aria-label": `打开 ${entry.path}`,
+          text: "↗",
+        });
+        revealBtn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          try {
+            await API.revealWorkspacePath(entry.path);
+          } catch (err) {
+            showToast(`打开位置失败: ${err.message}`, true);
+          }
+        });
+        container.appendChild(el("div", { className: "companion-file-row-wrap tree-node-row" }, [dirBtn, revealBtn]));
+        if (isOpen) {
+          renderTreeBranch(container, entry.path, depth + 1);
+        }
+      } else {
+        const badgeTxt = extBadgeText(entry.name);
+        const fileBtn = el(
+          "button",
+          {
+            type: "button",
+            className: "companion-file-row",
+            title: `预览 ${entry.path}`,
+          },
+          [
+            el("span", { className: "mono companion-file-path", text: entry.name }),
+            badgeTxt ? el("span", { className: "tree-ext-tag mono", text: badgeTxt }) : null,
+          ]
+        );
+        fileBtn.style.paddingLeft = `${padLeft + 14}px`;
+        fileBtn.addEventListener("click", () => previewWorkspaceFile(entry.path));
+        const quoteBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs companion-file-quote-btn",
+          title: `将 @${entry.path} 插入输入框`,
+          text: "@",
+        });
+        quoteBtn.addEventListener("click", () => quotePathToComposer(entry.path));
+        container.appendChild(el("div", { className: "companion-file-row-wrap tree-node-row" }, [fileBtn, quoteBtn]));
+      }
+    }
+    if (cached.truncated) {
+      container.appendChild(
+        el("div", { className: "empty-hint", text: "目录条目较多，已截断前 300 项，可用上方搜索。" })
+      );
+    }
+  }
+
+  function renderTreeFromCache() {
+    const list = $("companion-files-list");
+    if (!list) return;
+    list.replaceChildren();
+    renderTreeBranch(list, "", 0);
+  }
+
+  function expandAncestorsAndFocusDir(relDir) {
+    const clean = String(relDir || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    expandedDirs.add("");
+    if (!clean) return;
+    const parts = clean.split("/");
+    let acc = "";
+    for (const p of parts) {
+      acc = acc ? `${acc}/${p}` : p;
+      expandedDirs.add(acc);
+    }
+  }
+
+  function quotePathToComposer(relPath) {
+    const clean = String(relPath || "").trim();
+    if (!clean) return;
+    const input = $("studio-input");
+    if (!input) return;
+    const token = `@${clean} `;
+    const cur = input.value || "";
+    input.value = cur && !cur.endsWith(" ") && !cur.endsWith("\n") ? `${cur} ${token}` : `${cur}${token}`;
+    if (typeof UI.saveSessionDraft === "function") {
+      UI.saveSessionDraft(state.activeSessionId, input.value);
+    }
+    if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+    showToast(`已插入引用：@${clean}`);
+  }
+
+  async function previewWorkspaceFile(relPath) {
+    if (!state.activeSessionId || !relPath) return;
+    openFileTab(relPath, { kind: "file" });
+  }
+
+  function renderDiffFileContent(fileObj) {
+    if (!fileObj) return "";
+    if (typeof fileObj.diff === "string" && fileObj.diff.trim()) return fileObj.diff;
+    if (typeof fileObj.patch === "string" && fileObj.patch.trim()) return fileObj.patch;
+    const hunks = Array.isArray(fileObj.hunks) ? fileObj.hunks : [];
+    const lines = [];
+    for (const h of hunks) {
+      if (h.header) lines.push(h.header);
+      const hLines = Array.isArray(h.lines) ? h.lines : [];
+      for (const ln of hLines) {
+        if (typeof ln === "string") lines.push(ln);
+        else if (ln && typeof ln.content === "string") {
+          const prefix =
+            ln.kind === "add" ? "+" : ln.kind === "del" || ln.kind === "remove" ? "-" : " ";
+          lines.push(`${prefix}${ln.content}`);
+        }
+      }
+    }
+    return lines.length ? lines.join("\n") : "（无文本差异内容）";
+  }
+
+  function syncFilesModeButtons() {
+    document.querySelectorAll("[data-files-mode]").forEach((btn) => {
+      const active = btn.dataset.filesMode === filesMode;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const filterInput = $("companion-files-filter");
+    if (filterInput) {
+      filterInput.placeholder = filesMode === "diff" ? "筛选变更文件…" : "筛选文件路径…";
+    }
+  }
+
+  async function refreshCompanionFiles(modeOverride) {
+    if (modeOverride === "files" || modeOverride === "diff") {
+      filesMode = modeOverride;
+      const bucket = getSessionTabsBucket();
+      bucket.filesMode = filesMode;
+      bucket.updatedAt = Date.now();
+      persistFileTabs();
+    }
+    syncFilesModeButtons();
+    renderFileTabsBar();
+    const list = $("companion-files-list");
+    if (!list) return;
+    const filterText = String(($("companion-files-filter") && $("companion-files-filter").value) || "").trim();
+
+    if (filesMode === "diff") {
+      try {
+        const res = await API.getWorkspaceDiff();
+        const files = Array.isArray(res && res.files) ? res.files : [];
+        cachedDiffFiles = files;
+        const q = filterText.toLowerCase();
+        const shown = q
+          ? files.filter((f) => String(f.path || "").toLowerCase().includes(q))
+          : files;
+        list.replaceChildren();
+        if (!shown.length) {
+          list.appendChild(
+            el("div", {
+              className: "empty-hint",
+              text: q ? "无匹配变更文件。" : "当前工作区无未提交变更。",
+            })
+          );
+          return;
+        }
+        for (const f of shown) {
+          const addCount = Number(f.additions ?? f.added ?? 0);
+          const delCount = Number(f.deletions ?? f.removed ?? 0);
+          const row = el(
+            "button",
+            {
+              type: "button",
+              className: "companion-file-row",
+              title: String(f.path || ""),
+            },
+            [
+              el("span", { className: "mono companion-file-path", text: String(f.path || "") }),
+              el("span", { className: "companion-diff-stats" }, [
+                el("span", { className: "accent-emerald", text: `+${addCount}` }),
+                el("span", { className: "accent-rose", text: `-${delCount}` }),
+              ]),
+            ]
+          );
+          row.addEventListener("click", () => {
+            openFileTab(f.path, {
+              kind: "diff",
+              title: `${f.path} (+${addCount}/-${delCount})`,
+              content: renderDiffFileContent(f),
+            });
+          });
+          list.appendChild(row);
+        }
+      } catch (err) {
+        list.replaceChildren(
+          el("div", { className: "empty-hint", text: `读取变更失败：${err.message}` })
+        );
+      }
+      return;
+    }
+
+    if (!filterText) {
+      try {
+        await ensureDirLoaded("");
+        renderTreeFromCache();
+      } catch (err) {
+        list.replaceChildren(
+          el("div", { className: "empty-hint", text: `读取目录树失败：${err.message}` })
+        );
+      }
+      return;
+    }
+
+    try {
+      const res = await API.listWorkspaceFiles(filterText, 50);
+      const rawFiles = Array.isArray(res)
+        ? res
+        : Array.isArray(res && res.files)
+          ? res.files
+          : Array.isArray(res && res.paths)
+            ? res.paths
+            : [];
+      list.replaceChildren();
+      if (!rawFiles.length) {
+        list.appendChild(
+          el("div", {
+            className: "empty-hint",
+            text: "无匹配文件。",
+          })
+        );
+        return;
+      }
+      for (const entry of rawFiles) {
+        const isDir = typeof entry === "object" && Boolean(entry && entry.is_dir);
+        const relPath = typeof entry === "string" ? entry : String((entry && entry.path) || "");
+        if (!relPath) continue;
+        const row = el(
+          "div",
+          { className: "companion-file-row-wrap" },
+          [
+            el(
+              "button",
+              {
+                type: "button",
+                className: `companion-file-row${isDir ? " tree-dir-row" : ""}`,
+                title: isDir ? `展开目录 ${relPath}` : `预览 ${relPath}`,
+              },
+              [
+                el("span", { className: "mono companion-file-path", text: relPath }),
+                isDir ? el("span", { className: "tree-ext-tag mono", text: "DIR" }) : null,
+              ]
+            ),
+            el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-ghost btn-xs companion-file-quote-btn",
+                title: `将 @${relPath} 插入输入框`,
+                text: "@",
+              }
+            ),
+          ]
+        );
+        row.firstChild.addEventListener("click", async () => {
+          if (isDir) {
+            const filterInput = $("companion-files-filter");
+            if (filterInput) filterInput.value = "";
+            expandAncestorsAndFocusDir(relPath);
+            for (const dirKey of Array.from(expandedDirs)) {
+              if (!dirTreeCache.has(dirKey)) {
+                try {
+                  await ensureDirLoaded(dirKey);
+                } catch {}
+              }
+            }
+            renderTreeFromCache();
+          } else {
+            previewWorkspaceFile(relPath);
+          }
+        });
+        row.lastChild.addEventListener("click", () => quotePathToComposer(relPath));
+        list.appendChild(row);
+      }
+    } catch (err) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: `读取文件列表失败：${err.message}` })
+      );
+    }
+  }
+
+  function updateSubagentsBadge(runningCount) {
+    const badge = $("companion-subagents-badge");
+    if (!badge) return;
+    badge.textContent = String(runningCount);
+    badge.classList.toggle("is-hidden", runningCount <= 0);
+  }
+
+  function subagentStatusBadgeClass(status) {
+    const st = String(status || "").toLowerCase();
+    if (st.includes("fail") || st.includes("err")) return "badge-rose";
+    if (st.includes("complete") || st.includes("done") || st === "ok" || st === "succeeded") {
+      return "badge-emerald";
+    }
+    if (st.includes("wait") || st.includes("human") || st.includes("queue")) return "badge-amber";
+    return "badge-cyan";
+  }
+
+  function showSubagentDetail(title, text) {
+    const box = $("companion-subagent-detail");
+    const titleEl = $("companion-subagent-detail-title");
+    const bodyEl = $("companion-subagent-detail-body");
+    if (titleEl) titleEl.textContent = title || "子任务详情";
+    if (bodyEl) bodyEl.textContent = text || "（暂无输出）";
+    if (box) box.classList.remove("is-hidden");
+  }
+
+  function closeSubagentDetail() {
+    const box = $("companion-subagent-detail");
+    if (box) box.classList.add("is-hidden");
+  }
+
+  async function inspectSubagentJob(job) {
+    if (!job) return;
+    const jobId = String(job.job_id || job.jobId || job.id || "");
+    const parts = [];
+    if (job.role) parts.push(`角色：${job.role}`);
+    if (job.status) parts.push(`状态：${job.status}`);
+    if (job.worktree_path) parts.push(`工作树：${job.worktree_path}`);
+    if (job.error) parts.push(`\n错误：\n${job.error}`);
+    if (job.output_text) parts.push(`\n输出：\n${job.output_text}`);
+    showSubagentDetail(jobId || "子任务详情", parts.join("\n") || "正在读取…");
+
+    if (job.worktree_path && jobId && state.activeSessionId) {
+      try {
+        const res = await API.invokeTool(state.activeSessionId, {
+          tool_name: "review_subagent_diff",
+          arguments: { job_id: jobId },
+          timestamp_ms: Date.now(),
+        });
+        const diffText = extractToolText(res);
+        if (diffText) {
+          showSubagentDetail(
+            `${jobId} · Diff`,
+            `${parts.join("\n")}\n\n--- Worktree Diff ---\n${diffText}`
+          );
+        }
+      } catch (err) {
+        showSubagentDetail(
+          jobId,
+          `${parts.join("\n")}\n\n（读取 Worktree Diff 失败：${err.message}）`
+        );
+      }
+    }
+  }
+
+  function prefillFollowUpInComposer(jobId) {
+    const input = $("studio-input");
+    if (!input) return;
+    const prefix = `请基于子任务 ${jobId} 的结果继续：`;
+    input.value = prefix;
+    if (typeof UI.saveSessionDraft === "function") {
+      UI.saveSessionDraft(state.activeSessionId, prefix);
+    }
+    if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+    input.focus();
+    input.setSelectionRange(prefix.length, prefix.length);
+  }
+
+  async function refreshCompanionSubagents() {
+    const list = $("companion-subagents-list");
+    if (!list) return;
+    const [subRes, engRes] = await Promise.allSettled([
+      API.listSubagents(),
+      API.getEngineOverview(),
+    ]);
+    const tracked =
+      subRes.status === "fulfilled" && Array.isArray(subRes.value && subRes.value.jobs)
+        ? subRes.value.jobs
+        : [];
+    const seenIds = new Set(tracked.map((j) => String(j.job_id || "")));
+    const engineJobs = [];
+    if (engRes.status === "fulfilled" && engRes.value && engRes.value.available) {
+      const jp = engRes.value.jobs;
+      const arr = Array.isArray(jp && jp.active)
+        ? jp.active
+        : Array.isArray(jp && jp.jobs)
+          ? jp.jobs
+          : [];
+      for (const j of arr) {
+        const id = String(j.jobId || j.job_id || j.id || "");
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        engineJobs.push({
+          job_id: id,
+          parent_session_id: "",
+          role: j.role || "engine",
+          status: j.status || j.state || "running",
+          prompt_preview: j.summary || j.prompt || "",
+          total_tokens: Number(j.total_tokens || 0),
+          created_at_ms: Number(j.created_at_ms || 0),
+        });
+      }
+    }
+
+    const sortedTracked = [...tracked].sort((a, b) => {
+      const aMine = a.parent_session_id === state.activeSessionId ? 0 : 1;
+      const bMine = b.parent_session_id === state.activeSessionId ? 0 : 1;
+      if (aMine !== bMine) return aMine - bMine;
+      return Number(b.created_at_ms || 0) - Number(a.created_at_ms || 0);
+    });
+    const combined = [...sortedTracked, ...engineJobs];
+    lastSubagentJobs = combined;
+
+    const runningCount = combined.filter((j) => {
+      const st = String(j.status || "").toLowerCase();
+      return st === "running" || st === "queued" || st === "pending";
+    }).length;
+    updateSubagentsBadge(runningCount);
+
+    list.replaceChildren();
+    if (!combined.length) {
+      list.appendChild(
+        el("div", {
+          className: "empty-hint",
+          text: "当前无派发子任务。对话模型可通过 delegate_subagent 调度 :4771 算力池。",
+        })
+      );
+      return;
+    }
+
+    for (const job of combined) {
+      const jobId = String(job.job_id || "job");
+      const status = String(job.status || "running");
+      const role = String(job.role || "readonly");
+      const tokens = Number(job.total_tokens || 0);
+      const isActive = status === "running" || status === "queued" || status === "pending";
+      const metaParts = [role];
+      if (tokens > 0) metaParts.push(`${tokens} tok`);
+      if (job.worktree_path) metaParts.push("worktree");
+      if (job.parent_session_id && job.parent_session_id !== state.activeSessionId) {
+        metaParts.push(`会话:${job.parent_session_id}`);
+      }
+
+      const inspectBtn = el("button", {
+        type: "button",
+        className: "btn btn-secondary btn-xs",
+        text: job.worktree_path ? "查看输出 / Diff" : "查看输出",
+      });
+      inspectBtn.addEventListener("click", () => inspectSubagentJob(job));
+
+      const followBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "追问主对话",
+      });
+      followBtn.addEventListener("click", () => prefillFollowUpInComposer(jobId));
+
+      list.appendChild(
+        el("article", { className: `companion-card${isActive ? " is-waiting" : ""}` }, [
+          el("div", { className: "companion-card-head" }, [
+            el("span", { className: "companion-card-title mono truncate", text: jobId, title: jobId }),
+            el("span", { className: `badge ${subagentStatusBadgeClass(status)}`, text: status }),
+          ]),
+          el("div", { className: "companion-card-meta", text: metaParts.join(" · ") }),
+          job.prompt_preview
+            ? el("div", { className: "companion-card-desc", text: String(job.prompt_preview) })
+            : null,
+          el("div", { className: "companion-card-actions" }, [inspectBtn, followBtn]),
+        ])
+      );
+    }
+  }
+
+  async function focusSubagentJob(jobId) {
+    await refreshCompanionSubagents();
+    const target = lastSubagentJobs.find((j) => String(j.job_id || "") === String(jobId || ""));
+    if (target) await inspectSubagentJob(target);
+  }
+
+  function upsertInlineSubagentCard(ev) {
+    if (!ev || !ev.job_id) return;
+    if (ev.session_id && ev.session_id !== state.activeSessionId) return;
+    const stream = $("event-stream");
+    if (!stream) return;
+    const cards = state.subagentFeedCards || (state.subagentFeedCards = new Map());
+    const jobId = String(ev.job_id);
+    const status = String(ev.status || "updated");
+    const summary = ev.summary ? String(ev.summary) : `状态：${status}`;
+    const existing = cards.get(jobId);
+
+    if (existing && existing.card.isConnected) {
+      existing.badge.className = `badge ${subagentStatusBadgeClass(status)}`;
+      existing.badge.textContent = status;
+      existing.body.textContent = summary;
+      return;
+    }
+
+    const badge = el("span", {
+      className: `badge ${subagentStatusBadgeClass(status)}`,
+      text: status,
+    });
+    const body = el("div", { className: "subagent-inline-body", text: summary });
+    const openBtn = el("button", {
+      type: "button",
+      className: "btn btn-secondary btn-xs",
+      text: "右侧查看 →",
+    });
+    openBtn.addEventListener("click", () => {
+      if (typeof UI.openSubagentInCompanion === "function") {
+        UI.openSubagentInCompanion(jobId);
+      }
+    });
+    const card = el(
+      "article",
+      { className: "feed-card kind-subagent", "data-subagent-job": jobId },
+      [
+        el("div", { className: "subagent-inline-head" }, [
+          el("span", { className: "mono subagent-inline-title", text: `子任务 · ${jobId}` }),
+          badge,
+        ]),
+        body,
+        el("div", { className: "subagent-inline-actions" }, [openBtn]),
+      ]
+    );
+    stream.appendChild(card);
+    cards.set(jobId, { card, badge, body });
+    state.hasConversation = true;
+    if (typeof UI.syncWelcomeVisibility === "function") UI.syncWelcomeVisibility(false);
+    if (state.streamAutoScroll && typeof UI.scrollStreamToBottom === "function") {
+      UI.scrollStreamToBottom();
+    }
+  }
+
+  async function refreshWorkspaceOverview() {
+    const ovName = $("ws-overview-name");
+    const ovPath = $("ws-overview-path");
+    const branchEl = $("ws-git-branch");
+    const headEl = $("ws-git-head");
+    const dirtyEl = $("ws-git-dirty");
+    const wtCountEl = $("ws-git-worktrees-count");
+    const wtList = $("ws-worktrees-list");
+    if (!ovName && !wtList) return;
+
+    if (typeof UI.renderRecentWorkspaces === "function") UI.renderRecentWorkspaces();
+    try {
+      const info = await API.getWorkspaceGitInfo();
+      const wsRoot = (info && info.workspace_root) || state.workspaceRoot || "";
+      if (ovName) {
+        ovName.textContent =
+          typeof UI.workspaceBasename === "function" ? UI.workspaceBasename(wsRoot) : wsRoot || "当前工作区";
+      }
+      if (ovPath) ovPath.textContent = wsRoot || "—";
+      if (info && info.is_git) {
+        if (branchEl) branchEl.textContent = info.branch || "detached";
+        if (headEl) headEl.textContent = info.head_sha || "—";
+        if (dirtyEl) {
+          const total = Number(info.changed_count || 0);
+          const staged = Number(info.staged_count || 0);
+          dirtyEl.textContent = staged > 0 ? `${total}（暂存 ${staged}）` : String(total);
+        }
+        const worktrees = Array.isArray(info.worktrees) ? info.worktrees : [];
+        if (wtCountEl) wtCountEl.textContent = String(worktrees.length);
+        if (wtList) {
+          wtList.replaceChildren();
+          if (!worktrees.length) {
+            wtList.appendChild(el("div", { className: "empty-hint", text: "暂无额外 Worktree。" }));
+          } else {
+            for (const wt of worktrees) {
+              const label = wt.branch || (wt.is_main ? "主工作区" : "detached");
+              const fillBtn = el("button", {
+                type: "button",
+                className: "btn btn-secondary btn-xs",
+                text: "填入合入",
+              });
+              fillBtn.addEventListener("click", () => {
+                const wtInput = $("apply-wt-path");
+                const wtDetails = $("ws-worktree-details");
+                if (wtInput) wtInput.value = wt.path;
+                if (wtDetails) wtDetails.open = true;
+                if (wtInput) wtInput.focus();
+                showToast("已填入 Worktree 路径");
+              });
+              const switchBtn = wt.is_main
+                ? null
+                : el("button", {
+                    type: "button",
+                    className: "btn btn-ghost btn-xs",
+                    text: "切换目录",
+                  });
+              if (switchBtn) {
+                switchBtn.addEventListener("click", () => {
+                  if (typeof UI.switchWorkspaceToPath === "function") {
+                    UI.switchWorkspaceToPath(wt.path, false);
+                  }
+                });
+              }
+              wtList.appendChild(
+                el("div", { className: "ws-worktree-row" }, [
+                  el("div", { className: "ws-worktree-info" }, [
+                    el("span", { className: "ws-worktree-branch", text: `${label}${wt.head ? ` · ${wt.head}` : ""}` }),
+                    el("span", { className: "mono ws-worktree-path truncate", text: wt.path, title: wt.path }),
+                  ]),
+                  el("div", { className: "companion-card-actions" }, [fillBtn, switchBtn]),
+                ])
+              );
+            }
+          }
+        }
+      } else {
+        if (branchEl) branchEl.textContent = "非 Git";
+        if (headEl) headEl.textContent = "—";
+        if (dirtyEl) dirtyEl.textContent = "—";
+        if (wtCountEl) wtCountEl.textContent = "0";
+        if (wtList) {
+          wtList.replaceChildren(el("div", { className: "empty-hint", text: "当前目录不是 Git 仓库。" }));
+        }
+      }
+    } catch (err) {
+      if (wtList) {
+        wtList.replaceChildren(el("div", { className: "empty-hint", text: `读取 Git 状态失败：${err.message}` }));
+      }
+    }
+  }
+
+  function bindCompanionWorkspaceEvents() {
+    loadPersistedFileTabs();
+    document.querySelectorAll("[data-files-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        refreshCompanionFiles(btn.dataset.filesMode);
+      });
+    });
+    const filesRefresh = $("btn-companion-files-refresh");
+    if (filesRefresh) {
+      filesRefresh.addEventListener("click", () => {
+        dirTreeCache.clear();
+        refreshCompanionFiles();
+      });
+    }
+    const filesReview = $("btn-companion-files-review");
+    if (filesReview) {
+      filesReview.addEventListener("click", () => {
+        if (typeof UI.openReviewWorkbench === "function") UI.openReviewWorkbench();
+      });
+    }
+    const filesFilter = $("companion-files-filter");
+    if (filesFilter) {
+      filesFilter.addEventListener("input", () => {
+        clearTimeout(filesFilterTimer);
+        filesFilterTimer = setTimeout(() => refreshCompanionFiles(), 160);
+      });
+    }
+    const quoteBtn = $("btn-companion-file-quote");
+    if (quoteBtn) quoteBtn.addEventListener("click", () => quotePathToComposer(previewPath));
+    const copyPathBtn = $("btn-companion-file-copy-path");
+    if (copyPathBtn) {
+      copyPathBtn.addEventListener("click", async () => {
+        if (!previewPath) return;
+        const ok =
+          typeof UI.copyTextWithFallback === "function"
+            ? await UI.copyTextWithFallback(previewPath)
+            : false;
+        showToast(ok ? `已复制路径：${previewPath}` : "复制失败", !ok);
+      });
+    }
+    const revealBtn = $("btn-companion-file-reveal");
+    if (revealBtn) {
+      revealBtn.addEventListener("click", async () => {
+        if (!previewPath) return;
+        try {
+          const res = await API.revealWorkspacePath(previewPath);
+          if (!res || !res.ok) showToast((res && res.error) || "无法打开文件位置", true);
+        } catch (err) {
+          showToast(`打开位置失败: ${err.message}`, true);
+        }
+      });
+    }
+    const closePreviewBtn = $("btn-companion-file-close");
+    if (closePreviewBtn) {
+      closePreviewBtn.addEventListener("click", () => {
+        const bucket = getSessionTabsBucket();
+        if (bucket.activeKey) closeFileTab(bucket.activeKey);
+        else closeFilePreview();
+      });
+    }
+    const closeAllTabsBtn = $("btn-companion-file-close-all");
+    if (closeAllTabsBtn) closeAllTabsBtn.addEventListener("click", closeAllFileTabs);
+
+    const wsRevealRoot = $("btn-ws-reveal-root");
+    if (wsRevealRoot) {
+      wsRevealRoot.addEventListener("click", async () => {
+        try {
+          const res = await API.revealWorkspacePath("");
+          if (!res || !res.ok) showToast((res && res.error) || "无法打开目录", true);
+        } catch (err) {
+          showToast(`打开目录失败: ${err.message}`, true);
+        }
+      });
+    }
+    const wsCopyPath = $("btn-ws-copy-path");
+    if (wsCopyPath) {
+      wsCopyPath.addEventListener("click", async () => {
+        const p = state.workspaceRoot || "";
+        if (!p) return;
+        const ok = typeof UI.copyTextWithFallback === "function" ? await UI.copyTextWithFallback(p) : false;
+        showToast(ok ? "已复制工作区路径" : "复制失败", !ok);
+      });
+    }
+    const wsRefreshOv = $("btn-ws-refresh-overview");
+    if (wsRefreshOv) wsRefreshOv.addEventListener("click", () => refreshWorkspaceOverview());
+    const wsOpenFiles = $("btn-ws-open-files");
+    if (wsOpenFiles) {
+      wsOpenFiles.addEventListener("click", () => {
+        if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+        if (typeof UI.openFilesInCompanion === "function") UI.openFilesInCompanion("files");
+      });
+    }
+    const wsOpenReview = $("btn-ws-open-review");
+    if (wsOpenReview) {
+      wsOpenReview.addEventListener("click", () => {
+        if (typeof UI.openReviewWorkbench === "function") UI.openReviewWorkbench();
+      });
+    }
+    const wsOpenTerminal = $("btn-ws-open-terminal");
+    if (wsOpenTerminal) {
+      wsOpenTerminal.addEventListener("click", () => {
+        if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+        if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(true, "terminal");
+      });
+    }
+
+    const subRefresh = $("btn-companion-subagents-refresh");
+    if (subRefresh) subRefresh.addEventListener("click", () => refreshCompanionSubagents());
+    const closeSubDetail = $("btn-companion-subagent-detail-close");
+    if (closeSubDetail) closeSubDetail.addEventListener("click", closeSubagentDetail);
+  }
+
+  Object.assign(UI, {
+    resetCompanionFileTree,
+    openFileInCompanion,
+    openFileTab,
+    closeFileTab,
+    closeAllFileTabs,
+    restoreCompanionWorkspaceForSession,
+    refreshWorkspaceOverview,
+    refreshCompanionFiles,
+    refreshCompanionSubagents,
+    focusSubagentJob,
+    upsertInlineSubagentCard,
+    bindCompanionWorkspaceEvents,
+  });
+})();

@@ -63,6 +63,10 @@ pub struct WorkspaceGitStatus {
     #[serde(default)]
     pub changed_files: Vec<String>,
     pub diff_text: String,
+    #[serde(default)]
+    pub summary: super::diff_parse::DiffSummary,
+    #[serde(default)]
+    pub parsed_files: Vec<super::diff_parse::ParsedDiffFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

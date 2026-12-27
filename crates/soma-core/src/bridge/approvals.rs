@@ -1138,6 +1138,23 @@ impl SessionBridge {
         self.ops.git_review_diff()
     }
 
+    /// Scans the active workspace root for `@` file autocomplete matches.
+    pub fn workspace_files(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<crate::WorkspaceFilesResponse, SomaError> {
+        let ov = self.tools_overview()?;
+        let root_path = std::path::PathBuf::from(&ov.workspace_root);
+        let (files, truncated) =
+            crate::collect_workspace_files(&root_path, query, limit.clamp(1, 50));
+        Ok(crate::WorkspaceFilesResponse {
+            workspace_root: ov.workspace_root,
+            files,
+            truncated,
+        })
+    }
+
     /// Previews or applies explicit worktree files into the active workspace (requires `confirmed: true`).
     pub fn workspace_apply(
         &self,

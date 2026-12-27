@@ -227,6 +227,13 @@ pub async fn route_bridge_request(
             Ok(detail) => json_response(StatusCode::OK, &detail),
             Err(err) => error_response(err),
         },
+        (Method::DELETE, ["v1", "sessions", id]) => match bridge.delete_empty_session(id) {
+            Ok(deleted) => json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "ok": true, "deleted": deleted }),
+            ),
+            Err(err) => error_response(err),
+        },
         (Method::POST, ["v1", "sessions", id, "attach"]) => {
             let id = (*id).to_string();
             match read_json::<AttachClientRequest>(req).await {
@@ -368,6 +375,13 @@ pub async fn route_bridge_request(
         }
         (Method::GET, ["v1", "skills"]) => json_response(StatusCode::OK, &bridge.list_skills()),
         (Method::GET, ["v1", "commands"]) => json_response(StatusCode::OK, &bridge.list_commands()),
+        (Method::GET, ["v1", "commands", "catalog"]) => {
+            json_response(StatusCode::OK, &bridge.commands_catalog())
+        }
+        (Method::GET, ["v1", "diagnostics"]) => {
+            let snap = bridge.diagnostics_snapshot().await;
+            json_response(StatusCode::OK, &snap)
+        }
         (Method::GET, ["v1", "attachments"]) => {
             json_response(StatusCode::OK, &bridge.list_attachments())
         }
@@ -774,6 +788,10 @@ pub async fn route_bridge_request(
             Ok(health) => json_response(StatusCode::OK, &health),
             Err(err) => error_response(err),
         },
+        (Method::GET, ["v1", "engine", "overview"]) => {
+            let ov = bridge.engine_overview().await;
+            json_response(StatusCode::OK, &ov)
+        }
         (Method::GET, ["v1", "engine", "status"]) => match bridge.engine_status().await {
             Ok(status) => json_response(StatusCode::OK, &status),
             Err(err) => error_response(err),
@@ -823,10 +841,25 @@ pub async fn route_bridge_request(
                 Err(err) => error_response(err),
             }
         }
-        (Method::GET, ["v1", "workspace", "diff"]) => match bridge.workspace_diff() {
-            Ok(diff) => json_response(StatusCode::OK, &diff),
-            Err(err) => error_response(err),
-        },
+        (Method::GET, ["v1", "workspace", "diff"]) => {
+            let bridge_bg = Arc::clone(&bridge);
+            match tokio::task::spawn_blocking(move || bridge_bg.workspace_diff()).await {
+                Ok(Ok(diff)) => json_response(StatusCode::OK, &diff),
+                Ok(Err(err)) => error_response(err),
+                Err(_) => error_response(SomaError::Io("workspace diff task failed".to_string())),
+            }
+        }
+        (Method::GET, ["v1", "workspace", "files"]) => {
+            let (q, limit) = parse_workspace_files_query(&query_str);
+            let bridge_bg = Arc::clone(&bridge);
+            match tokio::task::spawn_blocking(move || bridge_bg.workspace_files(&q, limit)).await {
+                Ok(Ok(payload)) => json_response(StatusCode::OK, &payload),
+                Ok(Err(err)) => error_response(err),
+                Err(_) => error_response(SomaError::Io(
+                    "workspace file indexing task failed".to_string(),
+                )),
+            }
+        }
         (Method::POST, ["v1", "workspace", "apply"]) => {
             match read_json::<ApplyWorktreeRequest>(req).await {
                 Ok(body) => match bridge.workspace_apply(&body) {
@@ -935,6 +968,55 @@ fn parse_records_query(query: &str) -> (Option<u64>, usize) {
         }
     }
     (before_seq, limit)
+}
+
+fn decode_query_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_workspace_files_query(query: &str) -> (String, usize) {
+    let mut q = String::new();
+    let mut limit: usize = 24;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match k {
+            "q" => q = decode_query_component(v).trim().to_string(),
+            "limit" => {
+                if let Ok(parsed) = decode_query_component(v).trim().parse::<usize>() {
+                    limit = parsed.clamp(1, 50);
+                }
+            }
+            _ => {}
+        }
+    }
+    (q, limit)
 }
 
 fn parse_healthy_slots_query(query: &str) -> (Option<String>, Option<String>) {

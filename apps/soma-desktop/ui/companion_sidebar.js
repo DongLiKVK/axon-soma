@@ -7,20 +7,102 @@
   const TAB_STORAGE_KEY = "soma.companionTab";
   const WIDTH_STORAGE_KEY = "soma.companionWidth";
   const URL_STORAGE_KEY = "soma.companionUrl";
-  const VALID_TABS = new Set(["browser", "plugins", "waiting"]);
+  const SESSION_STATE_KEY = "soma.companionSessions.v1";
+  const MAX_SESSION_STATES = 30;
+  const VALID_TABS = new Set(["files", "terminal", "subagents", "browser", "plugins", "waiting"]);
   const MIN_WIDTH = 320;
   const BROWSER_LOAD_TIMEOUT_MS = 6000;
 
   let activeTab = "browser";
   let currentBrowserUrl = "";
+  let currentSessionId = "";
   let browserLoadSeq = 0;
   let browserLoadTimer = null;
   let lastNormalizeError = null;
   let browserBannerDismissed = false;
+  let sessionStates = loadSessionStates();
+
+  function loadSessionStates() {
+    try {
+      const raw = localStorage.getItem(SESSION_STATE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function persistSessionStates() {
+    try {
+      const entries = Object.entries(sessionStates)
+        .filter(([k, v]) => k && v && typeof v === "object")
+        .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+        .slice(0, MAX_SESSION_STATES);
+      sessionStates = Object.fromEntries(entries);
+      localStorage.setItem(SESSION_STATE_KEY, JSON.stringify(sessionStates));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function saveCurrentSessionState() {
+    const sid = String(currentSessionId || state.activeSessionId || "").trim();
+    if (!sid) return;
+    sessionStates[sid] = {
+      tab: VALID_TABS.has(activeTab) ? activeTab : "browser",
+      open: isCompanionOpen(),
+      fullscreen: isCompanionFullscreen(),
+      browserUrl: currentBrowserUrl || "",
+      updatedAt: Date.now(),
+    };
+    persistSessionStates();
+  }
 
   function isCompanionOpen() {
     const elSide = $("companion-sidebar");
     return Boolean(elSide && !elSide.classList.contains("is-collapsed"));
+  }
+
+  function isCompanionFullscreen() {
+    const elSide = $("companion-sidebar");
+    return Boolean(elSide && elSide.classList.contains("is-fullscreen"));
+  }
+
+  function syncFullscreenButton(fs) {
+    const btn = $("btn-companion-fullscreen");
+    if (!btn) return;
+    btn.setAttribute("aria-pressed", String(fs));
+    btn.textContent = fs ? "⤡" : "⤢";
+    btn.title = fs ? "还原右侧工作台" : "全屏展开或还原右侧工作台";
+    btn.setAttribute("aria-label", fs ? "还原右侧工作台" : "全屏展开右侧工作台");
+  }
+
+  function setCompanionFullscreen(enabled) {
+    const elSide = $("companion-sidebar");
+    if (!elSide) return;
+    const next = Boolean(enabled);
+    if (next && !isCompanionOpen()) {
+      setCompanionOpen(true);
+    }
+    elSide.classList.toggle("is-fullscreen", next);
+    syncFullscreenButton(next);
+    saveCurrentSessionState();
+  }
+
+  function toggleCompanionFullscreen() {
+    setCompanionFullscreen(!isCompanionFullscreen());
+  }
+
+  function isLoopbackPreviewUrl(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || "").trim());
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (!isLoopbackHost(parsed.hostname)) return false;
+      return !isSomaSelfOrigin(parsed);
+    } catch {
+      return false;
+    }
   }
 
   function syncToggleButtons(open) {
@@ -217,6 +299,7 @@
     } catch {
       // Ignore storage errors.
     }
+    saveCurrentSessionState();
     showBrowserBanner(
       "loading",
       "正在加载预览… 若目标站点设置了 X-Frame-Options / CSP 禁止嵌入或加载缓慢，可点击右侧外部打开。"
@@ -245,6 +328,7 @@
     } catch {
       // Ignore storage errors.
     }
+    saveCurrentSessionState();
     const side = $("companion-sidebar");
     if (side) side.setAttribute("data-companion-tab", tab);
 
@@ -257,8 +341,73 @@
       pane.classList.toggle("is-active", pane.id === `companion-pane-${tab}`);
     });
 
+    if (tab === "files" && typeof UI.refreshCompanionFiles === "function") {
+      UI.refreshCompanionFiles();
+    }
+    if (tab === "terminal" && typeof UI.refreshCompanionTerminal === "function") {
+      UI.refreshCompanionTerminal();
+    }
+    if (tab === "subagents" && typeof UI.refreshCompanionSubagents === "function") {
+      UI.refreshCompanionSubagents();
+    }
     if (tab === "plugins") refreshCompanionPlugins();
     if (tab === "waiting") refreshCompanionWaiting();
+  }
+
+  function openSubagentInCompanion(jobId) {
+    if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+    setCompanionOpen(true, "subagents");
+    if (jobId && typeof UI.focusSubagentJob === "function") {
+      UI.focusSubagentJob(jobId);
+    }
+  }
+
+  function openFilesInCompanion(mode) {
+    if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+    setCompanionOpen(true, "files");
+    if (typeof UI.refreshCompanionFiles === "function") {
+      UI.refreshCompanionFiles(mode || "files");
+    }
+  }
+
+  function openUrlInCompanion(rawUrl) {
+    const normalized = normalizePreviewUrl(rawUrl);
+    if (!normalized) return false;
+    if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+    setCompanionOpen(true, "browser");
+    return loadBrowserUrl(normalized);
+  }
+
+  function syncCompanionForSession(sessionId) {
+    const nextSid = String(sessionId || "").trim();
+    if (currentSessionId && currentSessionId !== nextSid) {
+      saveCurrentSessionState();
+    }
+    currentSessionId = nextSid;
+    const saved = nextSid ? sessionStates[nextSid] : null;
+    if (saved) {
+      const savedUrl = saved.browserUrl ? normalizePreviewUrl(saved.browserUrl, { silent: true }) : "";
+      const urlInput = $("companion-browser-url");
+      if (savedUrl && savedUrl !== currentBrowserUrl) {
+        currentBrowserUrl = savedUrl;
+        if (urlInput) urlInput.value = savedUrl;
+        if (isCompanionOpen() && activeTab === "browser") {
+          loadBrowserUrl(savedUrl);
+        }
+      } else if (!savedUrl && urlInput && saved.browserUrl === "") {
+        currentBrowserUrl = "";
+        urlInput.value = "";
+      }
+      if (saved.tab && VALID_TABS.has(saved.tab)) {
+        activeTab = saved.tab;
+        if (isCompanionOpen()) {
+          setCompanionTab(saved.tab);
+        }
+      }
+    }
+    if (typeof UI.restoreCompanionWorkspaceForSession === "function") {
+      UI.restoreCompanionWorkspaceForSession(nextSid);
+    }
   }
 
   function setCompanionOpen(open, tabName) {
@@ -267,9 +416,18 @@
     const isOpen = Boolean(open);
     side.classList.toggle("is-collapsed", !isOpen);
     side.inert = !isOpen;
+    if (!isOpen) {
+      side.classList.remove("is-fullscreen");
+      syncFullscreenButton(false);
+    }
     syncToggleButtons(isOpen);
     if (isOpen) {
+      if (window.innerWidth <= 1160 && typeof UI.setSidebarCollapsed === "function") {
+        UI.setSidebarCollapsed(true);
+      }
       setCompanionTab(tabName || activeTab || "browser");
+    } else {
+      saveCurrentSessionState();
     }
   }
 
@@ -322,7 +480,10 @@
         toggleBtn.addEventListener("click", async () => {
           toggleBtn.disabled = true;
           try {
-            await API.toggleExtension(ext.id, { enable: !ext.enabled });
+            await API.toggleExtension(ext.id, {
+              enabled: !ext.enabled,
+              timestamp_ms: Date.now(),
+            });
             await refreshCompanionPlugins();
             if (typeof UI.refreshExtensions === "function") UI.refreshExtensions();
             showToast(`已${ext.enabled ? "停用" : "启用"}插件 ${ext.name || ext.id}`);
@@ -631,6 +792,17 @@
     const closeBtn = $("btn-close-companion");
     if (closeBtn) closeBtn.addEventListener("click", () => setCompanionOpen(false));
 
+    const fullscreenBtn = $("btn-companion-fullscreen");
+    if (fullscreenBtn) fullscreenBtn.addEventListener("click", toggleCompanionFullscreen);
+
+    const headerEl = side ? side.querySelector(".companion-header") : null;
+    if (headerEl) {
+      headerEl.addEventListener("dblclick", (e) => {
+        if (e.target && e.target.closest("button, input, a")) return;
+        toggleCompanionFullscreen();
+      });
+    }
+
     const urlInput = $("companion-browser-url");
     if (urlInput) {
       try {
@@ -744,15 +916,30 @@
     const refreshWaitBtn = $("btn-companion-refresh-waiting");
     if (refreshWaitBtn) refreshWaitBtn.addEventListener("click", () => refreshCompanionWaiting());
 
+    if (typeof UI.bindCompanionWorkspaceEvents === "function") {
+      UI.bindCompanionWorkspaceEvents();
+    }
+    if (typeof UI.bindCompanionTerminalEvents === "function") {
+      UI.bindCompanionTerminalEvents();
+    }
+
     // Keep sidebar closed initially without stealing focus.
     setCompanionOpen(false);
   }
 
   Object.assign(UI, {
     isCompanionOpen,
+    isCompanionFullscreen,
+    setCompanionFullscreen,
+    toggleCompanionFullscreen,
+    isLoopbackPreviewUrl,
     setCompanionTab,
     setCompanionOpen,
     toggleCompanionSidebar,
+    openSubagentInCompanion,
+    openFilesInCompanion,
+    openUrlInCompanion,
+    syncCompanionForSession,
     refreshCompanionPlugins,
     refreshCompanionWaiting,
     bindCompanionSidebarEvents,

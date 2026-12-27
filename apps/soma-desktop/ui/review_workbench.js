@@ -2,10 +2,58 @@
   "use strict";
 
   const UI = (window.SomaUI = window.SomaUI || {});
-  const { API, state, el, $, showToast } = UI;
+  const { API, state, el, $, showToast, setupDialogLightDismiss } = UI;
 
   let confirmKind = null;
   let confirmFiles = [];
+
+  function adaptCoreParsedFiles(coreFiles, changedFiles) {
+    const byPath = new Map();
+    const out = [];
+    for (const f of coreFiles) {
+      if (!f || !f.path) continue;
+      const hunks = Array.isArray(f.hunks)
+        ? f.hunks.map((h) => ({
+            header: h.header || "",
+            lines: Array.isArray(h.lines)
+              ? h.lines
+                  .filter((ln) => ln && ln.kind !== "meta")
+                  .map((ln) => ({
+                    type: ln.kind === "add" ? "add" : ln.kind === "del" ? "del" : "ctx",
+                    oldNum: ln.old_line ?? null,
+                    newNum: ln.new_line ?? null,
+                    text: ln.text ?? "",
+                    raw:
+                      ln.kind === "add"
+                        ? `+${ln.text ?? ""}`
+                        : ln.kind === "del"
+                        ? `-${ln.text ?? ""}`
+                        : ` ${ln.text ?? ""}`,
+                  }))
+              : [],
+          }))
+        : [];
+      const adapted = {
+        path: String(f.path),
+        status: "M",
+        additions: Number(f.additions) || 0,
+        deletions: Number(f.deletions) || 0,
+        hunks,
+      };
+      byPath.set(adapted.path, adapted);
+      out.push(adapted);
+    }
+    if (Array.isArray(changedFiles)) {
+      for (const rel of changedFiles) {
+        const clean = String(rel || "").replace(/^[ab]\//, "").trim();
+        if (!clean || byPath.has(clean)) continue;
+        const stub = { path: clean, status: "M", additions: 0, deletions: 0, hunks: [] };
+        byPath.set(clean, stub);
+        out.push(stub);
+      }
+    }
+    return out;
+  }
 
   function normAnnId(ann) {
     return (ann && (ann.id || ann.annotation_id)) || "";
@@ -617,9 +665,18 @@
       const res = await API.getWorkspaceDiff();
       const rawDiff = (res && (res.diff_text || res.unified_diff || res.diff)) || "";
       const changedFiles = (res && Array.isArray(res.changed_files) && res.changed_files) || [];
-      const files = parseUnifiedDiff(rawDiff, changedFiles);
-      const totalAdd = files.reduce((acc, f) => acc + f.additions, 0);
-      const totalDel = files.reduce((acc, f) => acc + f.deletions, 0);
+      const coreFiles = res && Array.isArray(res.parsed_files) ? res.parsed_files : null;
+      const files = coreFiles
+        ? adaptCoreParsedFiles(coreFiles, changedFiles)
+        : parseUnifiedDiff(rawDiff, changedFiles);
+      const totalAdd =
+        res && res.summary && Number.isFinite(res.summary.additions)
+          ? res.summary.additions
+          : files.reduce((acc, f) => acc + f.additions, 0);
+      const totalDel =
+        res && res.summary && Number.isFinite(res.summary.deletions)
+          ? res.summary.deletions
+          : files.reduce((acc, f) => acc + f.deletions, 0);
       state.reviewDiffData = {
         branch: (res && res.branch) || "HEAD",
         headSha: (res && res.head_sha) || "",
@@ -683,22 +740,6 @@
       if (submitBtn) submitBtn.textContent = "确认生成 PR Draft";
     }
     if (!dlg.open) dlg.showModal();
-  }
-
-  function setupDialogLightDismiss(dlg) {
-    if (!dlg || "closedBy" in HTMLDialogElement.prototype) return;
-    const outside = (e) => {
-      const r = dlg.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-    let pressedOutside = false;
-    dlg.addEventListener("pointerdown", (e) => {
-      pressedOutside = outside(e);
-    });
-    dlg.addEventListener("pointerup", (e) => {
-      if (pressedOutside && outside(e)) dlg.close();
-      pressedOutside = false;
-    });
   }
 
   function bindReviewWorkbenchEvents() {

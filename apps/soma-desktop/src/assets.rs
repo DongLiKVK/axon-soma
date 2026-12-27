@@ -1,15 +1,34 @@
 const INDEX_HTML: &str = include_str!("../ui/index.html");
-const STYLES_CSS: &str = include_str!("../ui/styles.css");
+const STYLES_CSS: &str = concat!(
+    include_str!("../ui/styles/01-tokens-shell.css"),
+    "\n",
+    include_str!("../ui/styles/02-stream-chat.css"),
+    "\n",
+    include_str!("../ui/styles/03-panels-controls.css"),
+    "\n",
+    include_str!("../ui/styles/04-timeline-review.css"),
+    "\n",
+    include_str!("../ui/styles/05-companion-polish.css"),
+);
 const API_JS: &str = include_str!("../ui/api.js");
 const DOM_JS: &str = include_str!("../ui/dom.js");
+const UI_UTILS_JS: &str = include_str!("../ui/ui_utils.js");
+const MARKDOWN_JS: &str = include_str!("../ui/markdown.js");
 const TIMELINE_JS: &str = include_str!("../ui/timeline.js");
 const REVIEW_WORKBENCH_JS: &str = include_str!("../ui/review_workbench.js");
 const RENDER_CHAT_JS: &str = include_str!("../ui/render_chat.js");
+const PANEL_DISPATCH_JS: &str = include_str!("../ui/panel_dispatch.js");
+const PANEL_EXTENSIONS_JS: &str = include_str!("../ui/panel_extensions.js");
+const PANEL_TOKENS_JS: &str = include_str!("../ui/panel_tokens.js");
+const PANEL_HARNESS_JS: &str = include_str!("../ui/panel_harness.js");
 const PANELS_JS: &str = include_str!("../ui/panels.js");
 const GATEWAY_DRAWER_JS: &str = include_str!("../ui/gateway_drawer.js");
 const EVENTS_JS: &str = include_str!("../ui/events.js");
 const COMPOSER_UX_JS: &str = include_str!("../ui/composer_ux.js");
+const COMPANION_WORKSPACE_JS: &str = include_str!("../ui/companion_workspace.js");
+const COMPANION_TERMINAL_JS: &str = include_str!("../ui/companion_terminal.js");
 const COMPANION_SIDEBAR_JS: &str = include_str!("../ui/companion_sidebar.js");
+const COMMAND_PALETTE_JS: &str = include_str!("../ui/command_palette.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 const TITLEBAR_BLANK_SVG: &str =
@@ -77,18 +96,36 @@ pub fn blank_titlebar_ico() -> Vec<u8> {
     buf
 }
 
+/// Ordered list of all embedded CSS stylesheet slices composing `/styles.css`.
+pub const CSS_SLICE_FILES: &[&str] = &[
+    "styles/01-tokens-shell.css",
+    "styles/02-stream-chat.css",
+    "styles/03-panels-controls.css",
+    "styles/04-timeline-review.css",
+    "styles/05-companion-polish.css",
+];
+
 /// Ordered list of all embedded JavaScript static asset routes.
 pub const JS_ASSET_PATHS: &[&str] = &[
     "/api.js",
     "/dom.js",
+    "/ui_utils.js",
+    "/markdown.js",
     "/timeline.js",
     "/review_workbench.js",
     "/render_chat.js",
+    "/panel_dispatch.js",
+    "/panel_extensions.js",
+    "/panel_tokens.js",
+    "/panel_harness.js",
     "/panels.js",
     "/gateway_drawer.js",
     "/events.js",
     "/composer_ux.js",
+    "/companion_workspace.js",
+    "/companion_terminal.js",
     "/companion_sidebar.js",
+    "/command_palette.js",
     "/app.js",
 ];
 
@@ -100,6 +137,14 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
         "/api.js" => Some(("application/javascript; charset=utf-8", API_JS.as_bytes())),
         "/dom.js" => Some(("application/javascript; charset=utf-8", DOM_JS.as_bytes())),
+        "/ui_utils.js" => Some((
+            "application/javascript; charset=utf-8",
+            UI_UTILS_JS.as_bytes(),
+        )),
+        "/markdown.js" => Some((
+            "application/javascript; charset=utf-8",
+            MARKDOWN_JS.as_bytes(),
+        )),
         "/timeline.js" => Some((
             "application/javascript; charset=utf-8",
             TIMELINE_JS.as_bytes(),
@@ -111,6 +156,22 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/render_chat.js" => Some((
             "application/javascript; charset=utf-8",
             RENDER_CHAT_JS.as_bytes(),
+        )),
+        "/panel_dispatch.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_DISPATCH_JS.as_bytes(),
+        )),
+        "/panel_extensions.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_EXTENSIONS_JS.as_bytes(),
+        )),
+        "/panel_tokens.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_TOKENS_JS.as_bytes(),
+        )),
+        "/panel_harness.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_HARNESS_JS.as_bytes(),
         )),
         "/panels.js" => Some((
             "application/javascript; charset=utf-8",
@@ -128,9 +189,21 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             COMPOSER_UX_JS.as_bytes(),
         )),
+        "/companion_workspace.js" => Some((
+            "application/javascript; charset=utf-8",
+            COMPANION_WORKSPACE_JS.as_bytes(),
+        )),
+        "/companion_terminal.js" => Some((
+            "application/javascript; charset=utf-8",
+            COMPANION_TERMINAL_JS.as_bytes(),
+        )),
         "/companion_sidebar.js" => Some((
             "application/javascript; charset=utf-8",
             COMPANION_SIDEBAR_JS.as_bytes(),
+        )),
+        "/command_palette.js" => Some((
+            "application/javascript; charset=utf-8",
+            COMMAND_PALETTE_JS.as_bytes(),
         )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),

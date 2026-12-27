@@ -176,6 +176,80 @@
     tl.reasoningStep.meta.textContent = `${tl.reasoningStep.text.length} chars`;
   }
 
+  const FILE_TOOLS = new Set([
+    "read_file",
+    "edit_file",
+    "write_file",
+    "multi_replace",
+    "delete_file",
+  ]);
+
+  function extractToolFilePath(toolName, argsPreview, unifiedDiff) {
+    const tn = String(toolName || "").trim().toLowerCase();
+    if (unifiedDiff) {
+      const dm = /^\+\+\+\s+(?:b\/)?([^\t\r\n]+)/m.exec(String(unifiedDiff));
+      if (dm && dm[1] && dm[1] !== "/dev/null") {
+        return dm[1].trim();
+      }
+    }
+    if (FILE_TOOLS.has(tn) && argsPreview) {
+      const text = String(argsPreview).trim();
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed.path === "string" && parsed.path.trim()) {
+          return parsed.path.trim();
+        }
+      } catch {
+        // Fall through to regex extraction for truncated previews.
+      }
+      const pm = /"path"\s*:\s*"([^"]+)"/.exec(text);
+      if (pm && pm[1]) return pm[1].trim();
+    }
+    return "";
+  }
+
+  function syncStepActions(step) {
+    if (!step || !step.actionsWrap) return;
+    step.actionsWrap.replaceChildren();
+    const hasFile = Boolean(step.filePath);
+    const hasDiff = Boolean(step.unifiedDiff);
+    if (!hasFile && !hasDiff) {
+      step.actionsWrap.classList.add("is-hidden");
+      return;
+    }
+    if (hasFile) {
+      const openFileBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "右侧打开文件",
+        title: `在右侧工作台打开 ${step.filePath}`,
+      });
+      openFileBtn.addEventListener("click", () => {
+        if (typeof UI.openFileInCompanion === "function") {
+          UI.openFileInCompanion(step.filePath, { kind: "file" });
+        }
+      });
+      step.actionsWrap.appendChild(openFileBtn);
+    }
+    if (hasDiff) {
+      const openDiffBtn = el("button", {
+        type: "button",
+        className: "btn btn-secondary btn-xs",
+        text: "右侧查看 Diff",
+      });
+      openDiffBtn.addEventListener("click", () => {
+        if (typeof UI.openFileInCompanion === "function") {
+          UI.openFileInCompanion(step.filePath || "diff.patch", {
+            kind: "diff",
+            diffText: step.unifiedDiff,
+          });
+        }
+      });
+      step.actionsWrap.appendChild(openDiffBtn);
+    }
+    step.actionsWrap.classList.remove("is-hidden");
+  }
+
   function ensureToolStep(tl, callId, toolName, accessMode, argsPreview) {
     const key = String(callId || toolName || "tool");
     if (tl.toolSteps.has(key)) return tl.toolSteps.get(key);
@@ -194,6 +268,7 @@
       text: "",
     });
     const offloadNode = el("div", { className: "timeline-offload-note mono is-hidden", text: "" });
+    const actionsWrap = el("div", { className: "timeline-step-actions is-hidden" });
     const diffWrap = el("div", { className: "timeline-diff-wrap is-hidden" });
 
     const badgesWrap = el("span", { className: "timeline-step-badges" }, [
@@ -214,7 +289,7 @@
 
     const details = el("details", { className: "timeline-step step-tool" }, [
       summary,
-      el("div", { className: "timeline-step-body" }, [argsNode, outputNode, offloadNode, diffWrap]),
+      el("div", { className: "timeline-step-body" }, [actionsWrap, argsNode, outputNode, offloadNode, diffWrap]),
     ]);
 
     const step = {
@@ -225,10 +300,13 @@
       sandboxBadge,
       offloadBadge,
       sizeMeta,
+      actionsWrap,
       argsNode,
       outputNode,
       offloadNode,
       diffWrap,
+      filePath: "",
+      unifiedDiff: "",
       outputText: "",
     };
     tl.toolSteps.set(key, step);
@@ -249,6 +327,11 @@
     if (ev.arguments_preview && step.argsNode) {
       step.argsNode.textContent = `args: ${ev.arguments_preview}`;
       step.argsNode.classList.remove("is-hidden");
+    }
+    const inferredPath = extractToolFilePath(ev.tool_name, ev.arguments_preview || "", "");
+    if (inferredPath) {
+      step.filePath = inferredPath;
+      syncStepActions(step);
     }
     step.statusBadge.textContent = "执行中";
     step.statusBadge.className = "badge badge-cyan";
@@ -304,6 +387,12 @@
       );
       step.diffWrap.classList.remove("is-hidden");
     }
+    if (ev.unified_diff) {
+      step.unifiedDiff = ev.unified_diff;
+    }
+    const diffPath = extractToolFilePath(step.toolName, "", ev.unified_diff || "");
+    if (diffPath) step.filePath = diffPath;
+    syncStepActions(step);
   }
 
   function completeTurnTimeline(turnIndex, status, meta) {

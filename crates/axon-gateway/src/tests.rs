@@ -1915,7 +1915,33 @@ async fn probe_connectivity_handles_success_auth_fail_404_anthropic_and_unreacha
     assert!(ok_res.reachable);
     assert_eq!(ok_res.status, Some(200));
     assert_eq!(ok_res.model_count, Some(2));
+    assert_eq!(ok_res.models, vec!["m1".to_string(), "m2".to_string()]);
+    assert_eq!(ok_res.suggested_endpoint, None);
     ok_srv.abort();
+
+    // 1b. Gemini-native models[].name strips "models/" prefix
+    let (gem_url, gem_srv) = spawn_mock_server(|req| {
+        assert_eq!(req.uri().path(), "/v1beta/models");
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                r#"{"models":[{"name":"models/gemini-2.5-flash"},{"name":"models/gemini-2.5-pro"},{"name":"models/gemini-2.5-flash"}]}"#,
+            )))
+            .unwrap()
+    })
+    .await;
+    let gem_client =
+        GatewayClient::new(sample_config(gem_url, UsageProvenance::RealProviderReceipt))
+            .expect("client")
+            .with_retry_policy(RetryPolicy::disabled());
+    let gem_res = gem_client.probe_connectivity("gemini_native").await;
+    assert!(gem_res.ok);
+    assert_eq!(
+        gem_res.models,
+        vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()]
+    );
+    gem_srv.abort();
 
     // 2. 401 unauthorized (does not leak key)
     let (auth_url, auth_srv) = spawn_mock_server(|_req| {
@@ -1938,7 +1964,7 @@ async fn probe_connectivity_handles_success_auth_fail_404_anthropic_and_unreacha
     assert!(!auth_res.message.contains("sample-redaction-check"));
     auth_srv.abort();
 
-    // 3. 404 reachable without /models
+    // 3. 404 reachable without /models (suggests /v1 completion)
     let (nf_url, nf_srv) = spawn_mock_server(|_req| {
         Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -1946,6 +1972,7 @@ async fn probe_connectivity_handles_success_auth_fail_404_anthropic_and_unreacha
             .unwrap()
     })
     .await;
+    let expected_suggested = format!("{}/v1", nf_url.trim_end_matches('/'));
     let nf_client = GatewayClient::new(sample_config(nf_url, UsageProvenance::RealProviderReceipt))
         .expect("client")
         .with_retry_policy(RetryPolicy::disabled());
@@ -1953,6 +1980,7 @@ async fn probe_connectivity_handles_success_auth_fail_404_anthropic_and_unreacha
     assert!(!nf_res.ok);
     assert!(nf_res.reachable);
     assert_eq!(nf_res.status, Some(404));
+    assert_eq!(nf_res.suggested_endpoint, Some(expected_suggested));
     nf_srv.abort();
 
     // 4. Anthropic uses x-api-key + anthropic-version

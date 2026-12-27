@@ -5,6 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 
+[features]
+default = ["chrome-shell", "tui-launcher"]
+chrome-shell = []
+tui-launcher = []
+
+[[bin]]
+name = "soma-desktop"
+path = "src/main.rs"
+required-features = ["chrome-shell", "tui-launcher"]
+
 [lints]
 workspace = true
 

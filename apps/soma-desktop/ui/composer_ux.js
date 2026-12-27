@@ -9,30 +9,7 @@
   const MAX_DRAFTS = 30;
   const MAX_HISTORY = 50;
 
-  const BUILTIN_SLASH_COMMANDS = [
-    { cmd: "/help", args: "", desc: "查看所有可用斜杠命令", hasArgs: false },
-    { cmd: "/new", args: "<session_id>", desc: "创建并切换到新会话", hasArgs: true },
-    { cmd: "/mode", args: "<studio|geek_tui|native_tui>", desc: "切换界面视图模式", hasArgs: true },
-    { cmd: "/live", args: "<prompt>", desc: "强制走已连接网关发送实时对话", hasArgs: true },
-    { cmd: "/gateway", args: "", desc: "查看当前模型网关状态", hasArgs: false },
-    { cmd: "/tools", args: "", desc: "列出当前工作区可用工具", hasArgs: false },
-    { cmd: "/ls", args: "[path]", desc: "浏览工作区目录文件", hasArgs: true },
-    { cmd: "/read", args: "<path>", desc: "读取指定文件内容", hasArgs: true },
-    { cmd: "/grep", args: "<query>", desc: "在工作区搜索文本", hasArgs: true },
-    { cmd: "/approve", args: "[id]", desc: "批准当前或指定的待审批操作", hasArgs: false },
-    { cmd: "/reject", args: "[id]", desc: "拒绝当前或指定的待审批操作", hasArgs: false },
-    { cmd: "/dispatch", args: "<prompt>", desc: "向本机算力池 (:4771) 派发任务", hasArgs: true },
-    { cmd: "/engine", args: "", desc: "刷新本地算力池状态", hasArgs: false },
-    { cmd: "/slots", args: "", desc: "查看算力池健康槽位画像", hasArgs: false },
-    { cmd: "/race", args: "", desc: "查看最新 Best-of-N 竞速报告", hasArgs: false },
-    { cmd: "/ext", args: "", desc: "查看已安装扩展与 MCP 状态", hasArgs: false },
-    { cmd: "/mem", args: "<topic> <content>", desc: "写入持久化长期记忆", hasArgs: true },
-    { cmd: "/recall", args: "<query>", desc: "按关键词召回相关记忆", hasArgs: true },
-    { cmd: "/audit", args: "", desc: "导出 SHA-256 账单审计报告", hasArgs: false },
-    { cmd: "/tui", args: "", desc: "热切换到原生 ratatui 终端窗口", hasArgs: false },
-  ];
-
-  let dynamicSlashCache = [];
+  let slashCatalog = [];
   let dynamicSlashLoadedFor = null;
   let suggestItems = [];
   let suggestActiveIdx = 0;
@@ -156,19 +133,19 @@
     dynamicSlashLoadedFor = cacheKey;
     const extras = [];
     try {
-      const cmds = await API.listCommands();
-      const list = Array.isArray(cmds) ? cmds : Array.isArray(cmds && cmds.commands) ? cmds.commands : [];
-      for (const c of list) {
-        const name = String((c && (c.name || c.id || c.command)) || "").trim();
-        if (!name) continue;
-        const slash = name.startsWith("/") ? name : `/${name}`;
-        extras.push({
-          cmd: slash,
-          args: String((c && c.args_hint) || ""),
-          desc: String((c && (c.description || c.summary)) || "自定义命令"),
-          hasArgs: Boolean(c && c.args_hint),
-          badge: "CMD",
-        });
+      const catalog = await API.getCommandsCatalog();
+      if (Array.isArray(catalog)) {
+        for (const c of catalog) {
+          const cmd = String((c && c.cmd) || "").trim();
+          if (!cmd) continue;
+          extras.push({
+            cmd,
+            args: String((c && c.args) || ""),
+            desc: String((c && c.desc) || "命令"),
+            hasArgs: Boolean(c && c.has_args),
+            badge: c && c.source === "builtin" ? "/" : "CMD",
+          });
+        }
       }
     } catch {
       // Optional endpoint.
@@ -190,7 +167,7 @@
     } catch {
       // Optional endpoint.
     }
-    dynamicSlashCache = extras;
+    slashCatalog = extras;
   }
 
   function isComposerSuggestOpen() {
@@ -363,7 +340,7 @@
     const q = ctx.query.toLowerCase();
     const seen = new Set();
     const merged = [];
-    for (const item of [...BUILTIN_SLASH_COMMANDS, ...dynamicSlashCache]) {
+    for (const item of slashCatalog) {
       const key = item.cmd.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);

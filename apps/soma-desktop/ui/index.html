@@ -173,16 +173,38 @@
 
         <section class="rail-section rail-sessions">
           <div class="section-head">
-            <h2>最近对话</h2>
-            <span class="sessions-overview-chip mono" id="sessions-overview-summary"></span>
-            <button type="button" class="icon-btn icon-btn-xs studio-only" id="btn-filter-sessions" title="筛选对话" aria-label="筛选对话" aria-expanded="false" aria-controls="session-filter-input">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="11" cy="11" r="7"/>
-                <line x1="20" y1="20" x2="16.2" y2="16.2"/>
-              </svg>
-            </button>
+            <h2>工作区</h2>
+            <span class="sessions-overview-chip mono is-hidden" id="sessions-overview-summary"></span>
+            <div class="rail-ws-actions studio-only">
+              <button type="button" class="icon-btn icon-btn-xs" id="btn-filter-sessions" title="筛选对话与工作区" aria-label="筛选对话" aria-expanded="false" aria-controls="session-filter-input">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7"/>
+                  <line x1="20" y1="20" x2="16.2" y2="16.2"/>
+                </svg>
+              </button>
+              <button type="button" class="icon-btn icon-btn-xs ws-sidebar-opts-anchor" id="btn-ws-sidebar-options" popovertarget="ws-sidebar-options-popover" title="筛选与排序工作区" aria-label="筛选与排序">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="4" y1="7" x2="20" y2="7"/>
+                  <line x1="4" y1="17" x2="20" y2="17"/>
+                  <circle cx="9" cy="7" r="2"/>
+                  <circle cx="15" cy="17" r="2"/>
+                </svg>
+              </button>
+              <button type="button" class="icon-btn icon-btn-xs" id="btn-add-workspace" title="添加本地工作区（打开系统文件夹选择器）" aria-label="添加本地工作区">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>
+                  <line x1="12" y1="10" x2="12" y2="16"/>
+                  <line x1="9" y1="13" x2="15" y2="13"/>
+                </svg>
+              </button>
+              <button type="button" class="icon-btn icon-btn-xs ws-add-path-anchor" id="btn-add-workspace-path" popovertarget="ws-add-path-popover" title="通过路径添加工作区或打开工作区概览" aria-label="通过路径添加工作区">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
+                </svg>
+              </button>
+            </div>
           </div>
-          <input type="text" class="session-filter-input is-hidden studio-only" id="session-filter-input" placeholder="筛选对话…" aria-label="筛选对话">
+          <input type="text" class="session-filter-input is-hidden studio-only" id="session-filter-input" placeholder="筛选工作区或对话…" aria-label="筛选对话">
           <div class="session-list" id="session-list"></div>
         </section>
 
@@ -222,9 +244,6 @@
               <span class="sandbox-pill-label truncate" id="sandbox-pill-label">沙箱检测中</span>
               <span class="badge badge-amber sandbox-degraded-tag is-hidden" id="sandbox-pill-degraded">降级</span>
             </button>
-            <button type="button" class="topbar-perm-pill perm-quick-anchor" id="topbar-permission-pill" popovertarget="permission-quick-popover" title="当前权限：智能护栏（点击切换或按 Shift+Tab）">
-              <span id="topbar-permission-pill-label">智能护栏</span>
-            </button>
             <button type="button" class="topbar-lsp-pill" id="lsp-status-pill" title="代码静态检查状态（点击刷新）" aria-label="代码静态检查状态">
               <span class="lsp-dot" id="lsp-status-dot" aria-hidden="true"></span>
               <span id="lsp-status-label">代码检查</span>
@@ -241,7 +260,7 @@
                 <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧边栏（浏览器 / 插件 / 等待中 · Ctrl+.）" aria-label="右侧边栏">
+            <button type="button" class="icon-btn inspector-trigger" id="btn-toggle-inspector" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧会话工作台（文件 / 终端 / 子任务 / 浏览器 / 等待 · Ctrl+.）" aria-label="右侧会话工作台">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="16" rx="2"/>
                 <line x1="15" y1="4" x2="15" y2="20"/>
@@ -297,12 +316,6 @@
 
         <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
 
-        <!-- Smart Auto-Scroll Return Pill -->
-        <button type="button" class="scroll-bottom-btn studio-only is-hidden" id="btn-scroll-bottom" aria-label="回到底部">
-          <span aria-hidden="true">↓</span>
-          <span id="scroll-bottom-label">回到底部</span>
-        </button>
-
         <!-- Non-Blocking Pending Approval Jump Bar -->
         <button type="button" class="pending-approval-bar studio-only is-hidden" id="pending-approval-bar" aria-live="polite">
           <span class="pending-approval-dot" aria-hidden="true"></span>
@@ -314,8 +327,13 @@
 
         <div class="prefill-heartbeat-bar is-hidden" id="prefill-heartbeat-bar" role="status" aria-live="polite"></div>
 
-        <!-- Gemini-Style 2-Row Input Capsule + Intent Switch (Studio Mode) -->
+        <!-- Gemini-Style 2-Row Input Capsule (Studio Mode) -->
         <div class="composer-wrap studio-only" id="composer-wrap">
+          <!-- Smart Auto-Scroll Return Pill (anchored cleanly above the composer) -->
+          <button type="button" class="scroll-bottom-btn studio-only is-hidden" id="btn-scroll-bottom" aria-label="回到底部">
+            <span aria-hidden="true">↓</span>
+            <span id="scroll-bottom-label">回到底部</span>
+          </button>
           <div class="composer-dock">
             <div class="composer-suggest is-hidden" id="composer-suggest-popover" role="listbox" aria-label="命令与文件补全"></div>
             <form class="composer-form" id="studio-composer-form">
@@ -325,7 +343,7 @@
               <textarea id="studio-input" rows="1" placeholder="问问 Axon Soma"></textarea>
               <div class="composer-bar">
                 <div class="composer-bar-left">
-                  <button type="button" class="composer-icon-btn" id="btn-composer-add" title="浏览工作区文件或运行工具" aria-label="工具与文件">
+                  <button type="button" class="composer-icon-btn composer-add-anchor" id="btn-composer-add" popovertarget="composer-add-popover" title="添加截图、图片或打开快捷工具" aria-label="添加与工具">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
                       <line x1="12" y1="5" x2="12" y2="19"/>
                       <line x1="5" y1="12" x2="19" y2="12"/>
@@ -344,15 +362,19 @@
                     </svg>
                     <span id="composer-workspace-label">工作区</span>
                   </button>
+                  <button type="button" class="topbar-perm-pill perm-quick-anchor" id="topbar-permission-pill" popovertarget="permission-quick-popover" title="当前权限：智能护栏（点击切换或按 Shift+Tab）">
+                    <span id="topbar-permission-pill-label">智能护栏</span>
+                  </button>
+                  <button type="button" class="composer-plan-chip is-hidden" id="composer-plan-chip" title="当前处于只读规划模式，点击退出并恢复智能护栏">规划模式 ×</button>
                 </div>
                 <div class="composer-bar-right">
                   <select id="composer-tier-select" class="composer-tier-select" aria-label="模型档位" title="按任务复杂度选择模型档位">
-                    <option value="planner">深度规划</option>
+                    <option value="planner">深度推理</option>
                     <option value="executor" selected>默认执行</option>
                     <option value="fast">极速响应</option>
                     <option value="fallback">兜底模型</option>
                   </select>
-                  <button type="button" class="composer-model-btn" id="btn-composer-model" title="配置或切换模型">
+                  <button type="button" class="composer-model-btn model-quick-anchor" id="btn-composer-model" popovertarget="model-quick-popover" title="快捷切换或配置模型">
                     <span id="composer-model-label">连接模型</span>
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="6 9 12 15 18 9"/>
@@ -369,10 +391,6 @@
               </div>
             </form>
           </div>
-          <div class="intent-switch" role="group" aria-label="输入模式">
-            <button type="button" class="intent-pill is-active" data-studio-intent="chat" id="btn-intent-chat">对话</button>
-            <button type="button" class="intent-pill" data-studio-intent="task" id="btn-intent-task">任务</button>
-          </div>
           <div class="composer-kbd-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行 · / 命令 · @ 文件 · Shift+Tab 切权限 · Esc 停止</div>
         </div>
 
@@ -385,7 +403,7 @@
       </main>
 
       <!-- DSH-Style Dedicated Docked Right Side Panel -->
-      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="tokens" aria-label="右侧边栏">
+      <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="tokens" aria-label="管理与控制台子页">
         <div class="drawer-resizer" id="right-drawer-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节侧栏宽度" tabindex="0"></div>
         <div class="drawer-header">
           <div class="drawer-header-left">
@@ -399,13 +417,13 @@
             <span class="drawer-crumb is-hidden" id="drawer-current-label"></span>
           </div>
           <div class="drawer-header-actions">
-            <button type="button" class="icon-btn" id="btn-subpage-toggle-companion" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧边栏（浏览器 / 插件 / 等待中 · Ctrl+.）" aria-label="右侧边栏">
+            <button type="button" class="icon-btn" id="btn-subpage-toggle-companion" aria-expanded="false" aria-controls="companion-sidebar" title="打开或收起右侧会话工作台（文件 / 终端 / 子任务 / 浏览器 / 等待 · Ctrl+.）" aria-label="右侧会话工作台">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="16" rx="2"/>
                 <line x1="15" y1="4" x2="15" y2="20"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn" id="btn-expand-drawer" title="加宽或还原侧边栏" aria-label="加宽或还原侧边栏" aria-pressed="false">
+            <button type="button" class="icon-btn" id="btn-expand-drawer" title="切换宽屏视图" aria-label="切换宽屏视图" aria-pressed="false">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 3 21 3 21 9"/>
                 <polyline points="9 21 3 21 3 15"/>
@@ -413,7 +431,7 @@
                 <line x1="3" y1="21" x2="10" y2="14"/>
               </svg>
             </button>
-            <button type="button" class="icon-btn" id="btn-close-inspector" title="收起侧边栏" aria-label="收起侧边栏">×</button>
+            <button type="button" class="icon-btn" id="btn-close-inspector" title="返回对话" aria-label="返回对话">×</button>
           </div>
         </div>
 
@@ -430,29 +448,62 @@
 
         <!-- Tools Tab -->
         <div class="drawer-pane" id="pane-tools">
-          <form class="inspector-card" id="workspace-root-form">
-            <h3>当前工作区</h3>
-            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
-            <button type="submit" class="btn btn-secondary btn-xs full-width">切换目录</button>
-          </form>
-
-          <form class="inspector-card" id="tool-invoke-form">
-            <div class="card-head-inline">
-              <h3>运行工具</h3>
-              <span class="badge badge-subtle" id="tool-mode-badge">只读</span>
+          <section class="inspector-card" id="workspace-overview-card">
+            <div class="card-head-inline ws-overview-head">
+              <div class="ws-overview-title-group">
+                <h3 id="ws-overview-name">当前工作区</h3>
+                <div class="ws-overview-path mono" id="ws-overview-path">—</div>
+              </div>
+              <div class="ws-overview-actions">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-ws-reveal-root">打开位置</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-ws-copy-path">复制路径</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-ws-refresh-overview">刷新</button>
+              </div>
             </div>
-            <select id="tool-name-select" aria-label="Tool Name">
-              <option value="list_files">list_files（浏览文件）</option>
-              <option value="read_file">read_file（读取文件）</option>
-              <option value="search_text">search_text（搜索文本）</option>
-              <option value="write_file">write_file（修改文件 · 需确认）</option>
-              <option value="run_command">run_command（运行命令 · 需确认）</option>
-            </select>
-            <input type="text" id="tool-arg-path" placeholder="相对路径（如：hello.txt）">
-            <input type="text" id="tool-arg-query" class="is-hidden" placeholder="搜索关键词或命令">
-            <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="要写入的文件内容"></textarea>
-            <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
-            <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
+            <div class="ws-overview-grid">
+              <div class="metric-card">
+                <span class="metric-label">Git 分支</span>
+                <span class="metric-value mono truncate" id="ws-git-branch">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">HEAD</span>
+                <span class="metric-value mono" id="ws-git-head">—</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">未提交变更</span>
+                <span class="metric-value mono" id="ws-git-dirty">0</span>
+              </div>
+              <div class="metric-card">
+                <span class="metric-label">Worktrees</span>
+                <span class="metric-value mono" id="ws-git-worktrees-count">0</span>
+              </div>
+            </div>
+            <div class="ws-quick-launch">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ws-open-files">浏览文件树</button>
+              <button type="button" class="btn btn-primary btn-xs" id="btn-ws-open-review">打开代码评审台</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ws-open-terminal">打开内置终端</button>
+            </div>
+            <div class="ws-subblock">
+              <div class="subhead">最近工作区</div>
+              <div class="ws-recent-chips" id="ws-recent-list">
+                <div class="empty-hint">切换过的目录会出现在这里，支持一键直达。</div>
+              </div>
+            </div>
+            <div class="ws-subblock">
+              <div class="subhead">Git Worktrees</div>
+              <div class="ws-worktrees-list" id="ws-worktrees-list">
+                <div class="empty-hint">非 Git 仓库或暂无额外 Worktree。</div>
+              </div>
+            </div>
+          </section>
+
+          <form class="inspector-card" id="workspace-root-form">
+            <h3>切换工作区目录</h3>
+            <input type="text" id="ws-root-input" placeholder="工作区根目录路径" required>
+            <div class="form-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-ws-pick-folder">浏览文件夹…</button>
+              <button type="submit" class="btn btn-primary btn-xs">切换目录</button>
+            </div>
           </form>
 
           <div class="inspector-card" id="diff-review-card">
@@ -460,46 +511,77 @@
               <h3>行级 Diff 审阅与交付</h3>
               <button type="button" class="btn btn-primary btn-xs" id="btn-open-review-workbench">打开评审台</button>
             </div>
-            <form class="dialog-form" id="diff-annotation-form">
-              <input type="text" id="ann-file-path" placeholder="相对文件路径（如：src/lib.rs）" required>
-              <div class="form-row-2">
-                <input type="number" id="ann-start-line" min="1" placeholder="起始行" required>
-                <input type="number" id="ann-end-line" min="1" placeholder="结束行（可选）">
-              </div>
-              <textarea id="ann-comment" rows="2" placeholder="输入行级审阅意见…" required></textarea>
-              <button type="submit" class="btn btn-secondary btn-xs full-width">暂存批注</button>
-            </form>
-            <div class="annotations-list" id="annotations-list">
-              <div class="empty-hint">暂无暂存批注。</div>
-            </div>
-            <div class="form-actions">
-              <button type="button" class="btn btn-primary btn-xs" id="btn-feed-annotations">一键回喂 Agent 修复</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-annotations">清空批注</button>
-            </div>
             <div class="form-actions">
               <button type="button" class="btn btn-secondary btn-xs full-width" id="btn-load-diff">查看工作区 Diff</button>
             </div>
             <pre class="code-box is-hidden" id="workspace-diff-box"></pre>
-            <form class="dialog-form" id="apply-worktree-form">
-              <input type="text" id="apply-wt-path" placeholder="Worktree 路径" required>
-              <input type="text" id="apply-wt-files" placeholder="文件列表（逗号分隔）">
-              <label class="checkbox-row">
-                <input type="checkbox" id="apply-wt-confirm">
-                <span>确认写入工作区</span>
-              </label>
-              <button type="submit" class="btn btn-secondary btn-xs full-width">预览/应用 Worktree</button>
-            </form>
-            <form class="dialog-form" id="git-commit-form">
-              <input type="text" id="commit-message" placeholder="提交说明（不会静默 push）" required>
-              <label class="checkbox-row">
-                <input type="checkbox" id="commit-confirm">
-                <span>确认提交（不 push）</span>
-              </label>
-              <button type="submit" class="btn btn-secondary btn-xs full-width">预览/提交</button>
-            </form>
-            <button type="button" class="btn btn-ghost btn-xs full-width" id="btn-pr-draft">生成 PR 草稿</button>
+            <details class="ws-fold-details" id="ws-annotations-details">
+              <summary>手动行级批注与回喂</summary>
+              <form class="dialog-form" id="diff-annotation-form">
+                <input type="text" id="ann-file-path" placeholder="相对文件路径（如：src/lib.rs）" required>
+                <div class="form-row-2">
+                  <input type="number" id="ann-start-line" min="1" placeholder="起始行" required>
+                  <input type="number" id="ann-end-line" min="1" placeholder="结束行（可选）">
+                </div>
+                <textarea id="ann-comment" rows="2" placeholder="输入行级审阅意见…" required></textarea>
+                <button type="submit" class="btn btn-secondary btn-xs full-width">暂存批注</button>
+              </form>
+              <div class="annotations-list" id="annotations-list">
+                <div class="empty-hint">暂无暂存批注。</div>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="btn btn-primary btn-xs" id="btn-feed-annotations">一键回喂 Agent 修复</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-annotations">清空批注</button>
+              </div>
+            </details>
+            <details class="ws-fold-details" id="ws-worktree-details">
+              <summary>Worktree 预览与合入</summary>
+              <form class="dialog-form" id="apply-worktree-form">
+                <input type="text" id="apply-wt-path" placeholder="Worktree 路径（可在上方卡片点选）" required>
+                <input type="text" id="apply-wt-files" placeholder="文件列表（逗号分隔）">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="apply-wt-confirm">
+                  <span>确认写入工作区</span>
+                </label>
+                <button type="submit" class="btn btn-secondary btn-xs full-width">预览/应用 Worktree</button>
+              </form>
+            </details>
+            <details class="ws-fold-details" id="ws-commit-details">
+              <summary>本地 Commit 与 PR 草稿</summary>
+              <form class="dialog-form" id="git-commit-form">
+                <input type="text" id="commit-message" placeholder="提交说明（不会静默 push）" required>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="commit-confirm">
+                  <span>确认提交（不 push）</span>
+                </label>
+                <button type="submit" class="btn btn-secondary btn-xs full-width">预览/提交</button>
+              </form>
+              <button type="button" class="btn btn-ghost btn-xs full-width" id="btn-pr-draft">生成 PR 草稿</button>
+            </details>
             <pre class="code-box is-hidden" id="delivery-result-box"></pre>
           </div>
+
+          <details class="inspector-card ws-fold-details" id="ws-manual-tool-details">
+            <summary>高级：手动运行单次工具</summary>
+            <form class="dialog-form" id="tool-invoke-form">
+              <div class="card-head-inline">
+                <h3>运行工具</h3>
+                <span class="badge badge-subtle" id="tool-mode-badge">只读</span>
+              </div>
+              <select id="tool-name-select" aria-label="Tool Name">
+                <option value="list_files">list_files（浏览文件）</option>
+                <option value="read_file">read_file（读取文件）</option>
+                <option value="search_text">search_text（搜索文本）</option>
+                <option value="write_file">write_file（修改文件 · 需确认）</option>
+                <option value="run_command">run_command（运行命令 · 需确认）</option>
+              </select>
+              <input type="text" id="tool-arg-path" placeholder="相对路径（如：hello.txt）">
+              <input type="text" id="tool-arg-query" class="is-hidden" placeholder="搜索关键词或命令">
+              <textarea id="tool-arg-content" class="is-hidden" rows="4" placeholder="要写入的文件内容"></textarea>
+              <div class="honesty-note">涉及修改文件或运行命令的操作，都会先展示对比并等你确认。</div>
+              <button type="submit" class="btn btn-primary btn-sm full-width" id="btn-run-tool">运行</button>
+            </form>
+          </details>
         </div>
 
         <!-- Extensions Tab (Anti-Breakage Contract v1) -->
@@ -865,19 +947,103 @@
         </div>
       </aside>
 
-      <!-- Dedicated Right Companion Sidebar (Browser / Plugins / Waiting) -->
-      <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="browser" aria-label="右侧辅助边栏">
+      <!-- Dedicated Right Companion Sidebar (Files / Subagents / Browser / Plugins / Waiting) -->
+      <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="browser" aria-label="右侧会话工作台">
         <div class="companion-resizer" id="companion-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节右侧边栏宽度" tabindex="0"></div>
         <div class="companion-header">
           <div class="companion-tabs" role="tablist" aria-label="右侧边栏视图">
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="files" id="tab-companion-files">文件</button>
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="terminal" id="tab-companion-terminal">终端</button>
+            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="subagents" id="tab-companion-subagents">
+              <span>子任务</span>
+              <span class="badge badge-cyan is-hidden" id="companion-subagents-badge">0</span>
+            </button>
             <button type="button" class="companion-tab is-active" role="tab" aria-selected="true" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="plugins" id="tab-companion-plugins">插件</button>
             <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="waiting" id="tab-companion-waiting">
-              <span>等待中</span>
+              <span>等待</span>
               <span class="badge badge-amber is-hidden" id="companion-waiting-badge">0</span>
             </button>
+            <span class="companion-tab-sep" aria-hidden="true"></span>
+            <button type="button" class="companion-tab is-secondary" role="tab" aria-selected="false" data-companion-tab="plugins" id="tab-companion-plugins" title="快捷插件状态（完整配置在控制台扩展页）">插件</button>
           </div>
-          <button type="button" class="icon-btn icon-btn-xs" id="btn-close-companion" title="收起右侧边栏 (Ctrl+.)" aria-label="收起右侧边栏">×</button>
+          <div class="companion-header-actions">
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-fullscreen" title="全屏展开或还原右侧工作台" aria-label="全屏展开右侧工作台" aria-pressed="false">⤢</button>
+            <button type="button" class="icon-btn icon-btn-xs" id="btn-close-companion" title="收起右侧边栏 (Ctrl+.)" aria-label="收起右侧边栏">×</button>
+          </div>
+        </div>
+
+        <div class="companion-pane" id="companion-pane-files" role="tabpanel">
+          <div class="companion-pane-toolbar">
+            <div class="mode-switch companion-files-switch" role="group" aria-label="文件视图切换">
+              <button type="button" class="mode-btn is-active" id="btn-companion-files-all" data-files-mode="files" aria-pressed="true">全部文件</button>
+              <button type="button" class="mode-btn" id="btn-companion-files-diff" data-files-mode="diff" aria-pressed="false">变更 Diff</button>
+            </div>
+            <div class="companion-card-actions">
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-files-refresh">刷新</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-companion-files-review">评审台</button>
+            </div>
+          </div>
+          <input type="text" id="companion-files-filter" placeholder="筛选文件路径…" aria-label="筛选工作区文件">
+          <div class="companion-preview-box is-hidden" id="companion-file-preview">
+            <div class="companion-file-tabs-bar is-hidden" id="companion-file-tabs-bar">
+              <div class="companion-file-tabs" id="companion-file-tabs" role="tablist" aria-label="已打开文件标签"></div>
+              <button type="button" class="btn btn-ghost btn-xs companion-tabs-clear-btn is-hidden" id="btn-companion-file-close-all" title="关闭当前会话所有已开文件标签">全部关闭</button>
+            </div>
+            <div class="companion-preview-head">
+              <span class="mono truncate" id="companion-file-preview-title">预览</span>
+              <div class="companion-card-actions">
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-file-copy-path">复制路径</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-file-reveal">打开位置</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-companion-file-quote">@ 引用</button>
+                <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-file-close" title="关闭预览" aria-label="关闭预览">×</button>
+              </div>
+            </div>
+            <pre class="code-box companion-preview-body" id="companion-file-preview-body"></pre>
+          </div>
+          <div class="companion-list" id="companion-files-list">
+            <div class="empty-hint">展开后加载当前工作区文件。</div>
+          </div>
+        </div>
+
+        <div class="companion-pane" id="companion-pane-terminal" role="tabpanel">
+          <div class="companion-pane-toolbar">
+            <span class="subhead" style="margin:0">内置命令终端</span>
+            <div class="companion-card-actions">
+              <span class="badge badge-subtle mono" id="companion-terminal-cwd">workspace</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-terminal-clear">清空</button>
+            </div>
+          </div>
+          <div class="companion-quick-urls" id="companion-terminal-quick">
+            <button type="button" class="chip-btn" data-term-cmd="git status">git status</button>
+            <button type="button" class="chip-btn" data-term-cmd="git diff --stat">diff --stat</button>
+            <button type="button" class="chip-btn" data-term-cmd="cargo check">cargo check</button>
+            <button type="button" class="chip-btn" data-term-cmd="dir">dir</button>
+          </div>
+          <div class="companion-terminal-output mono" id="companion-terminal-output" role="log" aria-live="polite">
+            <div class="empty-hint">输入工作区命令并按 Enter 执行；遵循当前会话权限与沙箱策略。</div>
+          </div>
+          <form class="companion-terminal-form" id="companion-terminal-form" autocomplete="off">
+            <span class="terminal-prompt mono" aria-hidden="true">&gt;</span>
+            <input type="text" id="companion-terminal-input" class="mono" placeholder="输入命令（↑↓ 历史）" aria-label="输入终端命令">
+            <button type="submit" class="btn btn-primary btn-xs" id="btn-terminal-run">执行</button>
+          </form>
+        </div>
+
+        <div class="companion-pane" id="companion-pane-subagents" role="tabpanel">
+          <div class="companion-pane-toolbar">
+            <span class="subhead" style="margin:0">中控派发子任务</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-subagents-refresh">刷新</button>
+          </div>
+          <div class="companion-preview-box is-hidden" id="companion-subagent-detail">
+            <div class="companion-preview-head">
+              <span class="mono truncate" id="companion-subagent-detail-title">子任务详情</span>
+              <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-subagent-detail-close" title="关闭详情" aria-label="关闭详情">×</button>
+            </div>
+            <pre class="code-box companion-preview-body" id="companion-subagent-detail-body"></pre>
+          </div>
+          <div class="companion-list" id="companion-subagents-list">
+            <div class="empty-hint">当前无派发子任务。对话模型可通过 `delegate_subagent` 调度 `:4771` 算力池。</div>
+          </div>
         </div>
 
         <div class="companion-pane is-active" id="companion-pane-browser" role="tabpanel">
@@ -906,7 +1072,7 @@
           <div class="companion-pane-toolbar">
             <button type="button" class="btn btn-secondary btn-xs" id="btn-companion-reload-plugins">重载插件</button>
             <button type="button" class="btn btn-primary btn-xs" id="btn-companion-sample-plugin">安装示例</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-manage-plugins">完整管理</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-companion-manage-plugins">控制台管理 →</button>
           </div>
           <div class="companion-list" id="companion-plugins-list">
             <div class="empty-hint">加载已安装扩展与 MCP 插件…</div>
@@ -965,13 +1131,108 @@
     <div id="workspace-quick-popover" class="workspace-quick-popover studio-only" popover="auto" aria-label="切换工作区文件夹">
       <div class="popover-group-label">当前工作区 (Project / Folder)</div>
       <div class="quick-ws-current mono" id="quick-ws-current-path">—</div>
+      <div class="quick-ws-recent" id="quick-ws-recent-list"></div>
       <form class="dialog-form" id="quick-workspace-form">
         <input type="text" id="quick-ws-root-input" placeholder="输入工作区绝对路径…" aria-label="工作区路径" required>
         <div class="form-actions">
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-open-tools">打开工作区面板</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-quick-pick-folder">浏览文件夹…</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-open-tools">工作区面板</button>
           <button type="submit" class="btn btn-primary btn-xs">切换目录</button>
         </div>
       </form>
+    </div>
+
+    <!-- Sidebar Workspace Filter & Sort Popover -->
+    <div id="ws-sidebar-options-popover" class="ws-sidebar-options-popover studio-only" popover="auto" aria-label="筛选与排序工作区">
+      <div class="popover-group-label">会话筛选</div>
+      <button type="button" class="popover-item is-active" data-ws-filter="active">
+        <span class="popover-item-label">活跃对话</span>
+        <span class="menu-hint">默认</span>
+      </button>
+      <button type="button" class="popover-item" data-ws-filter="pinned">
+        <span class="popover-item-label">仅已置顶</span>
+      </button>
+      <button type="button" class="popover-item" data-ws-filter="archived">
+        <span class="popover-item-label">已归档</span>
+      </button>
+      <div class="popover-group-label">工作区排序</div>
+      <button type="button" class="popover-item is-active" data-ws-sort="recent">
+        <span class="popover-item-label">当前与最近优先</span>
+      </button>
+      <button type="button" class="popover-item" data-ws-sort="name">
+        <span class="popover-item-label">按名称 A–Z</span>
+      </button>
+    </div>
+
+    <!-- Sidebar Add Workspace by Path Popover -->
+    <div id="ws-add-path-popover" class="ws-add-path-popover studio-only" popover="auto" aria-label="添加本地工作区">
+      <div class="popover-group-label">添加本地工作区</div>
+      <form class="dialog-form" id="ws-add-path-form">
+        <input type="text" id="ws-add-path-input" placeholder="粘贴文件夹绝对路径，如 D:\projects\app" aria-label="新工作区路径" required>
+        <div class="form-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-ws-add-pick-native">浏览…</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-ws-add-open-panel">工作区页</button>
+          <button type="submit" class="btn btn-primary btn-xs">添加并切换</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Session Row More Actions Popover (Rename / Copy ID / Pin / Archive) -->
+    <div id="session-more-popover" class="session-more-popover studio-only" popover="auto" aria-label="会话操作">
+      <div class="popover-group-label" id="session-more-title">会话操作</div>
+      <form class="dialog-form" id="session-rename-form">
+        <input type="text" id="session-rename-input" placeholder="自定义对话标题…" aria-label="自定义对话标题">
+        <div class="form-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-session-rename-reset">恢复默认</button>
+          <button type="submit" class="btn btn-primary btn-xs">保存名称</button>
+        </div>
+      </form>
+      <button type="button" class="popover-item" id="btn-session-more-pin">
+        <span class="popover-item-label">置顶 / 取消置顶</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-session-more-copy-id">
+        <span class="popover-item-label">复制会话 ID</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-session-more-archive">
+        <span class="popover-item-label">归档 / 恢复</span>
+      </button>
+    </div>
+
+    <!-- Lightweight Quick Add / Screenshot Menu Popover -->
+    <div id="composer-add-popover" class="composer-add-popover studio-only" popover="auto" aria-label="添加附件或快捷工具">
+      <div class="popover-group-label">附件与快捷入口</div>
+      <button type="button" class="popover-item" id="btn-composer-capture-region">
+        <span class="popover-item-label">框选截图并附加</span>
+        <span class="menu-hint">Esc 取消</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-composer-capture-full">
+        <span class="popover-item-label">全屏截图并附加</span>
+        <span class="menu-hint">PNG</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-composer-add-image">
+        <span class="popover-item-label">选择本地图片…</span>
+        <span class="menu-hint">粘贴亦可</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-composer-add-terminal">
+        <span class="popover-item-label">打开内置命令终端</span>
+        <span class="menu-chevron">›</span>
+      </button>
+      <button type="button" class="popover-item" id="btn-composer-add-tools">
+        <span class="popover-item-label">打开工作区与工具</span>
+        <span class="menu-chevron">›</span>
+      </button>
+    </div>
+
+    <!-- Lightweight Multi-Model Quick Switcher Popover -->
+    <div id="model-quick-popover" class="model-quick-popover studio-only" popover="auto" aria-label="快速切换模型">
+      <div class="popover-group-label">切换模型（按服务商分组）</div>
+      <input type="search" id="model-popover-search" class="model-popover-search is-hidden" placeholder="筛选模型或服务商…" autocorrect="off" autocapitalize="none" spellcheck="false" aria-label="筛选模型">
+      <div class="model-profiles-list" id="model-profiles-list">
+        <div class="empty-hint">暂无已保存配置，点击下方新增。</div>
+      </div>
+      <div class="model-profiles-foot">
+        <button type="button" class="btn btn-primary btn-xs full-width" id="btn-model-popover-manage">打开模型中心 / 新增…</button>
+      </div>
     </div>
 
     <!-- Gemini-Style Floating Settings Popover (Anchored to Bottom-Left Gear) -->
@@ -1005,6 +1266,10 @@
           <button type="button" class="tri-btn" data-theme-choice="dark" title="深色">深色</button>
         </div>
       </div>
+      <label class="settings-notify-row" for="toggle-desktop-notify">
+        <input type="checkbox" id="toggle-desktop-notify" checked>
+        <span>后台完成 / 待审批时发送系统通知</span>
+      </label>
       <button type="button" class="popover-item" id="btn-open-tui" title="热切换到原生 ratatui 终端">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <rect x="2" y="4" width="20" height="16" rx="2"/>
@@ -1055,92 +1320,176 @@
       <div class="popover-meta" id="brand-meta">v0.1.0 · MITNC-1.1</div>
     </div>
 
-    <!-- Centered 30s Model Connection Onboarding Wizard Dialog -->
-    <dialog id="gateway-dialog" class="soma-dialog" closedby="any" aria-labelledby="gateway-dialog-title">
+    <!-- Centered Two-Tier Model Hub Dialog (Providers -> Models -> Vault -> 4-Tier Routing) -->
+    <dialog id="gateway-dialog" class="soma-dialog gw-hub-dialog" closedby="any" aria-labelledby="gateway-dialog-title">
       <div class="dialog-header">
         <div class="dialog-title-row">
-          <h1 id="gateway-dialog-title">30 秒连接模型</h1>
+          <h1 id="gateway-dialog-title">模型中心</h1>
           <span class="badge badge-subtle" id="gw-status-badge">未配置</span>
         </div>
-        <button type="button" class="icon-btn" id="btn-close-gateway-dialog" aria-label="关闭" title="关闭">×</button>
+        <div class="gw-header-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-gw-scan-local" title="重新扫描本机 Ollama / LM Studio / vLLM">扫描本地模型</button>
+          <button type="button" class="icon-btn" id="btn-close-gateway-dialog" aria-label="关闭" title="关闭">×</button>
+        </div>
       </div>
-      <div class="dialog-body">
+      <div class="dialog-body gw-hub-body">
         <div class="gw-onboarding-banner is-hidden" id="gw-onboarding-banner" role="status">
           <p class="gw-onboarding-text">尚未连接模型 API Key。选择下方任意服务商预设并填入密钥，即可立即发送你的首条消息；也可以先用离线预览体验流程。</p>
           <button type="button" class="btn btn-ghost btn-xs" id="btn-gw-continue-dryrun">先用离线预览（Dry-Run）</button>
         </div>
 
-        <form class="dialog-form" id="gateway-config-form" aria-labelledby="gateway-dialog-title">
-          <div class="quick-chips" role="group" aria-label="主流模型预设">
-            <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
-            <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
-            <button type="button" class="chip-btn" data-gw-preset="deepseek">DeepSeek</button>
-            <button type="button" class="chip-btn" data-gw-preset="gemini">Gemini</button>
-            <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
-            <button type="button" class="chip-btn" data-gw-preset="custom">自定义兼容端点</button>
-          </div>
-
-          <div class="gw-field">
-            <label for="gw-api-format">接口协议</label>
-            <select id="gw-api-format" name="api_format">
-              <option value="openai_compat">openai_compat（OpenAI / DeepSeek / Ollama / 兼容网关）</option>
-              <option value="anthropic_messages">anthropic_messages（Anthropic Claude）</option>
-              <option value="openai_responses">openai_responses（OpenAI Responses）</option>
-              <option value="gemini_native">gemini_native（Google Gemini 原生）</option>
-            </select>
-          </div>
-
-          <div class="form-row-2">
-            <div class="gw-field">
-              <label for="gw-provider-id">服务商标识</label>
-              <input type="text" id="gw-provider-id" name="provider_id" placeholder="如：openai" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+        <div class="gw-hub-layout">
+          <aside class="gw-hub-sidebar" aria-label="已保存服务商">
+            <div class="gw-hub-sidebar-head">
+              <span class="gw-hub-sidebar-title">服务商</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-gw-new-provider">+ 新增</button>
             </div>
-            <div class="gw-field">
-              <label for="gw-model">默认模型</label>
-              <input type="text" id="gw-model" name="default_model" placeholder="如：gpt-4o-mini" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+            <div class="gw-provider-list" id="gw-provider-list">
+              <div class="empty-hint">选择右侧预设添加首个服务商。</div>
             </div>
+          </aside>
+
+          <div class="gw-hub-main">
+            <div class="gw-local-discover-bar is-hidden" id="gw-local-discover-bar" role="status"></div>
+
+            <form class="dialog-form" id="gateway-config-form" aria-labelledby="gateway-dialog-title">
+              <div class="quick-chips" role="group" aria-label="主流模型预设">
+                <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
+                <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
+                <button type="button" class="chip-btn" data-gw-preset="deepseek">DeepSeek</button>
+                <button type="button" class="chip-btn" data-gw-preset="gemini">Gemini</button>
+                <button type="button" class="chip-btn" data-gw-preset="openrouter">OpenRouter</button>
+                <button type="button" class="chip-btn" data-gw-preset="siliconflow">硅基流动</button>
+                <button type="button" class="chip-btn" data-gw-preset="zhipu">智谱 GLM</button>
+                <button type="button" class="chip-btn" data-gw-preset="kimi">Kimi</button>
+                <button type="button" class="chip-btn" data-gw-preset="qwen">通义千问</button>
+                <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
+                <button type="button" class="chip-btn" data-gw-preset="lmstudio">LM Studio</button>
+                <button type="button" class="chip-btn" data-gw-preset="custom">自定义兼容端点</button>
+              </div>
+
+              <div class="form-row-2">
+                <div class="gw-field">
+                  <label for="gw-profile-name">服务商备注名（可选）</label>
+                  <input type="text" id="gw-profile-name" name="profile_name" placeholder="如：DeepSeek / 公司中转" autocorrect="off" autocapitalize="none" spellcheck="false">
+                </div>
+                <div class="gw-field">
+                  <label for="gw-api-format">接口协议</label>
+                  <select id="gw-api-format" name="api_format">
+                    <option value="openai_compat">openai_compat（OpenAI / DeepSeek / Ollama / 兼容网关）</option>
+                    <option value="anthropic_messages">anthropic_messages（Anthropic Claude）</option>
+                    <option value="openai_responses">openai_responses（OpenAI Responses）</option>
+                    <option value="gemini_native">gemini_native（Google Gemini 原生）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="gw-field">
+                  <label for="gw-provider-id">服务商标识</label>
+                  <input type="text" id="gw-provider-id" name="provider_id" placeholder="如：openai" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                </div>
+                <div class="gw-field">
+                  <label for="gw-model">默认模型</label>
+                  <div class="gw-key-row">
+                    <input type="text" id="gw-model" name="default_model" placeholder="如：gpt-4o-mini" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-gw-fetch-models">拉取模型</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gw-field">
+                <label for="gw-endpoint-url">接口地址</label>
+                <input type="url" id="gw-endpoint-url" name="endpoint_url" placeholder="https://api.openai.com/v1" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                <div class="gw-endpoint-fix-bar is-hidden" id="gw-endpoint-fix-bar" role="status">
+                  <span id="gw-endpoint-fix-text"></span>
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-gw-fix-endpoint">补全 /v1</button>
+                </div>
+              </div>
+
+              <div class="gw-fetched-models-box is-hidden" id="gw-fetched-models-box">
+                <div class="gw-fetched-models-head">
+                  <span class="gw-fetched-models-title" id="gw-fetched-models-title">已启用模型（勾选即可加入快捷切换）</span>
+                  <input type="search" id="gw-model-filter" class="gw-model-filter" placeholder="搜索模型…" autocorrect="off" autocapitalize="none" spellcheck="false" aria-label="搜索拉取的模型">
+                </div>
+                <div class="gw-fetched-models-list" id="gw-fetched-models-list"></div>
+              </div>
+
+              <div class="gw-field">
+                <label for="gw-api-key">API Key（本地 Ollama / LM Studio 可留空）</label>
+                <div class="gw-key-row">
+                  <input type="password" id="gw-api-key" name="api_key" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="填入 API Key（加密保存时下次留空即可）">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-gw-key" aria-pressed="false" aria-label="显示或隐藏 API Key">显示</button>
+                </div>
+                <div class="gw-vault-key-hint is-hidden" id="gw-vault-key-hint">
+                  <span>已通过系统加密保存密钥（Windows DPAPI），留空将自动复用。</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-gw-delete-vault-key">删除加密密钥</button>
+                </div>
+              </div>
+
+              <fieldset class="gw-storage-fieldset">
+                <legend>密钥与配置保存方式</legend>
+                <label class="gw-storage-option" for="gw-storage-memory">
+                  <input type="radio" name="gw-storage-mode" id="gw-storage-memory" value="memory" checked>
+                  <span>仅内存模式（默认 · 关闭即清，绝不写入磁盘）</span>
+                </label>
+                <label class="gw-storage-option" for="gw-storage-vault">
+                  <input type="radio" name="gw-storage-mode" id="gw-storage-vault" value="vault">
+                  <span>系统加密保存（Windows DPAPI · 重启自动恢复，不明文落盘）</span>
+                </label>
+                <label class="gw-storage-option" for="gw-storage-local">
+                  <input type="radio" name="gw-storage-mode" id="gw-storage-local" value="local_safe">
+                  <span>本地安全保存（持久化端点/模型/环境变量名，原始密钥不落盘）</span>
+                </label>
+              </fieldset>
+
+              <div class="gw-field is-hidden" id="gw-env-row">
+                <label for="gw-api-key-env">环境变量名（下次启动自动读取）</label>
+                <input type="text" id="gw-api-key-env" name="api_key_env" placeholder="如：OPENAI_API_KEY" autocorrect="off" autocapitalize="none" spellcheck="false">
+              </div>
+
+              <div class="gw-test-status is-hidden" id="gw-test-status" role="status" aria-live="polite"></div>
+
+              <div class="form-actions gw-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
+                <div class="gw-actions-right">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-gw-test">测试连通性</button>
+                  <button type="submit" class="btn btn-primary btn-sm" id="btn-gw-save">保存并启用</button>
+                </div>
+              </div>
+            </form>
+
+            <details id="gw-tier-routing-details" class="gw-tier-routing">
+              <summary>模型分层路由（Planner / Executor / Fast / Fallback）</summary>
+              <div class="gw-tier-routing-body">
+                <datalist id="gw-enabled-models-datalist"></datalist>
+                <div class="form-row-2">
+                  <div class="gw-field">
+                    <label for="gw-tier-planner">规划档（Planner · 复杂推理）</label>
+                    <input type="text" id="gw-tier-planner" list="gw-enabled-models-datalist" placeholder="留空跟随默认模型" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="gw-field">
+                    <label for="gw-tier-executor">执行档（Executor · 日常编码）</label>
+                    <input type="text" id="gw-tier-executor" list="gw-enabled-models-datalist" placeholder="留空跟随默认模型" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+                <div class="form-row-2">
+                  <div class="gw-field">
+                    <label for="gw-tier-fast">快速档（Fast · 轻量问答）</label>
+                    <input type="text" id="gw-tier-fast" list="gw-enabled-models-datalist" placeholder="留空跟随默认模型" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div class="gw-field">
+                    <label for="gw-tier-fallback">兜底档（Fallback · 故障切换）</label>
+                    <input type="text" id="gw-tier-fallback" list="gw-enabled-models-datalist" placeholder="留空跟随默认模型" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  </div>
+                </div>
+                <div class="gw-tier-routing-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-gw-save-tiers">保存分层路由</button>
+                </div>
+              </div>
+            </details>
           </div>
-
-          <div class="gw-field">
-            <label for="gw-endpoint-url">接口地址</label>
-            <input type="url" id="gw-endpoint-url" name="endpoint_url" placeholder="https://api.openai.com/v1" autocorrect="off" autocapitalize="none" spellcheck="false" required>
-          </div>
-
-          <div class="gw-field">
-            <label for="gw-api-key">API Key（本地 Ollama 可留空）</label>
-            <div class="gw-key-row">
-              <input type="password" id="gw-api-key" name="api_key" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="填入本次会话使用的 API Key">
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-gw-key" aria-pressed="false" aria-label="显示或隐藏 API Key">显示</button>
-            </div>
-          </div>
-
-          <fieldset class="gw-storage-fieldset">
-            <legend>密钥与配置保存方式</legend>
-            <label class="gw-storage-option" for="gw-storage-memory">
-              <input type="radio" name="gw-storage-mode" id="gw-storage-memory" value="memory" checked>
-              <span>仅内存模式（默认 · 关闭即清，绝不写入磁盘）</span>
-            </label>
-            <label class="gw-storage-option" for="gw-storage-local">
-              <input type="radio" name="gw-storage-mode" id="gw-storage-local" value="local_safe">
-              <span>本地安全保存（持久化端点/模型/环境变量名，原始密钥不落盘）</span>
-            </label>
-          </fieldset>
-
-          <div class="gw-field is-hidden" id="gw-env-row">
-            <label for="gw-api-key-env">环境变量名（下次启动自动读取）</label>
-            <input type="text" id="gw-api-key-env" name="api_key_env" placeholder="如：OPENAI_API_KEY" autocorrect="off" autocapitalize="none" spellcheck="false">
-          </div>
-
-          <div class="gw-test-status is-hidden" id="gw-test-status" role="status" aria-live="polite"></div>
-
-          <div class="form-actions gw-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
-            <div class="gw-actions-right">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-gw-test">测试连通性</button>
-              <button type="submit" class="btn btn-primary btn-sm" id="btn-gw-save">保存并启用</button>
-            </div>
-          </div>
-        </form>
+        </div>
       </div>
     </dialog>
 
@@ -1239,14 +1588,23 @@
 
   <script src="/api.js"></script>
   <script src="/dom.js"></script>
+  <script src="/ui_utils.js"></script>
+  <script src="/markdown.js"></script>
   <script src="/timeline.js"></script>
   <script src="/review_workbench.js"></script>
   <script src="/render_chat.js"></script>
+  <script src="/panel_dispatch.js"></script>
+  <script src="/panel_extensions.js"></script>
+  <script src="/panel_tokens.js"></script>
+  <script src="/panel_harness.js"></script>
   <script src="/panels.js"></script>
   <script src="/gateway_drawer.js"></script>
   <script src="/events.js"></script>
   <script src="/composer_ux.js"></script>
+  <script src="/companion_workspace.js"></script>
+  <script src="/companion_terminal.js"></script>
   <script src="/companion_sidebar.js"></script>
+  <script src="/command_palette.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

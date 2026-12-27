@@ -2,6 +2,7 @@
 
 mod adapter_traits;
 mod command_exec;
+mod diff_parse;
 mod dispatch;
 mod file_edit;
 mod file_read;
@@ -21,6 +22,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use diff_parse::{
+    DiffSummary, ParsedDiffFile, ParsedDiffHunk, ParsedDiffLine, parse_unified_diff,
+};
+pub use listing::{WorkspaceFileItem, WorkspaceFilesResponse, collect_workspace_files};
 pub(crate) use path_guard::normalize_workspace_rel_for_policy;
 pub use path_guard::{build_unified_diff, resolve_safe_path};
 pub use tool_catalog::{MINIMAL_CORE_TOOLS, PROGRESSIVE_CORE_TOOLS, SLIM_PROGRESSIVE_CORE_TOOLS};

@@ -319,6 +319,26 @@ async fn enforces_per_launch_token_auth_and_keeps_public_assets_open() {
     )
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for protected_post in [
+        "/desktop/pick-folder",
+        "/desktop/capture-screenshot",
+        "/desktop/notify",
+        "/desktop/reveal-path",
+    ] {
+        let (st, _, _) = send_raw(
+            addr,
+            Method::POST,
+            protected_post,
+            &[(CONTENT_TYPE.as_str(), "application/json")],
+            Bytes::from_static(br#"{}"#),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "missing creds on {protected_post}"
+        );
+    }
 
     // Cookie, Bearer, and X-Soma-Token are all accepted.
     let cookie_hdr = format!("other=1; {SESSION_COOKIE_NAME}={token1}");
@@ -545,7 +565,7 @@ async fn rejects_oversized_bodies_and_keeps_proxied_sse_and_diff_working() {
         );
     }
 
-    // Embedded /v1/workspace/git/diff runs via spawn_blocking without failing or panicking.
+    // Embedded /v1/workspace/diff runs via spawn_blocking without failing or panicking.
     let git_ok = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(tmp.path())
@@ -556,7 +576,7 @@ async fn rejects_oversized_bodies_and_keeps_proxied_sse_and_diff_working() {
     let (st, _, diff_bytes) = send_raw(
         emb_addr,
         Method::GET,
-        "/v1/workspace/git/diff",
+        "/v1/workspace/diff",
         &[(TOKEN_HEADER_NAME, emb_token)],
         Bytes::new(),
     )
@@ -676,4 +696,45 @@ async fn rejects_oversized_bodies_and_keeps_proxied_sse_and_diff_working() {
 
     attached.shutdown();
     upstream.shutdown();
+}
+
+#[tokio::test]
+async fn model_hub_vault_and_discovery_routes_require_session_auth() {
+    let tmp = TempDir::new().expect("tempdir");
+    let handle = start_embedded_server(&tmp).await;
+    let addr = handle.addr();
+
+    for (method, path, body) in [
+        (Method::GET, "/desktop/vault/status", Bytes::new()),
+        (
+            Method::POST,
+            "/desktop/vault/delete",
+            Bytes::from_static(br#"{"provider_id":"openai"}"#),
+        ),
+        (
+            Method::POST,
+            "/desktop/gateway/activate",
+            Bytes::from_static(br#"{"provider_id":"openai"}"#),
+        ),
+        (
+            Method::POST,
+            "/desktop/gateway/test",
+            Bytes::from_static(br#"{"provider_id":"openai"}"#),
+        ),
+        (Method::GET, "/desktop/discover-local-models", Bytes::new()),
+    ] {
+        let headers: &[(&str, &str)] = if method == Method::POST {
+            &[(CONTENT_TYPE.as_str(), "application/json")]
+        } else {
+            &[]
+        };
+        let (st, _, _) = send_raw(addr, method.clone(), path, headers, body).await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for unauthenticated {method} {path}"
+        );
+    }
+
+    handle.shutdown();
 }

@@ -5,6 +5,7 @@
 mod bridge;
 pub mod cli_router;
 pub mod config;
+pub mod diagnostics;
 pub mod doctor;
 mod engine;
 mod extensions;
@@ -18,6 +19,7 @@ mod mcp_runtime;
 pub mod migrate;
 pub mod plan_mode;
 pub mod process_manager;
+mod redaction;
 pub mod sandbox;
 mod server;
 pub mod skills_discovery;
@@ -44,6 +46,7 @@ pub use config::{
     RoutingTiersConfigV1, SomaConfigV1, TierRouteSpecV1, ToolLoadingMode, UsdLimit,
     build_tier_router_from_config,
 };
+pub use diagnostics::*;
 pub use doctor::*;
 pub use engine::*;
 pub use extensions::*;
@@ -55,6 +58,7 @@ pub use mcp_runtime::*;
 pub use migrate::*;
 pub use plan_mode::*;
 pub use process_manager::{BackgroundProcessInfo, BackgroundProcessStatus};
+pub use redaction::{redact_diagnostics_text, redact_endpoint_url};
 pub use sandbox::{SandboxProbeReport, SandboxProfile};
 pub use server::*;
 pub use skills_discovery::{
@@ -183,6 +187,10 @@ pub struct SessionSummary {
     pub confirmed_watermark: Option<ConfirmedWatermark>,
     #[serde(default)]
     pub attached_clients: Vec<AttachedClient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
 }
 
 /// Approval persistence scope selected when approving a pending tool call.

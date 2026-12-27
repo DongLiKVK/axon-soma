@@ -1,3 +1,5 @@
+#![cfg(all(feature = "chrome-shell", feature = "tui-launcher"))]
+
 use std::path::{Path, PathBuf};
 
 use soma_desktop::{

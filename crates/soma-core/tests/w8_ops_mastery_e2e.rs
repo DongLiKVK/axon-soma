@@ -2902,6 +2902,7 @@ async fn w12_02_post_edit_command_spin_emits_convergence_hint_and_resets_on_edit
     srv_l.abort();
 }
 
+<<<<<<< HEAD
 // ============================================================================
 // W14: Alternating edit <-> command spin soft hint & zero KV drift
 // ============================================================================
@@ -3005,6 +3006,70 @@ async fn w14_01_alternating_edit_cmd_spin_emits_soft_hint_with_zero_kv_drift() {
         last_msg(hint_reqs[0]).contains("wrong expectations"),
         "hint should warn about custom test expectations: {}",
         last_msg(hint_reqs[0])
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn w8_14_auto_router_freezes_slim_progressive_when_engine_configured() {
+    let ws = tempdir().expect("ws");
+    std::fs::write(ws.path().join("main.py"), "print('hi')\n").expect("main");
+    let data = tempdir().expect("data");
+    let (url, cap, srv) = spawn_mock_openai(vec![stop_sse("ok")]).await;
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: data.path().to_path_buf(),
+        workspace_root: Some(ws.path().to_path_buf()),
+        gateway: Some(GatewayConfig {
+            provider_id: "mock".to_string(),
+            endpoint_url: url,
+            default_model: "mock-model".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 5_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        }),
+        engine: Some(soma_core::AxonEngineConfig::default()),
+        budget_limits: BudgetLimits::default(),
+    })
+    .expect("open bridge with engine");
+    bridge.set_tool_loading_mode(ToolLoadingMode::Auto);
+    create_sess(&bridge, "auto-engine");
+    let _ = bridge
+        .submit_turn(
+            "auto-engine",
+            SubmitTurnRequest {
+                content: "delegate check".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: false,
+                stream: true,
+                max_tool_rounds: Some(2),
+                timestamp_ms: 14_000,
+            },
+        )
+        .await
+        .expect("turn");
+    assert_eq!(
+        bridge
+            .effective_tool_loading_mode_for_session("auto-engine")
+            .expect("mode"),
+        ToolLoadingMode::SlimProgressive
+    );
+    let reqs = cap.lock();
+    let names: Vec<&str> = reqs[0].1["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"load_tools") && names.contains(&"invoke_tool"),
+        "expected load_tools and invoke_tool under Auto with engine configured, got {names:?}"
+    );
+    let sys = reqs[0].1["messages"][0]["content"].as_str().unwrap_or("");
+    assert!(
+        sys.contains("delegate_subagent"),
+        "expected delegate_subagent discovery hint in SlimProgressive prompt: {sys}"
     );
     srv.abort();
 }

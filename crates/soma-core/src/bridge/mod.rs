@@ -3,6 +3,8 @@ mod compaction;
 mod doom_loop;
 mod local_subagent;
 mod memory_evolve;
+mod session_cleanup;
+mod session_meta;
 mod session_ops;
 mod swarm_engine;
 mod tool_routing;
@@ -121,6 +123,7 @@ pub(super) struct ActiveSession {
     pub(super) consecutive_tool_failures_by_name: BTreeMap<String, usize>,
     pub(super) initial_workspace_files_snapshot: Option<Option<String>>,
     pub(super) resolved_tool_loading_mode: Option<ToolLoadingMode>,
+    pub(super) workspace_root: Option<String>,
 }
 
 impl ActiveSession {
@@ -134,6 +137,7 @@ impl ActiveSession {
 
     pub(super) fn summary(&self) -> SessionSummary {
         let snap = self.ledger.snapshot();
+        let (title, rec_ws) = session_meta::extract_session_metadata(self.ledger.records());
         SessionSummary {
             session_id: snap.session_id.clone(),
             model_id: snap.model_id.clone(),
@@ -146,6 +150,8 @@ impl ActiveSession {
             turn_count: self.turn_count(),
             confirmed_watermark: snap.confirmed_watermark.clone(),
             attached_clients: self.attached_clients.values().cloned().collect(),
+            title,
+            workspace_root: rec_ws.or_else(|| self.workspace_root.clone()),
         }
     }
 

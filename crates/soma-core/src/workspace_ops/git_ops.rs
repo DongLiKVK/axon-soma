@@ -87,6 +87,8 @@ impl LocalWorkspaceOps {
     pub fn git_review_diff(&self) -> Result<WorkspaceGitStatus, SomaError> {
         let root = self.workspace_root();
         let changed_files = changed_paths(&root)?;
+        let diff_text = workspace_git(&root, &["diff"])?;
+        let (summary, parsed_files) = super::diff_parse::parse_unified_diff(&diff_text);
         Ok(WorkspaceGitStatus {
             workspace_root: root.display().to_string(),
             branch: current_branch(&root)?,
@@ -96,7 +98,9 @@ impl LocalWorkspaceOps {
                 .to_owned(),
             clean: changed_files.is_empty(),
             changed_files,
-            diff_text: workspace_git(&root, &["diff"])?,
+            diff_text,
+            summary,
+            parsed_files,
         })
     }
 

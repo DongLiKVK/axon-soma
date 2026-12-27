@@ -78,6 +78,9 @@ impl SessionBridge {
             CutUsageTracker::new(),
             req.model_id.clone(),
             Vec::new(),
+            Some(super::session_meta::normalize_workspace_display(
+                &self.ops.workspace_root(),
+            )),
         );
         let summary = active.summary();
         let model_id = summary.model_id.clone();
@@ -132,6 +135,8 @@ impl SessionBridge {
                 .iter()
                 .filter(|rec| matches!(rec.event, RolloutEvent::TurnAppended { .. }))
                 .count() as u64;
+            let (title, workspace_root) =
+                super::session_meta::extract_session_metadata(ledger.records());
             map.insert(
                 snap.session_id.clone(),
                 SessionSummary {
@@ -146,6 +151,8 @@ impl SessionBridge {
                     turn_count,
                     confirmed_watermark: snap.confirmed_watermark.clone(),
                     attached_clients: Vec::new(),
+                    title,
+                    workspace_root,
                 },
             );
         }
@@ -619,6 +626,9 @@ impl SessionBridge {
             consecutive_tool_failures_by_name: BTreeMap::new(),
             initial_workspace_files_snapshot: None,
             resolved_tool_loading_mode: None,
+            workspace_root: Some(super::session_meta::normalize_workspace_display(
+                &self.ops.workspace_root(),
+            )),
         };
         let summary = active.summary();
         self.sessions.write().insert(req.new_session_id, active);
@@ -985,6 +995,9 @@ impl SessionBridge {
             cut_usage,
             String::new(),
             replayed_todos,
+            Some(super::session_meta::normalize_workspace_display(
+                &self.ops.workspace_root(),
+            )),
         );
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);
@@ -1397,6 +1410,7 @@ fn build_active_session(
     cut_usage: CutUsageTracker,
     last_model_id: String,
     todos: Vec<TodoItem>,
+    workspace_root: Option<String>,
 ) -> ActiveSession {
     ActiveSession {
         ledger,
@@ -1429,6 +1443,7 @@ fn build_active_session(
         consecutive_tool_failures_by_name: BTreeMap::new(),
         initial_workspace_files_snapshot: None,
         resolved_tool_loading_mode: None,
+        workspace_root,
     }
 }
 

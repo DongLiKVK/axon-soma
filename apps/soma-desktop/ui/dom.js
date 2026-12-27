@@ -48,7 +48,6 @@
     runtimeErrors: [],
     lastErrorToastAt: 0,
     viewMode: "studio",
-    studioIntent: "chat",
     sessionFilter: "",
     composerTab: "turn",
     sse: null,
@@ -70,6 +69,12 @@
     pendingApprovals: new Map(),
     approvalCards: new Map(),
     planReviewCards: new Map(),
+    subagentFeedCards: new Map(),
+    collapsedWorkspaceGroups: new Set(),
+    expandedWorkspaceSessionGroups: new Set(),
+    sidebarSessionFilterMode: "active",
+    sidebarWorkspaceSort: "recent",
+    lastNonPlanPermissionMode: "safe_auto",
     lspStatus: null,
     modelTier: "executor",
     evolvedCandidates: [],
@@ -82,6 +87,9 @@
     allowDryRunWithoutGateway: false,
     gatewayBannerDismissed: false,
     gatewayReachable: null,
+    allowUnauthenticatedGateway: false,
+    gatewayAuthError: false,
+    lastTurnFailure: null,
     toolLoadingMode: "progressive",
     workspaceRoot: "",
     engineAvailable: false,
@@ -97,6 +105,8 @@
     streamHasUnread: false,
     sessionDrafts: new Map(),
     promptHistory: [],
+    inMemoryProfileKeys: new Map(),
+    desktopNotifyEnabled: true,
     lastDrawerView: "home",
     engineTimer: null,
     toastTimer: null,
@@ -430,20 +440,6 @@
     return last || "工作区";
   }
 
-  function setStudioIntent(intent) {
-    state.studioIntent = intent === "task" ? "task" : "chat";
-    document.querySelectorAll("[data-studio-intent]").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.studioIntent === state.studioIntent);
-    });
-    const input = $("studio-input");
-    if (input) {
-      input.placeholder =
-        state.studioIntent === "task"
-          ? "描述要交给本地算力池处理的任务…"
-          : "问问 Axon Soma";
-    }
-  }
-
   function applyExtensionThemeTokens() {
     const rootStyle = document.documentElement.style;
     const tokens =
@@ -669,7 +665,6 @@
     setSidebarCollapsed,
     toggleSidebar,
     workspaceBasename,
-    setStudioIntent,
     applyExtensionThemeTokens,
     applyViewMode,
     provenanceBadgeInfo,

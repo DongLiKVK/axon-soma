@@ -42,13 +42,30 @@
       const qs = params.toString();
       return requestJson("GET", `/desktop/workspace-files${qs ? `?${qs}` : ""}`);
     },
+    getWorkspaceTree: (dir, showHidden) => {
+      const params = new URLSearchParams();
+      if (dir) params.set("dir", String(dir));
+      if (showHidden) params.set("show_hidden", "1");
+      const qs = params.toString();
+      return requestJson("GET", `/desktop/workspace-tree${qs ? `?${qs}` : ""}`);
+    },
+    getWorkspaceGitInfo: () => requestJson("GET", "/desktop/workspace-git-info"),
+    revealWorkspacePath: (relPath) =>
+      requestJson("POST", "/desktop/reveal-path", relPath ? { rel_path: String(relPath) } : {}),
     openNativeTui: (sessionId) =>
       requestJson("POST", "/desktop/open-tui", { session_id: sessionId }),
+    pickFolder: (initialDir) =>
+      requestJson("POST", "/desktop/pick-folder", initialDir ? { initial_dir: initialDir } : {}),
+    captureScreenshot: (mode) =>
+      requestJson("POST", "/desktop/capture-screenshot", { mode: mode || "region" }),
+    sendDesktopNotification: (payload) =>
+      requestJson("POST", "/desktop/notify", payload),
 
     getHealth: () => requestJson("GET", "/health"),
     getEngineStatus: () => requestJson("GET", "/v1/engine/status"),
     getEngineJobs: () => requestJson("GET", "/v1/engine/jobs"),
     getSwarmProjection: () => requestJson("GET", "/v1/engine/swarm"),
+    listSubagents: () => requestJson("GET", "/v1/subagents"),
     getHealthySlots: (role, taskProfile) => {
       const params = new URLSearchParams();
       if (role) params.set("role", String(role));
@@ -74,6 +91,12 @@
     getGateway: () => requestJson("GET", "/v1/gateway"),
     configureGateway: (payload) => requestJson("POST", "/v1/gateway", payload),
     testGateway: (payload) => requestJson("POST", "/v1/gateway/test", payload),
+    getVaultStatus: () => requestJson("GET", "/desktop/vault/status"),
+    deleteVaultKey: (providerId) =>
+      requestJson("POST", "/desktop/vault/delete", { provider_id: String(providerId || "") }),
+    activateDesktopGateway: (payload) => requestJson("POST", "/desktop/gateway/activate", payload),
+    testDesktopGateway: (payload) => requestJson("POST", "/desktop/gateway/test", payload),
+    discoverLocalModels: () => requestJson("GET", "/desktop/discover-local-models"),
 
     getTools: () => requestJson("GET", "/v1/tools"),
     getConfig: () => requestJson("GET", "/v1/config"),
@@ -83,12 +106,13 @@
     savePermissionRules: (payload) => requestJson("POST", "/v1/permissions/rules", payload),
     listSkills: () => requestJson("GET", "/v1/skills"),
     listCommands: () => requestJson("GET", "/v1/commands"),
+    getCommandsCatalog: () => requestJson("GET", "/v1/commands/catalog"),
     listAttachments: () => requestJson("GET", "/v1/attachments"),
     uploadAttachment: (payload) => requestJson("POST", "/v1/attachments", payload),
     getAttachment: (id) => requestJson("GET", `/v1/attachments/${encodeURIComponent(id)}`),
     setWorkspace: (workspaceRoot) =>
       requestJson("POST", "/v1/workspace", { workspace_root: workspaceRoot }),
-    getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/git/diff"),
+    getWorkspaceDiff: () => requestJson("GET", "/v1/workspace/diff"),
     applyWorktree: (payload) => requestJson("POST", "/v1/workspace/apply", payload),
     commitWorkspace: (payload) => requestJson("POST", "/v1/workspace/commit", payload),
     createPrDraft: (payload) => requestJson("POST", "/v1/workspace/pr-draft", payload),
@@ -115,6 +139,8 @@
 
     listSessions: () => requestJson("GET", "/v1/sessions"),
     createSession: (payload) => requestJson("POST", "/v1/sessions", payload),
+    deleteSession: (sessionId) =>
+      requestJson("DELETE", `/v1/sessions/${encodeURIComponent(sessionId)}`),
     resumeSession: (sessionId) =>
       requestJson("GET", `/v1/sessions/${encodeURIComponent(sessionId)}`),
     listSessionRecords: (sessionId, opts) => {

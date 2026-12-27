@@ -632,6 +632,10 @@ async fn p2_1_progressive_core_tools_schema_under_3800_bytes_and_concise_prompt(
     );
     for sys in [&oai_sys_text, &anth_sys_text] {
         assert!(
+            sys.contains("Reply in the user's language unless asked otherwise."),
+            "missing user-language reply rule in system prompt: {sys}"
+        );
+        assert!(
             sys.contains("Keep final responses concise"),
             "missing concise output rule in system prompt: {sys}"
         );

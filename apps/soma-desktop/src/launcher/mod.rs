@@ -1,17 +1,21 @@
-//! Native desktop app-window launcher, Windows icon watcher, and `soma-tui` spawner.
+//! Feature-gated native desktop app-window launcher, Windows icon watcher, and `soma-tui` spawner.
 
+#[cfg(feature = "tui-launcher")]
 mod tui_spawner;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "chrome-shell"))]
 mod windows_icon_cs;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "chrome-shell"))]
 mod windows_icon_script;
+#[cfg(feature = "chrome-shell")]
 mod windows_icon_watcher;
 
+#[cfg(feature = "tui-launcher")]
 pub use tui_spawner::{
     DryRunTuiSpawner, LINUX_TERMINAL_CANDIDATES, NativeTuiSpawner, build_linux_terminal_command,
     build_macos_terminal_command, build_windows_terminal_command, detect_tui_binary,
     escape_applescript_string, resolve_linux_terminal_command, shell_single_quote,
 };
+#[cfg(feature = "chrome-shell")]
 pub use windows_icon_watcher::{
     WATCHER_DISCOVERY_TIMEOUT_MS, WATCHER_POLL_FAST_MS, WATCHER_POLL_FAST_WINDOW_MS,
     WATCHER_POLL_IDLE_MS, WATCHER_POLL_WARM_MS, WATCHER_POLL_WARM_WINDOW_MS,
@@ -19,19 +23,51 @@ pub use windows_icon_watcher::{
     resolve_windows_watcher_backend, windows_icon_watcher_path, windows_watcher_poll_delay_ms,
     write_app_icon_file,
 };
-#[cfg(windows)]
+#[cfg(all(windows, feature = "chrome-shell"))]
 use windows_icon_watcher::{prewarm_windows_icon_watcher, spawn_windows_icon_watcher};
 
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
 use std::env;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "chrome-shell")]
+use std::path::Path;
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
+use std::path::PathBuf;
+#[cfg(feature = "chrome-shell")]
 use std::process::{Child, Command, Stdio};
 
+#[cfg(feature = "chrome-shell")]
 use crate::{DesktopError, parse_loopback_http_url};
 
+/// Pure, testable description of an external process invocation.
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+/// Reports the detected shell label without pulling in `chrome-shell` code when disabled.
+#[must_use]
+pub fn detect_shell_metadata() -> (String, bool) {
+    #[cfg(feature = "chrome-shell")]
+    {
+        match detect_app_shell() {
+            Some((kind, _)) => (kind, true),
+            None => ("browser-manual".to_string(), false),
+        }
+    }
+    #[cfg(not(feature = "chrome-shell"))]
+    {
+        ("tauri-shell".to_string(), false)
+    }
+}
+
 /// Shell kind returned when falling back to the operating system's default browser.
+#[cfg(feature = "chrome-shell")]
 pub const SYSTEM_BROWSER_SHELL_KIND: &str = "system-browser";
 
 /// Target OS family used by pure command-construction helpers for cross-platform unit tests.
+#[cfg(feature = "chrome-shell")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetPlatform {
     Windows,
@@ -39,6 +75,7 @@ pub enum TargetPlatform {
     Linux,
 }
 
+#[cfg(feature = "chrome-shell")]
 impl TargetPlatform {
     /// Returns the host platform compiled for the current binary.
     #[must_use]
@@ -53,13 +90,7 @@ impl TargetPlatform {
     }
 }
 
-/// Pure, testable description of an external process invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchCommandSpec {
-    pub program: PathBuf,
-    pub args: Vec<String>,
-}
-
+#[cfg(feature = "chrome-shell")]
 fn validate_safe_browser_url(url: &str) -> Result<String, DesktopError> {
     let parsed = parse_loopback_http_url(url)?;
     let normalized = parsed.as_str().to_string();
@@ -73,6 +104,7 @@ fn validate_safe_browser_url(url: &str) -> Result<String, DesktopError> {
 }
 
 /// Builds the OS-default browser command for `platform` and validates loopback `http://`.
+#[cfg(feature = "chrome-shell")]
 pub fn build_system_browser_command_for(
     platform: TargetPlatform,
     url: &str,
@@ -100,12 +132,14 @@ pub fn build_system_browser_command_for(
 }
 
 /// Builds the OS-default browser command for the current host platform.
+#[cfg(feature = "chrome-shell")]
 pub fn build_system_browser_command(url: &str) -> Result<LaunchCommandSpec, DesktopError> {
     build_system_browser_command_for(TargetPlatform::current(), url)
 }
 
 /// Resolves the final `(shell_kind, command)` launch plan, falling back to the system browser
 /// when no dedicated Edge/Chrome/Chromium app-window runtime is detected.
+#[cfg(feature = "chrome-shell")]
 pub fn resolve_launch_plan(
     spec: &AppWindowSpec,
     detected_shell: Option<(String, PathBuf)>,
@@ -126,6 +160,7 @@ pub fn resolve_launch_plan(
 }
 
 /// Launch specification for a borderless native Chromium/Edge app window.
+#[cfg(feature = "chrome-shell")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppWindowSpec {
     pub url: String,
@@ -134,6 +169,7 @@ pub struct AppWindowSpec {
     pub height: u32,
 }
 
+#[cfg(feature = "chrome-shell")]
 impl AppWindowSpec {
     /// Builds command-line arguments for launching Edge or Chrome in app-window mode.
     #[must_use]
@@ -155,6 +191,7 @@ impl AppWindowSpec {
     }
 }
 
+#[cfg(feature = "chrome-shell")]
 fn normalize_profile_dir(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -174,6 +211,7 @@ fn normalize_profile_dir(path: &Path) -> PathBuf {
 }
 
 /// Detects an installed Edge or Chromium executable suitable for `--app=` window mode.
+#[cfg(feature = "chrome-shell")]
 #[must_use]
 pub fn detect_app_shell() -> Option<(String, PathBuf)> {
     let candidates: &[(&str, &str)] = if cfg!(windows) {
@@ -238,6 +276,7 @@ pub fn detect_app_shell() -> Option<(String, PathBuf)> {
 /// Launches the detected desktop app-window shell for `spec` and returns `(kind, child)`.
 /// When no Edge/Chrome/Chromium app-window runtime is found, falls back to the system default
 /// browser and returns [`SYSTEM_BROWSER_SHELL_KIND`].
+#[cfg(feature = "chrome-shell")]
 pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), DesktopError> {
     parse_loopback_http_url(&spec.url)?;
     let Some((kind, exe)) = detect_app_shell() else {
@@ -301,10 +340,12 @@ pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), 
 }
 
 /// Launches the detected desktop app-window shell for `spec`.
+#[cfg(feature = "chrome-shell")]
 pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
     launch_app_window_child(spec).map(|(kind, _)| kind)
 }
 
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
 pub(super) fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {

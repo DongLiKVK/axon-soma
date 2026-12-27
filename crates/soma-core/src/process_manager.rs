@@ -683,16 +683,21 @@ fn spawn_watchdog(
                 continue;
             }
 
-            // Reap naturally exited processes promptly without waiting for full timeout.
+            // Drop `stopped` before acquiring `inner` to prevent self-deadlock inside
+            // `proc.refresh() -> self.signal_stop()` and ABBA lock-order inversion.
+            drop(stopped);
             let exited = {
                 let mut proc = inner.lock();
                 proc.refresh();
                 !proc.info.running
             };
             if exited {
-                *stopped = true;
                 return;
             }
+            stopped = match lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
         }
     })
 }
@@ -720,7 +725,8 @@ fn spawn_log_drainer<R: Read + Send + 'static>(
                         && new_total > limit
                     {
                         output_limit_exceeded.store(true, Ordering::Release);
-                        let (_lock, cvar) = &*stop_signal;
+                        let (lock, cvar) = &*stop_signal;
+                        let _guard = lock.lock();
                         cvar.notify_all();
                         break;
                     }
@@ -960,5 +966,33 @@ mod tests {
         assert!(!status.info.running);
         let metrics = manager.metrics(&info.proc_id).expect("metrics");
         assert!(metrics.timed_out);
+    }
+
+    #[test]
+    fn watchdog_reaping_exited_process_never_self_deadlocks() {
+        let manager = BackgroundProcessManager::new();
+        let ws = std::env::temp_dir();
+        let info = manager
+            .start_with_limits(
+                "sess-watchdog-reap",
+                &ws,
+                "echo watchdog_ok",
+                SandboxProfile::Off,
+                ProcessExecutionLimits {
+                    timeout_ms: Some(10_000),
+                    ..ProcessExecutionLimits::default()
+                },
+            )
+            .expect("start quick echo with watchdog");
+
+        // Do NOT poll `status()` so the 250ms watchdog tick reaps the naturally exited child.
+        std::thread::sleep(Duration::from_millis(500));
+
+        let status = manager
+            .status(&info.proc_id, 50)
+            .expect("status after watchdog reap");
+        assert!(!status.info.running);
+        assert!(status.stdout_tail.contains("watchdog_ok"));
+        drop(manager);
     }
 }

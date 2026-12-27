@@ -5570,3 +5570,93 @@ async fn gateway_test_endpoint_and_api_key_env_validation() {
     server.shutdown();
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn delete_empty_session_removes_unused_and_protects_default_and_non_empty() {
+    let dir = TempDir::new().unwrap();
+    let bridge = Arc::new(
+        SessionBridge::open(BridgeConfig {
+            data_dir: dir.path().to_path_buf(),
+            workspace_root: Some(dir.path().to_path_buf()),
+            gateway: None,
+            engine: None,
+            budget_limits: BudgetLimits::default(),
+        })
+        .unwrap(),
+    );
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "default".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "axon-local".to_string(),
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "chat-empty".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "axon-local".to_string(),
+            timestamp_ms: 2,
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "chat-used".to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "axon-local".to_string(),
+            timestamp_ms: 3,
+        })
+        .unwrap();
+    bridge
+        .submit_turn(
+            "chat-used",
+            SubmitTurnRequest {
+                content: "hello".to_string(),
+                attachment_ids: Vec::new(),
+                requested_tool_names: Vec::new(),
+                memory_query: None,
+                dry_run: true,
+                stream: false,
+                max_tool_rounds: None,
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+
+    let server = start_bridge_server(
+        Arc::clone(&bridge),
+        BridgeServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let addr = server.addr();
+
+    let (st_def, _) = http_call(addr, Method::DELETE, "/v1/sessions/default", None).await;
+    assert_eq!(st_def, StatusCode::BAD_REQUEST);
+
+    let (st_used, _) = http_call(addr, Method::DELETE, "/v1/sessions/chat-used", None).await;
+    assert_eq!(st_used, StatusCode::BAD_REQUEST);
+
+    let (st_empty, body_empty) =
+        http_call(addr, Method::DELETE, "/v1/sessions/chat-empty", None).await;
+    assert_eq!(st_empty, StatusCode::OK);
+    let parsed: serde_json::Value = serde_json::from_slice(&body_empty).unwrap();
+    assert_eq!(parsed["deleted"], true);
+
+    let ids: Vec<String> = bridge
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    assert!(!ids.contains(&"chat-empty".to_string()));
+    assert!(ids.contains(&"default".to_string()));
+    assert!(ids.contains(&"chat-used".to_string()));
+
+    server.shutdown();
+}

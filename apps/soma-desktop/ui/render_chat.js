@@ -2,175 +2,7 @@
   "use strict";
 
   const UI = (window.SomaUI = window.SomaUI || {});
-  const { API, MAX_DOM_CARDS, ALLOWED_IMAGE_TYPES, state, el, $, nowTime, shortHash, showToast } = UI;
-
-  function appendInlineRich(target, text) {
-    const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*|https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])/g;
-    let lastIdx = 0;
-    let m;
-    while ((m = pattern.exec(text)) !== null) {
-      if (m.index > lastIdx) {
-        target.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
-      }
-      const token = m[0];
-      if (token.startsWith("`")) {
-        target.appendChild(el("code", { className: "rich-inline-code", text: token.slice(1, -1) }));
-      } else if (token.startsWith("**")) {
-        target.appendChild(el("strong", { text: token.slice(2, -2) }));
-      } else if (token.startsWith("*")) {
-        target.appendChild(el("em", { text: token.slice(1, -1) }));
-      } else if (token.startsWith("http://") || token.startsWith("https://")) {
-        const a = el("a", {
-          className: "rich-link",
-          text: token,
-          href: token,
-          target: "_blank",
-          rel: "noopener noreferrer",
-        });
-        target.appendChild(a);
-      } else {
-        target.appendChild(document.createTextNode(token));
-      }
-      lastIdx = pattern.lastIndex;
-    }
-    if (lastIdx < text.length) {
-      target.appendChild(document.createTextNode(text.slice(lastIdx)));
-    }
-  }
-
-  function flashCopyButton(btn, originalLabel) {
-    if (!btn) return;
-    btn.textContent = "✓ 已复制";
-    btn.classList.add("is-copied");
-    clearTimeout(btn._copyResetTimer);
-    btn._copyResetTimer = setTimeout(() => {
-      btn.textContent = originalLabel;
-      btn.classList.remove("is-copied");
-    }, 1600);
-  }
-
-  async function copyCardText(text, btn, originalLabel, toastMsg) {
-    const ok =
-      typeof UI.copyTextWithFallback === "function"
-        ? await UI.copyTextWithFallback(text)
-        : await navigator.clipboard.writeText(text).then(() => true).catch(() => false);
-    if (ok) {
-      flashCopyButton(btn, originalLabel);
-      if (toastMsg) showToast(toastMsg);
-    } else {
-      showToast("复制失败", true);
-    }
-  }
-
-  function buildCodeBlock(lang, codeText) {
-    const copyBtn = el("button", { type: "button", className: "btn btn-ghost btn-xs code-copy-btn", text: "Copy" });
-    copyBtn.addEventListener("click", () => {
-      copyCardText(codeText, copyBtn, "Copy", "已复制代码块");
-    });
-    const isDiff =
-      lang.toLowerCase() === "diff" ||
-      codeText.split("\n").some((l) => l.startsWith("@@ ") || l.startsWith("+++ ") || l.startsWith("--- "));
-    const pre = el("pre", { className: "code-block-pre" });
-    if (isDiff) {
-      for (const line of codeText.split("\n")) {
-        const cls = line.startsWith("+")
-          ? "diff-line diff-add"
-          : line.startsWith("-")
-            ? "diff-line diff-del"
-            : line.startsWith("@@")
-              ? "diff-line diff-hunk"
-              : "diff-line";
-        pre.appendChild(el("span", { className: cls, text: line }));
-      }
-    } else {
-      pre.textContent = codeText;
-    }
-    return el("div", { className: "code-block-wrap" }, [
-      el("div", { className: "code-block-head" }, [
-        el("span", { text: lang || (isDiff ? "diff" : "code") }),
-        copyBtn,
-      ]),
-      pre,
-    ]);
-  }
-
-  function renderPlainBlocks(container, text) {
-    const lines = text.split("\n");
-    let listEl = null;
-    let listTag = null;
-    const flushList = () => {
-      if (listEl) {
-        container.appendChild(listEl);
-        listEl = null;
-        listTag = null;
-      }
-    };
-
-    for (const rawLine of lines) {
-      const line = rawLine.trimEnd();
-      if (!line.trim()) {
-        flushList();
-        continue;
-      }
-      if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
-        flushList();
-        container.appendChild(el("hr", { className: "rich-hr" }));
-        continue;
-      }
-      const ulMatch = /^\s*[-*]\s+(.*)$/.exec(line);
-      if (ulMatch) {
-        if (listTag !== "ul") {
-          flushList();
-          listEl = el("ul", { className: "rich-list" });
-          listTag = "ul";
-        }
-        const li = el("li");
-        appendInlineRich(li, ulMatch[1]);
-        listEl.appendChild(li);
-        continue;
-      }
-      const olMatch = /^\s*\d+\.\s+(.*)$/.exec(line);
-      if (olMatch) {
-        if (listTag !== "ol") {
-          flushList();
-          listEl = el("ol", { className: "rich-list rich-ol" });
-          listTag = "ol";
-        }
-        const li = el("li");
-        appendInlineRich(li, olMatch[1]);
-        listEl.appendChild(li);
-        continue;
-      }
-      flushList();
-      if (line.startsWith("#")) {
-        const cleaned = line.replace(/^#+\s*/, "");
-        container.appendChild(el("div", { className: "rich-heading", text: cleaned }));
-      } else if (line.startsWith(">")) {
-        const q = el("blockquote", { className: "rich-quote" });
-        appendInlineRich(q, line.replace(/^>\s?/, ""));
-        container.appendChild(q);
-      } else {
-        const p = el("p", { className: "rich-p" });
-        appendInlineRich(p, line);
-        container.appendChild(p);
-      }
-    }
-    flushList();
-  }
-
-  function renderRichText(container, text) {
-    container.replaceChildren();
-    const raw = String(text || "");
-    const fence = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-    let last = 0;
-    let m;
-    while ((m = fence.exec(raw)) !== null) {
-      if (m.index > last) renderPlainBlocks(container, raw.slice(last, m.index));
-      container.appendChild(buildCodeBlock(m[1] || "", m[2].replace(/\n$/, "")));
-      last = fence.lastIndex;
-    }
-    if (last < raw.length) renderPlainBlocks(container, raw.slice(last));
-  }
+  const { API, MAX_DOM_CARDS, ALLOWED_IMAGE_TYPES, state, el, $, nowTime, shortHash, showToast, appendInlineRich, copyCardText, buildCodeBlock, renderPlainBlocks, renderRichText } = UI;
 
   function buildFeedActions(card, item) {
     const isAssistant = item.kind === "turn" || item.kind === "plan";
@@ -263,6 +95,19 @@
     return card;
   }
 
+  const DEFERRED_KEEP_LIVE_CARDS = 6;
+
+  function syncDeferredFeedCards(stream) {
+    if (!stream) return;
+    const cards = stream.children;
+    const total = cards.length;
+    for (let i = 0; i < total; i += 1) {
+      const card = cards[i];
+      const shouldDefer = i < total - DEFERRED_KEEP_LIVE_CARDS;
+      card.classList.toggle("is-deferred-render", shouldDefer);
+    }
+  }
+
   function appendFeed(kind, title, body, metaItems, rich, isTechLog) {
     const item = {
       kind,
@@ -286,6 +131,7 @@
       stream.removeChild(stream.firstElementChild);
       if (state.feedItems.length > MAX_DOM_CARDS) state.feedItems.shift();
     }
+    syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(kind === "user");
     UI.updateDomCap();
     return card;
@@ -376,6 +222,9 @@
     state.streamingCard = null;
     state.reasoningCard = null;
     state.toolOutputCard = null;
+    if (state.subagentFeedCards && typeof state.subagentFeedCards.clear === "function") {
+      state.subagentFeedCards.clear();
+    }
     if (typeof UI.resetTimelineState === "function") UI.resetTimelineState();
     state.hasConversation = false;
     $("event-stream").replaceChildren();
@@ -428,6 +277,7 @@
       while (stream.children.length > MAX_DOM_CARDS) {
         stream.removeChild(stream.lastElementChild);
       }
+      syncDeferredFeedCards(stream);
       UI.updateDomCap();
     } catch (err) {
       showToast(`加载历史失败: ${err.message}`, true);
@@ -503,14 +353,229 @@
     if (attached > 0) studioLabelObserversInstalled = true;
   }
 
+  function normalizeWorkspaceKey(raw) {
+    let s = String(raw || "").trim();
+    if (s.startsWith("\\\\?\\UNC\\")) s = `\\\\${s.slice(8)}`;
+    else if (s.startsWith("\\\\?\\")) s = s.slice(4);
+    s = s.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (/^[a-zA-Z]:\//.test(s) || /^[a-zA-Z]:$/.test(s)) s = s.toLowerCase();
+    return s;
+  }
+
+  function cleanWorkspaceDisplay(raw) {
+    let s = String(raw || "").trim();
+    if (s.startsWith("\\\\?\\UNC\\")) s = `\\\\${s.slice(8)}`;
+    else if (s.startsWith("\\\\?\\")) s = s.slice(4);
+    return s;
+  }
+
+  function syncPermissionUi(mode) {
+    const raw = String(mode || "safe_auto").trim();
+    if (raw !== "plan_only") {
+      state.lastNonPlanPermissionMode = raw;
+    }
+    const permZh = formatPermissionLabel(raw);
+    const topPerm = $("topbar-permission-pill-label");
+    if (topPerm) topPerm.textContent = permZh;
+    const topPermBtn = $("topbar-permission-pill");
+    if (topPermBtn) {
+      topPermBtn.title = `当前权限：${permZh}（${raw}）· 点击切换或按 Shift+Tab`;
+      topPermBtn.classList.toggle("is-plan-active", raw === "plan_only");
+    }
+    const geekPerm = $("geek-permission-pill-label");
+    if (geekPerm) geekPerm.textContent = raw;
+    document.querySelectorAll("[data-perm-mode]").forEach((btn) => {
+      const isActive = btn.dataset.permMode === raw;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+    });
+    const planChip = $("composer-plan-chip");
+    if (planChip) {
+      planChip.classList.toggle("is-hidden", raw !== "plan_only");
+    }
+    const studioInput = $("studio-input");
+    if (studioInput) {
+      studioInput.placeholder =
+        raw === "plan_only" ? "描述任务以生成只读规划方案…" : "问问 Axon Soma";
+    }
+  }
+
+  const PINNED_SESSIONS_KEY = "soma.pinnedSessions.v1";
+  const ARCHIVED_SESSIONS_KEY = "soma.archivedSessions.v1";
+  const SESSION_ALIASES_KEY = "soma.sessionAliases.v1";
+  const MAX_VISIBLE_PER_WS = 5;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function loadStringSet(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  function saveStringSet(key, set) {
+    try {
+      localStorage.setItem(key, JSON.stringify(Array.from(set)));
+    } catch {}
+  }
+
+  function loadSessionAliases() {
+    try {
+      const raw = localStorage.getItem(SESSION_ALIASES_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function setSessionAlias(sessionId, title) {
+    const aliases = loadSessionAliases();
+    const clean = String(title || "").trim();
+    if (clean) aliases[sessionId] = clean;
+    else delete aliases[sessionId];
+    try {
+      localStorage.setItem(SESSION_ALIASES_KEY, JSON.stringify(aliases));
+    } catch {}
+    renderSessions();
+  }
+
+  function togglePinSession(sessionId) {
+    const set = loadStringSet(PINNED_SESSIONS_KEY);
+    if (set.has(sessionId)) set.delete(sessionId);
+    else set.add(sessionId);
+    saveStringSet(PINNED_SESSIONS_KEY, set);
+    showToast(set.has(sessionId) ? "已置顶会话" : "已取消置顶");
+    renderSessions();
+  }
+
+  function toggleArchiveSession(sessionId) {
+    const set = loadStringSet(ARCHIVED_SESSIONS_KEY);
+    if (set.has(sessionId)) {
+      set.delete(sessionId);
+      showToast("已恢复会话");
+    } else {
+      set.add(sessionId);
+      showToast("已归档会话（可在筛选切换至「已归档」查看）");
+    }
+    saveStringSet(ARCHIVED_SESSIONS_KEY, set);
+    renderSessions();
+  }
+
+  function openSessionMorePopover(sessionId, currentTitle, anchorBtn) {
+    const pop = $("session-more-popover");
+    if (!pop) return;
+    pop.dataset.sessionId = sessionId;
+    const titleEl = $("session-more-title");
+    if (titleEl) titleEl.textContent = currentTitle || sessionId;
+    const renameIn = $("session-rename-input");
+    if (renameIn) renameIn.value = loadSessionAliases()[sessionId] || "";
+    const pinBtn = $("btn-session-more-pin");
+    if (pinBtn) {
+      const pinned = loadStringSet(PINNED_SESSIONS_KEY).has(sessionId);
+      const lbl = pinBtn.querySelector(".popover-item-label");
+      if (lbl) lbl.textContent = pinned ? "取消置顶" : "置顶会话";
+    }
+    const archBtn = $("btn-session-more-archive");
+    if (archBtn) {
+      const archived = loadStringSet(ARCHIVED_SESSIONS_KEY).has(sessionId);
+      const lbl = archBtn.querySelector(".popover-item-label");
+      if (lbl) lbl.textContent = archived ? "恢复会话" : "归档会话";
+    }
+    if (anchorBtn && typeof anchorBtn.getBoundingClientRect === "function") {
+      const r = anchorBtn.getBoundingClientRect();
+      pop.style.left = `${Math.min(window.innerWidth - 260, Math.max(12, r.left))}px`;
+      pop.style.top = `${Math.min(window.innerHeight - 230, Math.max(12, r.bottom + 4))}px`;
+    }
+    if (typeof pop.showPopover === "function") {
+      pop.showPopover();
+    }
+    if (renameIn) renameIn.focus();
+  }
+
+  function makeMiniSvg(paths, viewBox = "0 0 24 24", cls = "") {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    if (cls) svg.setAttribute("class", cls);
+    for (const def of paths) {
+      const node = document.createElementNS(SVG_NS, def.tag || "path");
+      for (const [k, v] of Object.entries(def)) {
+        if (k !== "tag") node.setAttribute(k, String(v));
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function folderIconSvg(isCurrentWs) {
+    return makeMiniSvg(
+      [{ tag: "path", d: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" }],
+      "0 0 24 24",
+      `ws-folder-icon${isCurrentWs ? " is-current-ws" : ""}`
+    );
+  }
+
+  function pinIconSvg() {
+    return makeMiniSvg([
+      { tag: "path", d: "M12 17v5" },
+      { tag: "path", d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z" },
+    ]);
+  }
+
+  function archiveIconSvg() {
+    return makeMiniSvg([
+      { tag: "rect", x: "2", y: "4", width: "20", height: "5", rx: "1" },
+      { tag: "path", d: "M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9" },
+      { tag: "line", x1: "10", y1: "13", x2: "14", y2: "13" },
+    ]);
+  }
+
+  function formatRelativeTime(tsMs, turnCount) {
+    const n = Number(tsMs || 0);
+    if (!Number.isFinite(n) || n <= 0) {
+      return turnCount > 0 ? `${turnCount}轮` : "";
+    }
+    const diffSec = Math.max(0, Math.floor((Date.now() - n) / 1000));
+    if (diffSec < 60) return "刚刚";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}分`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}时`;
+    const diffDay = Math.floor(diffHr / 24);
+    if (diffDay < 365) return `${diffDay}天`;
+    return `${Math.floor(diffDay / 365)}年`;
+  }
+
+  Object.assign(UI, {
+    setSessionAlias,
+    togglePinSession,
+    toggleArchiveSession,
+  });
+
   function renderSessions() {
     const list = $("session-list");
     if (!list) return;
     list.replaceChildren();
+
+    const pinnedSet = loadStringSet(PINNED_SESSIONS_KEY);
+    const archivedSet = loadStringSet(ARCHIVED_SESSIONS_KEY);
+    const aliases = loadSessionAliases();
+    const filterMode = state.sidebarSessionFilterMode || "active";
+    const sortMode = state.sidebarWorkspaceSort || "recent";
     const filter = (state.sessionFilter || "").trim().toLowerCase();
-    const filtered = filter
-      ? state.sessions.filter((s) => String(s.session_id || "").toLowerCase().includes(filter))
-      : state.sessions;
 
     const overviewChip = $("sessions-overview-summary");
     if (overviewChip) {
@@ -532,76 +597,339 @@
       overviewChip.textContent = parts.join(" · ");
     }
 
-    if (!filtered.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: filter ? "无匹配对话" : "暂无会话" }));
+    const activeWsKey = normalizeWorkspaceKey(state.workspaceRoot || "");
+    const groupsMap = new Map();
+    const ensureGroup = (rawWs, isPinnedWs) => {
+      const displayWs = cleanWorkspaceDisplay(rawWs || "");
+      const key = normalizeWorkspaceKey(displayWs) || "__default__";
+      let group = groupsMap.get(key);
+      if (!group) {
+        const label = displayWs
+          ? (typeof UI.workspaceBasename === "function" ? UI.workspaceBasename(displayWs) : displayWs)
+          : "当前工作区";
+        group = { key, displayWs, label, items: [], hasActive: false, isPinnedWs: Boolean(isPinnedWs) };
+        groupsMap.set(key, group);
+      } else if (isPinnedWs) {
+        group.isPinnedWs = true;
+      }
+      return group;
+    };
+
+    // 1. Seed user-added/pinned workspaces (so 0-session folders stay visible!)
+    const pinnedWsList = typeof UI.loadPinnedWorkspaces === "function" ? UI.loadPinnedWorkspaces() : [];
+    for (const pw of pinnedWsList) {
+      if (pw && pw.path) ensureGroup(pw.path, true);
+    }
+    // 2. Ensure active workspace always appears.
+    if (state.workspaceRoot) ensureGroup(state.workspaceRoot, true);
+
+    // 3. Distribute sessions into their workspace group after filterMode & search.
+    for (const s of state.sessions) {
+      const isArchived = archivedSet.has(s.session_id);
+      const isPinned = pinnedSet.has(s.session_id);
+      if (filterMode === "active" && isArchived) continue;
+      if (filterMode === "pinned" && (!isPinned || isArchived)) continue;
+      if (filterMode === "archived" && !isArchived) continue;
+
+      const displayWs = cleanWorkspaceDisplay(s.workspace_root || state.workspaceRoot || "");
+      const wsName = displayWs ? UI.workspaceBasename(displayWs) : "";
+      const alias = aliases[s.session_id] || "";
+      if (filter) {
+        const hay = [s.session_id, s.title, alias, displayWs, wsName]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(filter)) continue;
+      }
+      const group = ensureGroup(displayWs, false);
+      if (s.session_id === state.activeSessionId) group.hasActive = true;
+      group.items.push(s);
+    }
+
+    let groups = Array.from(groupsMap.values());
+    if (filter) {
+      groups = groups.filter((g) => {
+        if (g.items.length > 0) return true;
+        return `${g.label} ${g.displayWs}`.toLowerCase().includes(filter);
+      });
+    } else if (filterMode === "pinned" || filterMode === "archived") {
+      groups = groups.filter((g) => g.items.length > 0);
+    }
+
+    if (!groups.length) {
+      const msg = filter
+        ? "无匹配工作区或对话"
+        : filterMode === "pinned"
+          ? "暂无置顶会话"
+          : filterMode === "archived"
+            ? "暂无归档会话"
+            : "点击上方 + 添加本地工作区";
+      list.appendChild(el("div", { className: "empty-hint", text: msg }));
       return;
     }
-    for (const s of filtered) {
-      const active = s.session_id === state.activeSessionId;
-      const meta = UI.getSessionMeta(s.session_id);
-      if (s.permission_mode) meta.permissionMode = s.permission_mode;
-      const isRunning = Boolean(meta.running || (active && state.turnRunning));
-      const pendingApprovals = active
-        ? state.pendingApprovals.size
-        : Number(meta.pendingApprovals || 0);
-      const dotCls =
-        pendingApprovals > 0 ? "is-pending" : isRunning ? "is-busy" : "is-idle";
-      const dotLabel = pendingApprovals > 0
-        ? `待审批 ${pendingApprovals}`
-        : isRunning
-          ? "运行中"
-          : "空闲就绪";
-      const permMode = String(s.permission_mode || meta.permissionMode || "safe_auto");
-      const permZh = formatPermissionLabel(permMode);
-      const turnCount = Number(s.turn_count || 0);
-      const cacheLabel =
-        typeof meta.cacheHitRatePct === "number" && !Number.isNaN(meta.cacheHitRatePct)
-          ? `缓存 ${meta.cacheHitRatePct.toFixed(0)}%`
-          : "缓存 —";
-      const statusBadge =
-        pendingApprovals > 0
-          ? el("span", {
-              className: "badge badge-amber session-approval-badge",
-              text: `${pendingApprovals} 待审`,
-            })
-          : isRunning
-            ? el("span", {
-                className: "badge badge-cyan session-running-badge",
-                text: "运行中",
-              })
-            : null;
-      const secondaryMetaText =
-        permMode !== "safe_auto"
-          ? permZh
-          : turnCount > 0
-            ? `${turnCount} 轮`
-            : "新对话";
 
-      const btn = el(
+    groups.sort((a, b) => {
+      if (sortMode === "name") return a.label.localeCompare(b.label);
+      const aPri = activeWsKey && a.key === activeWsKey ? 0 : a.hasActive ? 1 : a.items.length > 0 ? 2 : 3;
+      const bPri = activeWsKey && b.key === activeWsKey ? 0 : b.hasActive ? 1 : b.items.length > 0 ? 2 : 3;
+      if (aPri !== bPri) return aPri - bPri;
+      return a.label.localeCompare(b.label);
+    });
+
+    const collapsedSet = state.collapsedWorkspaceGroups || (state.collapsedWorkspaceGroups = new Set());
+    const expandedSet =
+      state.expandedWorkspaceSessionGroups || (state.expandedWorkspaceSessionGroups = new Set());
+
+    for (const group of groups) {
+      const isCurrentWs = Boolean(activeWsKey && group.key === activeWsKey);
+      const isCollapsed = !filter && collapsedSet.has(group.key);
+
+      const groupWrap = el("div", {
+        className: `session-group${isCurrentWs ? " is-current-ws" : ""}${isCollapsed ? " is-collapsed" : ""}`,
+      });
+
+      const headBtn = el(
         "button",
         {
           type: "button",
-          className: `session-item${active ? " is-active" : ""}`,
-          title: `${s.session_id} · 权限：${permZh} (${permMode}) · ${turnCount} 轮 · ${cacheLabel} · ${dotLabel}`,
+          className: "session-group-header",
+          title: group.displayWs || group.label,
+          "aria-expanded": String(!isCollapsed),
         },
         [
-          el("div", { className: "session-item-top" }, [
-            el("span", {
-              className: `session-live-dot ${dotCls}`,
-              title: dotLabel,
-              "aria-hidden": statusBadge ? "true" : null,
-              "aria-label": statusBadge ? null : dotLabel,
-            }),
-            el("span", { className: "session-item-id", text: s.session_id }),
-            statusBadge,
-          ]),
-          el("div", { className: "session-item-meta" }, [
-            el("span", { className: "session-meta-single", text: secondaryMetaText }),
-          ]),
+          folderIconSvg(isCurrentWs),
+          el("span", { className: "session-group-name", text: group.label }),
         ]
       );
-      btn.addEventListener("click", () => UI.selectSession(s.session_id));
-      list.appendChild(btn);
+      headBtn.addEventListener("click", () => {
+        if (!isCurrentWs && group.displayWs && typeof UI.switchWorkspaceToPath === "function") {
+          collapsedSet.delete(group.key);
+          UI.switchWorkspaceToPath(group.displayWs, false);
+          return;
+        }
+        if (collapsedSet.has(group.key)) collapsedSet.delete(group.key);
+        else collapsedSet.add(group.key);
+        renderSessions();
+      });
+
+      const addChatBtn = el("button", {
+        type: "button",
+        className: "icon-btn icon-btn-xs ws-group-act-btn",
+        text: "+",
+        title: `在「${group.label}」新建对话`,
+        "aria-label": `在 ${group.label} 新建对话`,
+      });
+      addChatBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (typeof UI.createQuickSessionInWorkspace === "function") {
+          UI.createQuickSessionInWorkspace(group.displayWs);
+        }
+      });
+
+      const canRemoveWs = group.displayWs && (groups.length > 1) && (!isCurrentWs || group.items.length === 0);
+      const removeWsBtn = canRemoveWs
+        ? el("button", {
+            type: "button",
+            className: "icon-btn icon-btn-xs ws-group-act-btn ws-group-remove-btn",
+            text: "×",
+            title: `从工作区列表移除「${group.label}」（不删除本地文件）`,
+            "aria-label": `移除工作区 ${group.label}`,
+          })
+        : null;
+      if (removeWsBtn) {
+        removeWsBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (typeof UI.removePinnedWorkspace === "function") {
+            UI.removePinnedWorkspace(group.displayWs);
+            showToast(`已从列表移除 ${group.label}（本地文件未删除）`);
+          }
+        });
+      }
+
+      const headWrap = el("div", { className: "session-group-header-wrap" }, [
+        headBtn,
+        el("div", { className: "ws-group-hover-actions" }, [addChatBtn, removeWsBtn]),
+      ]);
+      groupWrap.appendChild(headWrap);
+
+      if (!isCollapsed && group.items.length > 0) {
+        const sortedItems = [...group.items].sort((a, b) => {
+          const ap = pinnedSet.has(a.session_id) ? 0 : 1;
+          const bp = pinnedSet.has(b.session_id) ? 0 : 1;
+          if (ap !== bp) return ap - bp;
+          const at = Number(a.updated_at_ms || a.last_activity_ms || a.created_at_ms || 0);
+          const bt = Number(b.updated_at_ms || b.last_activity_ms || b.created_at_ms || 0);
+          if (bt !== at) return bt - at;
+          return Number(b.turn_count || 0) - Number(a.turn_count || 0);
+        });
+
+        const shouldFold = !filter && sortedItems.length > MAX_VISIBLE_PER_WS && !expandedSet.has(group.key);
+        let visibleItems = sortedItems;
+        if (shouldFold) {
+          visibleItems = sortedItems.slice(0, MAX_VISIBLE_PER_WS);
+          const activeItem = sortedItems.find((x) => x.session_id === state.activeSessionId);
+          if (activeItem && !visibleItems.includes(activeItem)) {
+            visibleItems[MAX_VISIBLE_PER_WS - 1] = activeItem;
+          }
+        }
+
+        const itemsBox = el("div", { className: "session-group-items" });
+        for (const s of visibleItems) {
+          const active = s.session_id === state.activeSessionId;
+          const isPinned = pinnedSet.has(s.session_id);
+          const isArchived = archivedSet.has(s.session_id);
+          const meta = UI.getSessionMeta(s.session_id);
+          if (s.permission_mode) meta.permissionMode = s.permission_mode;
+          const isRunning = Boolean(meta.running || (active && state.turnRunning));
+          const pendingApprovals = active
+            ? state.pendingApprovals.size
+            : Number(meta.pendingApprovals || 0);
+          const dotCls =
+            pendingApprovals > 0 ? "is-pending" : isRunning ? "is-busy" : "is-idle";
+          const dotLabel = pendingApprovals > 0
+            ? `待审批 ${pendingApprovals}`
+            : isRunning
+              ? "运行中"
+              : "空闲就绪";
+          const permMode = String(s.permission_mode || meta.permissionMode || "safe_auto");
+          const permZh = formatPermissionLabel(permMode);
+          const turnCount = Number(s.turn_count || 0);
+          const primaryLabel = aliases[s.session_id] || s.title || (turnCount > 0 ? s.session_id : "新对话");
+          const relTime = formatRelativeTime(
+            s.updated_at_ms || s.last_activity_ms || s.created_at_ms || 0,
+            turnCount
+          );
+
+          const statusBadge =
+            pendingApprovals > 0
+              ? el("span", {
+                  className: "badge badge-amber session-approval-badge",
+                  text: `${pendingApprovals}待审`,
+                })
+              : isRunning
+                ? el("span", {
+                    className: "badge badge-cyan session-running-badge",
+                    text: "运行",
+                  })
+                : null;
+
+          const btn = el(
+            "button",
+            {
+              type: "button",
+              className: `session-item${active ? " is-active" : ""}${isPinned ? " is-pinned" : ""}`,
+              title: `${primaryLabel} (${s.session_id}) · 权限：${permZh} · ${turnCount} 轮 · ${dotLabel}`,
+            },
+            [
+              el("div", { className: "session-item-top" }, [
+                isRunning || pendingApprovals > 0
+                  ? el("span", {
+                      className: `session-live-dot ${dotCls}`,
+                      title: dotLabel,
+                      "aria-hidden": statusBadge ? "true" : null,
+                    })
+                  : null,
+                el("span", { className: "session-item-id", text: primaryLabel }),
+                statusBadge,
+                relTime ? el("span", { className: "session-rel-time", text: relTime }) : null,
+              ]),
+            ]
+          );
+          btn.addEventListener("click", () => UI.selectSession(s.session_id));
+
+          const moreBtn = el("button", {
+            type: "button",
+            className: "icon-btn icon-btn-xs session-act-btn",
+            text: "···",
+            title: "更多操作（重命名 / 复制 ID / 置顶 / 归档）",
+            "aria-label": `更多操作 ${primaryLabel}`,
+          });
+          moreBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            openSessionMorePopover(s.session_id, primaryLabel, moreBtn);
+          });
+
+          const archiveBtn = el(
+            "button",
+            {
+              type: "button",
+              className: "icon-btn icon-btn-xs session-act-btn",
+              title: isArchived
+                ? "恢复会话"
+                : !active && turnCount === 0 && s.session_id !== "default" && String(s.session_id).startsWith("chat-")
+                  ? "清理空会话"
+                  : "归档会话",
+              "aria-label": isArchived ? `恢复 ${primaryLabel}` : `归档 ${primaryLabel}`,
+            },
+            [archiveIconSvg()]
+          );
+          archiveBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            if (!isArchived && !active && turnCount === 0 && s.session_id !== "default" && String(s.session_id).startsWith("chat-")) {
+              try {
+                await API.deleteSession(s.session_id);
+                state.sessions = state.sessions.filter((x) => x && x.session_id !== s.session_id);
+                renderSessions();
+                showToast(`已清理空会话 ${s.session_id}`);
+                return;
+              } catch (err) {
+                showToast(`清理失败: ${err.message}`, true);
+                return;
+              }
+            }
+            toggleArchiveSession(s.session_id);
+          });
+
+          const pinBtn = el(
+            "button",
+            {
+              type: "button",
+              className: `icon-btn icon-btn-xs session-act-btn${isPinned ? " is-pinned-on" : ""}`,
+              title: isPinned ? "取消置顶" : "置顶会话",
+              "aria-label": isPinned ? `取消置顶 ${primaryLabel}` : `置顶 ${primaryLabel}`,
+            },
+            [pinIconSvg()]
+          );
+          pinBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            togglePinSession(s.session_id);
+          });
+
+          itemsBox.appendChild(
+            el("div", { className: `session-item-row${active ? " is-active-row" : ""}` }, [
+              btn,
+              el("div", { className: "session-hover-actions" }, [moreBtn, archiveBtn, pinBtn]),
+            ])
+          );
+        }
+
+        if (shouldFold) {
+          const hiddenCount = sortedItems.length - visibleItems.length;
+          const expandBtn = el("button", {
+            type: "button",
+            className: "session-group-more-btn",
+            text: `展开其余 ${hiddenCount} 个会话`,
+          });
+          expandBtn.addEventListener("click", () => {
+            expandedSet.add(group.key);
+            renderSessions();
+          });
+          itemsBox.appendChild(expandBtn);
+        } else if (!filter && sortedItems.length > MAX_VISIBLE_PER_WS && expandedSet.has(group.key)) {
+          const collapseBtn = el("button", {
+            type: "button",
+            className: "session-group-more-btn",
+            text: "收起多余会话",
+          });
+          collapseBtn.addEventListener("click", () => {
+            expandedSet.delete(group.key);
+            renderSessions();
+          });
+          itemsBox.appendChild(collapseBtn);
+        }
+        groupWrap.appendChild(itemsBox);
+      }
+      list.appendChild(groupWrap);
     }
   }
 
@@ -612,24 +940,14 @@
     const meta = UI.getSessionMeta(s.session_id);
     if (s.permission_mode) meta.permissionMode = s.permission_mode;
     const permText = String(s.permission_mode || meta.permissionMode || "safe_auto");
-    const permZh = formatPermissionLabel(permText);
-    const topPerm = $("topbar-permission-pill-label");
-    if (topPerm) topPerm.textContent = permZh;
-    const topPermBtn = $("topbar-permission-pill");
-    if (topPermBtn) {
-      topPermBtn.title = `当前权限：${permZh}（${permText}）· 点击切换或按 Shift+Tab`;
-    }
-    const geekPerm = $("geek-permission-pill-label");
-    if (geekPerm) geekPerm.textContent = permText;
-    document.querySelectorAll("[data-perm-mode]").forEach((btn) => {
-      const isActive = btn.dataset.permMode === permText;
-      btn.classList.toggle("is-active", isActive);
-      btn.setAttribute("aria-pressed", String(isActive));
-    });
+    syncPermissionUi(permText);
 
     $("pill-session-id").textContent = s.session_id;
     const stageSessionTitle = $("stage-session-title");
-    if (stageSessionTitle) stageSessionTitle.textContent = s.session_id;
+    if (stageSessionTitle) {
+      stageSessionTitle.textContent = s.title || s.session_id;
+      stageSessionTitle.title = s.title ? `${s.title} (${s.session_id})` : s.session_id;
+    }
     $("pill-model-id").textContent = s.model_id;
     $("pill-session-mode").textContent = s.mode;
     const geekPrefix = $("geek-prompt-prefix");
@@ -892,6 +1210,7 @@
     while (stream.children.length > MAX_DOM_CARDS) {
       stream.removeChild(stream.firstElementChild);
     }
+    syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(false);
     UI.updateDomCap();
   }
@@ -1014,6 +1333,7 @@
     while (stream.children.length > MAX_DOM_CARDS) {
       stream.removeChild(stream.firstElementChild);
     }
+    syncDeferredFeedCards(stream);
     UI.scrollStreamToBottom(false);
     UI.updateDomCap();
   }
@@ -1144,6 +1464,7 @@
     resetFeed,
     loadOlderRecords,
     renderSessions,
+    syncPermissionUi,
     renderHeaderAndRibbon,
     setSseIndicator,
     setTurnRunning,

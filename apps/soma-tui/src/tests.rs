@@ -98,6 +98,8 @@ fn app_state_applies_live_bridge_events_and_cycles_view_mode() {
         turn_count: 0,
         confirmed_watermark: None,
         attached_clients: Vec::new(),
+        title: None,
+        workspace_root: None,
     });
     assert_eq!(state.next_view_mode(), ViewMode::Studio);
 
@@ -155,6 +157,8 @@ fn ui_renders_header_sidebar_feed_and_compact_layout_without_panic() {
             confirmed_segment_count: 2,
         }),
         attached_clients: Vec::new(),
+        title: None,
+        workspace_root: None,
     };
     state.sessions.push(summary.clone());
     state.active_session = Some(summary);

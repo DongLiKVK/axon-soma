@@ -236,7 +236,15 @@ pub fn is_protected_api_path(path: &str) -> bool {
 #[must_use]
 pub fn max_body_bytes_for_path(path: &str) -> usize {
     match path {
-        "/desktop/heartbeat" | "/desktop/window-closed" => WINDOW_EVENT_MAX_BODY_BYTES,
+        "/desktop/heartbeat"
+        | "/desktop/window-closed"
+        | "/desktop/pick-folder"
+        | "/desktop/capture-screenshot"
+        | "/desktop/notify"
+        | "/desktop/reveal-path"
+        | "/desktop/vault/delete"
+        | "/desktop/gateway/activate"
+        | "/desktop/gateway/test" => WINDOW_EVENT_MAX_BODY_BYTES,
         "/v1/attachments" => ATTACHMENT_MAX_BODY_BYTES,
         _ => DEFAULT_MAX_BODY_BYTES,
     }
