@@ -8,6 +8,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::SomaError;
+use crate::extension_slots::{
+    ActiveUiSlotView, CAPABILITY_UI_SLOTS_V1, ExtensionUiSlotV1, collect_active_ui_slots,
+    load_enabled_state, save_enabled_state, validate_ui_slots,
+};
 pub use crate::skills_discovery::{
     DEFAULT_SKILL_BODY_ERROR_BYTES, DEFAULT_SKILL_BODY_WARN_BYTES, DEFAULT_SKILL_DESC_WARN_BYTES,
     DEFAULT_SKILLS_TOTAL_WARN_BYTES, SkillDiagnostic, SkillDiagnosticSeverity, SkillLintLimits,
@@ -26,6 +30,7 @@ pub const SUPPORTED_EXTENSION_CAPABILITIES: &[&str] = &[
     "mcp.http.v1",
     "hooks.v1",
     "hooks.v2",
+    CAPABILITY_UI_SLOTS_V1,
 ];
 
 /// Frozen Contract v1 capabilities accepted in manifests for compatibility but currently inactive.
@@ -84,6 +89,8 @@ pub struct ExtensionManifestV1 {
     pub policy_hints: Option<ExtensionPolicyHintV1>,
     #[serde(default)]
     pub theme_tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_slots: Vec<ExtensionUiSlotV1>,
 }
 
 /// Declarative skill prompt fragment provided by a v1 extension.
@@ -232,6 +239,8 @@ pub struct ExtensionRecordView {
     pub mcp_servers_count: usize,
     #[serde(default)]
     pub hooks_count: usize,
+    #[serde(default)]
+    pub ui_slots_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_runtime_status: Option<McpRuntimeStatus>,
     #[serde(default)]
@@ -258,6 +267,10 @@ pub struct ExtensionsOverview {
     pub active_routing_hints: Vec<ActiveRoutingHint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_theme_tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    pub slot_epoch: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_ui_slots: Vec<ActiveUiSlotView>,
 }
 
 /// Request payload for `POST /v1/extensions/install`.
@@ -291,6 +304,7 @@ pub struct ExtensionRegistry {
     state_path: PathBuf,
     enabled_state: BTreeMap<String, bool>,
     records: BTreeMap<String, LoadedExtension>,
+    slot_epoch: u64,
 }
 
 impl ExtensionRegistry {
@@ -304,6 +318,7 @@ impl ExtensionRegistry {
             state_path,
             enabled_state,
             records: BTreeMap::new(),
+            slot_epoch: 0,
         };
         registry.reload();
         Ok(registry)
@@ -346,6 +361,7 @@ impl ExtensionRegistry {
         }
 
         self.records = next_records;
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
         self.overview()
     }
 
@@ -362,6 +378,23 @@ impl ExtensionRegistry {
             extensions: self.records.values().map(|r| r.view.clone()).collect(),
             active_routing_hints: self.active_routing_hints(),
             active_theme_tokens: self.active_theme_tokens(),
+            slot_epoch: self.slot_epoch,
+            active_ui_slots: collect_active_ui_slots(self.records.iter().filter_map(
+                |(ext_id, loaded)| {
+                    if loaded.view.health != ExtensionHealth::Active || !loaded.view.enabled {
+                        return None;
+                    }
+                    let manifest = loaded.manifest.as_ref()?;
+                    if manifest.ui_slots.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        ext_id.as_str(),
+                        loaded.view.name.as_str(),
+                        manifest.ui_slots.as_slice(),
+                    ))
+                },
+            )),
         }
     }
 
@@ -413,6 +446,7 @@ impl ExtensionRegistry {
         loaded.view.mcp_runtime_status = Some(McpRuntimeStatus::Degraded);
         loaded.view.mcp_tools.clear();
         loaded.view.mcp_tools_count = 0;
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
         Some(loaded.view.clone())
     }
 
@@ -593,6 +627,7 @@ impl ExtensionRegistry {
         save_enabled_state(&self.state_path, &self.enabled_state)?;
         let view = loaded.view.clone();
         self.records.insert(raw_id.to_string(), loaded);
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
         Ok(view)
     }
 
@@ -629,6 +664,7 @@ impl ExtensionRegistry {
             save_enabled_state(&self.state_path, &self.enabled_state)?;
             loaded.view.enabled = false;
             loaded.view.active_scope = None;
+            self.slot_epoch = self.slot_epoch.wrapping_add(1);
             return Ok(loaded.view.clone());
         }
 
@@ -654,6 +690,7 @@ impl ExtensionRegistry {
             loaded.view.mcp_runtime_status =
                 (loaded.view.mcp_servers_count > 0).then_some(McpRuntimeStatus::Stopped);
         }
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
         Ok(loaded.view.clone())
     }
 
@@ -676,6 +713,7 @@ impl ExtensionRegistry {
         if ext_dir.exists() {
             fs::remove_dir_all(&ext_dir).map_err(|err| SomaError::Io(err.to_string()))?;
         }
+        self.slot_epoch = self.slot_epoch.wrapping_add(1);
         Ok(removed.view)
     }
 
@@ -747,54 +785,45 @@ pub fn validate_extension_id(id: &str) -> Result<(), SomaError> {
     Ok(())
 }
 
+fn bad_ext(msg: impl Into<String>) -> (ExtensionHealth, String) {
+    (ExtensionHealth::Degraded, msg.into())
+}
+
+fn incompat_ext(msg: impl Into<String>) -> (ExtensionHealth, String) {
+    (ExtensionHealth::Incompatible, msg.into())
+}
+
 /// Validates a parsed extension manifest against Contract v1 without mutating state.
 pub fn validate_manifest_v1(
     manifest: &ExtensionManifestV1,
 ) -> Result<(), (ExtensionHealth, String)> {
     if manifest.manifest_version != EXTENSION_CONTRACT_VERSION {
-        return Err((
-            ExtensionHealth::Incompatible,
-            format!(
-                "unsupported manifest_version {} (runtime supports v{})",
-                manifest.manifest_version, EXTENSION_CONTRACT_VERSION
-            ),
-        ));
+        return Err(incompat_ext(format!(
+            "unsupported manifest_version {} (runtime supports v{})",
+            manifest.manifest_version, EXTENSION_CONTRACT_VERSION
+        )));
     }
-    if let Err(err) = validate_extension_id(&manifest.id) {
-        return Err((ExtensionHealth::Degraded, err.to_string()));
-    }
+    validate_extension_id(&manifest.id).map_err(|e| bad_ext(e.to_string()))?;
     if manifest.name.trim().is_empty() {
-        return Err((
-            ExtensionHealth::Degraded,
-            "manifest field 'name' must not be empty".to_string(),
-        ));
+        return Err(bad_ext("manifest field 'name' must not be empty"));
     }
     if manifest.version.trim().is_empty() {
-        return Err((
-            ExtensionHealth::Degraded,
-            "manifest field 'version' must not be empty".to_string(),
-        ));
+        return Err(bad_ext("manifest field 'version' must not be empty"));
     }
 
     for cap in &manifest.required_capabilities {
         if FORBIDDEN_CAPABILITIES.contains(&cap.as_str()) {
-            return Err((
-                ExtensionHealth::Incompatible,
-                format!(
-                    "forbidden security-breaking capability requested: '{cap}' (extensions cannot bypass Soma invariants)"
-                ),
-            ));
+            return Err(incompat_ext(format!(
+                "forbidden security-breaking capability requested: '{cap}' (extensions cannot bypass Soma invariants)"
+            )));
         }
         if !SUPPORTED_EXTENSION_CAPABILITIES.contains(&cap.as_str())
             && !FROZEN_EXTENSION_CAPABILITIES.contains(&cap.as_str())
         {
-            return Err((
-                ExtensionHealth::Incompatible,
-                format!(
-                    "unsupported required capability: '{cap}' (supported: {})",
-                    SUPPORTED_EXTENSION_CAPABILITIES.join(", ")
-                ),
-            ));
+            return Err(incompat_ext(format!(
+                "unsupported required capability: '{cap}' (supported: {})",
+                SUPPORTED_EXTENSION_CAPABILITIES.join(", ")
+            )));
         }
     }
 
@@ -802,32 +831,27 @@ pub fn validate_manifest_v1(
     for skill in &manifest.skills {
         let skill_id = skill.id.trim();
         if skill_id.is_empty() || skill.title.trim().is_empty() {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("extension skill '{}' has empty id or title", skill.id),
-            ));
+            return Err(bad_ext(format!(
+                "extension skill '{}' has empty id or title",
+                skill.id
+            )));
         }
         if crate::skills_discovery::contains_traversal_token(skill_id) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("extension skill id '{skill_id}' contains forbidden path traversal token"),
-            ));
+            return Err(bad_ext(format!(
+                "extension skill id '{skill_id}' contains forbidden path traversal token"
+            )));
         }
         if !seen_skill_ids.insert(skill_id.to_string()) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("duplicate extension skill id '{skill_id}' in manifest"),
-            ));
+            return Err(bad_ext(format!(
+                "duplicate extension skill id '{skill_id}' in manifest"
+            )));
         }
         if skill.prompt_fragment.len() > DEFAULT_SKILL_BODY_ERROR_BYTES {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "extension skill '{skill_id}' prompt_fragment is {} bytes (hard limit: {} bytes)",
-                    skill.prompt_fragment.len(),
-                    DEFAULT_SKILL_BODY_ERROR_BYTES
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "extension skill '{skill_id}' prompt_fragment is {} bytes (hard limit: {} bytes)",
+                skill.prompt_fragment.len(),
+                DEFAULT_SKILL_BODY_ERROR_BYTES
+            )));
         }
     }
 
@@ -836,46 +860,37 @@ pub fn validate_manifest_v1(
         let srv_name = server.name.trim();
         let cmd = server.command.trim();
         if srv_name.is_empty() || cmd.is_empty() {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("MCP server '{}' has empty name or command", server.name),
-            ));
+            return Err(bad_ext(format!(
+                "MCP server '{}' has empty name or command",
+                server.name
+            )));
         }
         if srv_name
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
         {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "MCP server '{}' name must not contain whitespace or control characters",
-                    server.name
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "MCP server '{}' name must not contain whitespace or control characters",
+                server.name
+            )));
         }
         if !seen_servers.insert(srv_name.to_string()) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("duplicate MCP server name '{}' in manifest", server.name),
-            ));
+            return Err(bad_ext(format!(
+                "duplicate MCP server name '{}' in manifest",
+                server.name
+            )));
         }
         if cmd.chars().any(|c| SHELL_METACHARS.contains(&c)) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "MCP server '{}' command contains forbidden shell metacharacters",
-                    server.name
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "MCP server '{}' command contains forbidden shell metacharacters",
+                server.name
+            )));
         }
         if server.args.iter().any(|arg| arg.contains('\0')) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "MCP server '{}' arguments must not contain NUL bytes",
-                    server.name
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "MCP server '{}' arguments must not contain NUL bytes",
+                server.name
+            )));
         }
     }
 
@@ -883,81 +898,67 @@ pub fn validate_manifest_v1(
         let srv_name = http_srv.name.trim();
         let url_str = http_srv.url.trim();
         if srv_name.is_empty() || url_str.is_empty() {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("HTTP MCP server '{}' has empty name or url", http_srv.name),
-            ));
+            return Err(bad_ext(format!(
+                "HTTP MCP server '{}' has empty name or url",
+                http_srv.name
+            )));
         }
         if !seen_servers.insert(srv_name.to_string()) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("duplicate MCP server name '{}' in manifest", http_srv.name),
-            ));
+            return Err(bad_ext(format!(
+                "duplicate MCP server name '{}' in manifest",
+                http_srv.name
+            )));
         }
         if let Some(env_name) = http_srv.auth_env.as_deref()
             && let Err(err) = crate::config::validate_api_key_env_name(env_name)
         {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "HTTP MCP server '{}' has invalid auth_env: {err}",
-                    http_srv.name
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "HTTP MCP server '{}' has invalid auth_env: {err}",
+                http_srv.name
+            )));
         }
         if !(url_str.starts_with("http://") || url_str.starts_with("https://")) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!(
-                    "HTTP MCP server '{}' url must use http:// or https://",
-                    http_srv.name
-                ),
-            ));
+            return Err(bad_ext(format!(
+                "HTTP MCP server '{}' url must use http:// or https://",
+                http_srv.name
+            )));
         }
     }
 
     for (idx, hook) in manifest.hooks.iter().enumerate() {
         let cmd = hook.command.trim();
         if cmd.is_empty() {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("hook #{idx} has empty command"),
-            ));
+            return Err(bad_ext(format!("hook #{idx} has empty command")));
         }
         if cmd.contains('\0') || cmd.chars().any(|c| SHELL_METACHARS.contains(&c)) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("hook #{idx} command contains forbidden shell metacharacters or NUL byte"),
-            ));
+            return Err(bad_ext(format!(
+                "hook #{idx} command contains forbidden shell metacharacters or NUL byte"
+            )));
         }
         if hook.args.iter().any(|arg| arg.contains('\0')) {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("hook #{idx} arguments must not contain NUL bytes"),
-            ));
+            return Err(bad_ext(format!(
+                "hook #{idx} arguments must not contain NUL bytes"
+            )));
         }
         if let Some(pattern) = &hook.tool_pattern
             && pattern.contains('\0')
         {
-            return Err((
-                ExtensionHealth::Degraded,
-                format!("hook #{idx} tool_pattern must not contain NUL bytes"),
-            ));
+            return Err(bad_ext(format!(
+                "hook #{idx} tool_pattern must not contain NUL bytes"
+            )));
         }
         for env_key in &hook.env_keys {
             let trimmed = env_key.trim();
             if crate::mcp_runtime::is_sensitive_env_key(trimmed) {
-                return Err((
-                    ExtensionHealth::Degraded,
-                    format!("hook #{idx} requests forbidden sensitive env key '{trimmed}'"),
-                ));
+                return Err(bad_ext(format!(
+                    "hook #{idx} requests forbidden sensitive env key '{trimmed}'"
+                )));
             }
         }
     }
 
-    if let Err(diag) = validate_theme_tokens(&manifest.theme_tokens) {
-        return Err((ExtensionHealth::Degraded, diag));
-    }
+    validate_theme_tokens(&manifest.theme_tokens).map_err(bad_ext)?;
+    validate_ui_slots(&manifest.ui_slots)?;
 
     Ok(())
 }
@@ -1210,6 +1211,39 @@ fn split_top_level_comma(input: &str) -> Option<(&str, &str)> {
     Some((&input[..idx], &input[idx + 1..]))
 }
 
+fn build_manifest_view(
+    manifest: &ExtensionManifestV1,
+    enabled: bool,
+    health: ExtensionHealth,
+    mcp_runtime_status: Option<McpRuntimeStatus>,
+    theme_tokens: BTreeMap<String, String>,
+    active_scope: Option<ExtensionScope>,
+    diagnostic: Option<String>,
+    source_dir: String,
+) -> ExtensionRecordView {
+    ExtensionRecordView {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        manifest_version: Some(manifest.manifest_version),
+        enabled,
+        health,
+        required_capabilities: manifest.required_capabilities.clone(),
+        skills_count: manifest.skills.len(),
+        mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
+        hooks_count: manifest.hooks.len(),
+        ui_slots_count: manifest.ui_slots.len(),
+        mcp_runtime_status,
+        mcp_tools_count: 0,
+        mcp_tools: Vec::new(),
+        theme_tokens,
+        active_scope,
+        diagnostic,
+        source_dir,
+    }
+}
+
 fn load_single_extension(
     ext_dir: &Path,
     fallback_id: &str,
@@ -1241,58 +1275,39 @@ fn load_single_extension(
     };
 
     if manifest.manifest_version != EXTENSION_CONTRACT_VERSION {
+        let diag = format!(
+            "unsupported manifest_version {} (runtime supports v{})",
+            manifest.manifest_version, EXTENSION_CONTRACT_VERSION
+        );
+        let rt = (!manifest.mcp_servers.is_empty()).then_some(McpRuntimeStatus::Stopped);
         return LoadedExtension {
-            view: ExtensionRecordView {
-                id: manifest.id.clone(),
-                name: manifest.name.clone(),
-                version: manifest.version.clone(),
-                description: manifest.description.clone(),
-                manifest_version: Some(manifest.manifest_version),
-                enabled: false,
-                health: ExtensionHealth::Incompatible,
-                required_capabilities: manifest.required_capabilities.clone(),
-                skills_count: manifest.skills.len(),
-                mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
-                hooks_count: manifest.hooks.len(),
-                mcp_runtime_status: (!manifest.mcp_servers.is_empty())
-                    .then_some(McpRuntimeStatus::Stopped),
-                mcp_tools_count: 0,
-                mcp_tools: Vec::new(),
-                theme_tokens: BTreeMap::new(),
-                active_scope: None,
-                diagnostic: Some(format!(
-                    "unsupported manifest_version {} (runtime supports v{})",
-                    manifest.manifest_version, EXTENSION_CONTRACT_VERSION
-                )),
+            view: build_manifest_view(
+                &manifest,
+                false,
+                ExtensionHealth::Incompatible,
+                rt,
+                BTreeMap::new(),
+                None,
+                Some(diag),
                 source_dir,
-            },
+            ),
             manifest: None,
         };
     }
 
     if let Err((health, diag)) = validate_manifest_v1(&manifest) {
+        let rt = (!manifest.mcp_servers.is_empty()).then_some(McpRuntimeStatus::Degraded);
         return LoadedExtension {
-            view: ExtensionRecordView {
-                id: manifest.id.clone(),
-                name: manifest.name.clone(),
-                version: manifest.version.clone(),
-                description: manifest.description.clone(),
-                manifest_version: Some(manifest.manifest_version),
-                enabled: false,
+            view: build_manifest_view(
+                &manifest,
+                false,
                 health,
-                required_capabilities: manifest.required_capabilities.clone(),
-                skills_count: manifest.skills.len(),
-                mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
-                hooks_count: manifest.hooks.len(),
-                mcp_runtime_status: (!manifest.mcp_servers.is_empty())
-                    .then_some(McpRuntimeStatus::Degraded),
-                mcp_tools_count: 0,
-                mcp_tools: Vec::new(),
-                theme_tokens: BTreeMap::new(),
-                active_scope: None,
-                diagnostic: Some(diag),
+                rt,
+                BTreeMap::new(),
+                None,
+                Some(diag),
                 source_dir,
-            },
+            ),
             manifest: None,
         };
     }
@@ -1311,31 +1326,20 @@ fn load_single_extension(
     } else {
         (ExtensionHealth::Disabled, None)
     };
-    let mcp_runtime_status =
-        (!manifest.mcp_servers.is_empty()).then_some(McpRuntimeStatus::Stopped);
+    let rt = (!manifest.mcp_servers.is_empty()).then_some(McpRuntimeStatus::Stopped);
     let theme_tokens = manifest.theme_tokens.clone();
-
+    let view = build_manifest_view(
+        &manifest,
+        enabled,
+        health,
+        rt,
+        theme_tokens,
+        active_scope,
+        None,
+        source_dir,
+    );
     LoadedExtension {
-        view: ExtensionRecordView {
-            id: manifest.id.clone(),
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            description: manifest.description.clone(),
-            manifest_version: Some(manifest.manifest_version),
-            enabled,
-            health,
-            required_capabilities: manifest.required_capabilities.clone(),
-            skills_count: manifest.skills.len(),
-            mcp_servers_count: manifest.mcp_servers.len() + manifest.http_mcp_servers.len(),
-            hooks_count: manifest.hooks.len(),
-            mcp_runtime_status,
-            mcp_tools_count: 0,
-            mcp_tools: Vec::new(),
-            theme_tokens,
-            active_scope,
-            diagnostic: None,
-            source_dir,
-        },
+        view,
         manifest: Some(manifest),
     }
 }
@@ -1354,6 +1358,7 @@ fn degraded_record(id: &str, source_dir: String, diagnostic: String) -> LoadedEx
             skills_count: 0,
             mcp_servers_count: 0,
             hooks_count: 0,
+            ui_slots_count: 0,
             mcp_runtime_status: None,
             mcp_tools_count: 0,
             mcp_tools: Vec::new(),
@@ -1364,17 +1369,4 @@ fn degraded_record(id: &str, source_dir: String, diagnostic: String) -> LoadedEx
         },
         manifest: None,
     }
-}
-
-fn load_enabled_state(path: &Path) -> BTreeMap<String, bool> {
-    let Ok(bytes) = fs::read(path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
-
-fn save_enabled_state(path: &Path, state: &BTreeMap<String, bool>) -> Result<(), SomaError> {
-    let bytes = serde_json::to_vec_pretty(state)
-        .map_err(|err| SomaError::Serialization(err.to_string()))?;
-    fs::write(path, bytes).map_err(|err| SomaError::Io(err.to_string()))
 }

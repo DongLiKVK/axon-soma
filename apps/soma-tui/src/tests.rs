@@ -801,6 +801,7 @@ fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
                 skills_count: 1,
                 mcp_servers_count: 0,
                 hooks_count: 0,
+                ui_slots_count: 0,
                 mcp_runtime_status: None,
                 mcp_tools_count: 0,
                 mcp_tools: vec![],
@@ -821,6 +822,7 @@ fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
                 skills_count: 0,
                 mcp_servers_count: 1,
                 hooks_count: 0,
+                ui_slots_count: 0,
                 mcp_runtime_status: Some(soma_core::McpRuntimeStatus::Degraded),
                 mcp_tools_count: 0,
                 mcp_tools: vec![],
@@ -832,6 +834,8 @@ fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
         ],
         active_routing_hints: vec![],
         active_theme_tokens: Default::default(),
+        slot_epoch: 0,
+        active_ui_slots: vec![],
     };
 
     let report =
@@ -896,6 +900,7 @@ fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
                 skills_count: 1,
                 mcp_servers_count: 1,
                 hooks_count: 0,
+                ui_slots_count: 0,
                 mcp_runtime_status: Some(soma_core::McpRuntimeStatus::Running),
                 mcp_tools_count: 2,
                 mcp_tools: vec![],
@@ -916,6 +921,7 @@ fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
                 skills_count: 0,
                 mcp_servers_count: 0,
                 hooks_count: 0,
+                ui_slots_count: 0,
                 mcp_runtime_status: None,
                 mcp_tools_count: 0,
                 mcp_tools: vec![],
@@ -927,6 +933,8 @@ fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
         ],
         active_routing_hints: vec![],
         active_theme_tokens: Default::default(),
+        slot_epoch: 0,
+        active_ui_slots: vec![],
     });
     assert!(!state.extensions_dirty);
 

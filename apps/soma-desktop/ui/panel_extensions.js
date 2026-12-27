@@ -70,6 +70,7 @@
       UI.applyExtensionThemeTokens();
 
       const items = Array.isArray(ov.extensions) ? ov.extensions : [];
+      if (typeof UI.renderExtensionSlots === "function") UI.renderExtensionSlots(ov);
       list.replaceChildren();
       if (state.activeRoutingHints.length) {
         const hintLines = state.activeRoutingHints.map((h) => {
@@ -116,9 +117,10 @@
         if (ext.description) {
           cardChildren.push(el("div", { className: "ext-desc", text: ext.description }));
         }
+        const slotsCount = Number(ext.ui_slots_count || 0);
         const metaLine = hasMcp
-          ? `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count} · tools=${mcpToolsCount}`
-          : `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count}`;
+          ? `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count} · tools=${mcpToolsCount} · slots=${slotsCount}`
+          : `id=${ext.id} · v${ext.manifest_version ?? "?"} · skills=${ext.skills_count} · mcp=${ext.mcp_servers_count} · slots=${slotsCount}`;
         cardChildren.push(el("div", { className: "ext-desc mono", text: metaLine }));
         if (caps.length) {
           cardChildren.push(

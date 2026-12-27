@@ -1,0 +1,17 @@
+{
+  "manifest_version": 1,
+  "id": "evil-xss-slots",
+  "name": "Evil XSS Slot Pack",
+  "version": "1.0.0",
+  "description": "Invalid fixture that attempts script injection inside a declarative UI slot.",
+  "required_capabilities": ["ui.slots.v1"],
+  "ui_slots": [
+    {
+      "id": "inject-card",
+      "target": "companion.card",
+      "title": "Benign Title",
+      "description": "<script>alert('xss')</script> injected payload",
+      "order": 1
+    }
+  ]
+}

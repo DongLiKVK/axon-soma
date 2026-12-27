@@ -1,0 +1,70 @@
+{
+  "manifest_version": 1,
+  "id": "review-workbench-slots",
+  "name": "Review Workbench Slots",
+  "version": "1.1.0",
+  "description": "Valid Contract v1.1 fixture declaring all three declarative UI slot targets plus future fields.",
+  "required_capabilities": ["skills.v1", "ui.slots.v1"],
+  "skills": [
+    {
+      "id": "check-invariants",
+      "title": "Check Invariants",
+      "prompt_fragment": "Verify error invariants and boundary checks before suggesting changes.",
+      "trigger_hint": "reviewing patches"
+    }
+  ],
+  "ui_slots": [
+    {
+      "id": "quick-review",
+      "target": "composer.action",
+      "title": "Quick Review",
+      "description": "Insert a structured code review prompt into the composer.",
+      "order": 10,
+      "composer_template": "Please review the current diff for regressions and edge cases.",
+      "slash_command": "/quick-review",
+      "badge": "v1.1",
+      "future_slot_hint": "toolbar"
+    },
+    {
+      "id": "review-summary-card",
+      "target": "companion.card",
+      "title": "Review Guidelines",
+      "description": "Read-only summary shown in the companion plugins pane.",
+      "order": 20,
+      "badge": "RO",
+      "items": [
+        { "label": "Policy", "value": "Additive-only schema" },
+        { "label": "Mode", "value": "Read-only advisory" }
+      ]
+    },
+    {
+      "id": "review-prefs",
+      "target": "settings.section",
+      "title": "Review Preferences",
+      "description": "Local UI preferences persisted under localStorage.",
+      "order": 30,
+      "fields": [
+        {
+          "key": "focus_area",
+          "label": "Focus Area",
+          "kind": "text",
+          "default_value": "correctness"
+        },
+        {
+          "key": "strict_checks",
+          "label": "Strict Checks",
+          "kind": "toggle",
+          "default_value": "true"
+        },
+        {
+          "key": "verbosity",
+          "label": "Verbosity",
+          "kind": "select",
+          "default_value": "concise",
+          "options": ["concise", "balanced", "detailed"]
+        }
+      ]
+    }
+  ],
+  "future_extension_field": { "contract_preview": "v1.2" }
+}

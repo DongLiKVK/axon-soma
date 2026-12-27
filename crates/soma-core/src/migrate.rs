@@ -303,8 +303,7 @@ pub fn migrate_from_claude(
             name: "Migrated Claude Code MCP Servers".to_string(),
             version: "0.1.0".to_string(),
             description:
-                "Imported read-only from Claude Code settings/.mcp.json without raw secrets."
-                    .to_string(),
+                "Imported read-only from Claude Code settings/.mcp.json without raw secrets.".into(),
             required_capabilities,
             skills: Vec::new(),
             mcp_servers: stdio_mcps.into_values().collect(),
@@ -312,6 +311,7 @@ pub fn migrate_from_claude(
             hooks: Vec::new(),
             policy_hints: None,
             theme_tokens: BTreeMap::new(),
+            ui_slots: Vec::new(),
         };
         let ext_base = opts.target_data_dir.as_deref().map_or_else(
             || opts.target_workspace.join(".soma").join("extensions"),

@@ -392,6 +392,7 @@ fn extension_manifest_linter_flags_duplicate_skills_traversal_and_prompt_bloat()
         hooks: Vec::new(),
         policy_hints: None,
         theme_tokens: BTreeMap::new(),
+        ui_slots: Vec::new(),
     };
 
     let limits = SkillLintLimits {

@@ -1186,3 +1186,164 @@
   width: 100%;
 }
 
+
+/* ============================================================================
+   W3-C: Declarative Extension UI Slots (ui.slots.v1)
+   ============================================================================ */
+
+.composer-ext-slots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.composer-ext-slots:empty,
+.companion-ext-slots:empty,
+.settings-ext-slots:empty {
+  display: none;
+}
+
+.ext-slot-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ext-slot-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+}
+
+.ext-slot-badge {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-rail);
+  color: var(--ink-dim);
+}
+
+.companion-ext-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ext-slot-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ext-slot-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ext-slot-card-title,
+.ext-slot-section-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ext-slot-card-source {
+  font-size: 10.5px;
+  color: var(--ink-dim);
+}
+
+.ext-slot-card-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.ext-slot-kv-list {
+  margin: 4px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ext-slot-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.ext-slot-kv-label {
+  color: var(--ink-dim);
+}
+
+.ext-slot-kv-value {
+  margin: 0;
+  color: var(--ink);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.settings-ext-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+}
+
+.ext-slot-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-slot-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ext-slot-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ext-slot-field-label {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.ext-slot-input,
+.ext-slot-select {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--ink);
+  font-size: 12px;
+}

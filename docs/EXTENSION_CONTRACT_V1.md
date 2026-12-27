@@ -90,3 +90,25 @@
   }
 }
 ```
+
+## Contract v1.1 增量能力：`ui.slots.v1`
+
+> 纯数据、声明式、零任意 HTML/JS 注入的桌面 UI 扩展槽位（Additive-Only，向后兼容全部 Contract v1 清单）。
+
+- **能力标识**：`ui.slots.v1`（已加入 `SUPPORTED_EXTENSION_CAPABILITIES`）。
+- **挂载目标**（`UiSlotTarget`）：
+  - `composer.action` → `#composer-ext-slots`：点击将 `composer_template` 或 `slash_command` 插入 `#studio-input` 并聚焦。
+  - `companion.card` → `#companion-ext-slots`：只读卡片，展示标题、可选徽标、描述与最多 `8` 行键值信息（`items`）。
+  - `settings.section` → `#settings-ext-slots`：声明式设置表单，支持 `text` / `toggle` / `select` 三种控件，前端按 `localStorage["soma.ext.settings.<ext_id>"]` 持久化。
+- **数量与字节上限**：
+  - 单扩展 `ui_slots <= 12`、`items <= 8`、`fields <= 16`。
+  - `title` / `badge` / `label` / `options[]` `<= 120 B`；`description` / `value` / `default_value` `<= 320 B`；`composer_template <= 1024 B`。
+- **校验与单点隔离**：
+  - 禁止空/重复/保留 ID（`core`、`system`、`soma`、`internal`、`..`），仅允许 ASCII `[a-z0-9-_]`（`<= 64 B`）。
+  - `slash_command` 须匹配 `/[a-z0-9-_]+`；`select` 字段 `options` 不得为空；设置字段 `key` 在单槽内唯一。
+  - 拒绝 NUL 字节及 XSS/脚本注入片段（`<script`、`</script`、`javascript:`、`vbscript:`、`data:text/html`、`onerror=`、`onload=`、`onclick=`、`<iframe`、`<svg`）。违规清单仅隔离为 `degraded`。
+- **投影与幂等刷新**：
+  - `ExtensionRecordView.ui_slots_count` 返回清单声明槽位数。
+  - `ExtensionsOverview.slot_epoch` 在 `reload` / `install` / `toggle` / `remove` / `mark_runtime_degraded` 时单调递增。
+  - `ExtensionsOverview.active_ui_slots` 仅包含健康且已启用的扩展槽位，按 `(slot.order, extension_id, slot.id)` 确定性排序。
+  - 桌面端 `extension_slots.js` 仅使用纯 DOM API 渲染（零 `innerHTML`、零外部 CDN），并按 `slot_epoch` 幂等跳过重复重绘。
