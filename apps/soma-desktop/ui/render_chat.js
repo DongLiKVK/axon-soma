@@ -62,13 +62,46 @@
     return el("div", { className: "feed-actions studio-only" }, buttons);
   }
 
+  const LARGE_CARD_COLLAPSE_CHARS = 4000;
+  const LARGE_CARD_PREVIEW_CHARS = 1200;
+
+  function makeCollapsedPreviewText(rawBody) {
+    let cutoff = LARGE_CARD_PREVIEW_CHARS;
+    const nl = rawBody.lastIndexOf("\n", LARGE_CARD_PREVIEW_CHARS);
+    if (nl >= Math.floor(LARGE_CARD_PREVIEW_CHARS * 0.5)) {
+      cutoff = nl;
+    }
+    let preview = rawBody.slice(0, cutoff);
+    const fenceMatches = preview.match(/```/g);
+    if (fenceMatches && fenceMatches.length % 2 === 1) {
+      preview += "\n```";
+    }
+    return preview;
+  }
+
   function buildFeedCard(item) {
     const metaItems = item.metaItems || [];
+    const rawBody = String(item.body || "");
     const bodyNode = el("div", { className: "feed-body" });
     if (item.rich !== false && state.viewMode !== "geek_tui") {
-      renderRichText(bodyNode, item.body);
+      if (rawBody.length > LARGE_CARD_COLLAPSE_CHARS) {
+        renderRichText(bodyNode, makeCollapsedPreviewText(rawBody));
+        const expandBtn = el("button", {
+          type: "button",
+          className: "feed-expand-full-btn",
+          text: `展开完整内容（共 ${rawBody.length} 字符）`,
+        });
+        expandBtn.addEventListener("click", () => {
+          bodyNode.replaceChildren();
+          renderRichText(bodyNode, rawBody);
+          expandBtn.remove();
+        });
+        bodyNode.appendChild(expandBtn);
+      } else {
+        renderRichText(bodyNode, rawBody);
+      }
     } else {
-      bodyNode.textContent = String(item.body || "");
+      bodyNode.textContent = rawBody;
     }
     const techNode = metaItems.length
       ? el("details", { className: "tech-details" }, [
@@ -89,7 +122,7 @@
       bodyNode,
       techNode,
     ]);
-    card.dataset.rawText = String(item.body || "");
+    card.dataset.rawText = rawBody;
     card._feedItem = {
       kind: item.kind,
       title: item.title,

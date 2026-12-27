@@ -1226,3 +1226,20 @@ html[data-mode="geek_tui"] .older-turns-btn {
   font-family: var(--font-mono);
   font-size: 11px;
 }
+
+.feed-expand-full-btn {
+  margin-top: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.feed-expand-full-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--accent-border, var(--border-strong));
+}
