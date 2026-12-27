@@ -587,6 +587,15 @@
 
     candidateFetchedModels = normalizeModelList(prov.models, prov.default_model);
     enabledDraftModels = new Set(candidateFetchedModels);
+    ensureAdvancedModelProfileFields();
+    const profKey = `${String(prov.provider_id || "").trim()}|${String(prov.default_model || "").trim()}`.toLowerCase();
+    const prof = loadModelProfilesMap()[profKey] || {};
+    if ($("gw-reasoning-effort")) $("gw-reasoning-effort").value = prof.reasoning_effort || "";
+    if ($("gw-context-window")) $("gw-context-window").value = prof.context_window_tokens ? String(prof.context_window_tokens) : "";
+    if ($("gw-extra-headers")) {
+      const hdrs = prof.extra_headers && typeof prof.extra_headers === "object" ? prof.extra_headers : {};
+      $("gw-extra-headers").value = Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join("\n");
+    }
     setEndpointFixSuggestion("");
     syncGatewayStorageUi();
     syncVaultKeyHint();
@@ -602,6 +611,10 @@
     if ($("gw-model")) $("gw-model").value = "";
     if ($("gw-api-key")) $("gw-api-key").value = "";
     if ($("gw-api-key-env")) $("gw-api-key-env").value = "";
+    ensureAdvancedModelProfileFields();
+    if ($("gw-reasoning-effort")) $("gw-reasoning-effort").value = "";
+    if ($("gw-context-window")) $("gw-context-window").value = "";
+    if ($("gw-extra-headers")) $("gw-extra-headers").value = "";
     candidateFetchedModels = [];
     enabledDraftModels = new Set();
     setEndpointFixSuggestion("");
@@ -1103,6 +1116,7 @@
   function openGatewayDialog(opts) {
     UI.closeSettingsPopover();
     hideModelQuickPopover();
+    ensureAdvancedModelProfileFields();
     const banner = $("gw-onboarding-banner");
     const fromFirst = Boolean(opts && opts.fromFirstMessage);
     if (banner) banner.classList.toggle("is-hidden", !fromFirst);
@@ -1420,6 +1434,7 @@
   }
 
   function bindGatewayDrawerEvents() {
+    ensureAdvancedModelProfileFields();
     const gatewayDialog = $("gateway-dialog");
     const closeGatewayBtn = $("btn-close-gateway-dialog");
     if (closeGatewayBtn && gatewayDialog) {
@@ -1605,6 +1620,17 @@
           const defaultModel = $("gw-model").value.trim();
           const apiFormat = $("gw-api-format").value;
           const hasVault = hasVaultKeyForProvider(providerId);
+          const extraHdrRaw = $("gw-extra-headers") ? $("gw-extra-headers").value : "";
+          const hdrParsed = parseExtraHeadersText(extraHdrRaw);
+          if (hdrParsed.error) {
+            throw new Error(hdrParsed.error);
+          }
+          const reasoningEffort = $("gw-reasoning-effort") ? $("gw-reasoning-effort").value.trim() : "";
+          const ctxRaw = $("gw-context-window") ? $("gw-context-window").value.trim() : "";
+          const ctxTokens = ctxRaw ? Number(ctxRaw) : null;
+          if (ctxRaw && (!Number.isFinite(ctxTokens) || ctxTokens < 1)) {
+            throw new Error("上下文窗口 Tokens 必须为正整数");
+          }
 
           const res = await API.activateDesktopGateway({
             api_format: apiFormat,
@@ -1670,6 +1696,11 @@
             apiKey || ""
           );
           rememberLastActiveModel(savedProv, defaultModel);
+          saveModelProfileLocal(providerId, defaultModel, {
+            reasoning_effort: reasoningEffort || null,
+            context_window_tokens: ctxTokens ? Math.floor(ctxTokens) : null,
+            extra_headers: hdrParsed.headers || {},
+          });
 
           $("gw-api-key").value = "";
           const keyInput = $("gw-api-key");
@@ -1786,6 +1817,100 @@
     }
   }
 
+  const FORBIDDEN_EXTRA_HEADERS = new Set([
+    "authorization",
+    "host",
+    "content-length",
+    "cookie",
+    "transfer-encoding",
+    "x-api-key",
+    "x-goog-api-key",
+  ]);
+  const MODEL_PROFILE_STORAGE_KEY = "soma.modelProfiles.v1";
+
+  function loadModelProfilesMap() {
+    try {
+      const raw = localStorage.getItem(MODEL_PROFILE_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveModelProfileLocal(providerId, modelId, profile) {
+    const key = `${String(providerId || "").trim()}|${String(modelId || "").trim()}`.toLowerCase();
+    if (!key || key === "|") return;
+    const map = loadModelProfilesMap();
+    map[key] = profile;
+    try {
+      localStorage.setItem(MODEL_PROFILE_STORAGE_KEY, JSON.stringify(map));
+    } catch {}
+  }
+
+  function parseExtraHeadersText(raw) {
+    const headers = {};
+    const lines = String(raw || "").split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const idx = trimmed.indexOf(":");
+      if (idx <= 0) {
+        return { error: `无效 Header 行（需要 Key: Value）：${trimmed}` };
+      }
+      const name = trimmed.slice(0, idx).trim();
+      const val = trimmed.slice(idx + 1).trim();
+      if (FORBIDDEN_EXTRA_HEADERS.has(name.toLowerCase())) {
+        return { error: `禁止覆盖敏感 Header：${name}` };
+      }
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+        return { error: `无效 Header 名称：${name}` };
+      }
+      headers[name] = val;
+    }
+    return { headers };
+  }
+
+  function ensureAdvancedModelProfileFields() {
+    const form = $("gateway-config-form") || $("gateway-form");
+    if (!form || $("gw-adv-model-profile")) return;
+    const anchor = form.querySelector(".form-actions") || $("btn-gw-save")?.parentElement;
+    const details = el("details", { id: "gw-adv-model-profile", className: "ws-fold-details" }, [
+      el("summary", { text: "高级模型画像（推理强度 / 上下文窗口 / 自定义 Header）" }),
+      el("label", { className: "field-label", for: "gw-reasoning-effort", text: "默认推理强度" }),
+      el("select", { id: "gw-reasoning-effort", "aria-label": "默认推理强度" }, [
+        el("option", { value: "", text: "自动（模型默认）" }),
+        el("option", { value: "none", text: "关闭 (none)" }),
+        el("option", { value: "low", text: "Low" }),
+        el("option", { value: "medium", text: "Medium" }),
+        el("option", { value: "high", text: "High" }),
+        el("option", { value: "xhigh", text: "XHigh" }),
+      ]),
+      el("label", { className: "field-label", for: "gw-context-window", text: "上下文窗口 Tokens（可选）" }),
+      el("input", {
+        type: "number",
+        id: "gw-context-window",
+        min: "1024",
+        step: "1024",
+        placeholder: "例如：128000",
+        "aria-label": "上下文窗口 Tokens",
+      }),
+      el("label", { className: "field-label", for: "gw-extra-headers", text: "自定义 Header（每行 Key: Value）" }),
+      el("textarea", {
+        id: "gw-extra-headers",
+        className: "mono",
+        rows: "3",
+        placeholder: "X-Title: Axon Soma",
+        "aria-label": "自定义 Header",
+      }),
+    ]);
+    if (anchor && anchor.parentNode === form) {
+      form.insertBefore(details, anchor);
+    } else {
+      form.appendChild(details);
+    }
+  }
+
   Object.assign(UI, {
     GATEWAY_PRESETS,
     isLocalNoAuthEndpoint,
@@ -1805,5 +1930,9 @@
     refreshGatewayStatus,
     runOpenNativeTui,
     bindGatewayDrawerEvents,
+    parseExtraHeadersText,
+    ensureAdvancedModelProfileFields,
+    loadModelProfilesMap,
+    saveModelProfileLocal,
   });
 })();

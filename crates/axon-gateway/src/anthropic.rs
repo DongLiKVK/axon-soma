@@ -1,5 +1,5 @@
+use axon_protocol::context_meter::ReasoningEffortLevel;
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
 use std::time::Duration;
 
 use axon_cache::{CacheBreakpointPolicy, canonicalize_segment, plan_cache_breakpoints};
@@ -7,8 +7,10 @@ use axon_protocol::{
     CanonicalSegment, GatewayRequest, GatewayResponse, SegmentKind, ToolAccessMode,
     ToolCallRequest, ToolSchema,
 };
-use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
-use http::{Method, Request};
+use http::{
+    Method, Request,
+    header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue},
+};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use serde::Serialize;
@@ -61,8 +63,8 @@ struct AnthropicImageSource {
     data: String,
 }
 
-impl fmt::Debug for AnthropicImageSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for AnthropicImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnthropicImageSource")
             .field("kind", &self.kind)
             .field("media_type", &self.media_type)
@@ -174,8 +176,6 @@ struct AnthropicAccum {
 }
 
 impl GatewayClient {
-    /// Streams an Anthropic Messages API (`POST .../v1/messages`) SSE response,
-    /// invoking `on_event` for each text or thinking delta.
     pub async fn send_anthropic_messages_stream<F>(
         &self,
         req: &GatewayRequest,
@@ -188,8 +188,7 @@ impl GatewayClient {
             .await
     }
 
-    /// Streams an Anthropic Messages API (`POST .../v1/messages`) SSE response with
-    /// cooperative cancellation via [`CancelToken`] and typed text/thinking deltas.
+    /// Streams Anthropic Messages SSE deltas with cooperative cancellation.
     pub async fn send_anthropic_messages_stream_cancellable<F>(
         &self,
         req: &GatewayRequest,
@@ -652,6 +651,7 @@ fn build_anthropic_messages_payload(
     let thinking = req
         .thinking_budget_tokens
         .filter(|&budget| budget > 0)
+        .or_else(|| ReasoningEffortLevel::budget_for_effort(req.reasoning_effort.as_deref()))
         .and_then(|budget| {
             if clamp_thinking && budget >= max_tokens {
                 (max_tokens > 1024).then_some(AnthropicThinkingConfig {

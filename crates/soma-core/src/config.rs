@@ -14,19 +14,11 @@ use uuid::Uuid;
 
 use crate::{GatewayApiFormat, MAX_ALLOWED_AUTO_TOOL_ROUNDS, SomaError};
 
-/// Current schema version for persisted Soma configuration files.
+/// Default schema/sandbox/gateway/memory constants for persisted Soma config files.
 pub const SOMA_CONFIG_VERSION: u32 = 1;
-
-/// Default sandbox profile applied when no layer specifies one.
 pub const DEFAULT_SANDBOX_PROFILE: &str = "workspace_standard";
-
-/// Default gateway request timeout in milliseconds.
 pub const DEFAULT_GATEWAY_TIMEOUT_MS: u64 = 60_000;
-
-/// Default maximum auto-recalled verified memory hits injected per turn.
 pub const DEFAULT_AUTO_MEMORY_MAX_HITS: usize = 4;
-
-/// Default maximum total bytes of auto-recalled verified memory injected per turn.
 pub const DEFAULT_AUTO_MEMORY_MAX_BYTES: usize = 2_048;
 
 fn default_config_version() -> u32 {
@@ -290,6 +282,8 @@ pub struct SomaConfigV1 {
     pub model_tiers: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub local_coprocessor_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_profiles: Vec<crate::model_profile::ModelProfileV1>,
 }
 
 impl Default for SomaConfigV1 {
@@ -313,6 +307,7 @@ impl Default for SomaConfigV1 {
             auto_memory_max_bytes: DEFAULT_AUTO_MEMORY_MAX_BYTES,
             model_tiers: std::collections::BTreeMap::new(),
             local_coprocessor_enabled: false,
+            model_profiles: Vec::new(),
         }
     }
 }
@@ -374,6 +369,8 @@ struct PartialSomaConfigV1 {
     model_tiers: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     local_coprocessor_enabled: Option<bool>,
+    #[serde(default)]
+    model_profiles: Option<Vec<crate::model_profile::ModelProfileV1>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -478,25 +475,20 @@ pub fn validate_api_key_env_name(name: &str) -> Result<(), SomaError> {
 
     let lower = name.to_ascii_lowercase();
     let forbidden_prefixes: &[&str] = &[
-        // OpenAI
         concat!("sk", "_"),
         concat!("sk", "-"),
-        // Google AI
         concat!("ai", "za"),
-        // GitHub PATs
         concat!("gh", "p_"),
         concat!("gh", "o_"),
         concat!("gh", "u_"),
         concat!("gh", "s_"),
         concat!("gh", "r_"),
         concat!("github_", "pat_"),
-        // Slack tokens
         concat!("xo", "xb"),
         concat!("xo", "xp"),
         concat!("xo", "xa"),
         concat!("xo", "xr"),
         concat!("xo", "xe"),
-        // AWS access keys
         concat!("ak", "ia"),
         concat!("as", "ia"),
     ];
@@ -531,8 +523,7 @@ pub fn save_workspace_config(
     Ok(path)
 }
 
-/// Saves `config` atomically to the platform default user config file
-/// (`%APPDATA%\axon-soma\config.json` on Windows, `~/.config/axon-soma/config.json` on Unix).
+/// Saves `config` atomically to the platform default user config file.
 pub fn save_user_config(config: &SomaConfigV1) -> Result<PathBuf, SomaError> {
     let path = default_user_config_path().ok_or_else(|| {
         SomaError::Io("unable to resolve platform default user config directory".to_string())
@@ -562,6 +553,9 @@ pub fn save_config_to_path(path: &Path, config: &SomaConfigV1) -> Result<(), Som
 
     if let Some(limit) = config.hard_cost_usd_limit {
         limit.validate()?;
+    }
+    for profile in &config.model_profiles {
+        profile.validate()?;
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -606,8 +600,6 @@ pub fn save_config_to_path(path: &Path, config: &SomaConfigV1) -> Result<(), Som
 }
 
 /// Loads effective configuration using process environment variables.
-///
-/// Precedence: `env overrides > <workspace>/.soma/config.json > <user_config_dir>/axon-soma/config.json > default`.
 pub fn load_effective_config(
     workspace_root: Option<&Path>,
     user_config_path: Option<&Path>,
@@ -616,8 +608,6 @@ pub fn load_effective_config(
 }
 
 /// Loads effective configuration using an injectable environment variable lookup.
-///
-/// Precedence: `env overrides > <workspace>/.soma/config.json > <user_config_dir>/axon-soma/config.json > default`.
 pub fn load_effective_config_with_env<F>(
     workspace_root: Option<&Path>,
     user_config_path: Option<&Path>,
@@ -653,6 +643,9 @@ where
 
     if let Some(limit) = config.hard_cost_usd_limit {
         limit.validate()?;
+    }
+    for profile in &config.model_profiles {
+        profile.validate()?;
     }
 
     if config.gateway.is_none() {
@@ -836,6 +829,11 @@ fn apply_file_layer(
 
     if let Some(enabled) = layer.local_coprocessor_enabled {
         config.local_coprocessor_enabled = enabled;
+    }
+    if let Some(profiles) = layer.model_profiles {
+        for profile in profiles {
+            crate::model_profile::upsert_model_profile(&mut config.model_profiles, profile)?;
+        }
     }
 
     report.loaded_files.push(path.display().to_string());
@@ -1463,14 +1461,12 @@ mod tests {
         assert_eq!(gw.expected_provenance, UsageProvenance::RealProviderReceipt);
         assert_eq!(gw.auth, ProviderAuth::Bearer(synthetic_token));
     }
-
     #[test]
     fn malformed_json_config_returns_clean_soma_error() {
         let tmp = tempdir().unwrap();
         let soma_dir = tmp.path().join(".soma");
         fs::create_dir_all(&soma_dir).unwrap();
         fs::write(soma_dir.join("config.json"), "{ invalid json !!!").unwrap();
-
         let err = load_effective_config_with_env(Some(tmp.path()), None, env_from_pairs(&[]))
             .unwrap_err();
         assert!(matches!(err, SomaError::Serialization(_)));

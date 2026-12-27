@@ -1,6 +1,3 @@
-use std::collections::HashSet;
-use std::time::Duration;
-
 use axon_cache::canonicalize_segment;
 use axon_protocol::{
     CanonicalSegment, GatewayRequest, GatewayResponse, SegmentKind, ToolAccessMode,
@@ -10,6 +7,8 @@ use http::Method;
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::Duration;
 use tokio::time::timeout;
 
 use crate::hardening::{
@@ -33,9 +32,7 @@ struct GeminiAccum {
 }
 
 impl GatewayClient {
-    /// Streams a Gemini `POST .../v1beta/models/{model}:streamGenerateContent?alt=sse`
-    /// SSE response with cooperative cancellation via [`CancelToken`] and retry resilience
-    /// before any delta is emitted.
+    /// Streams a Gemini SSE response with cooperative cancellation and retry resilience before deltas.
     pub async fn send_gemini_stream_cancellable<F>(
         &self,
         req: &GatewayRequest,
@@ -359,11 +356,12 @@ pub(crate) fn build_gemini_payload(req: &GatewayRequest, max_output_tokens: u64)
     if let Some(temp) = req.temperature {
         gen_cfg.insert("temperature".to_string(), json!(temp));
     }
-    if let Some(budget) = req.thinking_budget_tokens.filter(|&b| b > 0) {
-        gen_cfg.insert(
-            "thinkingConfig".to_string(),
-            json!({ "thinkingBudget": budget }),
-        );
+    if let Some(b) = req.thinking_budget_tokens.filter(|&v| v > 0).or_else(|| {
+        axon_protocol::context_meter::ReasoningEffortLevel::budget_for_effort(
+            req.reasoning_effort.as_deref(),
+        )
+    }) {
+        gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": b }));
     }
     if !gen_cfg.is_empty() {
         obj.insert("generationConfig".to_string(), Value::Object(gen_cfg));
