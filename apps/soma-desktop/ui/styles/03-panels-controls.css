@@ -42,6 +42,85 @@ html[data-mode="studio"] .right-drawer.is-collapsed {
   pointer-events: none;
 }
 
+/* Modalized Control Center Sheet + Backdrop Scrim */
+.control-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 68;
+  background: light-dark(rgba(15, 23, 42, 0.28), rgba(0, 0, 0, 0.6));
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  transition: opacity 180ms ease;
+}
+
+.control-drawer-backdrop.is-hidden {
+  display: none;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+  width: min(960px, calc(100vw - 40px));
+  max-width: calc(100vw - 24px);
+  height: min(84vh, 780px);
+  max-height: calc(100dvh - 28px);
+  z-index: 70;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-focus);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet.is-collapsed {
+  display: none;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-resizer,
+html[data-mode="studio"] .right-drawer.is-modal-sheet #btn-expand-drawer,
+html[data-mode="studio"] .right-drawer.is-modal-sheet #btn-subpage-toggle-companion {
+  display: none;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-header {
+  background: var(--bg-elevated);
+  padding: 0 18px;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-pane.is-active {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-content: start;
+  padding: 16px 20px 28px;
+}
+
+html[data-mode="studio"] .right-drawer.is-modal-sheet :is(
+  #pane-tokens > .inspector-card:last-child,
+  #pane-harness > .inspector-card:first-child,
+  #pane-extensions > .extensions-list,
+  #pane-extensions > .ext-import-details,
+  #pane-audit > .inspector-card:last-child
+) {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 760px) {
+  html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
+    width: calc(100vw - 20px);
+    height: calc(100dvh - 24px);
+  }
+  html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-pane.is-active {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px 14px 24px;
+  }
+}
+
 /* Gemini-Style Floating Settings Popover (Bottom-Left Anchored) */
 .settings-anchor {
   anchor-name: --settings-trigger;

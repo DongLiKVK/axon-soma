@@ -4,7 +4,7 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
-  const CONTROL_TABS = new Set(["tokens", "checkpoints", "harness", "extensions", "audit"]);
+  const CONTROL_TABS = new Set(["tokens", "checkpoints", "harness", "extensions", "audit", "home"]);
   const PAGE_TITLES = {
     tools: "工作区与工具",
     dispatch: "算力与任务编排",
@@ -17,13 +17,53 @@
     home: "运行控制台",
   };
 
+  function ensureControlBackdrop() {
+    let backdrop = $("control-drawer-backdrop");
+    if (backdrop) return backdrop;
+    backdrop = el("div", {
+      id: "control-drawer-backdrop",
+      className: "control-drawer-backdrop is-hidden",
+      "aria-hidden": "true",
+    });
+    backdrop.addEventListener("click", () => {
+      setInspectorOpen(false);
+    });
+    const host = document.body;
+    if (host) host.appendChild(backdrop);
+    return backdrop;
+  }
+
+  function setBackdropVisible(visible) {
+    const backdrop = visible ? ensureControlBackdrop() : $("control-drawer-backdrop");
+    if (!backdrop) return;
+    backdrop.classList.toggle("is-hidden", !visible);
+    backdrop.setAttribute("aria-hidden", String(!visible));
+  }
+
+  function isControlModalOpen() {
+    const drawer = $("right-drawer");
+    return Boolean(
+      drawer &&
+        !drawer.classList.contains("is-collapsed") &&
+        drawer.classList.contains("is-modal-sheet")
+    );
+  }
+
+  function isEditableElement(target) {
+    if (!target || target.nodeType !== 1) return false;
+    const tag = String(target.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (target.isContentEditable) return true;
+    return Boolean(target.closest && target.closest("[contenteditable='true']"));
+  }
+
   function syncRailNavActive(open, view) {
     const map = {
       "nav-chat": !open,
       "nav-tools": open && view === "tools",
       "nav-dispatch": open && view === "dispatch",
       "nav-memory": open && view === "memory",
-      "nav-control": open && (CONTROL_TABS.has(view) || view === "home"),
+      "nav-control": open && CONTROL_TABS.has(view),
     };
     for (const [id, active] of Object.entries(map)) {
       const node = $(id);
@@ -35,62 +75,126 @@
   }
 
   function setDrawerView(viewName) {
-    const view = PANEL_LABELS[viewName] ? viewName : "tokens";
-    const group = CONTROL_TABS.has(view) ? "control" : view;
+    const isHome = viewName === "home";
+    const view = isHome ? "home" : PANEL_LABELS[viewName] ? viewName : "tokens";
+    const paneView = isHome ? "tokens" : view;
+    const isControl = CONTROL_TABS.has(view);
+    const group = isControl ? "control" : view;
     state.lastDrawerView = view;
     const drawer = $("right-drawer");
+    const wb = $("workbench");
     if (drawer) {
-      drawer.setAttribute("data-panel-view", view);
+      drawer.setAttribute("data-panel-view", paneView);
       drawer.setAttribute("data-panel-group", group);
+      drawer.classList.toggle("is-modal-sheet", isControl);
     }
+    if (wb) {
+      wb.setAttribute("data-stage-view", isControl ? "chat" : "panel");
+    }
+    setBackdropVisible(Boolean(drawer && !drawer.classList.contains("is-collapsed") && isControl));
 
     document.querySelectorAll("[data-drawer-tab]").forEach((b) =>
-      b.classList.toggle("is-active", b.dataset.drawerTab === view)
+      b.classList.toggle("is-active", b.dataset.drawerTab === paneView)
     );
     document.querySelectorAll(".drawer-pane").forEach((p) =>
-      p.classList.toggle("is-active", p.id === `pane-${view}`)
+      p.classList.toggle("is-active", p.id === `pane-${paneView}`)
     );
 
     const homeLabel = $("drawer-home-label");
     const crumb = $("drawer-current-label");
-    if (homeLabel) homeLabel.textContent = "← 返回对话";
+    if (homeLabel) homeLabel.textContent = isControl ? "关闭控制台" : "← 返回对话";
     if (crumb) {
-      crumb.textContent = PAGE_TITLES[view] || PANEL_LABELS[view] || "";
+      crumb.textContent = PAGE_TITLES[view] || PANEL_LABELS[paneView] || "";
       crumb.classList.remove("is-hidden");
     }
 
     syncRailNavActive(true, view);
 
-    if (view === "tools" && UI.refreshWorkspaceOverview) UI.refreshWorkspaceOverview();
-    if (view === "dispatch" && UI.refreshEngine) UI.refreshEngine();
-    if (view === "extensions" && UI.refreshExtensions) UI.refreshExtensions();
-    if (view === "tokens" && UI.refreshUsageCalls) UI.refreshUsageCalls();
-    if (view === "checkpoints" && UI.refreshCheckpoints) UI.refreshCheckpoints();
-    if (view === "harness" && UI.refreshHarnessPanel) UI.refreshHarnessPanel();
-    if (view === "memory" && UI.refreshEvolvedCandidates) UI.refreshEvolvedCandidates();
+    if (paneView === "tools" && UI.refreshWorkspaceOverview) UI.refreshWorkspaceOverview();
+    if (paneView === "dispatch" && UI.refreshEngine) UI.refreshEngine();
+    if (paneView === "extensions" && UI.refreshExtensions) UI.refreshExtensions();
+    if (paneView === "tokens" && UI.refreshUsageCalls) UI.refreshUsageCalls();
+    if (paneView === "checkpoints" && UI.refreshCheckpoints) UI.refreshCheckpoints();
+    if (paneView === "harness" && UI.refreshHarnessPanel) UI.refreshHarnessPanel();
+    if (paneView === "memory" && UI.refreshEvolvedCandidates) UI.refreshEvolvedCandidates();
   }
 
   function setInspectorOpen(open, tabName) {
     const drawer = $("right-drawer");
     const wb = $("workbench");
-    if (wb) wb.setAttribute("data-stage-view", open ? "panel" : "chat");
-    if (!drawer) return;
-    drawer.classList.toggle("is-collapsed", !open);
-    drawer.inert = !open;
+    if (!drawer) {
+      if (wb) wb.setAttribute("data-stage-view", open ? "panel" : "chat");
+      return;
+    }
     if (open) {
-      if (typeof UI.setCompanionFullscreen === "function") {
+      const target =
+        tabName ||
+        (state.lastDrawerView && (PANEL_LABELS[state.lastDrawerView] || CONTROL_TABS.has(state.lastDrawerView))
+          ? state.lastDrawerView
+          : "tokens");
+      const isControl = CONTROL_TABS.has(target);
+      if (wb) wb.setAttribute("data-stage-view", isControl ? "chat" : "panel");
+      drawer.classList.toggle("is-modal-sheet", isControl);
+      drawer.classList.remove("is-collapsed");
+      drawer.inert = false;
+      if (!isControl && typeof UI.setCompanionFullscreen === "function") {
         UI.setCompanionFullscreen(false);
       }
-      const target = tabName || (PANEL_LABELS[state.lastDrawerView] ? state.lastDrawerView : "tokens");
       setDrawerView(target);
     } else {
+      drawer.classList.add("is-collapsed");
+      drawer.classList.remove("is-modal-sheet");
+      drawer.inert = true;
+      setBackdropVisible(false);
+      if (wb) wb.setAttribute("data-stage-view", "chat");
       syncRailNavActive(false, "chat");
     }
   }
 
+  function toggleControlModal(tabName) {
+    if (isControlModalOpen()) {
+      setInspectorOpen(false);
+      return;
+    }
+    const target =
+      tabName && CONTROL_TABS.has(tabName)
+        ? tabName
+        : CONTROL_TABS.has(state.lastDrawerView)
+          ? state.lastDrawerView
+          : "tokens";
+    setInspectorOpen(true, target);
+  }
+
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      const hasOpenDialog = Boolean(document.querySelector("dialog[open]"));
+      if (e.key === "Escape" && !hasOpenDialog && isControlModalOpen()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setInspectorOpen(false);
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key === "," &&
+        !hasOpenDialog &&
+        !isEditableElement(e.target) &&
+        !isEditableElement(document.activeElement)
+      ) {
+        e.preventDefault();
+        toggleControlModal();
+      }
+    },
+    true
+  );
 
   Object.assign(UI, {
     setDrawerView,
     setInspectorOpen,
+    toggleControlModal,
+    isControlModalOpen,
   });
 })();

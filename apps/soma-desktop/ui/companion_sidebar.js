@@ -5,15 +5,28 @@
   const { API, state, el, $, showToast } = UI;
 
   const TAB_STORAGE_KEY = "soma.companionTab";
+  const SPLIT_STORAGE_KEY = "soma.companionSplit";
+  const SECONDARY_TAB_STORAGE_KEY = "soma.companionSecondaryTab";
   const WIDTH_STORAGE_KEY = "soma.companionWidth";
   const URL_STORAGE_KEY = "soma.companionUrl";
   const SESSION_STATE_KEY = "soma.companionSessions.v1";
   const MAX_SESSION_STATES = 30;
   const VALID_TABS = new Set(["files", "terminal", "subagents", "browser", "plugins", "waiting"]);
+  const TAB_ORDER = ["files", "terminal", "subagents", "browser", "waiting", "plugins"];
+  const TAB_LABELS = {
+    files: "文件",
+    terminal: "终端",
+    subagents: "子任务",
+    browser: "浏览器",
+    waiting: "等待",
+    plugins: "插件",
+  };
   const MIN_WIDTH = 320;
   const BROWSER_LOAD_TIMEOUT_MS = 6000;
 
   let activeTab = "browser";
+  let splitMode = false;
+  let secondaryTab = "files";
   let currentBrowserUrl = "";
   let currentSessionId = "";
   let browserLoadSeq = 0;
@@ -21,6 +34,15 @@
   let lastNormalizeError = null;
   let browserBannerDismissed = false;
   let sessionStates = loadSessionStates();
+
+  function defaultSecondaryTab(primary) {
+    return primary === "files" ? "terminal" : "files";
+  }
+
+  function normalizeSecondaryTab(primary, candidate) {
+    if (VALID_TABS.has(candidate) && candidate !== primary) return candidate;
+    return defaultSecondaryTab(primary);
+  }
 
   function loadSessionStates() {
     try {
@@ -49,8 +71,11 @@
   function saveCurrentSessionState() {
     const sid = String(currentSessionId || state.activeSessionId || "").trim();
     if (!sid) return;
+    const primary = VALID_TABS.has(activeTab) ? activeTab : "browser";
     sessionStates[sid] = {
-      tab: VALID_TABS.has(activeTab) ? activeTab : "browser",
+      tab: primary,
+      split: Boolean(splitMode),
+      secondaryTab: normalizeSecondaryTab(primary, secondaryTab),
       open: isCompanionOpen(),
       fullscreen: isCompanionFullscreen(),
       browserUrl: currentBrowserUrl || "",
@@ -62,6 +87,15 @@
   function isCompanionOpen() {
     const elSide = $("companion-sidebar");
     return Boolean(elSide && !elSide.classList.contains("is-collapsed"));
+  }
+
+  function isCompanionSplit() {
+    return Boolean(splitMode);
+  }
+
+  function isCompanionTabVisible(tabName) {
+    if (!isCompanionOpen()) return false;
+    return activeTab === tabName || (splitMode && secondaryTab === tabName);
   }
 
   function isCompanionFullscreen() {
@@ -320,38 +354,241 @@
     return true;
   }
 
-  function setCompanionTab(tabName) {
-    const tab = VALID_TABS.has(tabName) ? tabName : "browser";
-    activeTab = tab;
-    try {
-      localStorage.setItem(TAB_STORAGE_KEY, tab);
-    } catch {
-      // Ignore storage errors.
+  function notifyTerminalVisibility() {
+    if (typeof UI.syncTerminalPolling === "function") {
+      UI.syncTerminalPolling();
     }
-    saveCurrentSessionState();
+  }
+
+  function refreshCompanionTabIfVisible(tabName) {
+    if (!isCompanionTabVisible(tabName)) return;
+    if (tabName === "files" && typeof UI.refreshCompanionFiles === "function") {
+      UI.refreshCompanionFiles();
+    } else if (tabName === "terminal" && typeof UI.refreshCompanionTerminal === "function") {
+      UI.refreshCompanionTerminal();
+    } else if (tabName === "subagents" && typeof UI.refreshCompanionSubagents === "function") {
+      UI.refreshCompanionSubagents();
+    } else if (tabName === "plugins") {
+      refreshCompanionPlugins();
+    } else if (tabName === "waiting") {
+      refreshCompanionWaiting();
+    } else if (tabName === "browser") {
+      const frame = $("companion-browser-frame");
+      if (currentBrowserUrl && frame && !frame.getAttribute("src")) {
+        loadBrowserUrl(currentBrowserUrl);
+      }
+    }
+  }
+
+  function syncSplitUi() {
     const side = $("companion-sidebar");
-    if (side) side.setAttribute("data-companion-tab", tab);
+    const splitBtn = $("btn-companion-split");
+    const splitBar = $("companion-split-bar");
+    secondaryTab = normalizeSecondaryTab(activeTab, secondaryTab);
+
+    if (side) {
+      side.classList.toggle("is-split", splitMode);
+      side.setAttribute("data-companion-tab", activeTab);
+      side.setAttribute("data-companion-secondary-tab", secondaryTab);
+    }
+    if (splitBtn) {
+      splitBtn.setAttribute("aria-pressed", String(splitMode));
+      splitBtn.classList.toggle("is-active", splitMode);
+      splitBtn.title = splitMode ? "关闭双栏分屏视图" : "开启双栏分屏视图";
+      splitBtn.setAttribute("aria-label", splitMode ? "关闭双栏分屏视图" : "开启双栏分屏视图");
+    }
+    if (splitBar) {
+      splitBar.classList.toggle("is-hidden", !splitMode);
+    }
 
     document.querySelectorAll(".companion-tab[data-companion-tab]").forEach((btn) => {
-      const active = btn.dataset.companionTab === tab;
+      const active = btn.dataset.companionTab === activeTab;
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", String(active));
     });
-    document.querySelectorAll(".companion-pane").forEach((pane) => {
-      pane.classList.toggle("is-active", pane.id === `companion-pane-${tab}`);
+
+    document.querySelectorAll("[data-secondary-tab]").forEach((btn) => {
+      const t = btn.dataset.secondaryTab;
+      const isSec = splitMode && t === secondaryTab;
+      btn.classList.toggle("is-active", isSec);
+      btn.classList.toggle("is-primary-tab", t === activeTab);
+      btn.setAttribute("aria-pressed", String(isSec));
     });
 
-    if (tab === "files" && typeof UI.refreshCompanionFiles === "function") {
-      UI.refreshCompanionFiles();
+    document.querySelectorAll(".companion-pane").forEach((pane) => {
+      const isPrimary = pane.id === `companion-pane-${activeTab}`;
+      const isSecondary = splitMode && secondaryTab !== activeTab && pane.id === `companion-pane-${secondaryTab}`;
+      pane.classList.toggle("is-active", isPrimary);
+      pane.classList.toggle("is-secondary-active", isSecondary);
+    });
+  }
+
+  function ensureSplitControls() {
+    const side = $("companion-sidebar");
+    if (!side) return;
+
+    const actions = side.querySelector(".companion-header-actions");
+    if (actions && !$("btn-companion-split")) {
+      const splitBtn = el("button", {
+        type: "button",
+        id: "btn-companion-split",
+        className: "icon-btn icon-btn-xs",
+        title: "开启双栏分屏视图",
+        "aria-label": "开启双栏分屏视图",
+        "aria-pressed": "false",
+        text: "◫",
+      });
+      splitBtn.addEventListener("click", () => {
+        setCompanionSplit(!splitMode);
+      });
+      const fsBtn = $("btn-companion-fullscreen");
+      if (fsBtn && fsBtn.parentNode === actions) {
+        actions.insertBefore(splitBtn, fsBtn);
+      } else {
+        actions.insertBefore(splitBtn, actions.firstChild);
+      }
     }
-    if (tab === "terminal" && typeof UI.refreshCompanionTerminal === "function") {
-      UI.refreshCompanionTerminal();
+
+    let stage = $("companion-panes-stage");
+    if (!stage) {
+      stage = el("div", {
+        id: "companion-panes-stage",
+        className: "companion-panes-stage",
+      });
+      const panes = Array.from(side.querySelectorAll(":scope > .companion-pane"));
+      if (panes.length) {
+        side.insertBefore(stage, panes[0]);
+        for (const p of panes) {
+          stage.appendChild(p);
+        }
+      } else {
+        side.appendChild(stage);
+      }
     }
-    if (tab === "subagents" && typeof UI.refreshCompanionSubagents === "function") {
-      UI.refreshCompanionSubagents();
+
+    if (!$("companion-split-bar")) {
+      const switcherBtns = TAB_ORDER.map((t) => {
+        const btn = el("button", {
+          type: "button",
+          className: "companion-split-pill",
+          "data-secondary-tab": t,
+          "aria-pressed": "false",
+          text: TAB_LABELS[t] || t,
+        });
+        btn.addEventListener("click", () => {
+          setCompanionSecondaryTab(t);
+        });
+        return btn;
+      });
+
+      const swapBtn = el("button", {
+        type: "button",
+        id: "btn-companion-split-swap",
+        className: "icon-btn icon-btn-xs companion-split-swap",
+        title: "交换左右分屏面板",
+        "aria-label": "交换左右分屏面板",
+        text: "⇄",
+      });
+      swapBtn.addEventListener("click", () => {
+        if (!splitMode) return;
+        const prevPrimary = activeTab;
+        activeTab = secondaryTab;
+        secondaryTab = prevPrimary;
+        persistSplitPrefs();
+        syncSplitUi();
+        saveCurrentSessionState();
+        refreshCompanionTabIfVisible(activeTab);
+        refreshCompanionTabIfVisible(secondaryTab);
+        notifyTerminalVisibility();
+      });
+
+      const splitBar = el(
+        "div",
+        {
+          id: "companion-split-bar",
+          className: "companion-split-bar is-hidden",
+          role: "toolbar",
+          "aria-label": "右侧分屏视图切换",
+        },
+        [
+          el("span", { className: "companion-split-label", text: "右栏" }),
+          el("div", { className: "companion-split-pills" }, switcherBtns),
+          swapBtn,
+        ]
+      );
+      side.insertBefore(splitBar, stage);
     }
-    if (tab === "plugins") refreshCompanionPlugins();
-    if (tab === "waiting") refreshCompanionWaiting();
+  }
+
+  function persistSplitPrefs() {
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, activeTab);
+      localStorage.setItem(SPLIT_STORAGE_KEY, splitMode ? "1" : "0");
+      localStorage.setItem(SECONDARY_TAB_STORAGE_KEY, secondaryTab);
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  function setCompanionSplit(enabled, secTabOverride) {
+    const next = Boolean(enabled);
+    splitMode = next;
+    if (secTabOverride && VALID_TABS.has(secTabOverride) && secTabOverride !== activeTab) {
+      secondaryTab = secTabOverride;
+    } else {
+      secondaryTab = normalizeSecondaryTab(activeTab, secondaryTab);
+    }
+    persistSplitPrefs();
+    syncSplitUi();
+    saveCurrentSessionState();
+    if (next && isCompanionOpen()) {
+      refreshCompanionTabIfVisible(secondaryTab);
+    }
+    notifyTerminalVisibility();
+  }
+
+  function setCompanionSecondaryTab(tabName) {
+    if (!VALID_TABS.has(tabName)) return;
+    if (tabName === activeTab) {
+      const prevSec = secondaryTab;
+      activeTab = normalizeSecondaryTab(tabName, prevSec);
+      secondaryTab = tabName;
+    } else {
+      secondaryTab = tabName;
+    }
+    if (!splitMode) splitMode = true;
+    persistSplitPrefs();
+    syncSplitUi();
+    saveCurrentSessionState();
+    if (isCompanionOpen()) {
+      refreshCompanionTabIfVisible(activeTab);
+      refreshCompanionTabIfVisible(secondaryTab);
+    }
+    notifyTerminalVisibility();
+  }
+
+  function setCompanionTab(tabName) {
+    const tab = VALID_TABS.has(tabName) ? tabName : "browser";
+    const prevPrimary = activeTab;
+    activeTab = tab;
+    let secondaryChanged = false;
+    if (splitMode && secondaryTab === tab) {
+      secondaryTab = normalizeSecondaryTab(tab, prevPrimary);
+      secondaryChanged = true;
+    } else if (!VALID_TABS.has(secondaryTab) || secondaryTab === tab) {
+      secondaryTab = defaultSecondaryTab(tab);
+    }
+    persistSplitPrefs();
+    saveCurrentSessionState();
+    syncSplitUi();
+
+    if (isCompanionOpen()) {
+      refreshCompanionTabIfVisible(activeTab);
+      if (splitMode && secondaryChanged) {
+        refreshCompanionTabIfVisible(secondaryTab);
+      }
+    }
+    notifyTerminalVisibility();
   }
 
   function openSubagentInCompanion(jobId) {
@@ -400,10 +637,21 @@
       }
       if (saved.tab && VALID_TABS.has(saved.tab)) {
         activeTab = saved.tab;
-        if (isCompanionOpen()) {
-          setCompanionTab(saved.tab);
-        }
       }
+      if (typeof saved.split === "boolean") {
+        splitMode = saved.split;
+      }
+      if (saved.secondaryTab && VALID_TABS.has(saved.secondaryTab)) {
+        secondaryTab = normalizeSecondaryTab(activeTab, saved.secondaryTab);
+      } else {
+        secondaryTab = defaultSecondaryTab(activeTab);
+      }
+      syncSplitUi();
+      if (isCompanionOpen()) {
+        refreshCompanionTabIfVisible(activeTab);
+        if (splitMode) refreshCompanionTabIfVisible(secondaryTab);
+      }
+      notifyTerminalVisibility();
     }
     if (typeof UI.restoreCompanionWorkspaceForSession === "function") {
       UI.restoreCompanionWorkspaceForSession(nextSid);
@@ -426,8 +674,12 @@
         UI.setSidebarCollapsed(true);
       }
       setCompanionTab(tabName || activeTab || "browser");
+      if (splitMode) {
+        refreshCompanionTabIfVisible(secondaryTab);
+      }
     } else {
       saveCurrentSessionState();
+      notifyTerminalVisibility();
     }
   }
 
@@ -732,9 +984,16 @@
     try {
       const savedTab = localStorage.getItem(TAB_STORAGE_KEY);
       if (savedTab && VALID_TABS.has(savedTab)) activeTab = savedTab;
+      const savedSplit = localStorage.getItem(SPLIT_STORAGE_KEY);
+      if (savedSplit === "1") splitMode = true;
+      const savedSec = localStorage.getItem(SECONDARY_TAB_STORAGE_KEY);
+      secondaryTab = normalizeSecondaryTab(activeTab, savedSec);
     } catch {
       // Ignore storage errors.
     }
+
+    ensureSplitControls();
+    syncSplitUi();
 
     const side = $("companion-sidebar");
     const resizer = $("companion-resizer");
@@ -930,8 +1189,12 @@
   Object.assign(UI, {
     isCompanionOpen,
     isCompanionFullscreen,
+    isCompanionSplit,
+    isCompanionTabVisible,
     setCompanionFullscreen,
     toggleCompanionFullscreen,
+    setCompanionSplit,
+    setCompanionSecondaryTab,
     isLoopbackPreviewUrl,
     setCompanionTab,
     setCompanionOpen,

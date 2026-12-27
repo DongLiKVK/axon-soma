@@ -225,7 +225,7 @@
       if (curSid === expectedSid) {
         const bucket = getSessionTabsBucket(curSid);
         if (bucket.activeKey === tab.key) {
-          showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+          showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
         }
       }
     }
@@ -240,9 +240,9 @@
     renderFileTabsBar();
     persistFileTabs();
     if (tab.loaded) {
-      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
     } else {
-      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff });
+      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
       loadTabContent(tab);
     }
   }
@@ -286,9 +286,9 @@
     renderFileTabsBar();
     persistFileTabs();
     if (tab.loaded) {
-      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff });
+      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
     } else {
-      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff });
+      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
       loadTabContent(tab);
     }
   }
@@ -428,6 +428,14 @@
     return ext.length <= 4 ? ext : "";
   }
 
+  function isMarkdownPath(relPath) {
+    return /\.(md|markdown|mdx)$/i.test(String(relPath || ""));
+  }
+
+  function isImagePath(relPath) {
+    return /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(String(relPath || ""));
+  }
+
   function showFilePreview(title, text, quotePath, opts) {
     const box = $("companion-file-preview");
     const titleEl = $("companion-file-preview-title");
@@ -435,15 +443,48 @@
     const quoteBtn = $("btn-companion-file-quote");
     const copyPathBtn = $("btn-companion-file-copy-path");
     const revealBtn = $("btn-companion-file-reveal");
+    const headActions = quoteBtn && quoteBtn.parentElement ? quoteBtn.parentElement : null;
+    const prevMdBtn = $("btn-companion-file-md-toggle");
+    if (prevMdBtn) prevMdBtn.remove();
+
     previewPath = quotePath || "";
-    if (titleEl) {
-      titleEl.textContent = title || "预览";
-      titleEl.title = quotePath || title || "";
-    }
-    if (bodyEl) {
-      const content = String(text || "（空内容）");
+    const content = String(text || "（空内容）");
+    const targetLine = opts && Number(opts.line) > 0 ? Math.floor(Number(opts.line)) : 0;
+    const isDiff = Boolean(opts && opts.isDiff);
+    const mdAllowed = !isDiff && isMarkdownPath(quotePath) && typeof UI.renderRichText === "function";
+
+    const renderCodeWithLineJump = (container, rawText, jumpLine) => {
+      const lines = String(rawText || "").split("\n");
+      const wrap = el("div", { className: "preview-code-lines" });
+      let targetNode = null;
+      for (let i = 0; i < lines.length; i += 1) {
+        const lineNo = i + 1;
+        const isHit = jumpLine > 0 && lineNo === jumpLine;
+        const row = el(
+          "div",
+          {
+            className: `preview-code-line${isHit ? " is-target-line" : ""}`,
+            "data-line": String(lineNo),
+          },
+          [
+            el("span", { className: "preview-line-num mono", text: String(lineNo) }),
+            el("span", { className: "preview-line-text mono", text: lines[i] }),
+          ]
+        );
+        if (isHit) targetNode = row;
+        wrap.appendChild(row);
+      }
+      container.replaceChildren(wrap);
+      if (targetNode && typeof targetNode.scrollIntoView === "function") {
+        requestAnimationFrame(() => targetNode.scrollIntoView({ block: "center" }));
+      }
+    };
+
+    let mdRenderMode = Boolean(opts && opts.renderMarkdown);
+    const paintBody = () => {
+      if (!bodyEl) return;
       bodyEl.replaceChildren();
-      if (opts && opts.isDiff) {
+      if (isDiff) {
         for (const line of content.split("\n")) {
           const cls = line.startsWith("+")
             ? "diff-line diff-add"
@@ -454,6 +495,24 @@
                 : "diff-line";
           bodyEl.appendChild(el("span", { className: cls, text: line }));
         }
+      } else if (!isDiff && isImagePath(quotePath)) {
+        const ext = extBadgeText(quotePath) || "IMG";
+        bodyEl.appendChild(
+          el("div", { className: "preview-image-meta" }, [
+            el("span", { className: "badge badge-cyan", text: ext }),
+            el("div", { className: "mono", text: quotePath || title || "image" }),
+            el("div", {
+              className: "empty-hint",
+              text: "图片文件已安全拦截原样文本倾倒；可点击「打开位置」在系统查看器中打开。",
+            }),
+          ])
+        );
+      } else if (mdAllowed && mdRenderMode) {
+        const mdWrap = el("div", { className: "preview-md-rendered" });
+        UI.renderRichText(mdWrap, content);
+        bodyEl.appendChild(mdWrap);
+      } else if (targetLine > 0) {
+        renderCodeWithLineJump(bodyEl, content, targetLine);
       } else {
         const lang = langFromPath(quotePath);
         if (lang && typeof UI.appendHighlightedCode === "function" && content.length <= 24000) {
@@ -462,7 +521,29 @@
           bodyEl.textContent = content;
         }
       }
+    };
+
+    if (mdAllowed && headActions) {
+      const mdToggle = el("button", {
+        type: "button",
+        id: "btn-companion-file-md-toggle",
+        className: "btn btn-ghost btn-xs",
+        text: mdRenderMode ? "源码" : "渲染",
+        title: "切换 Markdown 源码 / 安全渲染视图",
+      });
+      mdToggle.addEventListener("click", () => {
+        mdRenderMode = !mdRenderMode;
+        mdToggle.textContent = mdRenderMode ? "源码" : "渲染";
+        paintBody();
+      });
+      headActions.insertBefore(mdToggle, quoteBtn);
     }
+
+    if (titleEl) {
+      titleEl.textContent = title || "预览";
+      titleEl.title = quotePath || title || "";
+    }
+    paintBody();
     const hasPath = Boolean(previewPath);
     if (quoteBtn) quoteBtn.classList.toggle("is-hidden", !hasPath);
     if (copyPathBtn) copyPathBtn.classList.toggle("is-hidden", !hasPath);
