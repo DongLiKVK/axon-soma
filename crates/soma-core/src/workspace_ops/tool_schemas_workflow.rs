@@ -128,7 +128,12 @@ pub(super) fn workflow_tool_specs() -> Vec<(ToolSchema, Vec<String>)> {
                         "async_mode": {
                             "type": "boolean",
                             "description": "Dispatch asynchronously and return job_id immediately (defaults to true)."
-                        }
+                        },
+                        "verify_command": { "type": "string", "description": "Optional verification command forwarded to Axon (recommended for writer)." },
+                        "context_symbols": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional context symbol hints (max 32 non-empty strings)." },
+                        "race": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Optional free_pool race fan-out (1..=3)." },
+                        "hedge_after_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional hedge delay in ms (0 or 50..=300000)." },
+                        "inject_lessons": { "type": "boolean", "description": "Recall and inject verified pitfalls from memory (defaults to true)." }
                     }
                 }),
                 idempotent: false,

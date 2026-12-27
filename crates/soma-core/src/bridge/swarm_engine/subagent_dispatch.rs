@@ -1,7 +1,37 @@
 use super::super::SessionBridge;
 use super::super::{MAX_SUBAGENT_DEPTH, SubagentExecutionMode, TrackedSubagentJob};
+use super::dispatch_enrichment::{
+    DEFAULT_LESSON_MAX_BYTES, ParsedDispatchOptions, build_enriched_subagent_prompt,
+    build_lesson_recall_query, parse_dispatch_options,
+};
 use super::mission_tool::tool_err;
 use crate::{AxonDispatchParams, SomaError, ToolExecutionOutput};
+
+fn attach_dispatch_audit(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    opts: &ParsedDispatchOptions,
+    injected_lesson_ids: &[String],
+) {
+    obj.insert(
+        "injected_lesson_ids".to_string(),
+        serde_json::json!(injected_lesson_ids),
+    );
+    if let Some(cmd) = &opts.verify_command {
+        obj.insert("verify_command".to_string(), serde_json::json!(cmd));
+    }
+    if let Some(race) = opts.race {
+        obj.insert("race".to_string(), serde_json::json!(race));
+    }
+    if let Some(ms) = opts.hedge_after_ms {
+        obj.insert("hedge_after_ms".to_string(), serde_json::json!(ms));
+    }
+    if !opts.context_symbols.is_empty() {
+        obj.insert(
+            "context_symbols_count".to_string(),
+            serde_json::json!(opts.context_symbols.len()),
+        );
+    }
+}
 
 type BoxedToolExecFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ToolExecutionOutput, SomaError>> + Send + 'a>,
@@ -110,6 +140,10 @@ impl SessionBridge {
                 "writer subagent requires 1..=32 non-empty owned_files entries",
             ));
         }
+        let opts = match parse_dispatch_options(args, max_cost_tier) {
+            Ok(opts) => opts,
+            Err(msg) => return Ok(tool_err(msg)),
+        };
         let workspace_key = args
             .get("workspace_key")
             .and_then(serde_json::Value::as_str)
@@ -176,6 +210,23 @@ impl SessionBridge {
             ));
         }
 
+        let (effective_prompt, injected_lesson_ids) = if opts.inject_lessons {
+            match build_lesson_recall_query(prompt, &owned_files, role)
+                .and_then(|query| self.recall_memory(&query).ok())
+            {
+                Some(hits) => build_enriched_subagent_prompt(
+                    prompt,
+                    &owned_files,
+                    role,
+                    &hits,
+                    DEFAULT_LESSON_MAX_BYTES,
+                ),
+                None => (prompt.to_string(), Vec::new()),
+            }
+        } else {
+            (prompt.to_string(), Vec::new())
+        };
+
         // Dual-mode selection: attempt :4771 directly when configured (avoids an extra probe RTT
         // and preserves /mcp-only mock compatibility). When `require_axon` is false, fall back
         // seamlessly to a local in-process subagent if :4771 is disabled, offline, or rejects dispatch.
@@ -186,7 +237,7 @@ impl SessionBridge {
                 (None, None)
             };
             let params = AxonDispatchParams {
-                prompt: prompt.to_string(),
+                prompt: effective_prompt.clone(),
                 role: role.to_string(),
                 max_cost_tier: max_cost_tier.to_string(),
                 workspace_key,
@@ -194,10 +245,10 @@ impl SessionBridge {
                 async_mode,
                 isolation,
                 keep_worktree,
-                race: None,
-                hedge_after_ms: None,
-                context_symbols: Vec::new(),
-                verify_command: None,
+                race: opts.race,
+                hedge_after_ms: opts.hedge_after_ms,
+                context_symbols: opts.context_symbols.clone(),
+                verify_command: opts.verify_command.clone(),
                 exclude_slots: Vec::new(),
                 slot_id: None,
             };
@@ -267,6 +318,7 @@ impl SessionBridge {
                             .or_insert_with(|| serde_json::json!("axon_engine"));
                         obj.entry("job_id".to_string())
                             .or_insert_with(|| serde_json::json!(job_id));
+                        attach_dispatch_audit(obj, &opts, &injected_lesson_ids);
                     }
                     return Ok(ToolExecutionOutput {
                         ok: true,
@@ -297,7 +349,7 @@ impl SessionBridge {
         match self
             .spawn_local_subagent(
                 session_id,
-                prompt.to_string(),
+                effective_prompt,
                 role.to_string(),
                 owned_files,
                 async_mode,
@@ -307,7 +359,10 @@ impl SessionBridge {
             Ok(job) => {
                 let ok = !matches!(job.status.as_str(), "failed" | "cancelled");
                 let err = job.error.clone();
-                let payload = serde_json::to_value(&job).unwrap_or(serde_json::Value::Null);
+                let mut payload = serde_json::to_value(&job).unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = payload.as_object_mut() {
+                    attach_dispatch_audit(obj, &opts, &injected_lesson_ids);
+                }
                 Ok(ToolExecutionOutput {
                     ok,
                     output_preview: serde_json::to_string_pretty(&payload)

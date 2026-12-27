@@ -2,6 +2,7 @@
 //! coprocessor pre-summarization, and Best-of-N worktree racing.
 
 mod coprocessor;
+mod dispatch_enrichment;
 mod engine_proxy;
 mod mission_tool;
 mod racing;
