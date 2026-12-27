@@ -467,6 +467,15 @@ async function main() {
         await browserTab.click();
         await page.waitForSelector("#companion-pane-browser.is-active", { timeout: 5000 });
       }
+      await page.waitForSelector("#tab-companion-browser", { state: "visible", timeout: 5000 });
+      assert(
+        !(await page.locator("#tab-companion-plugins").isVisible()),
+        "unopened plugins tab should stay hidden"
+      );
+      assert(
+        !(await page.locator("#tab-companion-waiting").isVisible()),
+        "unopened waiting tab should stay hidden"
+      );
       const urlInput = page.locator("#companion-browser-url");
       const goBtn = page.locator("#companion-browser-form button[type=\"submit\"]");
 
@@ -508,11 +517,33 @@ async function main() {
         `unexpected iframe heading: ${frameText}`
       );
 
-      await page.locator("#tab-companion-plugins").click();
-      await page.waitForSelector("#companion-pane-plugins.is-active", { timeout: 5000 });
+      await page.locator("#tab-companion-start").click();
+      await page.waitForSelector("#companion-pane-start.is-active", { timeout: 5000 });
+      assert(
+        await page.locator("#tab-companion-browser").isVisible(),
+        "opened browser tab should remain visible on start row"
+      );
 
-      await page.locator("#tab-companion-waiting").click();
+      await page.locator("#btn-launcher-plugins").click();
+      await page.waitForSelector("#companion-pane-plugins.is-active", { timeout: 5000 });
+      await page.waitForSelector("#tab-companion-plugins", { state: "visible", timeout: 5000 });
+
+      await page.locator("#tab-companion-start").click();
+      await page.waitForSelector("#companion-pane-start.is-active", { timeout: 5000 });
+      await page.locator("#btn-launcher-waiting").click();
       await page.waitForSelector("#companion-pane-waiting.is-active", { timeout: 5000 });
+      await page.waitForSelector("#tab-companion-waiting", { state: "visible", timeout: 5000 });
+
+      await page.locator("[data-close-companion-tab=\"waiting\"]").click();
+      await page.waitForSelector("#tab-companion-waiting", { state: "hidden", timeout: 5000 });
+      assert(
+        await page.locator("#tab-companion-browser").isVisible(),
+        "browser tab should remain visible after closing waiting"
+      );
+      assert(
+        await page.locator("#tab-companion-plugins").isVisible(),
+        "plugins tab should remain visible after closing waiting"
+      );
 
       await page.locator("#btn-close-companion").click();
       await page.waitForSelector("#companion-sidebar.is-collapsed", { state: "attached", timeout: 5000 });

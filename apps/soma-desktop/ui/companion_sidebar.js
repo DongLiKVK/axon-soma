@@ -5,6 +5,7 @@
   const { API, state, el, $, showToast } = UI;
 
   const TAB_STORAGE_KEY = "soma.companionTab.v2";
+  const OPENED_TABS_STORAGE_KEY = "soma.companionOpenedTabs.v1";
   const SPLIT_STORAGE_KEY = "soma.companionSplit";
   const SECONDARY_TAB_STORAGE_KEY = "soma.companionSecondaryTab";
   const WIDTH_STORAGE_KEY = "soma.companionWidth";
@@ -12,6 +13,7 @@
   const SESSION_STATE_KEY = "soma.companionSessions.v1";
   const MAX_SESSION_STATES = 30;
   const VALID_TABS = new Set(["start", "files", "terminal", "subagents", "browser", "plugins", "waiting"]);
+  const SUBPAGE_TABS = new Set(["files", "terminal", "subagents", "browser", "waiting", "plugins"]);
   const TAB_ORDER = ["files", "terminal", "subagents", "browser", "waiting", "plugins"];
   const TAB_LABELS = {
     start: "开始",
@@ -26,6 +28,7 @@
   const BROWSER_LOAD_TIMEOUT_MS = 6000;
 
   let activeTab = "start";
+  let openedTabs = [];
   let splitMode = false;
   let secondaryTab = "files";
   let currentBrowserUrl = "";
@@ -69,12 +72,113 @@
     }
   }
 
+  function normalizeOpenedTabs(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const result = [];
+    for (const entry of raw) {
+      let tab = "";
+      let source = "user";
+      if (typeof entry === "string") {
+        tab = entry.trim();
+      } else if (entry && typeof entry === "object") {
+        tab = String(entry.tab || "").trim();
+        source = entry.source === "ai" ? "ai" : "user";
+      }
+      if (!SUBPAGE_TABS.has(tab) || seen.has(tab)) continue;
+      seen.add(tab);
+      result.push({ tab, source });
+    }
+    return result;
+  }
+
+  function hasOpenedTab(tabName) {
+    return openedTabs.some((entry) => entry.tab === tabName);
+  }
+
+  function getOpenedCompanionTabs() {
+    return openedTabs.map((entry) => ({ tab: entry.tab, source: entry.source }));
+  }
+
+  function ensureCompanionTabOpened(tabName, source = "user") {
+    if (!SUBPAGE_TABS.has(tabName)) return false;
+    if (hasOpenedTab(tabName)) return false;
+    openedTabs.push({ tab: tabName, source: source === "ai" ? "ai" : "user" });
+    persistSplitPrefs();
+    return true;
+  }
+
+  function renderOpenedTabsBar() {
+    const side = $("companion-sidebar");
+    const tablist = $("companion-tabs");
+    const sep = $("companion-start-sep");
+    const hasOpened = openedTabs.length > 0;
+    if (side) {
+      side.setAttribute("data-has-opened-tabs", hasOpened ? "true" : "false");
+    }
+    if (sep) {
+      sep.classList.toggle("is-hidden", !hasOpened);
+    }
+
+    const entryMap = new Map(openedTabs.map((entry) => [entry.tab, entry]));
+    const itemByTab = new Map();
+    document.querySelectorAll(".companion-tab-item[data-companion-tab-item]").forEach((item) => {
+      const tab = item.dataset.companionTabItem;
+      itemByTab.set(tab, item);
+      const entry = entryMap.get(tab);
+      const btn = item.querySelector(".companion-tab[data-companion-tab]");
+      if (entry) {
+        item.classList.remove("is-hidden");
+        item.hidden = false;
+        item.dataset.tabSource = entry.source;
+        const isPrimary = tab === activeTab;
+        const isSec = splitMode && tab === secondaryTab && tab !== activeTab;
+        item.classList.toggle("is-active", isPrimary);
+        item.classList.toggle("is-secondary-active", isSec);
+        if (btn) {
+          const baseTitle = btn.dataset.defaultTitle || "";
+          if (entry.source === "ai") {
+            const label = TAB_LABELS[tab] || tab;
+            btn.title = `${label} · 由 AI 打开`;
+          } else if (baseTitle) {
+            btn.title = baseTitle;
+          } else {
+            btn.removeAttribute("title");
+          }
+        }
+      } else {
+        item.classList.add("is-hidden");
+        item.hidden = true;
+        item.removeAttribute("data-tab-source");
+        item.classList.remove("is-active", "is-secondary-active");
+        if (btn) {
+          const baseTitle = btn.dataset.defaultTitle || "";
+          if (baseTitle) btn.title = baseTitle;
+          else btn.removeAttribute("title");
+        }
+      }
+    });
+
+    if (tablist && sep) {
+      let anchor = sep;
+      for (const entry of openedTabs) {
+        const item = itemByTab.get(entry.tab);
+        if (!item) continue;
+        if (anchor.nextElementSibling !== item) {
+          anchor.after(item);
+        }
+        anchor = item;
+      }
+    }
+  }
+
   function saveCurrentSessionState() {
     const sid = String(currentSessionId || state.activeSessionId || "").trim();
     if (!sid) return;
     const primary = VALID_TABS.has(activeTab) ? activeTab : "start";
     sessionStates[sid] = {
       tab: primary,
+      openedTabs: getOpenedCompanionTabs(),
       split: Boolean(splitMode),
       secondaryTab: normalizeSecondaryTab(primary, secondaryTab),
       open: isCompanionOpen(),
@@ -427,6 +531,8 @@
       pane.classList.toggle("is-active", isPrimary);
       pane.classList.toggle("is-secondary-active", isSecondary);
     });
+
+    renderOpenedTabsBar();
   }
 
   function ensureSplitControls() {
@@ -529,11 +635,93 @@
   function persistSplitPrefs() {
     try {
       localStorage.setItem(TAB_STORAGE_KEY, activeTab);
+      localStorage.setItem(OPENED_TABS_STORAGE_KEY, JSON.stringify(openedTabs));
       localStorage.setItem(SPLIT_STORAGE_KEY, splitMode ? "1" : "0");
       localStorage.setItem(SECONDARY_TAB_STORAGE_KEY, secondaryTab);
     } catch {
       // Ignore storage errors.
     }
+  }
+
+  function registerAiCompanionTab(tabName, opts) {
+    if (!SUBPAGE_TABS.has(tabName)) return false;
+    const targetSid = opts && opts.sessionId ? String(opts.sessionId).trim() : "";
+    const activeSid = String(currentSessionId || state.activeSessionId || "").trim();
+    if (targetSid && activeSid && targetSid !== activeSid) {
+      const existingState =
+        sessionStates[targetSid] && typeof sessionStates[targetSid] === "object"
+          ? { ...sessionStates[targetSid] }
+          : {
+              tab: "start",
+              openedTabs: [],
+              split: false,
+              secondaryTab: "files",
+              open: false,
+              fullscreen: false,
+              browserUrl: "",
+            };
+      const nextOpened = normalizeOpenedTabs(existingState.openedTabs);
+      const already = nextOpened.some((entry) => entry.tab === tabName);
+      if (!already) {
+        nextOpened.push({ tab: tabName, source: "ai" });
+      }
+      existingState.openedTabs = nextOpened;
+      existingState.updatedAt = Date.now();
+      sessionStates[targetSid] = existingState;
+      persistSessionStates();
+      return !already;
+    }
+
+    const added = ensureCompanionTabOpened(tabName, "ai");
+    if (opts && opts.activate === true) {
+      setCompanionTab(tabName, { source: "ai" });
+    } else {
+      persistSplitPrefs();
+      saveCurrentSessionState();
+      syncSplitUi();
+    }
+    return added;
+  }
+
+  function closeCompanionTab(tabName) {
+    if (!SUBPAGE_TABS.has(tabName)) return;
+    const idx = openedTabs.findIndex((entry) => entry.tab === tabName);
+    if (idx < 0) return;
+    openedTabs.splice(idx, 1);
+
+    if (activeTab === tabName) {
+      const fallback =
+        (openedTabs[idx] && openedTabs[idx].tab) ||
+        (openedTabs[idx - 1] && openedTabs[idx - 1].tab) ||
+        "start";
+      activeTab = fallback;
+    }
+
+    const pickOtherOpened = () => {
+      const other = openedTabs.find((entry) => entry.tab !== activeTab);
+      return other ? other.tab : "";
+    };
+
+    if (splitMode && (secondaryTab === tabName || secondaryTab === activeTab)) {
+      const nextSec = pickOtherOpened();
+      if (nextSec) {
+        secondaryTab = nextSec;
+      } else {
+        splitMode = false;
+        secondaryTab = defaultSecondaryTab(activeTab);
+      }
+    } else if (secondaryTab === tabName || secondaryTab === activeTab) {
+      secondaryTab = pickOtherOpened() || defaultSecondaryTab(activeTab);
+    }
+
+    persistSplitPrefs();
+    saveCurrentSessionState();
+    syncSplitUi();
+    if (isCompanionOpen()) {
+      refreshCompanionTabIfVisible(activeTab);
+      if (splitMode) refreshCompanionTabIfVisible(secondaryTab);
+    }
+    notifyTerminalVisibility();
   }
 
   function setCompanionSplit(enabled, secTabOverride) {
@@ -543,6 +731,9 @@
       secondaryTab = secTabOverride;
     } else {
       secondaryTab = normalizeSecondaryTab(activeTab, secondaryTab);
+    }
+    if (next && SUBPAGE_TABS.has(secondaryTab)) {
+      ensureCompanionTabOpened(secondaryTab, "user");
     }
     persistSplitPrefs();
     syncSplitUi();
@@ -562,6 +753,12 @@
     } else {
       secondaryTab = tabName;
     }
+    if (SUBPAGE_TABS.has(tabName)) {
+      ensureCompanionTabOpened(tabName, "user");
+    }
+    if (SUBPAGE_TABS.has(activeTab)) {
+      ensureCompanionTabOpened(activeTab, "user");
+    }
     if (!splitMode) splitMode = true;
     persistSplitPrefs();
     syncSplitUi();
@@ -573,13 +770,20 @@
     notifyTerminalVisibility();
   }
 
-  function setCompanionTab(tabName) {
+  function setCompanionTab(tabName, opts) {
     const tab = VALID_TABS.has(tabName) ? tabName : "start";
+    const source = opts && opts.source === "ai" ? "ai" : "user";
+    if (SUBPAGE_TABS.has(tab)) {
+      ensureCompanionTabOpened(tab, source);
+    }
     const prevPrimary = activeTab;
     activeTab = tab;
     let secondaryChanged = false;
     if (splitMode && secondaryTab === tab) {
       secondaryTab = normalizeSecondaryTab(tab, prevPrimary);
+      if (SUBPAGE_TABS.has(secondaryTab)) {
+        ensureCompanionTabOpened(secondaryTab, "user");
+      }
       secondaryChanged = true;
     } else if (!VALID_TABS.has(secondaryTab) || secondaryTab === tab) {
       secondaryTab = defaultSecondaryTab(tab);
@@ -587,6 +791,15 @@
     persistSplitPrefs();
     saveCurrentSessionState();
     syncSplitUi();
+
+    const activeBtn = document.querySelector(`.companion-tab[data-companion-tab="${tab}"]`);
+    if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+      try {
+        activeBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      } catch {
+        // Ignore environments without scrollIntoView options support.
+      }
+    }
 
     if (isCompanionOpen()) {
       refreshCompanionTabIfVisible(activeTab);
@@ -701,19 +914,40 @@
       }
       if (saved.tab && VALID_TABS.has(saved.tab)) {
         activeTab = saved.tab;
+      } else {
+        activeTab = "start";
+      }
+      openedTabs = normalizeOpenedTabs(saved.openedTabs);
+      if (SUBPAGE_TABS.has(activeTab) && !hasOpenedTab(activeTab)) {
+        openedTabs.push({ tab: activeTab, source: "user" });
       }
       if (typeof saved.split === "boolean") {
         splitMode = saved.split;
+      } else {
+        splitMode = false;
       }
       if (saved.secondaryTab && VALID_TABS.has(saved.secondaryTab)) {
         secondaryTab = normalizeSecondaryTab(activeTab, saved.secondaryTab);
       } else {
         secondaryTab = defaultSecondaryTab(activeTab);
       }
+      if (splitMode && SUBPAGE_TABS.has(secondaryTab) && !hasOpenedTab(secondaryTab)) {
+        openedTabs.push({ tab: secondaryTab, source: "user" });
+      }
       syncSplitUi();
       if (isCompanionOpen()) {
         refreshCompanionTabIfVisible(activeTab);
         if (splitMode) refreshCompanionTabIfVisible(secondaryTab);
+      }
+      notifyTerminalVisibility();
+    } else if (nextSid) {
+      openedTabs = [];
+      activeTab = "start";
+      splitMode = false;
+      secondaryTab = "files";
+      syncSplitUi();
+      if (isCompanionOpen()) {
+        refreshCompanionTabIfVisible(activeTab);
       }
       notifyTerminalVisibility();
     }
@@ -722,7 +956,7 @@
     }
   }
 
-  function setCompanionOpen(open, tabName) {
+  function setCompanionOpen(open, tabName, opts) {
     const side = $("companion-sidebar");
     if (!side) return;
     const isOpen = Boolean(open);
@@ -737,7 +971,14 @@
       if (window.innerWidth <= 1160 && typeof UI.setSidebarCollapsed === "function") {
         UI.setSidebarCollapsed(true);
       }
-      setCompanionTab(tabName || activeTab || "start");
+      if (tabName) {
+        setCompanionTab(tabName, opts);
+      } else {
+        if (activeTab !== "start" && !hasOpenedTab(activeTab)) {
+          activeTab = "start";
+        }
+        setCompanionTab(activeTab);
+      }
       if (splitMode) {
         refreshCompanionTabIfVisible(secondaryTab);
       }
@@ -1079,15 +1320,28 @@
 
   function bindCompanionSidebarEvents() {
     try {
+      const savedOpenedRaw = localStorage.getItem(OPENED_TABS_STORAGE_KEY);
+      if (savedOpenedRaw) {
+        openedTabs = normalizeOpenedTabs(JSON.parse(savedOpenedRaw));
+      }
       const savedTab = localStorage.getItem(TAB_STORAGE_KEY);
-      if (savedTab && VALID_TABS.has(savedTab)) activeTab = savedTab;
+      if (savedTab && VALID_TABS.has(savedTab)) {
+        activeTab = savedTab === "start" || hasOpenedTab(savedTab) ? savedTab : "start";
+      }
       const savedSplit = localStorage.getItem(SPLIT_STORAGE_KEY);
       if (savedSplit === "1") splitMode = true;
       const savedSec = localStorage.getItem(SECONDARY_TAB_STORAGE_KEY);
       secondaryTab = normalizeSecondaryTab(activeTab, savedSec);
+      if (splitMode && !hasOpenedTab(secondaryTab)) {
+        splitMode = false;
+      }
     } catch {
       // Ignore storage errors.
     }
+
+    document.querySelectorAll(".companion-tab[data-companion-tab]").forEach((btn) => {
+      if (btn.title) btn.dataset.defaultTitle = btn.title;
+    });
 
     ensureSplitControls();
     syncSplitUi();
@@ -1143,7 +1397,43 @@
 
     document.querySelectorAll(".companion-tab[data-companion-tab]").forEach((btn) => {
       btn.addEventListener("click", () => setCompanionTab(btn.dataset.companionTab));
+      btn.addEventListener("auxclick", (e) => {
+        if (e.button === 1 && SUBPAGE_TABS.has(btn.dataset.companionTab)) {
+          e.preventDefault();
+          closeCompanionTab(btn.dataset.companionTab);
+        }
+      });
     });
+
+    document.querySelectorAll("[data-close-companion-tab]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeCompanionTab(btn.dataset.closeCompanionTab);
+      });
+    });
+
+    const tablist = $("companion-tabs");
+    if (tablist) {
+      tablist.addEventListener("keydown", (e) => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+        const visibleTabs = Array.from(
+          tablist.querySelectorAll('.companion-tab[role="tab"]')
+        ).filter((btn) => {
+          const item = btn.closest(".companion-tab-item");
+          return !item || (!item.hidden && !item.classList.contains("is-hidden"));
+        });
+        if (visibleTabs.length < 2) return;
+        const curIdx = visibleTabs.indexOf(document.activeElement);
+        if (curIdx < 0) return;
+        e.preventDefault();
+        let nextIdx = curIdx;
+        if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % visibleTabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + visibleTabs.length) % visibleTabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = visibleTabs.length - 1;
+        visibleTabs[nextIdx].focus();
+      });
+    }
 
     document.querySelectorAll("#companion-pane-start [data-launcher-action]").forEach((btn) => {
       btn.addEventListener("click", () => handleLauncherAction(btn.dataset.launcherAction));
@@ -1310,6 +1600,9 @@
     setCompanionSecondaryTab,
     isLoopbackPreviewUrl,
     setCompanionTab,
+    registerAiCompanionTab,
+    closeCompanionTab,
+    getOpenedCompanionTabs,
     handleLauncherAction,
     setCompanionOpen,
     toggleCompanionSidebar,

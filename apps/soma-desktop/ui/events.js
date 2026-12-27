@@ -9,6 +9,44 @@
   const sseCoalesceMap = new Map();
   let backfillInFlight = false;
 
+  const AI_FILE_TOOLS = new Set([
+    "read_file",
+    "edit_file",
+    "write_file",
+    "multi_replace",
+    "delete_file",
+    "list_files",
+    "search_text",
+    "git_diff",
+  ]);
+  const AI_SUBAGENT_TOOLS = new Set(["delegate_subagent", "review_subagent_diff"]);
+
+  function companionTabForAiTool(toolName) {
+    const tn = String(toolName || "").trim().toLowerCase();
+    if (!tn) return "";
+    if (tn === "run_command") return "terminal";
+    if (AI_FILE_TOOLS.has(tn)) return "files";
+    if (AI_SUBAGENT_TOOLS.has(tn)) return "subagents";
+    if (
+      tn === "open_url" ||
+      tn === "preview_url" ||
+      tn === "web_fetch" ||
+      tn.startsWith("browser_")
+    ) {
+      return "browser";
+    }
+    if (tn.includes("background") || tn.includes("bg_process")) return "waiting";
+    if (tn.startsWith("mcp_") || tn.startsWith("extension_") || tn.startsWith("plugin_")) {
+      return "plugins";
+    }
+    return "";
+  }
+
+  function registerAiCompanionTabSafe(tabName, sessionId) {
+    if (!tabName || typeof UI.registerAiCompanionTab !== "function") return;
+    UI.registerAiCompanionTab(tabName, { sessionId });
+  }
+
   if (!(state.lastSseEventIdBySession instanceof Map)) {
     state.lastSseEventIdBySession = new Map();
   }
@@ -676,13 +714,17 @@
         if (typeof UI.appendToolOutputDelta === "function") {
           UI.appendToolOutputDelta(ev);
         }
-        if (typeof UI.appendTerminalStreamChunk === "function" && ev.tool_name === "run_command") {
-          UI.appendTerminalStreamChunk(ev.chunk);
+        if (ev.tool_name === "run_command") {
+          registerAiCompanionTabSafe("terminal", ev.session_id);
+          if (typeof UI.appendTerminalStreamChunk === "function") {
+            UI.appendTerminalStreamChunk(ev.chunk);
+          }
         }
         break;
       }
       case "tool_call_proposed":
       case "tool_call_started":
+        registerAiCompanionTabSafe(companionTabForAiTool(ev.tool_name), ev.session_id);
         if (ev.session_id) {
           UI.getSessionMeta(ev.session_id).running = true;
           scheduleRenderSessions();
@@ -692,6 +734,7 @@
         }
         break;
       case "approval_requested":
+        registerAiCompanionTabSafe("waiting", ev.session_id);
         if (ev.session_id) {
           const meta = UI.getSessionMeta(ev.session_id);
           meta.pendingApprovals = Math.max(meta.pendingApprovals + 1, state.pendingApprovals.size + 1);
@@ -806,12 +849,16 @@
         if (typeof UI.recordToolFinished === "function") {
           UI.recordToolFinished(ev);
         }
-        if (typeof UI.appendTerminalResult === "function" && ev.tool_name === "run_command") {
-          UI.appendTerminalResult(ev);
+        if (ev.tool_name === "run_command") {
+          registerAiCompanionTabSafe("terminal", ev.session_id);
+          if (typeof UI.appendTerminalResult === "function") {
+            UI.appendTerminalResult(ev);
+          }
         }
         break;
       }
       case "engine_dispatched":
+        registerAiCompanionTabSafe("subagents", ev.session_id);
         UI.appendFeed(
           "dispatch",
           `4771 DISPATCHED · ${ev.job_id}`,
@@ -822,6 +869,14 @@
         scheduleRefreshCompanionWaiting();
         break;
       case "engine_mission_updated":
+        if (
+          ev.needs_action ||
+          ev.state === "running" ||
+          ev.state === "queued" ||
+          ev.state === "needs_action"
+        ) {
+          registerAiCompanionTabSafe("waiting", ev.session_id);
+        }
         UI.appendFeed(
           "dispatch",
           `MISSION ${String(ev.action || "update").toUpperCase()} · ${ev.mission_id || "mission"}`,
@@ -872,6 +927,7 @@
         break;
       }
       case "subagent_status_updated":
+        registerAiCompanionTabSafe("subagents", ev.session_id);
         if (typeof UI.upsertInlineSubagentCard === "function") {
           UI.upsertInlineSubagentCard(ev);
         }

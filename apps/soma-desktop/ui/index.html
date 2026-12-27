@@ -962,7 +962,7 @@
       <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="start" aria-label="右侧会话工作台">
         <div class="companion-resizer" id="companion-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节右侧边栏宽度" tabindex="0"></div>
         <div class="companion-header">
-          <div class="companion-tabs" role="tablist" aria-label="右侧边栏视图">
+          <div class="companion-tabs" id="companion-tabs" role="tablist" aria-label="右侧边栏视图">
             <button type="button" class="companion-tab companion-start-tab is-active" role="tab" aria-selected="true" data-companion-tab="start" id="tab-companion-start" title="返回右侧工作台开始页">
               <svg class="companion-start-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9"/>
@@ -970,20 +970,37 @@
               </svg>
               <span>开始</span>
             </button>
-            <span class="companion-tab-sep companion-start-sep" aria-hidden="true"></span>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="files" id="tab-companion-files">文件</button>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="terminal" id="tab-companion-terminal">终端</button>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="subagents" id="tab-companion-subagents">
-              <span>子任务</span>
-              <span class="badge badge-cyan is-hidden" id="companion-subagents-badge">0</span>
-            </button>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
-            <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="waiting" id="tab-companion-waiting">
-              <span>等待</span>
-              <span class="badge badge-amber is-hidden" id="companion-waiting-badge">0</span>
-            </button>
-            <span class="companion-tab-sep" aria-hidden="true"></span>
-            <button type="button" class="companion-tab is-secondary" role="tab" aria-selected="false" data-companion-tab="plugins" id="tab-companion-plugins" title="快捷插件状态（完整配置在控制台扩展页）">插件</button>
+            <span class="companion-tab-sep companion-start-sep is-hidden" id="companion-start-sep" aria-hidden="true"></span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="files" hidden>
+              <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="files" id="tab-companion-files">文件</button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="files" title="关闭文件子页" aria-label="关闭文件子页">×</button>
+            </span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="terminal" hidden>
+              <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="terminal" id="tab-companion-terminal">终端</button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="terminal" title="关闭终端子页" aria-label="关闭终端子页">×</button>
+            </span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="subagents" hidden>
+              <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="subagents" id="tab-companion-subagents">
+                <span>子任务</span>
+                <span class="badge badge-cyan is-hidden" id="companion-subagents-badge">0</span>
+              </button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="subagents" title="关闭子任务子页" aria-label="关闭子任务子页">×</button>
+            </span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="browser" hidden>
+              <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="browser" id="tab-companion-browser">浏览器</button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="browser" title="关闭浏览器子页" aria-label="关闭浏览器子页">×</button>
+            </span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="waiting" hidden>
+              <button type="button" class="companion-tab" role="tab" aria-selected="false" data-companion-tab="waiting" id="tab-companion-waiting">
+                <span>等待</span>
+                <span class="badge badge-amber is-hidden" id="companion-waiting-badge">0</span>
+              </button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="waiting" title="关闭等待子页" aria-label="关闭等待子页">×</button>
+            </span>
+            <span class="companion-tab-item is-hidden" role="presentation" data-companion-tab-item="plugins" hidden>
+              <button type="button" class="companion-tab is-secondary" role="tab" aria-selected="false" data-companion-tab="plugins" id="tab-companion-plugins" title="快捷插件状态（完整配置在控制台扩展页）">插件</button>
+              <button type="button" class="companion-tab-close" data-close-companion-tab="plugins" title="关闭插件子页" aria-label="关闭插件子页">×</button>
+            </span>
           </div>
           <div class="companion-header-actions">
             <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-fullscreen" title="全屏展开或还原右侧工作台" aria-label="全屏展开右侧工作台" aria-pressed="false">⤢</button>
