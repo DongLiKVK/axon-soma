@@ -7,9 +7,17 @@ mod windows_icon_cs;
 mod windows_icon_script;
 mod windows_icon_watcher;
 
-pub use tui_spawner::{DryRunTuiSpawner, NativeTuiSpawner, detect_tui_binary};
+pub use tui_spawner::{
+    DryRunTuiSpawner, LINUX_TERMINAL_CANDIDATES, NativeTuiSpawner, build_linux_terminal_command,
+    build_macos_terminal_command, build_windows_terminal_command, detect_tui_binary,
+    escape_applescript_string, resolve_linux_terminal_command, shell_single_quote,
+};
 pub use windows_icon_watcher::{
-    WINDOWS_ICON_WATCHER_EXE_NAME, windows_icon_watcher_path, write_app_icon_file,
+    WATCHER_DISCOVERY_TIMEOUT_MS, WATCHER_POLL_FAST_MS, WATCHER_POLL_FAST_WINDOW_MS,
+    WATCHER_POLL_IDLE_MS, WATCHER_POLL_WARM_MS, WATCHER_POLL_WARM_WINDOW_MS,
+    WINDOWS_APP_USER_MODEL_ID, WINDOWS_ICON_WATCHER_EXE_NAME, WindowsWatcherBackend,
+    resolve_windows_watcher_backend, windows_icon_watcher_path, windows_watcher_poll_delay_ms,
+    write_app_icon_file,
 };
 #[cfg(windows)]
 use windows_icon_watcher::{prewarm_windows_icon_watcher, spawn_windows_icon_watcher};
@@ -19,6 +27,103 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::{DesktopError, parse_loopback_http_url};
+
+/// Shell kind returned when falling back to the operating system's default browser.
+pub const SYSTEM_BROWSER_SHELL_KIND: &str = "system-browser";
+
+/// Target OS family used by pure command-construction helpers for cross-platform unit tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl TargetPlatform {
+    /// Returns the host platform compiled for the current binary.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Pure, testable description of an external process invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchCommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+fn validate_safe_browser_url(url: &str) -> Result<String, DesktopError> {
+    let parsed = parse_loopback_http_url(url)?;
+    let normalized = parsed.as_str().to_string();
+    const FORBIDDEN: &[char] = &['&', '|', '<', '>', '^', '%', '"', ';', '`', '\r', '\n'];
+    if normalized.chars().any(|ch| FORBIDDEN.contains(&ch)) {
+        return Err(DesktopError::InvalidUrl(
+            "URL contains forbidden shell metacharacters".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Builds the OS-default browser command for `platform` and validates loopback `http://`.
+pub fn build_system_browser_command_for(
+    platform: TargetPlatform,
+    url: &str,
+) -> Result<LaunchCommandSpec, DesktopError> {
+    let normalized = validate_safe_browser_url(url)?;
+    Ok(match platform {
+        TargetPlatform::Windows => LaunchCommandSpec {
+            program: PathBuf::from("cmd.exe"),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                normalized,
+            ],
+        },
+        TargetPlatform::MacOs => LaunchCommandSpec {
+            program: PathBuf::from("open"),
+            args: vec![normalized],
+        },
+        TargetPlatform::Linux => LaunchCommandSpec {
+            program: PathBuf::from("xdg-open"),
+            args: vec![normalized],
+        },
+    })
+}
+
+/// Builds the OS-default browser command for the current host platform.
+pub fn build_system_browser_command(url: &str) -> Result<LaunchCommandSpec, DesktopError> {
+    build_system_browser_command_for(TargetPlatform::current(), url)
+}
+
+/// Resolves the final `(shell_kind, command)` launch plan, falling back to the system browser
+/// when no dedicated Edge/Chrome/Chromium app-window runtime is detected.
+pub fn resolve_launch_plan(
+    spec: &AppWindowSpec,
+    detected_shell: Option<(String, PathBuf)>,
+    platform: TargetPlatform,
+) -> Result<(String, LaunchCommandSpec), DesktopError> {
+    parse_loopback_http_url(&spec.url)?;
+    if let Some((kind, exe)) = detected_shell {
+        return Ok((
+            kind,
+            LaunchCommandSpec {
+                program: exe,
+                args: spec.build_args(),
+            },
+        ));
+    }
+    let fallback = build_system_browser_command_for(platform, &spec.url)?;
+    Ok((SYSTEM_BROWSER_SHELL_KIND.to_string(), fallback))
+}
 
 /// Launch specification for a borderless native Chromium/Edge app window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,13 +236,26 @@ pub fn detect_app_shell() -> Option<(String, PathBuf)> {
 }
 
 /// Launches the detected desktop app-window shell for `spec` and returns `(kind, child)`.
+/// When no Edge/Chrome/Chromium app-window runtime is found, falls back to the system default
+/// browser and returns [`SYSTEM_BROWSER_SHELL_KIND`].
 pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), DesktopError> {
     parse_loopback_http_url(&spec.url)?;
-    let (kind, exe) = detect_app_shell().ok_or_else(|| {
-        DesktopError::Launcher(
-            "no Edge/Chrome app-window runtime detected; re-run with --no-launch and open the URL manually".to_string(),
-        )
-    })?;
+    let Some((kind, exe)) = detect_app_shell() else {
+        let fallback = build_system_browser_command(&spec.url)?;
+        let child = Command::new(&fallback.program)
+            .args(&fallback.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                DesktopError::Launcher(format!(
+                    "failed to launch system browser ({}): {err}",
+                    fallback.program.display()
+                ))
+            })?;
+        return Ok((SYSTEM_BROWSER_SHELL_KIND.to_string(), child));
+    };
     let profile_dir = normalize_profile_dir(&spec.profile_dir);
     std::fs::create_dir_all(&profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
     let ico_path = write_app_icon_file(&profile_dir).ok();
@@ -174,7 +292,7 @@ pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), 
             }
             drop(watcher);
         } else {
-            spawn_windows_icon_watcher(&ico, &profile_dir, child.id());
+            let _ = spawn_windows_icon_watcher(&ico, &profile_dir, child.id());
         }
     }
     #[cfg(not(windows))]

@@ -6,7 +6,162 @@ use crate::{
     DesktopError, OpenTuiResponse, TuiSpawner, parse_loopback_http_url, validate_desktop_session_id,
 };
 
-use super::find_in_path;
+use super::{LaunchCommandSpec, find_in_path};
+
+/// Ordered list of Linux terminal emulators probed when opening `soma-tui`.
+pub const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
+    "x-terminal-emulator",
+    "gnome-terminal",
+    "konsole",
+    "alacritty",
+    "kitty",
+];
+
+/// Wraps a POSIX shell argument in single quotes, escaping embedded single quotes.
+#[must_use]
+pub fn shell_single_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Escapes a string for embedding inside an AppleScript double-quoted literal.
+#[must_use]
+pub fn escape_applescript_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' | '\n' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Constructs the Windows terminal launch command (`wt.exe` if available, else `cmd.exe /C start`).
+#[must_use]
+pub fn build_windows_terminal_command(
+    wt_path: Option<&Path>,
+    bin: &Path,
+    bridge_url: &str,
+    session_id: &str,
+) -> LaunchCommandSpec {
+    if let Some(wt) = wt_path {
+        return LaunchCommandSpec {
+            program: wt.to_path_buf(),
+            args: vec![
+                "-w".to_string(),
+                "new".to_string(),
+                "--title".to_string(),
+                "Axon Soma TUI".to_string(),
+                "--".to_string(),
+                bin.to_string_lossy().into_owned(),
+                "--bridge-url".to_string(),
+                bridge_url.to_string(),
+                "--session".to_string(),
+                session_id.to_string(),
+            ],
+        };
+    }
+    LaunchCommandSpec {
+        program: PathBuf::from("cmd.exe"),
+        args: vec![
+            "/C".to_string(),
+            "start".to_string(),
+            "Axon Soma TUI".to_string(),
+            bin.to_string_lossy().into_owned(),
+            "--bridge-url".to_string(),
+            bridge_url.to_string(),
+            "--session".to_string(),
+            session_id.to_string(),
+        ],
+    }
+}
+
+/// Constructs the macOS `osascript` command that opens `soma-tui` in Terminal.app.
+#[must_use]
+pub fn build_macos_terminal_command(
+    bin: &Path,
+    bridge_url: &str,
+    session_id: &str,
+) -> LaunchCommandSpec {
+    let shell_cmd = format!(
+        "{} --bridge-url {} --session {}",
+        shell_single_quote(&bin.to_string_lossy()),
+        shell_single_quote(bridge_url),
+        shell_single_quote(session_id),
+    );
+    let script = format!(
+        "tell application \"Terminal\" to do script \"{}\"",
+        escape_applescript_string(&shell_cmd),
+    );
+    LaunchCommandSpec {
+        program: PathBuf::from("osascript"),
+        args: vec![
+            "-e".to_string(),
+            "tell application \"Terminal\" to activate".to_string(),
+            "-e".to_string(),
+            script,
+        ],
+    }
+}
+
+/// Constructs the Linux terminal emulator command for a specific terminal binary.
+#[must_use]
+pub fn build_linux_terminal_command(
+    terminal_name: &str,
+    terminal_path: &Path,
+    bin: &Path,
+    bridge_url: &str,
+    session_id: &str,
+) -> LaunchCommandSpec {
+    let separator = match terminal_name {
+        "gnome-terminal" | "kitty" => "--",
+        _ => "-e",
+    };
+    LaunchCommandSpec {
+        program: terminal_path.to_path_buf(),
+        args: vec![
+            separator.to_string(),
+            bin.to_string_lossy().into_owned(),
+            "--bridge-url".to_string(),
+            bridge_url.to_string(),
+            "--session".to_string(),
+            session_id.to_string(),
+        ],
+    }
+}
+
+/// Probes [`LINUX_TERMINAL_CANDIDATES`] in order using `probe` and returns the first command.
+#[must_use]
+pub fn resolve_linux_terminal_command<F>(
+    bin: &Path,
+    bridge_url: &str,
+    session_id: &str,
+    mut probe: F,
+) -> Option<LaunchCommandSpec>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    for name in LINUX_TERMINAL_CANDIDATES {
+        if let Some(term_path) = probe(name) {
+            return Some(build_linux_terminal_command(
+                name, &term_path, bin, bridge_url, session_id,
+            ));
+        }
+    }
+    None
+}
 
 /// Resolves the sibling `soma-tui` binary next to the current executable or on `PATH`.
 #[must_use]
@@ -88,53 +243,63 @@ fn spawn_terminal_for_tui(
     bridge_url: &str,
     session_id: &str,
 ) -> Result<(), DesktopError> {
-    if let Some(wt) = find_in_path("wt.exe") {
-        Command::new(wt)
-            .args([
-                "-w",
-                "new",
-                "--title",
-                "Axon Soma TUI",
-                "--",
-                &bin.to_string_lossy(),
-                "--bridge-url",
-                bridge_url,
-                "--session",
-                session_id,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| DesktopError::Launcher(format!("failed to spawn wt.exe: {err}")))?;
-        return Ok(());
-    }
-
-    Command::new("cmd.exe")
-        .args([
-            "/C",
-            "start",
-            "Axon Soma TUI",
-            &bin.to_string_lossy(),
-            "--bridge-url",
-            bridge_url,
-            "--session",
-            session_id,
-        ])
+    let wt = find_in_path("wt.exe");
+    let cmd = build_windows_terminal_command(wt.as_deref(), bin, bridge_url, session_id);
+    Command::new(&cmd.program)
+        .args(&cmd.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|err| DesktopError::Launcher(format!("failed to spawn terminal: {err}")))?;
+        .map_err(|err| {
+            DesktopError::Launcher(format!(
+                "failed to spawn terminal ({}): {err}",
+                cmd.program.display()
+            ))
+        })?;
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn spawn_terminal_for_tui(
     bin: &Path,
     bridge_url: &str,
     session_id: &str,
 ) -> Result<(), DesktopError> {
+    let cmd = build_macos_terminal_command(bin, bridge_url, session_id);
+    Command::new(&cmd.program)
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| DesktopError::Launcher(format!("failed to spawn Terminal.app: {err}")))?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_terminal_for_tui(
+    bin: &Path,
+    bridge_url: &str,
+    session_id: &str,
+) -> Result<(), DesktopError> {
+    if let Some(cmd) = resolve_linux_terminal_command(bin, bridge_url, session_id, find_in_path) {
+        Command::new(&cmd.program)
+            .args(&cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                DesktopError::Launcher(format!(
+                    "failed to spawn terminal ({}): {err}",
+                    cmd.program.display()
+                ))
+            })?;
+        return Ok(());
+    }
+
+    // Fallback for headless environments without a graphical terminal emulator.
     Command::new(bin)
         .args(["--bridge-url", bridge_url, "--session", session_id])
         .stdin(Stdio::inherit())

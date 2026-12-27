@@ -21,6 +21,7 @@ internal static class SomaIconWatcher {
         public uint Dpi;
         public IntPtr Big;
         public IntPtr Small;
+        public bool AppIdApplied;
         public bool WasVisible;
     }
 
@@ -32,6 +33,59 @@ internal static class SomaIconWatcher {
     private const uint SMTO_ABORTIFHUNG = 0x0002;
     private const int SM_CXICON = 11;
     private const int SM_CXSMICON = 49;
+    private const ushort VT_LPWSTR = 31;
+    private const string DEFAULT_APP_USER_MODEL_ID = "Axon.Soma.Desktop";
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PropertyKey {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PropVariant {
+        public ushort vt;
+        public ushort wReserved1;
+        public ushort wReserved2;
+        public ushort wReserved3;
+        public IntPtr ptr;
+        public IntPtr ptr2;
+    }
+
+    [ComImport]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore {
+        [PreserveSig]
+        int GetCount(out uint cProps);
+        [PreserveSig]
+        int GetAt(uint iProp, out PropertyKey pkey);
+        [PreserveSig]
+        int GetValue(ref PropertyKey key, out PropVariant pv);
+        [PreserveSig]
+        int SetValue(ref PropertyKey key, ref PropVariant propvar);
+        [PreserveSig]
+        int Commit();
+    }
+
+    private static readonly PropertyKey PKEY_AppUserModel_ID = new PropertyKey {
+        fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        pid = 5u
+    };
+
+    private static Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHGetPropertyStoreForWindow(
+        IntPtr hwnd,
+        ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppv);
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PropVariant pvar);
 
     [DllImport("user32.dll")]
     private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -77,12 +131,51 @@ internal static class SomaIconWatcher {
 
     private static string _icoPath;
     private static string _smallIcoPath;
+    private static string _appUserModelId;
     private static string _profileNeedle;
     private static int _parentPid;
     private static readonly Dictionary<uint, IconPair> _iconCache = new Dictionary<uint, IconPair>();
 
     private static void TryEnablePerMonitorDpiV2() {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+    }
+
+    private static void TrySetProcessAppUserModelId(string appId) {
+        if (string.IsNullOrEmpty(appId)) return;
+        try { SetCurrentProcessExplicitAppUserModelID(appId); } catch {}
+    }
+
+    private static bool TryApplyWindowAppUserModelId(IntPtr hWnd, string appId) {
+        if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(appId)) return false;
+        IPropertyStore store = null;
+        PropVariant pv = new PropVariant();
+        bool pvAllocated = false;
+        try {
+            Guid iid = IID_IPropertyStore;
+            int hr = SHGetPropertyStoreForWindow(hWnd, ref iid, out store);
+            if (hr != 0 || store == null) return false;
+            pv.vt = VT_LPWSTR;
+            pv.ptr = Marshal.StringToCoTaskMemUni(appId);
+            pvAllocated = true;
+            PropertyKey key = PKEY_AppUserModel_ID;
+            if (store.SetValue(ref key, ref pv) != 0) return false;
+            return store.Commit() == 0;
+        } catch {
+            return false;
+        } finally {
+            if (pvAllocated) {
+                try { PropVariantClear(ref pv); } catch {}
+            }
+            if (store != null) {
+                try { Marshal.ReleaseComObject(store); } catch {}
+            }
+        }
+    }
+
+    private static int ComputePollDelayMs(long elapsedMs, bool hasVisibleWindow) {
+        if (!hasVisibleWindow && elapsedMs < 600) return 16;
+        if (elapsedMs < 3500) return 120;
+        return 1500;
     }
 
     private static uint SafeSystemDpi() {
@@ -136,6 +229,9 @@ internal static class SomaIconWatcher {
     }
 
     private static void ApplyIcons(IntPtr hWnd, WinState st) {
+        if (!st.AppIdApplied) {
+            st.AppIdApplied = TryApplyWindowAppUserModelId(hWnd, _appUserModelId);
+        }
         uint dpi = SafeWindowDpi(hWnd);
         IconPair pair = GetIconsForDpi(dpi);
         if (pair.Big != IntPtr.Zero) SetIcon(hWnd, 1, pair.Big);
@@ -225,6 +321,8 @@ internal static class SomaIconWatcher {
     private static void Main() {
         _icoPath = Environment.GetEnvironmentVariable("SOMA_ICON_PATH");
         _smallIcoPath = Environment.GetEnvironmentVariable("SOMA_SMALL_ICON_PATH");
+        _appUserModelId = Environment.GetEnvironmentVariable("SOMA_APP_USER_MODEL_ID");
+        if (string.IsNullOrEmpty(_appUserModelId)) _appUserModelId = DEFAULT_APP_USER_MODEL_ID;
         _profileNeedle = NormalizePathToken(Environment.GetEnvironmentVariable("SOMA_ICON_PROFILE"));
         int.TryParse(Environment.GetEnvironmentVariable("SOMA_ICON_PARENT_PID"), out _parentPid);
 
@@ -233,6 +331,7 @@ internal static class SomaIconWatcher {
             return;
         }
 
+        TrySetProcessAppUserModelId(_appUserModelId);
         TryEnablePerMonitorDpiV2();
         GetIconsForDpi(SafeSystemDpi());
         WriteReady();
@@ -252,7 +351,7 @@ internal static class SomaIconWatcher {
         try {
             while (true) {
                 long elapsed = watch.ElapsedMilliseconds;
-                bool inBlitz = elapsed < 4000;
+                bool inWarmup = elapsed < 3500;
 
                 if (visibleWindows.Count == 0) {
                     if (elapsed > 15000) break;
@@ -266,7 +365,7 @@ internal static class SomaIconWatcher {
                     }
                 }
 
-                if (inBlitz || visibleWindows.Count == 0) {
+                if (inWarmup || visibleWindows.Count == 0) {
                     List<IntPtr> candidates = FindCandidateWindows(targetPids);
                     foreach (IntPtr hWnd in candidates) {
                         WinState st;
@@ -278,7 +377,7 @@ internal static class SomaIconWatcher {
                             uint dpi = SafeWindowDpi(hWnd);
                             IntPtr curBig = GetIcon(hWnd, 1);
                             IntPtr curSmall = GetIcon(hWnd, 0);
-                            if (st.Dpi != dpi || curBig != st.Big || curSmall != st.Small) {
+                            if (!st.AppIdApplied || st.Dpi != dpi || curBig != st.Big || curSmall != st.Small) {
                                 ApplyIcons(hWnd, st);
                             }
                         }
@@ -296,12 +395,12 @@ internal static class SomaIconWatcher {
                         dead.Add(hWnd);
                         continue;
                     }
-                    if (!inBlitz && visibleWindows.Contains(hWnd)) {
+                    if (!inWarmup && visibleWindows.Contains(hWnd)) {
                         WinState st = kv.Value;
                         uint dpi = SafeWindowDpi(hWnd);
                         IntPtr curBig = GetIcon(hWnd, 1);
                         IntPtr curSmall = GetIcon(hWnd, 0);
-                        if (st.Dpi != dpi || curBig != st.Big || curSmall != st.Small) {
+                        if (!st.AppIdApplied || st.Dpi != dpi || curBig != st.Big || curSmall != st.Small) {
                             ApplyIcons(hWnd, st);
                         }
                     }
@@ -311,15 +410,15 @@ internal static class SomaIconWatcher {
                     visibleWindows.Remove(hWnd);
                 }
 
-                if (visibleWindows.Count == 0 && !inBlitz) {
+                if (visibleWindows.Count == 0 && !inWarmup) {
                     if (elapsed > 15000 || states.Count == 0) break;
                 }
 
                 // Exit once all windows that were visible have closed.
-                if (wmiQueried && visibleWindows.Count == 0 && elapsed > 4000) break;
-                if (states.Count == 0 && !inBlitz && elapsed > 4000) break;
+                if (wmiQueried && visibleWindows.Count == 0 && elapsed > 3500) break;
+                if (states.Count == 0 && !inWarmup && elapsed > 3500) break;
 
-                Thread.Sleep(inBlitz ? 8 : 1000);
+                Thread.Sleep(ComputePollDelayMs(elapsed, visibleWindows.Count > 0));
             }
         } finally {
             if (visibleWindows.Count == 0) {

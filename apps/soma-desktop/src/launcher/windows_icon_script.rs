@@ -4,6 +4,8 @@ $ErrorActionPreference = 'SilentlyContinue'
 $icoPath = $env:SOMA_ICON_PATH
 $smallIcoPath = $env:SOMA_SMALL_ICON_PATH
 if ([string]::IsNullOrWhiteSpace($smallIcoPath) -or -not (Test-Path -LiteralPath $smallIcoPath)) { $smallIcoPath = $icoPath }
+$appUserModelId = $env:SOMA_APP_USER_MODEL_ID
+if ([string]::IsNullOrWhiteSpace($appUserModelId)) { $appUserModelId = 'Axon.Soma.Desktop' }
 $profileDir = $env:SOMA_ICON_PROFILE
 $childPid = 0
 [void][int]::TryParse($env:SOMA_ICON_CHILD_PID, [ref]$childPid)
@@ -19,6 +21,38 @@ using System.Text;
 
 public static class SomaWinIcon {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct PropertyKey {
+        public Guid fmtid;
+        public uint pid;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PropVariant {
+        public ushort vt;
+        public ushort wReserved1;
+        public ushort wReserved2;
+        public ushort wReserved3;
+        public IntPtr ptr;
+        public IntPtr ptr2;
+    }
+    [ComImport]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IPropertyStore {
+        [PreserveSig] int GetCount(out uint cProps);
+        [PreserveSig] int GetAt(uint iProp, out PropertyKey pkey);
+        [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant pv);
+        [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant propvar);
+        [PreserveSig] int Commit();
+    }
+    private static readonly PropertyKey PKEY_AppUserModel_ID = new PropertyKey {
+        fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        pid = 5u
+    };
+    private static Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+    [DllImport("shell32.dll")] public static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppv);
+    [DllImport("ole32.dll")] public static extern int PropVariantClear(ref PropVariant pvar);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
@@ -36,6 +70,37 @@ public static class SomaWinIcon {
 
     public static void TryEnablePerMonitorDpiV2() {
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+    }
+
+    public static void TrySetProcessAppUserModelId(string appId) {
+        if (string.IsNullOrEmpty(appId)) return;
+        try { SetCurrentProcessExplicitAppUserModelID(appId); } catch {}
+    }
+
+    public static bool ApplyAppUserModelId(IntPtr hWnd, string appId) {
+        if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(appId)) return false;
+        IPropertyStore store = null;
+        PropVariant pv = new PropVariant();
+        bool pvAllocated = false;
+        try {
+            Guid iid = IID_IPropertyStore;
+            if (SHGetPropertyStoreForWindow(hWnd, ref iid, out store) != 0 || store == null) return false;
+            pv.vt = 31;
+            pv.ptr = Marshal.StringToCoTaskMemUni(appId);
+            pvAllocated = true;
+            PropertyKey key = PKEY_AppUserModel_ID;
+            if (store.SetValue(ref key, ref pv) != 0) return false;
+            return store.Commit() == 0;
+        } catch {
+            return false;
+        } finally {
+            if (pvAllocated) {
+                try { PropVariantClear(ref pv); } catch {}
+            }
+            if (store != null) {
+                try { Marshal.ReleaseComObject(store); } catch {}
+            }
+        }
     }
 
     public static List<IntPtr> FindAppWindows(HashSet<uint> targetPids) {
@@ -83,6 +148,7 @@ public static class SomaWinIcon {
 }
 "@ | Out-Null
 
+[SomaWinIcon]::TrySetProcessAppUserModelId($appUserModelId)
 [SomaWinIcon]::TryEnablePerMonitorDpiV2()
 
 function Test-AlivePid([int]$procId) {
@@ -130,6 +196,7 @@ function Get-DpiIcons([uint32]$dpi) {
 }
 
 function Apply-Icons([IntPtr]$hwnd) {
+    [void][SomaWinIcon]::ApplyAppUserModelId($hwnd, $appUserModelId)
     $dpi = [SomaWinIcon]::SafeDpi($hwnd)
     $icons = Get-DpiIcons $dpi
     if ($icons.Big -ne [IntPtr]::Zero) { [SomaWinIcon]::SetIcon($hwnd, 1, $icons.Big) }
@@ -178,8 +245,8 @@ try {
             }
         }
 
-        if (((Get-Date) - $watchStart).TotalSeconds -lt 5) {
-            Start-Sleep -Milliseconds 250
+        if (((Get-Date) - $watchStart).TotalSeconds -lt 3.5) {
+            Start-Sleep -Milliseconds 120
         } else {
             Start-Sleep -Milliseconds 1500
         }

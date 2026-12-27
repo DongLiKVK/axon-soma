@@ -3,13 +3,71 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 #[cfg(windows)]
+use super::find_in_path;
+#[cfg(windows)]
 use super::windows_icon_cs::WINDOWS_ICON_WATCHER_CS;
 #[cfg(windows)]
 use super::windows_icon_script::WINDOWS_ICON_WATCHER_SCRIPT;
 use crate::DesktopError;
 
 /// Filename of the cached native Windows icon watcher compiled into `profile_dir`.
-pub const WINDOWS_ICON_WATCHER_EXE_NAME: &str = "axon-soma-icon-watcher-v2.exe";
+pub const WINDOWS_ICON_WATCHER_EXE_NAME: &str = "axon-soma-icon-watcher-v3.exe";
+
+/// Explicit Windows taskbar AppUserModelID applied to Axon Soma windows and watcher process.
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "Axon.Soma.Desktop";
+
+/// Fast-phase poll interval while waiting for the first app window handle.
+pub const WATCHER_POLL_FAST_MS: u64 = 16;
+
+/// Maximum elapsed duration (ms) spent in the fast discovery phase before backing off.
+pub const WATCHER_POLL_FAST_WINDOW_MS: u64 = 600;
+
+/// Warm-phase poll interval while the window settles DPI/icon/AUMID properties.
+pub const WATCHER_POLL_WARM_MS: u64 = 120;
+
+/// Elapsed duration (ms) after which polling drops to the low-overhead idle cadence.
+pub const WATCHER_POLL_WARM_WINDOW_MS: u64 = 3_500;
+
+/// Idle-phase poll interval once the window is visible and past the warmup window.
+pub const WATCHER_POLL_IDLE_MS: u64 = 1_500;
+
+/// Maximum time (ms) the watcher waits to discover a target window before exiting.
+pub const WATCHER_DISCOVERY_TIMEOUT_MS: u64 = 15_000;
+
+/// Backend chosen for the optional Windows icon/AUMID watcher sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsWatcherBackend {
+    CompiledCSharp,
+    PowerShellFallback,
+    Disabled,
+}
+
+/// Computes the watcher poll sleep duration (ms) with tiered backoff.
+#[must_use]
+pub const fn windows_watcher_poll_delay_ms(elapsed_ms: u64, has_visible_window: bool) -> u64 {
+    if !has_visible_window && elapsed_ms < WATCHER_POLL_FAST_WINDOW_MS {
+        WATCHER_POLL_FAST_MS
+    } else if elapsed_ms < WATCHER_POLL_WARM_WINDOW_MS {
+        WATCHER_POLL_WARM_MS
+    } else {
+        WATCHER_POLL_IDLE_MS
+    }
+}
+
+/// Selects the watcher backend given availability of `csc.exe` and PowerShell.
+#[must_use]
+pub const fn resolve_windows_watcher_backend(
+    csc_available: bool,
+    powershell_available: bool,
+) -> WindowsWatcherBackend {
+    if csc_available {
+        WindowsWatcherBackend::CompiledCSharp
+    } else if powershell_available {
+        WindowsWatcherBackend::PowerShellFallback
+    } else {
+        WindowsWatcherBackend::Disabled
+    }
+}
 
 /// Returns the expected path of the cached native Windows icon watcher inside `profile_dir`.
 #[must_use]
@@ -95,6 +153,18 @@ fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+fn detect_powershell_exe() -> Option<PathBuf> {
+    if let Some(found) = find_in_path("powershell.exe") {
+        return Some(found);
+    }
+    if let Some(found) = find_in_path("pwsh.exe") {
+        return Some(found);
+    }
+    let system_ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    system_ps.is_file().then_some(system_ps)
+}
+
+#[cfg(windows)]
 pub(super) fn prewarm_windows_icon_watcher(ico_path: &Path, profile_dir: &Path) -> Option<Child> {
     use std::io::{BufRead, BufReader};
     use std::os::windows::process::CommandExt;
@@ -108,6 +178,7 @@ pub(super) fn prewarm_windows_icon_watcher(ico_path: &Path, profile_dir: &Path) 
     let mut watcher = Command::new(&exe)
         .env("SOMA_ICON_PATH", ico_path)
         .env("SOMA_SMALL_ICON_PATH", &small_ico_path)
+        .env("SOMA_APP_USER_MODEL_ID", WINDOWS_APP_USER_MODEL_ID)
         .env("SOMA_ICON_PROFILE", profile_dir)
         .env("SOMA_ICON_PARENT_PID", std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW)
@@ -135,13 +206,21 @@ pub(super) fn prewarm_windows_icon_watcher(ico_path: &Path, profile_dir: &Path) 
 }
 
 #[cfg(windows)]
-pub(super) fn spawn_windows_icon_watcher(ico_path: &Path, profile_dir: &Path, child_pid: u32) {
+pub(super) fn spawn_windows_icon_watcher(
+    ico_path: &Path,
+    profile_dir: &Path,
+    child_pid: u32,
+) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    // Silent degradation: never block or fail launch when PowerShell is unavailable.
+    let Some(ps_exe) = detect_powershell_exe() else {
+        return false;
+    };
     let small_ico_path =
         write_blank_titlebar_icon_file(profile_dir).unwrap_or_else(|_| ico_path.to_path_buf());
-    let _ = Command::new("powershell.exe")
+    Command::new(ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -154,6 +233,7 @@ pub(super) fn spawn_windows_icon_watcher(ico_path: &Path, profile_dir: &Path, ch
         ])
         .env("SOMA_ICON_PATH", ico_path)
         .env("SOMA_SMALL_ICON_PATH", &small_ico_path)
+        .env("SOMA_APP_USER_MODEL_ID", WINDOWS_APP_USER_MODEL_ID)
         .env("SOMA_ICON_PROFILE", profile_dir)
         .env("SOMA_ICON_CHILD_PID", child_pid.to_string())
         .env("SOMA_ICON_PARENT_PID", std::process::id().to_string())
@@ -161,5 +241,34 @@ pub(super) fn spawn_windows_icon_watcher(ico_path: &Path, profile_dir: &Path, ch
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_icon_watcher_cs_contains_aumid_and_backoff_and_compiles() {
+        assert!(WINDOWS_ICON_WATCHER_CS.contains("SHGetPropertyStoreForWindow"));
+        assert!(WINDOWS_ICON_WATCHER_CS.contains("SetCurrentProcessExplicitAppUserModelID"));
+        assert!(WINDOWS_ICON_WATCHER_CS.contains("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"));
+        assert!(!WINDOWS_ICON_WATCHER_CS.contains("Thread.Sleep(inBlitz ? 8"));
+        assert!(WINDOWS_ICON_WATCHER_SCRIPT.contains("SHGetPropertyStoreForWindow"));
+        assert!(WINDOWS_ICON_WATCHER_SCRIPT.contains("SetCurrentProcessExplicitAppUserModelID"));
+
+        let csc_exists = [
+            r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+            r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe",
+        ]
+        .iter()
+        .any(|p| Path::new(p).is_file());
+        if csc_exists {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let exe = ensure_windows_icon_watcher_exe(tmp.path())
+                .expect("WINDOWS_ICON_WATCHER_CS must compile with csc.exe");
+            assert!(exe.is_file());
+        }
+    }
 }
