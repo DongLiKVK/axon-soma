@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
 
 //! Tauri v2 desktop wrapper for **Axon Soma**.
 //!
@@ -6,6 +7,8 @@
 //! or attached to an external loopback bridge via `SOMA_BRIDGE_URL`) and hosts it
 //! inside a native WebView2/WebKit window with single-instance protection and
 //! graceful `WindowLifecycle`-driven backend teardown.
+
+mod diagnostics;
 
 use std::env;
 use std::path::PathBuf;
@@ -148,6 +151,8 @@ fn start_loopback_server(
 }
 
 fn main() {
+    // TODO(w1f-followup): plug in tauri-plugin-updater, tauri-plugin-deep-link, and tray-icon
+    // once approved for packaging/tauri/Cargo.toml offline lockfile updates.
     let app = tauri::Builder::default()
         // Must be registered first so secondary launches focus the existing window immediately.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -160,6 +165,13 @@ fn main() {
         .setup(|app| {
             let data_dir = resolve_data_dir(app);
             std::fs::create_dir_all(&data_dir)?;
+            if let Some(prev_crash) = diagnostics::latest_crash_log(&data_dir) {
+                eprintln!(
+                    "[axon-soma] previous crash report available: {}",
+                    prev_crash.display()
+                );
+            }
+            diagnostics::install_panic_hook(data_dir.clone());
             let workspace_root = resolve_workspace_root(app, &data_dir);
 
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -205,7 +217,12 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { .. } => {
+            WindowEvent::CloseRequested { api, .. } => {
+                if env_flag_true("SOMA_CLOSE_TO_BACKGROUND") {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 if let Some(backend) = window.app_handle().try_state::<BackendGuard>() {
                     backend.server.notify_window_closed(window.label());
                 }

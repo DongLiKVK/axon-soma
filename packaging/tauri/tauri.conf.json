@@ -50,6 +50,17 @@
         "language": "en-US",
         "upgradeCode": "4a6f2e5b-9c3d-4a1e-8b72-6f1d9e4c2a01"
       }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": []
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
     }
   }
 }
