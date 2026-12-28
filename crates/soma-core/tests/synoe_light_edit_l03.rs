@@ -313,6 +313,7 @@ fn path_escape_and_git_metadata_rejections() {
         r"C:\abs\file.txt",
         "CON",
         "src/nul.txt",
+        "src/CON .txt",
         "src/trailing.",
         "src/trailing ",
     ];
@@ -325,7 +326,13 @@ fn path_escape_and_git_metadata_rejections() {
         );
     }
 
-    for git_case in [".git/config", ".GIT/HEAD", r".git\hooks\pre-commit"] {
+    for git_case in [
+        ".git/config",
+        ".GIT/HEAD",
+        r".git\hooks\pre-commit",
+        "sub/.git/config",
+        "vendor/mod/.GIT/HEAD",
+    ] {
         let err = canonicalize_workspace_path(ws.path(), git_case)
             .expect_err(&format!("expected .git forbidden for `{git_case}`"));
         assert!(
@@ -336,6 +343,9 @@ fn path_escape_and_git_metadata_rejections() {
 
     #[cfg(windows)]
     {
+        fs::create_dir_all(ws.path().join("sub/.git")).expect("mkdir sub/.git");
+        fs::write(ws.path().join("sub/.git/config"), b"[core]\n").expect("sub git config");
+
         // Directory junction escaping outside workspace must be rejected.
         let escape_link = ws.path().join("link_out");
         let status = Command::new("cmd")
@@ -377,6 +387,30 @@ fn path_escape_and_git_metadata_rejections() {
                 "unexpected error for .git junction: {err:?}"
             );
         }
+
+        // Directory junction pointing inside nested sub/.git must also be rejected.
+        let sub_git_link = ws.path().join("link_sub_git");
+        let sub_git_target = ws.path().join("sub").join(".git");
+        let sub_git_status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &sub_git_link.display().to_string(),
+                &sub_git_target.display().to_string(),
+            ])
+            .status()
+            .expect("spawn mklink sub git");
+        assert!(
+            sub_git_status.success(),
+            "expected mklink /J for sub\\.git to succeed"
+        );
+        let err = canonicalize_workspace_path(ws.path(), "link_sub_git/config")
+            .expect_err("junction to sub/.git must fail");
+        assert!(
+            matches!(err, LightEditError::GitMetadataPathForbidden { .. }),
+            "unexpected error for sub/.git junction: {err:?}"
+        );
     }
 }
 
@@ -1568,4 +1602,445 @@ fn in_memory_sink_invariants_and_serde_roundtrip() {
             .is_empty()
     );
     assert_eq!(sink.all_records().len(), 1);
+}
+
+#[test]
+fn git_commit_rejects_mismatched_head_and_post_intent_drift() {
+    let (repo, base_oid) = init_temp_git_repo();
+    let adapter = GitOpsAdapter::new();
+    let sink = InMemoryIntentSink::new();
+    let ctx = sample_ctx(1);
+
+    // Create a second ref pointing to the same base_oid while HEAD stays on refs/heads/main.
+    git_ok(repo.path(), &["branch", "target", &base_oid]);
+    fs::write(repo.path().join("button.txt"), b"Save Draft\n").expect("write");
+    git_ok(repo.path(), &["add", "button.txt"]);
+    let tree = adapter.write_tree(repo.path()).expect("tree");
+    let dirty = vec!["button.txt".to_string()];
+
+    // Case A: HEAD is main, target_ref is target -> must reject without committing to main.
+    let mismatch = adapter
+        .commit_staged_checked(
+            &sink,
+            &ctx,
+            repo.path(),
+            "refs/heads/target",
+            &base_oid,
+            &tree,
+            &dirty,
+            "feat: wrong ref",
+            1,
+            &NoopFaultHook,
+        )
+        .expect("mismatch outcome");
+    assert!(matches!(
+        mismatch,
+        GitOpOutcome::Conflict { op_id: None, .. }
+    ));
+    assert_eq!(
+        git_ok(repo.path(), &["rev-parse", "refs/heads/main"]),
+        base_oid
+    );
+    assert_eq!(
+        git_ok(repo.path(), &["rev-parse", "refs/heads/target"]),
+        base_oid
+    );
+    assert!(sink.all_records().is_empty());
+
+    // Case B: detached HEAD, target_ref is refs/heads/main -> must reject without committing.
+    git_ok(repo.path(), &["checkout", "--detach", &base_oid]);
+    let detached = adapter
+        .commit_staged_checked(
+            &sink,
+            &ctx,
+            repo.path(),
+            "refs/heads/main",
+            &base_oid,
+            &tree,
+            &dirty,
+            "feat: detached",
+            2,
+            &NoopFaultHook,
+        )
+        .expect("detached outcome");
+    assert!(matches!(
+        detached,
+        GitOpOutcome::Conflict { op_id: None, .. }
+    ));
+    assert_eq!(
+        git_ok(repo.path(), &["rev-parse", "refs/heads/main"]),
+        base_oid
+    );
+
+    // Case C: HEAD matches main, but index drifts during before_write hook -> Conflict recorded.
+    git_ok(repo.path(), &["checkout", "main"]);
+    fs::write(repo.path().join("button.txt"), b"Save Draft\n").expect("write again");
+    git_ok(repo.path(), &["add", "button.txt"]);
+    let repo_path = repo.path().to_path_buf();
+    let drift_hook = ClosureFaultHook {
+        before_write: Some(Box::new(move |_| {
+            fs::write(repo_path.join("extra.txt"), b"sneaky\n").expect("extra");
+            git_ok(&repo_path, &["add", "extra.txt"]);
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let drift_res = adapter
+        .commit_staged_checked(
+            &sink,
+            &ctx,
+            repo.path(),
+            "refs/heads/main",
+            &base_oid,
+            &tree,
+            &dirty,
+            "feat: index drifted",
+            3,
+            &drift_hook,
+        )
+        .expect("drift outcome");
+    match drift_res {
+        GitOpOutcome::Conflict {
+            op_id: Some(ref op_id),
+            ..
+        } => {
+            let rec = sink.get_record(op_id).expect("get").expect("exists");
+            assert_eq!(
+                rec.observed.expect("observed").status,
+                ObservedStatus::Conflict
+            );
+        }
+        other => panic!("expected post-intent Conflict, got {other:?}"),
+    }
+    assert_eq!(
+        git_ok(repo.path(), &["rev-parse", "refs/heads/main"]),
+        base_oid
+    );
+}
+
+#[test]
+fn undo_rejects_uncompleted_or_non_completed_operations() {
+    let dir = TempDir::new().expect("tempdir");
+    let target = dir.path().join("item.txt");
+    let orig = b"orig\n";
+    let expected_post = b"post\n";
+    fs::write(&target, expected_post).expect("seed disk with expected post bytes");
+
+    let ctx = sample_ctx(2);
+    let sink = InMemoryIntentSink::new();
+    let make_intent = |op_id: &str, seq: u64| OperationIntent {
+        op_id: op_id.to_string(),
+        context: ctx.clone(),
+        seq,
+        batch_id: None,
+        batch_index: 0,
+        batch_total: 1,
+        kind: OperationKind::FileWrite,
+        target: OperationTarget::File {
+            workspace_root: dir
+                .path()
+                .canonicalize()
+                .expect("canon")
+                .display()
+                .to_string(),
+            rel_path: "item.txt".to_string(),
+        },
+        pre_state: OperationState::File(FileState {
+            existed: true,
+            sha256: Some(sha256_hex(orig)),
+            len: Some(orig.len() as u64),
+            readonly: Some(false),
+            snapshot_bytes: Some(orig.to_vec()),
+        }),
+        expected_post_state: OperationState::File(FileState {
+            existed: true,
+            sha256: Some(sha256_hex(expected_post)),
+            len: Some(expected_post.len() as u64),
+            readonly: Some(false),
+            snapshot_bytes: None,
+        }),
+        created_at_ms: seq,
+    };
+
+    // Unclosed (observed == None)
+    sink.submit_intent(&make_intent("op-unclosed", 1))
+        .expect("submit");
+    let err = undo_file_edit(
+        &sink,
+        &ctx,
+        dir.path(),
+        "op-unclosed",
+        EditAuthorization::DirectEdit { auth_version: 2 },
+        10,
+        &NoopFaultHook,
+    )
+    .expect_err("unclosed undo must fail");
+    assert!(matches!(err, LightEditError::InvalidInput { .. }));
+    assert_eq!(fs::read(&target).expect("preserved"), expected_post);
+
+    // AbortedBeforeWrite / Conflict / Unknown must all reject undo even if bytes match.
+    for (idx, status) in [
+        (2u64, ObservedStatus::AbortedBeforeWrite),
+        (3u64, ObservedStatus::Conflict),
+        (4u64, ObservedStatus::Unknown),
+    ] {
+        let op_id = format!("op-non-done-{idx}");
+        sink.submit_intent(&make_intent(&op_id, idx))
+            .expect("submit");
+        sink.record_observed(&OperationObserved {
+            op_id: op_id.clone(),
+            status,
+            actual_post_state: None,
+            detail: "not completed".to_string(),
+            observed_at_ms: idx,
+        })
+        .expect("record");
+        let err = undo_file_edit(
+            &sink,
+            &ctx,
+            dir.path(),
+            &op_id,
+            EditAuthorization::DirectEdit { auth_version: 2 },
+            20 + idx,
+            &NoopFaultHook,
+        )
+        .expect_err("non-completed undo must fail");
+        assert!(matches!(err, LightEditError::InvalidInput { .. }));
+        assert_eq!(fs::read(&target).expect("preserved"), expected_post);
+    }
+
+    // BackfilledCompleted IS undoable.
+    sink.submit_intent(&make_intent("op-backfilled", 5))
+        .expect("submit");
+    sink.record_observed(&OperationObserved {
+        op_id: "op-backfilled".to_string(),
+        status: ObservedStatus::BackfilledCompleted,
+        actual_post_state: None,
+        detail: "verified after restart".to_string(),
+        observed_at_ms: 5,
+    })
+    .expect("record");
+    let undone = undo_file_edit(
+        &sink,
+        &ctx,
+        dir.path(),
+        "op-backfilled",
+        EditAuthorization::DirectEdit { auth_version: 2 },
+        30,
+        &NoopFaultHook,
+    )
+    .expect("backfilled undo ok");
+    assert!(matches!(undone, UndoOutcome::Undone { .. }));
+    assert_eq!(fs::read(&target).expect("restored"), orig);
+}
+
+#[test]
+fn batch_fault_injection_halts_with_failed_and_not_started() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(dir.path().join("x.txt"), b"x0\n").expect("x");
+    fs::write(dir.path().join("y.txt"), b"y0\n").expect("y");
+    fs::write(dir.path().join("z.txt"), b"z0\n").expect("z");
+
+    let sink = InMemoryIntentSink::new();
+    let ctx = sample_ctx(1);
+    let requests = vec![
+        FileEditRequest {
+            context: ctx.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            rel_path: "x.txt".to_string(),
+            new_bytes: b"x1\n".to_vec(),
+            expected_pre_sha256: Some(sha256_hex(b"x0\n")),
+            authorization: EditAuthorization::DirectEdit { auth_version: 1 },
+            op_id: None,
+            seq: 0,
+            batch_id: None,
+            batch_index: 0,
+            batch_total: 0,
+        },
+        FileEditRequest {
+            context: ctx.clone(),
+            workspace_root: dir.path().to_path_buf(),
+            rel_path: "y.txt".to_string(),
+            new_bytes: b"y1\n".to_vec(),
+            expected_pre_sha256: Some(sha256_hex(b"y0\n")),
+            authorization: EditAuthorization::DirectEdit { auth_version: 1 },
+            op_id: None,
+            seq: 0,
+            batch_id: None,
+            batch_index: 0,
+            batch_total: 0,
+        },
+        FileEditRequest {
+            context: ctx,
+            workspace_root: dir.path().to_path_buf(),
+            rel_path: "z.txt".to_string(),
+            new_bytes: b"z1\n".to_vec(),
+            expected_pre_sha256: Some(sha256_hex(b"z0\n")),
+            authorization: EditAuthorization::DirectEdit { auth_version: 1 },
+            op_id: None,
+            seq: 0,
+            batch_id: None,
+            batch_index: 0,
+            batch_total: 0,
+        },
+    ];
+
+    let fault_on_second = ClosureFaultHook {
+        before_write: Some(Box::new(|intent| {
+            if intent.batch_index == 1 {
+                Err("injected crash on item 1".to_string())
+            } else {
+                Ok(())
+            }
+        })),
+        ..Default::default()
+    };
+
+    let batch = apply_file_batch(&sink, "batch-fault", 20, &requests, &fault_on_second);
+    assert_eq!(batch.stopped_at_index, Some(1));
+    assert!(
+        batch
+            .halted_error
+            .as_deref()
+            .is_some_and(|e| e.contains("injected crash on item 1"))
+    );
+    assert_eq!(batch.items[0].status, BatchItemStatus::Applied);
+    assert_eq!(batch.items[1].status, BatchItemStatus::Failed);
+    assert_eq!(batch.items[2].status, BatchItemStatus::NotStarted);
+
+    assert_eq!(fs::read(dir.path().join("x.txt")).expect("x"), b"x1\n");
+    assert_eq!(fs::read(dir.path().join("y.txt")).expect("y"), b"y0\n");
+    assert_eq!(fs::read(dir.path().join("z.txt")).expect("z"), b"z0\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn verify_and_recheck_reject_in_workspace_junction_redirection() {
+    let dir = TempDir::new().expect("tempdir");
+    let sub = dir.path().join("sub");
+    let other = dir.path().join("other");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    fs::create_dir_all(&other).expect("mkdir other");
+    fs::write(sub.join("a.txt"), b"pre\n").expect("seed sub/a.txt");
+    fs::write(other.join("a.txt"), b"post\n").expect("seed other/a.txt");
+
+    // 1) verify_file_intent must classify junction-redirected path as Unknown (NOT Executed).
+    let sink = InMemoryIntentSink::new();
+    let ctx = sample_ctx(1);
+    sink.submit_intent(&OperationIntent {
+        op_id: "op-junction-verify".to_string(),
+        context: ctx.clone(),
+        seq: 1,
+        batch_id: None,
+        batch_index: 0,
+        batch_total: 1,
+        kind: OperationKind::FileWrite,
+        target: OperationTarget::File {
+            workspace_root: dir
+                .path()
+                .canonicalize()
+                .expect("canon")
+                .display()
+                .to_string(),
+            rel_path: "sub/a.txt".to_string(),
+        },
+        pre_state: OperationState::File(FileState {
+            existed: true,
+            sha256: Some(sha256_hex(b"pre\n")),
+            len: Some(4),
+            readonly: Some(false),
+            snapshot_bytes: Some(b"pre\n".to_vec()),
+        }),
+        expected_post_state: OperationState::File(FileState {
+            existed: true,
+            sha256: Some(sha256_hex(b"post\n")),
+            len: Some(5),
+            readonly: Some(false),
+            snapshot_bytes: None,
+        }),
+        created_at_ms: 1,
+    })
+    .expect("submit");
+
+    // Swap `sub` with a junction pointing at `other` inside the same workspace.
+    fs::remove_dir_all(&sub).expect("rm sub");
+    let mk = Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &sub.display().to_string(),
+            &other.display().to_string(),
+        ])
+        .status()
+        .expect("mklink");
+    assert!(mk.success(), "mklink /J must succeed");
+
+    let outcomes = verify_unclosed_operations(
+        &sink,
+        &VerificationScope::default(),
+        VerificationContext {
+            old_executor_dead: true,
+            now_ms: 2,
+        },
+    )
+    .expect("verify junction");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].classification, VerificationClass::Unknown);
+    assert!(!outcomes[0].retry_allowed);
+    assert!(guard_replay(&outcomes[0], true).is_err());
+
+    // 2) apply_file_edit & apply_file_delete must abort if ancestor is swapped to a junction
+    //    between intent submission and execution.
+    let dir2 = TempDir::new().expect("tempdir2");
+    let sub2 = dir2.path().join("sub");
+    let other2 = dir2.path().join("other");
+    fs::create_dir_all(&sub2).expect("mkdir sub2");
+    fs::create_dir_all(&other2).expect("mkdir other2");
+    fs::write(sub2.join("a.txt"), b"pre\n").expect("seed sub2/a.txt");
+    fs::write(other2.join("a.txt"), b"pre\n").expect("seed other2/a.txt");
+
+    let sink2 = InMemoryIntentSink::new();
+    let sub2_swap = sub2.clone();
+    let other2_swap = other2.clone();
+    let swap_hook = ClosureFaultHook {
+        before_write: Some(Box::new(move |_| {
+            fs::remove_dir_all(&sub2_swap).expect("rm sub2");
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &sub2_swap.display().to_string(),
+                    &other2_swap.display().to_string(),
+                ])
+                .status()
+                .expect("mklink");
+            assert!(status.success());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+
+    let err_del = apply_file_delete(
+        &sink2,
+        &ctx,
+        dir2.path(),
+        "sub/a.txt",
+        &sha256_hex(b"pre\n"),
+        EditAuthorization::DirectEdit { auth_version: 1 },
+        1,
+        &swap_hook,
+    )
+    .expect_err("delete must reject junction swap");
+    assert!(matches!(
+        err_del,
+        LightEditError::PathEscapesWorkspace { .. }
+    ));
+    assert_eq!(fs::read(other2.join("a.txt")).expect("untouched"), b"pre\n");
+    let rec = sink2.all_records().into_iter().next().expect("recorded");
+    assert_eq!(
+        rec.observed.expect("conflict").status,
+        ObservedStatus::Conflict
+    );
 }

@@ -542,7 +542,7 @@ pub fn canonicalize_workspace_path(
             reason: "relative path must resolve to a file inside workspace".to_string(),
         });
     }
-    if is_git_metadata_segment(segments[0]) {
+    if segments.iter().any(|s| is_git_metadata_segment(s)) {
         return Err(LightEditError::GitMetadataPathForbidden {
             path: segments.join("/"),
         });
@@ -590,7 +590,7 @@ pub fn canonicalize_workspace_path(
                                 .to_string(),
                         });
                     }
-                    if is_git_metadata_segment(&sub_rel[0]) {
+                    if sub_rel.iter().any(|s| is_git_metadata_segment(s)) {
                         return Err(LightEditError::GitMetadataPathForbidden {
                             path: sub_rel.join("/"),
                         });
@@ -622,7 +622,7 @@ pub fn canonicalize_workspace_path(
             reason: "resolved relative path is empty".to_string(),
         });
     }
-    if is_git_metadata_segment(&resolved_segments[0]) {
+    if resolved_segments.iter().any(|s| is_git_metadata_segment(s)) {
         return Err(LightEditError::GitMetadataPathForbidden {
             path: resolved_segments.join("/"),
         });
@@ -648,7 +648,7 @@ fn is_git_metadata_segment(seg: &str) -> bool {
 }
 
 fn is_windows_reserved_name(seg: &str) -> bool {
-    let stem = seg.split('.').next().unwrap_or(seg);
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -879,8 +879,18 @@ pub fn apply_file_edit(
             detail,
         })?;
 
-    // Secondary pre-write conflict & path-escape recheck after intent persistence.
-    let rechecked_path = canonicalize_workspace_path(&req.workspace_root, &canonical.rel_path)?;
+    // Secondary pre-write conflict & path-escape/symlink recheck after intent persistence.
+    let rechecked_path = recheck_unchanged_file_path(&req.workspace_root, &canonical.rel_path)
+        .map_err(|err| {
+            let _ = sink.record_observed(&OperationObserved {
+                op_id: op_id.clone(),
+                status: ObservedStatus::Conflict,
+                actual_post_state: None,
+                detail: format!("target path drifted or became unsafe after intent commit: {err}"),
+                observed_at_ms: now_epoch_ms(),
+            });
+            err
+        })?;
     let rechecked_state = read_file_state(&rechecked_path.abs_path)?;
     if rechecked_state.existed != pre_state.existed || rechecked_state.sha256 != pre_state.sha256 {
         let mut actual_no_bytes = rechecked_state.clone();
@@ -1033,7 +1043,18 @@ pub fn apply_file_delete(
             detail,
         })?;
 
-    let rechecked_state = read_file_state(&canonical.abs_path)?;
+    let rechecked_path =
+        recheck_unchanged_file_path(workspace_root, &canonical.rel_path).map_err(|err| {
+            let _ = sink.record_observed(&OperationObserved {
+                op_id: op_id.clone(),
+                status: ObservedStatus::Conflict,
+                actual_post_state: None,
+                detail: format!("target path drifted or became unsafe before delete: {err}"),
+                observed_at_ms: now_epoch_ms(),
+            });
+            err
+        })?;
+    let rechecked_state = read_file_state(&rechecked_path.abs_path)?;
     if rechecked_state.sha256 != pre_state.sha256 || rechecked_state.existed != pre_state.existed {
         record_observed_checked(
             sink,
@@ -1058,8 +1079,8 @@ pub fn apply_file_delete(
         });
     }
 
-    fs::remove_file(&canonical.abs_path).map_err(|e| LightEditError::Io {
-        path: canonical.abs_path.display().to_string(),
+    fs::remove_file(&rechecked_path.abs_path).map_err(|e| LightEditError::Io {
+        path: rechecked_path.abs_path.display().to_string(),
         reason: format!("failed to delete file: {e}"),
     })?;
 
@@ -1292,6 +1313,18 @@ pub fn undo_file_edit(
         });
     }
 
+    if !matches!(
+        record.observed.as_ref().map(|o| o.status),
+        Some(ObservedStatus::Completed | ObservedStatus::BackfilledCompleted)
+    ) {
+        return Err(LightEditError::InvalidInput {
+            reason: format!(
+                "op_id `{original_op_id}` has observed status {:?}; only Completed/BackfilledCompleted edits can be undone",
+                record.observed.as_ref().map(|o| o.status)
+            ),
+        });
+    }
+
     let rel_path = match &record.intent.target {
         OperationTarget::File { rel_path, .. } => rel_path.clone(),
         other => {
@@ -1389,7 +1422,18 @@ pub fn undo_file_edit(
             detail,
         })?;
 
-    let rechecked = read_file_state(&canonical.abs_path)?;
+    let rechecked_path =
+        recheck_unchanged_file_path(workspace_root, &canonical.rel_path).map_err(|err| {
+            let _ = sink.record_observed(&OperationObserved {
+                op_id: undo_op_id.clone(),
+                status: ObservedStatus::Conflict,
+                actual_post_state: None,
+                detail: format!("target path drifted or became unsafe before undo restore: {err}"),
+                observed_at_ms: now_epoch_ms(),
+            });
+            err
+        })?;
+    let rechecked = read_file_state(&rechecked_path.abs_path)?;
     if !orig_expected_post.matches_state(&rechecked) {
         record_observed_checked(
             sink,
@@ -1420,7 +1464,7 @@ pub fn undo_file_edit(
         if let ReplaceStatus::Conflict(conflict) = atomic_write_and_replace(
             sink,
             &intent,
-            &canonical.abs_path,
+            &rechecked_path.abs_path,
             &current,
             restore_bytes,
             hook,
@@ -1437,9 +1481,9 @@ pub fn undo_file_edit(
                 external_preserved: true,
             });
         }
-    } else if canonical.abs_path.exists() {
-        fs::remove_file(&canonical.abs_path).map_err(|e| LightEditError::Io {
-            path: canonical.abs_path.display().to_string(),
+    } else if rechecked_path.abs_path.exists() {
+        fs::remove_file(&rechecked_path.abs_path).map_err(|e| LightEditError::Io {
+            path: rechecked_path.abs_path.display().to_string(),
             reason: format!("failed to remove file during undo: {e}"),
         })?;
     }
@@ -1708,6 +1752,17 @@ impl GitOpsAdapter {
 
         let pre = self.capture_state(repo_root, &context.worktree_id, target_ref)?;
         let canonical_root = PathBuf::from(&pre.repo_root);
+        let head_ref = git_head_symbolic_ref(&canonical_root)?;
+        if !head_matches_target_ref(head_ref.as_deref(), target_ref) {
+            return Ok(GitOpOutcome::Conflict {
+                op_id: None,
+                reason: format!(
+                    "HEAD ({:?}) does not point to target_ref `{target_ref}`; refusing to commit to wrong ref",
+                    head_ref
+                ),
+                actual: pre,
+            });
+        }
         let staged_tree_oid = self.write_tree(&canonical_root)?;
         let normalized_expected_dirty = normalize_sorted_paths(expected_dirty);
 
@@ -1772,6 +1827,37 @@ impl GitOpsAdapter {
                 op_id: op_id.clone(),
                 detail,
             })?;
+
+        let recheck_head = git_head_symbolic_ref(&canonical_root)?;
+        let recheck_state =
+            self.capture_state(&canonical_root, &context.worktree_id, target_ref)?;
+        let recheck_tree = self.write_tree(&canonical_root)?;
+        if !head_matches_target_ref(recheck_head.as_deref(), target_ref)
+            || recheck_state.ref_oid != expected_ref_oid
+            || recheck_tree != expected_tree_oid
+            || recheck_state.dirty_files != normalized_expected_dirty
+            || recheck_state.index_digest != pre.index_digest
+        {
+            let reason = format!(
+                "post-intent pre-commit drift: HEAD={recheck_head:?} target={target_ref}, ref={} (expected {expected_ref_oid}), tree={recheck_tree} (expected {expected_tree_oid}), dirty={:?} (expected {:?})",
+                recheck_state.ref_oid, recheck_state.dirty_files, normalized_expected_dirty
+            );
+            record_observed_checked(
+                sink,
+                OperationObserved {
+                    op_id: op_id.clone(),
+                    status: ObservedStatus::Conflict,
+                    actual_post_state: Some(OperationState::Git(recheck_state.clone())),
+                    detail: reason.clone(),
+                    observed_at_ms: now_epoch_ms(),
+                },
+            )?;
+            return Ok(GitOpOutcome::Conflict {
+                op_id: Some(op_id),
+                reason,
+                actual: recheck_state,
+            });
+        }
 
         run_git(&canonical_root, &["commit", "-m", message])?;
 
@@ -1950,12 +2036,12 @@ fn verify_file_intent(
         ));
     }
 
-    let canonical = match canonicalize_workspace_path(Path::new(workspace_root), rel_path) {
+    let canonical = match recheck_unchanged_file_path(Path::new(workspace_root), rel_path) {
         Ok(c) => c,
         Err(err) => {
             return Ok(unknown_outcome(
                 intent,
-                &format!("target path unreadable or unsafe: {err}"),
+                &format!("target path unreadable, redirected, or unsafe: {err}"),
             ));
         }
     };
@@ -2517,6 +2603,87 @@ fn validate_git_oid(oid: &str, label: &str) -> Result<(), LightEditError> {
         });
     }
     Ok(())
+}
+
+fn recheck_unchanged_file_path(
+    root: &Path,
+    expected_rel_path: &str,
+) -> Result<CanonicalWorkspacePath, LightEditError> {
+    let canonical = canonicalize_workspace_path(root, expected_rel_path)?;
+    if has_symlink_or_reparse_component(&canonical.workspace_root, expected_rel_path)? {
+        return Err(LightEditError::PathEscapesWorkspace {
+            path: expected_rel_path.to_string(),
+            reason: "target path or ancestor is a symlink/reparse point".to_string(),
+        });
+    }
+    if canonical.rel_path != expected_rel_path {
+        return Err(LightEditError::PathEscapesWorkspace {
+            path: expected_rel_path.to_string(),
+            reason: format!(
+                "target path drifted from `{expected_rel_path}` to `{}`",
+                canonical.rel_path
+            ),
+        });
+    }
+    Ok(canonical)
+}
+
+fn has_symlink_or_reparse_component(root: &Path, rel_path: &str) -> Result<bool, LightEditError> {
+    let mut current = root.to_path_buf();
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        current.push(seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    return Ok(true);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(LightEditError::Io {
+                    path: current.display().to_string(),
+                    reason: format!("failed to inspect path metadata: {e}"),
+                });
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn git_head_symbolic_ref(repo_root: &Path) -> Result<Option<String>, LightEditError> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .map_err(|e| LightEditError::GitCommandFailed {
+            command: "git symbolic-ref -q HEAD".to_string(),
+            exit_code: None,
+            stderr: e.to_string(),
+        })?;
+    if output.status.success() {
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        ))
+    } else if output.status.code() == Some(1) {
+        // Detached HEAD returns exit code 1 with -q.
+        Ok(None)
+    } else {
+        Err(LightEditError::GitCommandFailed {
+            command: "git symbolic-ref -q HEAD".to_string(),
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        })
+    }
+}
+
+fn head_matches_target_ref(head_symbolic_ref: Option<&str>, target_ref: &str) -> bool {
+    target_ref == "HEAD" || head_symbolic_ref == Some(target_ref)
 }
 
 fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, LightEditError> {
