@@ -2,6 +2,7 @@
 
 //! Loopback-only local session bridge daemon and hot-handoff runtime for **Axon Soma**.
 
+pub mod automation_lifecycle;
 pub mod automation_runner;
 mod bridge;
 mod bridge_dto;
@@ -42,6 +43,7 @@ mod workspace_ops;
 #[cfg(test)]
 mod tests;
 
+pub use automation_lifecycle::*;
 pub use automation_runner::*;
 pub use axon_budget::{
     CallUsagePurpose, CallUsageRecord, ModelUsageSummary, PurposeUsageSummary, UsageBreakdown,

@@ -68,6 +68,10 @@ pub struct GoalLoopRecord {
     pub history: Vec<GoalIterationLog>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/goals`.
@@ -87,6 +91,10 @@ pub struct CreateGoalRequest {
     pub budget_cap_tokens: Option<u64>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// Thread-safe, atomically persisted store backed by `<data_dir>/goals.json`.
@@ -165,6 +173,18 @@ impl GoalLoopStore {
             history: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            owner_id: req
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            project_id: req
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         };
         let mut guard = self.records.write();
         guard.push(record.clone());
@@ -299,6 +319,35 @@ impl GoalLoopStore {
         let updated = rec.clone();
         atomic_write_json(&self.path, &*guard)?;
         Ok(updated)
+    }
+
+    /// Transitions persisted `Running` or `Verifying` goals to `Paused` after an abnormal crash.
+    pub fn pause_active_after_crash(&self, reason: &str, now_ms: u64) -> Result<usize, SomaError> {
+        let mut guard = self.records.write();
+        let summary = if reason.trim().is_empty() {
+            "paused after abnormal crash".to_string()
+        } else {
+            reason.trim().to_string()
+        };
+        let mut count = 0usize;
+        for rec in guard.iter_mut() {
+            if matches!(rec.status, GoalStatus::Running | GoalStatus::Verifying) {
+                rec.status = GoalStatus::Paused;
+                rec.updated_at_ms = now_ms;
+                rec.history.push(GoalIterationLog {
+                    iteration: rec.iteration,
+                    status: GoalStatus::Paused,
+                    summary: summary.clone(),
+                    tokens_used: 0,
+                    timestamp_ms: now_ms,
+                });
+                count += 1;
+            }
+        }
+        if count > 0 {
+            atomic_write_json(&self.path, &*guard)?;
+        }
+        Ok(count)
     }
 }
 

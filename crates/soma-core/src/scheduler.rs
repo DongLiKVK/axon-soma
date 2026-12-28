@@ -205,6 +205,10 @@ pub struct ScheduleRecord {
     pub next_run_ms: Option<u64>,
     pub permission_mode: String,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/schedules`.
@@ -224,6 +228,10 @@ pub struct CreateScheduleRequest {
     pub max_runs: Option<u32>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/schedules/{id}/toggle`.
@@ -311,6 +319,18 @@ impl ScheduleStore {
             next_run_ms: if enabled { computed } else { None },
             permission_mode,
             created_at_ms: now_ms,
+            owner_id: req
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            project_id: req
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         };
         let mut guard = self.records.write();
         guard.push(record.clone());

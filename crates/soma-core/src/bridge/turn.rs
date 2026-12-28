@@ -111,10 +111,25 @@ impl SessionBridge {
         req: SubmitTurnRequest,
         turn_deadline: Option<Instant>,
     ) -> Result<TurnOutcome, SomaError> {
+        self.submit_turn_with_cancel(session_id, req, CancelToken::new(), turn_deadline)
+            .await
+    }
+
+    /// Runs L3 context assembly and a bounded multi-turn tool loop with a caller-supplied
+    /// cancellation token and an optional enclosing turn deadline.
+    pub async fn submit_turn_with_cancel(
+        &self,
+        session_id: &str,
+        req: SubmitTurnRequest,
+        cancel: CancelToken,
+        turn_deadline: Option<Instant>,
+    ) -> Result<TurnOutcome, SomaError> {
         validate_session_id(session_id)?;
         require_non_empty("content", &req.content)?;
+        if cancel.is_cancelled() {
+            return Err(SomaError::Gateway(GatewayError::Cancelled));
+        }
 
-        let cancel = CancelToken::new();
         let _cancel_guard = self.register_active_cancel(session_id, cancel.clone());
         let max_rounds = req
             .max_tool_rounds
@@ -627,6 +642,9 @@ impl SessionBridge {
         timestamp_ms: u64,
         cancel: Option<&CancelToken>,
     ) -> Result<(TurnOutcome, Vec<ToolCallRequest>), SomaError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(SomaError::Gateway(GatewayError::Cancelled));
+        }
         let active_gateway = if dry_run {
             None
         } else {
@@ -1111,6 +1129,9 @@ impl SessionBridge {
         let mut fallback_triggered: Option<FallbackTriggerInfo> = None;
         let mut fallback_blocked: Option<FallbackBlockedInfo> = None;
         let mut attempt = 0usize;
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(SomaError::Gateway(GatewayError::Cancelled));
+        }
         let (gw_res, resolved_provider_id, api_format_str, route_receipt) = loop {
             let (gw_res, resolved_provider_id, api_format_str, route_receipt) = if use_router
                 && let Some(router) = active_router.as_ref()

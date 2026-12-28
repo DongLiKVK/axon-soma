@@ -308,6 +308,8 @@ fn one_shot_max_runs_bypass_and_persistence() {
                 enabled: None,
                 max_runs: max,
                 permission_mode: mode.map(Into::into),
+                owner_id: None,
+                project_id: None,
             }
         };
     assert!(
@@ -358,6 +360,8 @@ fn goal_lifecycle_circuit_breakers_and_persistence() {
         max_consecutive_failures: Some(max_fail),
         budget_cap_tokens: budget,
         permission_mode: None,
+        owner_id: None,
+        project_id: None,
     };
     let tmp = tempdir().expect("tempdir");
     let store = GoalLoopStore::open(tmp.path().to_path_buf()).expect("open");

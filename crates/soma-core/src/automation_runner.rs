@@ -1,27 +1,38 @@
 //! Background automation runner for due schedules and active goal loops.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axon_gateway::CancelToken;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::goal_loop::{GoalLoopRecord, GoalStatus};
 use crate::scheduler::ScheduleRecord;
 use crate::{
-    CreateSessionRequest, PermissionMode, SessionBridge, SomaError, SubmitTurnRequest, TurnOutcome,
-    redact_diagnostics_text,
+    AutomationLifecycleStore, CreateSessionRequest, GatewayError, PermissionMode,
+    RuntimeLifecycleState, RuntimeOwner, SessionBridge, ShutdownKind, SomaError, StopOutcome,
+    SubmitTurnRequest, TurnOutcome, redact_diagnostics_text,
 };
 
 const MIN_TICK_INTERVAL_MS: u64 = 25;
 const MAX_SUMMARY_CHARS: usize = 200;
+const DRAIN_TIMEOUT_SECS: u64 = 5;
+
+type PreSubmitBarrier = (Arc<Notify>, Arc<Notify>);
+
+fn default_synoe_open() -> bool {
+    true
+}
 
 /// Status snapshot returned by `GET /v1/automation/status`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRunnerStatus {
     pub running: bool,
     pub tick_interval_ms: u64,
@@ -32,6 +43,117 @@ pub struct AutomationRunnerStatus {
     pub last_tick_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub lifecycle_state: RuntimeLifecycleState,
+    #[serde(default)]
+    pub last_shutdown_kind: ShutdownKind,
+    #[serde(default)]
+    pub requires_user_resume: bool,
+    #[serde(default)]
+    pub recovered_from_crash: bool,
+    #[serde(default)]
+    pub active_loop_count: u64,
+    #[serde(default = "default_synoe_open")]
+    pub synoe_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<RuntimeOwner>,
+    #[serde(default)]
+    pub stop_count: u64,
+}
+
+impl Default for AutomationRunnerStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            tick_interval_ms: 0,
+            total_ticks: 0,
+            schedules_executed: 0,
+            goal_iterations_executed: 0,
+            last_tick_ms: None,
+            last_error: None,
+            lifecycle_state: RuntimeLifecycleState::default(),
+            last_shutdown_kind: ShutdownKind::default(),
+            requires_user_resume: false,
+            recovered_from_crash: false,
+            active_loop_count: 0,
+            synoe_open: true,
+            owner: None,
+            stop_count: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DispatchGateState {
+    accepting: bool,
+    generation: u64,
+    cancel: CancelToken,
+}
+
+impl Default for DispatchGateState {
+    fn default() -> Self {
+        Self {
+            accepting: true,
+            generation: 0,
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
+struct LoopGuard {
+    active_loops: Arc<AtomicU64>,
+    status: Arc<RwLock<AutomationRunnerStatus>>,
+}
+
+impl LoopGuard {
+    fn acquire(active_loops: Arc<AtomicU64>, status: Arc<RwLock<AutomationRunnerStatus>>) -> Self {
+        active_loops.fetch_add(1, Ordering::SeqCst);
+        status.write().active_loop_count = active_loops.load(Ordering::SeqCst);
+        Self {
+            active_loops,
+            status,
+        }
+    }
+}
+
+impl Drop for LoopGuard {
+    fn drop(&mut self) {
+        self.active_loops.fetch_sub(1, Ordering::SeqCst);
+        self.status.write().active_loop_count = self.active_loops.load(Ordering::SeqCst);
+    }
+}
+
+struct DispatchGuard {
+    in_flight_dispatches: Arc<AtomicU64>,
+    in_flight_sessions: Arc<Mutex<HashSet<String>>>,
+    drain_notify: Arc<Notify>,
+    session_id: String,
+}
+
+impl DispatchGuard {
+    fn acquire(
+        in_flight_dispatches: Arc<AtomicU64>,
+        in_flight_sessions: Arc<Mutex<HashSet<String>>>,
+        drain_notify: Arc<Notify>,
+        session_id: String,
+    ) -> Self {
+        in_flight_dispatches.fetch_add(1, Ordering::SeqCst);
+        in_flight_sessions.lock().insert(session_id.clone());
+        Self {
+            in_flight_dispatches,
+            in_flight_sessions,
+            drain_notify,
+            session_id,
+        }
+    }
+}
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.in_flight_sessions.lock().remove(&self.session_id);
+        self.in_flight_dispatches.fetch_sub(1, Ordering::SeqCst);
+        self.drain_notify.notify_waiters();
+    }
 }
 
 struct InFlightGoalGuard {
@@ -45,21 +167,120 @@ impl Drop for InFlightGoalGuard {
     }
 }
 
+#[derive(Clone)]
+struct TickContext {
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    dispatch_gate: Arc<RwLock<DispatchGateState>>,
+    in_flight_dispatches: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
+    in_flight_sessions: Arc<Mutex<HashSet<String>>>,
+    owner: Arc<RwLock<RuntimeOwner>>,
+    synoe_open: Arc<AtomicBool>,
+    status: Arc<RwLock<AutomationRunnerStatus>>,
+    in_flight_goals: Arc<Mutex<HashSet<String>>>,
+    pre_submit_barrier: Arc<Mutex<Option<PreSubmitBarrier>>>,
+}
+
 /// Real Tokio background runner executing due schedules and active goal loops.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AutomationRunner {
+    lifecycle_lock: Mutex<()>,
     task: Mutex<Option<JoinHandle<()>>>,
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    dispatch_gate: Arc<RwLock<DispatchGateState>>,
+    active_loops: Arc<AtomicU64>,
+    in_flight_dispatches: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
+    in_flight_sessions: Arc<Mutex<HashSet<String>>>,
+    active_bridge: Mutex<Option<Weak<SessionBridge>>>,
+    owner: Arc<RwLock<RuntimeOwner>>,
+    synoe_open: Arc<AtomicBool>,
+    lifecycle_store: Option<Arc<AutomationLifecycleStore>>,
     status: Arc<RwLock<AutomationRunnerStatus>>,
     in_flight_goals: Arc<Mutex<HashSet<String>>>,
+    pre_submit_barrier: Arc<Mutex<Option<PreSubmitBarrier>>>,
+}
+
+impl Default for AutomationRunner {
+    fn default() -> Self {
+        Self {
+            lifecycle_lock: Mutex::new(()),
+            task: Mutex::new(None),
+            running: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            dispatch_gate: Arc::new(RwLock::new(DispatchGateState::default())),
+            active_loops: Arc::new(AtomicU64::new(0)),
+            in_flight_dispatches: Arc::new(AtomicU64::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            in_flight_sessions: Arc::new(Mutex::new(HashSet::new())),
+            active_bridge: Mutex::new(None),
+            owner: Arc::new(RwLock::new(RuntimeOwner::for_bridge(None, Path::new(".")))),
+            synoe_open: Arc::new(AtomicBool::new(true)),
+            lifecycle_store: None,
+            status: Arc::new(RwLock::new(AutomationRunnerStatus::default())),
+            in_flight_goals: Arc::new(Mutex::new(HashSet::new())),
+            pre_submit_barrier: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl AutomationRunner {
-    /// Creates an idle automation runner.
+    /// Creates an idle in-memory automation runner.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Opens an automation runner backed by persistent lifecycle state in `data_dir`.
+    pub fn open(data_dir: PathBuf, default_owner: RuntimeOwner) -> Result<Self, SomaError> {
+        let store = AutomationLifecycleStore::open(data_dir, default_owner.clone())?;
+        let snap = store.record();
+        let effective_owner = snap.owner.clone().unwrap_or(default_owner);
+        let awaiting_recovery = snap.state == RuntimeLifecycleState::AwaitingRecovery;
+
+        let st = AutomationRunnerStatus {
+            running: false,
+            lifecycle_state: snap.state,
+            last_shutdown_kind: snap.last_shutdown_kind,
+            requires_user_resume: snap.requires_user_resume,
+            recovered_from_crash: snap.recovered_from_crash,
+            owner: Some(effective_owner.clone()),
+            stop_count: snap.stop_count,
+            ..AutomationRunnerStatus::default()
+        };
+
+        let gate = DispatchGateState {
+            accepting: !awaiting_recovery,
+            generation: 0,
+            cancel: CancelToken::new(),
+        };
+
+        Ok(Self {
+            lifecycle_lock: Mutex::new(()),
+            task: Mutex::new(None),
+            running: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            dispatch_gate: Arc::new(RwLock::new(gate)),
+            active_loops: Arc::new(AtomicU64::new(0)),
+            in_flight_dispatches: Arc::new(AtomicU64::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            in_flight_sessions: Arc::new(Mutex::new(HashSet::new())),
+            active_bridge: Mutex::new(None),
+            owner: Arc::new(RwLock::new(effective_owner)),
+            synoe_open: Arc::new(AtomicBool::new(true)),
+            lifecycle_store: Some(Arc::new(store)),
+            status: Arc::new(RwLock::new(st)),
+            in_flight_goals: Arc::new(Mutex::new(HashSet::new())),
+            pre_submit_barrier: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    /// Test hook installing a barrier right before dispatch gate checks and turn submission.
+    #[doc(hidden)]
+    pub fn set_pre_submit_barrier(&self, barrier: Option<(Arc<Notify>, Arc<Notify>)>) {
+        *self.pre_submit_barrier.lock() = barrier;
     }
 
     /// Returns whether the background runner loop is currently active.
@@ -74,18 +295,56 @@ impl AutomationRunner {
         self.status.read().clone()
     }
 
-    /// Starts (or restarts) the background automation loop against `bridge`.
-    ///
-    /// Clamps `tick_interval` to at least 25ms and stops cleanly when `bridge` is dropped.
-    pub fn start(
+    /// Returns the current runtime owner binding.
+    #[must_use]
+    pub fn owner(&self) -> RuntimeOwner {
+        self.owner.read().clone()
+    }
+
+    /// Updates whether the Synoe client surface is currently open (atomic and status only).
+    pub fn set_client_open(&self, open: bool) {
+        self.synoe_open.store(open, Ordering::SeqCst);
+        self.status.write().synoe_open = open;
+    }
+
+    /// Starts (or restarts) the background automation loop with owner and recovery controls.
+    pub fn start_with_options(
         &self,
         bridge: Weak<SessionBridge>,
         tick_interval: Duration,
+        owner_override: Option<RuntimeOwner>,
+        explicit_resume: bool,
     ) -> Result<(), SomaError> {
+        let _lifecycle = self.lifecycle_lock.lock();
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| SomaError::InvalidRequest("tokio runtime unavailable".to_string()))?;
 
-        self.stop();
+        if !self.synoe_open.load(Ordering::SeqCst) {
+            return Err(SomaError::InvalidRequest(
+                "cannot start automation runner while Synoe client is closed".to_string(),
+            ));
+        }
+        if self.status.read().lifecycle_state == RuntimeLifecycleState::AwaitingRecovery
+            && !explicit_resume
+        {
+            return Err(SomaError::InvalidRequest(
+                "automation runner is awaiting explicit user resume after crash recovery"
+                    .to_string(),
+            ));
+        }
+
+        // Abort any prior loop without bumping `stop_count`.
+        if let Some(old_handle) = self.task.lock().take() {
+            old_handle.abort();
+        }
+        self.cancel_in_flight_sessions();
+
+        let active_owner = if let Some(override_owner) = owner_override {
+            *self.owner.write() = override_owner.clone();
+            override_owner
+        } else {
+            self.owner.read().clone()
+        };
 
         let clamped = tick_interval.max(Duration::from_millis(MIN_TICK_INTERVAL_MS));
         let tick_ms = u64::try_from(clamped.as_millis()).unwrap_or(u64::MAX);
@@ -94,40 +353,69 @@ impl AutomationRunner {
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
 
+        {
+            let mut gate = self.dispatch_gate.write();
+            gate.cancel.cancel();
+            gate.accepting = true;
+            gate.generation = my_gen;
+            gate.cancel = CancelToken::new();
+        }
+
+        let store_snap = if let Some(store) = &self.lifecycle_store {
+            Some(store.mark_started(&active_owner, now_ms())?)
+        } else {
+            None
+        };
+
+        *self.active_bridge.lock() = Some(bridge.clone());
         self.running.store(true, Ordering::SeqCst);
         {
             let mut st = self.status.write();
             st.running = true;
             st.tick_interval_ms = tick_ms;
             st.last_error = None;
+            st.owner = Some(active_owner);
+            if let Some(snap) = store_snap {
+                st.lifecycle_state = snap.state;
+                st.last_shutdown_kind = snap.last_shutdown_kind;
+                st.requires_user_resume = snap.requires_user_resume;
+                st.recovered_from_crash = snap.recovered_from_crash;
+                st.stop_count = snap.stop_count;
+            } else {
+                st.lifecycle_state = RuntimeLifecycleState::Running;
+                st.requires_user_resume = false;
+            }
         }
 
-        let running = Arc::clone(&self.running);
-        let generation = Arc::clone(&self.generation);
-        let status = Arc::clone(&self.status);
-        let in_flight = Arc::clone(&self.in_flight_goals);
+        let loop_guard =
+            LoopGuard::acquire(Arc::clone(&self.active_loops), Arc::clone(&self.status));
+        let ctx = self.tick_context();
 
         let join = handle.spawn(async move {
+            let _loop_guard = loop_guard;
             let mut ticker = tokio::time::interval(clamped);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
             loop {
                 ticker.tick().await;
-                if !running.load(Ordering::SeqCst) || generation.load(Ordering::SeqCst) != my_gen {
+                if !ctx.running.load(Ordering::SeqCst)
+                    || ctx.generation.load(Ordering::SeqCst) != my_gen
+                    || !ctx.synoe_open.load(Ordering::SeqCst)
+                {
                     break;
                 }
                 let Some(arc_bridge) = bridge.upgrade() else {
-                    if generation.load(Ordering::SeqCst) == my_gen {
-                        running.store(false, Ordering::SeqCst);
-                        status.write().running = false;
+                    if ctx.generation.load(Ordering::SeqCst) == my_gen {
+                        ctx.running.store(false, Ordering::SeqCst);
+                        ctx.status.write().running = false;
                     }
                     break;
                 };
                 if let Err(err) =
-                    tick_once_with_state(&status, &in_flight, &arc_bridge, now_ms()).await
+                    tick_once_with_ctx(&ctx, &arc_bridge, now_ms(), Some(my_gen)).await
                 {
                     let safe = redact_diagnostics_text(&err.to_string());
-                    status.write().last_error = Some(safe);
+                    ctx.status.write().last_error = Some(safe);
                 }
             }
         });
@@ -136,99 +424,387 @@ impl AutomationRunner {
         Ok(())
     }
 
-    /// Stops any active background execution loop.
-    pub fn stop(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.running.store(false, Ordering::SeqCst);
-        if let Some(handle) = self.task.lock().take() {
-            handle.abort();
+    /// Starts (or restarts) the background automation loop against `bridge`.
+    ///
+    /// Clamps `tick_interval` to at least 25ms and stops cleanly when `bridge` is dropped.
+    pub fn start(
+        &self,
+        bridge: Weak<SessionBridge>,
+        tick_interval: Duration,
+    ) -> Result<(), SomaError> {
+        self.start_with_options(bridge, tick_interval, None, false)
+    }
+
+    /// Explicitly resumes the background automation loop, clearing crash-recovery hold.
+    pub fn resume(
+        &self,
+        bridge: Weak<SessionBridge>,
+        tick_interval: Duration,
+        owner_override: Option<RuntimeOwner>,
+    ) -> Result<(), SomaError> {
+        self.start_with_options(bridge, tick_interval, owner_override, true)
+    }
+
+    /// Stops the background runner with shutdown reason and optional owner/project scope filter.
+    pub fn stop_with_reason(
+        &self,
+        kind: ShutdownKind,
+        reason: Option<&str>,
+        filter_owner: Option<&str>,
+        filter_project: Option<&str>,
+    ) -> StopOutcome {
+        let (outcome, _handle) = self.stop_inner(kind, reason, filter_owner, filter_project);
+        outcome
+    }
+
+    /// Stops the background runner and waits up to 5 seconds for loop exit and in-flight dispatches.
+    pub async fn stop_and_drain(
+        &self,
+        kind: ShutdownKind,
+        reason: Option<&str>,
+        filter_owner: Option<&str>,
+        filter_project: Option<&str>,
+    ) -> StopOutcome {
+        let (mut outcome, taken_handle) =
+            self.stop_inner(kind, reason, filter_owner, filter_project);
+        if outcome.owner_mismatch {
+            return outcome;
         }
-        self.status.write().running = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(DRAIN_TIMEOUT_SECS);
+        if let Some(handle) = taken_handle {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                let _ = tokio::time::timeout(remaining, handle).await;
+            }
+        }
+
+        while self.in_flight_dispatches.load(Ordering::SeqCst) > 0 {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight_dispatches.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
+        }
+
+        self.status.write().active_loop_count = self.active_loops.load(Ordering::SeqCst);
+        outcome.status = self.status();
+        outcome
+    }
+
+    /// Stops any active background execution loop with [`ShutdownKind::ExplicitStop`].
+    pub fn stop(&self) -> StopOutcome {
+        self.stop_with_reason(ShutdownKind::ExplicitStop, Some("stopped"), None, None)
     }
 
     /// Executes a single automation tick for due schedules and active goal loops.
     pub async fn tick_once(&self, bridge: &SessionBridge, now_ms: u64) -> Result<(), SomaError> {
-        tick_once_with_state(&self.status, &self.in_flight_goals, bridge, now_ms).await
+        let ctx = self.tick_context();
+        tick_once_with_ctx(&ctx, bridge, now_ms, None).await
+    }
+
+    fn stop_inner(
+        &self,
+        kind: ShutdownKind,
+        reason: Option<&str>,
+        filter_owner: Option<&str>,
+        filter_project: Option<&str>,
+    ) -> (StopOutcome, Option<JoinHandle<()>>) {
+        let _lifecycle = self.lifecycle_lock.lock();
+        let current_owner = self.owner.read().clone();
+        if !current_owner.matches_scope(filter_owner, filter_project) {
+            return (
+                StopOutcome {
+                    stopped: false,
+                    idempotent_noop: true,
+                    owner_mismatch: true,
+                    status: self.status(),
+                },
+                None,
+            );
+        }
+
+        let was_running = self.running.swap(false, Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut gate = self.dispatch_gate.write();
+            gate.accepting = false;
+            gate.generation = gate.generation.wrapping_add(1);
+            gate.cancel.cancel();
+        }
+        let taken_handle = self.task.lock().take();
+        let had_task = taken_handle.is_some();
+        if let Some(ref handle) = taken_handle {
+            handle.abort();
+        }
+        self.cancel_in_flight_sessions();
+
+        let prev_lifecycle = self.status.read().lifecycle_state;
+        let was_active =
+            was_running || had_task || prev_lifecycle == RuntimeLifecycleState::Running;
+
+        let store_snap = self.lifecycle_store.as_ref().and_then(|store| {
+            match store.mark_stopped(kind, reason, now_ms()) {
+                Ok((snap, _changed)) => Some(snap),
+                Err(err) => {
+                    record_error(&self.status, &err.to_string());
+                    None
+                }
+            }
+        });
+
+        {
+            let mut st = self.status.write();
+            st.running = false;
+            st.active_loop_count = self.active_loops.load(Ordering::SeqCst);
+            if let Some(snap) = store_snap {
+                st.lifecycle_state = snap.state;
+                st.last_shutdown_kind = snap.last_shutdown_kind;
+                st.requires_user_resume = snap.requires_user_resume;
+                st.recovered_from_crash = snap.recovered_from_crash;
+                st.stop_count = snap.stop_count;
+                if let Some(owner) = snap.owner {
+                    st.owner = Some(owner);
+                }
+            } else {
+                st.lifecycle_state = RuntimeLifecycleState::StoppedClean;
+                st.last_shutdown_kind = kind;
+                st.requires_user_resume = false;
+                if was_active {
+                    st.stop_count = st.stop_count.saturating_add(1);
+                }
+            }
+        }
+
+        let outcome = StopOutcome {
+            stopped: was_active,
+            idempotent_noop: !was_active,
+            owner_mismatch: false,
+            status: self.status(),
+        };
+        (outcome, taken_handle)
+    }
+
+    fn cancel_in_flight_sessions(&self) {
+        let maybe_bridge = self.active_bridge.lock().as_ref().and_then(Weak::upgrade);
+        if let Some(bridge) = maybe_bridge {
+            let sids: Vec<String> = self.in_flight_sessions.lock().iter().cloned().collect();
+            for sid in sids {
+                let _ = bridge.cancel_turn(&sid);
+            }
+        }
+    }
+
+    fn tick_context(&self) -> TickContext {
+        TickContext {
+            running: Arc::clone(&self.running),
+            generation: Arc::clone(&self.generation),
+            dispatch_gate: Arc::clone(&self.dispatch_gate),
+            in_flight_dispatches: Arc::clone(&self.in_flight_dispatches),
+            drain_notify: Arc::clone(&self.drain_notify),
+            in_flight_sessions: Arc::clone(&self.in_flight_sessions),
+            owner: Arc::clone(&self.owner),
+            synoe_open: Arc::clone(&self.synoe_open),
+            status: Arc::clone(&self.status),
+            in_flight_goals: Arc::clone(&self.in_flight_goals),
+            pre_submit_barrier: Arc::clone(&self.pre_submit_barrier),
+        }
     }
 }
 
 impl Drop for AutomationRunner {
     fn drop(&mut self) {
-        self.stop();
+        // In-memory abort + gate/session cancellation ONLY; never write `StoppedClean` to disk.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
+        {
+            let mut gate = self.dispatch_gate.write();
+            gate.accepting = false;
+            gate.generation = gate.generation.wrapping_add(1);
+            gate.cancel.cancel();
+        }
+        if let Some(handle) = self.task.lock().take() {
+            handle.abort();
+        }
+        self.cancel_in_flight_sessions();
+        self.status.write().running = false;
     }
 }
 
-async fn tick_once_with_state(
-    status: &Arc<RwLock<AutomationRunnerStatus>>,
-    in_flight_goals: &Arc<Mutex<HashSet<String>>>,
+fn check_dispatch_allowed(ctx: &TickContext, expected_gen: Option<u64>) -> Option<CancelToken> {
+    if !ctx.synoe_open.load(Ordering::SeqCst) {
+        return None;
+    }
+    if ctx.status.read().lifecycle_state == RuntimeLifecycleState::AwaitingRecovery {
+        return None;
+    }
+    if let Some(exp) = expected_gen
+        && ctx.generation.load(Ordering::SeqCst) != exp
+    {
+        return None;
+    }
+    let gate = ctx.dispatch_gate.read();
+    if !gate.accepting || gate.cancel.is_cancelled() {
+        return None;
+    }
+    if let Some(exp) = expected_gen
+        && gate.generation != exp
+    {
+        return None;
+    }
+    Some(gate.cancel.clone())
+}
+
+fn matches_record_scope(
+    owner: &RuntimeOwner,
+    owner_id: Option<&str>,
+    project_id: Option<&str>,
+) -> bool {
+    let eff_owner = owner_id.map(str::trim).filter(|s| !s.is_empty());
+    let eff_project = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if eff_owner.is_none() && eff_project.is_none() {
+        return true;
+    }
+    owner.matches_scope(eff_owner, eff_project)
+}
+
+async fn await_pre_submit_barrier(ctx: &TickContext) {
+    let barrier = ctx.pre_submit_barrier.lock().clone();
+    if let Some((entered, release)) = barrier {
+        let notified = release.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        entered.notify_waiters();
+        notified.await;
+    }
+}
+
+async fn tick_once_with_ctx(
+    ctx: &TickContext,
     bridge: &SessionBridge,
     now_ms: u64,
+    expected_gen: Option<u64>,
 ) -> Result<(), SomaError> {
+    if check_dispatch_allowed(ctx, expected_gen).is_none() {
+        return Ok(());
+    }
+
+    let active_owner = ctx.owner.read().clone();
+
     let due_jobs = bridge.schedules().due_jobs(now_ms);
     for job in due_jobs {
-        run_due_schedule(status, bridge, &job, now_ms).await;
+        if check_dispatch_allowed(ctx, expected_gen).is_none() {
+            return Ok(());
+        }
+        if !matches_record_scope(
+            &active_owner,
+            job.owner_id.as_deref(),
+            job.project_id.as_deref(),
+        ) {
+            continue;
+        }
+        run_due_schedule(ctx, bridge, &job, now_ms, expected_gen).await;
     }
 
     let goals = bridge.goals().list();
     for goal in goals {
+        if check_dispatch_allowed(ctx, expected_gen).is_none() {
+            return Ok(());
+        }
         if !matches!(goal.status, GoalStatus::Running | GoalStatus::Verifying) {
             continue;
         }
-        if !in_flight_goals.lock().insert(goal.id.clone()) {
+        if !matches_record_scope(
+            &active_owner,
+            goal.owner_id.as_deref(),
+            goal.project_id.as_deref(),
+        ) {
+            continue;
+        }
+        if !ctx.in_flight_goals.lock().insert(goal.id.clone()) {
             continue;
         }
         let _guard = InFlightGoalGuard {
-            in_flight: Arc::clone(in_flight_goals),
+            in_flight: Arc::clone(&ctx.in_flight_goals),
             goal_id: goal.id.clone(),
         };
-        run_goal_iteration(status, bridge, &goal, now_ms).await;
+        run_goal_iteration(ctx, bridge, &goal, now_ms, expected_gen).await;
     }
 
-    let mut st = status.write();
+    let mut st = ctx.status.write();
     st.total_ticks = st.total_ticks.saturating_add(1);
     st.last_tick_ms = Some(now_ms);
     Ok(())
 }
 
 async fn run_due_schedule(
-    status: &Arc<RwLock<AutomationRunnerStatus>>,
+    ctx: &TickContext,
     bridge: &SessionBridge,
     job: &ScheduleRecord,
     now_ms: u64,
+    expected_gen: Option<u64>,
 ) {
-    // Advance/disable the schedule before executing to prevent double-firing.
-    if let Err(err) = bridge.schedules().trigger_run(&job.id, now_ms) {
-        record_error(status, &err.to_string());
-        return;
-    }
-
     let sid = job
         .session_id
         .clone()
         .unwrap_or_else(|| format!("auto-{}", job.id));
     if let Err(err) = ensure_session(bridge, &sid, &job.permission_mode, now_ms) {
-        record_error(status, &err.to_string());
+        record_error(&ctx.status, &err.to_string());
+        return;
+    }
+
+    await_pre_submit_barrier(ctx).await;
+
+    if check_dispatch_allowed(ctx, expected_gen).is_none() {
+        return;
+    }
+    let _dispatch_guard = DispatchGuard::acquire(
+        Arc::clone(&ctx.in_flight_dispatches),
+        Arc::clone(&ctx.in_flight_sessions),
+        Arc::clone(&ctx.drain_notify),
+        sid.clone(),
+    );
+    let Some(gen_cancel) = check_dispatch_allowed(ctx, expected_gen) else {
+        return;
+    };
+
+    // Advance/disable the schedule only after passing the pre-submit dispatch gate.
+    if let Err(err) = bridge.schedules().trigger_run(&job.id, now_ms) {
+        record_error(&ctx.status, &err.to_string());
         return;
     }
 
     let dry_run = !bridge.gateway_status().configured;
     let req = make_turn_request(job.prompt.clone(), dry_run, now_ms);
-    match bridge.submit_turn(&sid, req).await {
+    match bridge
+        .submit_turn_with_cancel(&sid, req, gen_cancel, None)
+        .await
+    {
         Ok(_) => {
-            let mut st = status.write();
+            let mut st = ctx.status.write();
             st.schedules_executed = st.schedules_executed.saturating_add(1);
         }
+        Err(SomaError::Gateway(GatewayError::Cancelled)) => {}
         Err(err) => {
-            let _ = record_error(status, &err.to_string());
+            let _ = record_error(&ctx.status, &err.to_string());
         }
     }
 }
 
 async fn run_goal_iteration(
-    status: &Arc<RwLock<AutomationRunnerStatus>>,
+    ctx: &TickContext,
     bridge: &SessionBridge,
     goal: &GoalLoopRecord,
     now_ms: u64,
+    expected_gen: Option<u64>,
 ) {
     let next_iter = goal.iteration.saturating_add(1);
     let sid = goal
@@ -237,42 +813,68 @@ async fn run_goal_iteration(
         .unwrap_or_else(|| format!("goal-{}", goal.id));
     let dry_run = !bridge.gateway_status().configured;
 
-    let (ok, tokens, summary) = match ensure_session(bridge, &sid, &goal.permission_mode, now_ms) {
-        Err(err) => {
-            let safe = record_error(status, &err.to_string());
-            (
-                false,
-                0,
-                format!("iteration {next_iter} session error: {safe}"),
-            )
+    if let Err(err) = ensure_session(bridge, &sid, &goal.permission_mode, now_ms) {
+        let safe = record_error(&ctx.status, &err.to_string());
+        let summary = format!("iteration {next_iter} session error: {safe}");
+        record_goal_outcome(&ctx.status, bridge, &goal.id, false, 0, &summary, now_ms);
+        return;
+    }
+
+    await_pre_submit_barrier(ctx).await;
+
+    if check_dispatch_allowed(ctx, expected_gen).is_none() {
+        return;
+    }
+    let _dispatch_guard = DispatchGuard::acquire(
+        Arc::clone(&ctx.in_flight_dispatches),
+        Arc::clone(&ctx.in_flight_sessions),
+        Arc::clone(&ctx.drain_notify),
+        sid.clone(),
+    );
+    let Some(gen_cancel) = check_dispatch_allowed(ctx, expected_gen) else {
+        return;
+    };
+
+    let req = make_turn_request(format_goal_prompt(goal, next_iter), dry_run, now_ms);
+    let (ok, tokens, summary) = match bridge
+        .submit_turn_with_cancel(&sid, req, gen_cancel, None)
+        .await
+    {
+        Ok(outcome) => {
+            let tokens = extract_tokens(&outcome);
+            let summary = outcome
+                .output_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || format!("iteration {next_iter} completed (dry_run={dry_run})"),
+                    |s| truncate_chars(s, MAX_SUMMARY_CHARS),
+                );
+            (true, tokens, summary)
         }
-        Ok(()) => {
-            let req = make_turn_request(format_goal_prompt(goal, next_iter), dry_run, now_ms);
-            match bridge.submit_turn(&sid, req).await {
-                Ok(outcome) => {
-                    let tokens = extract_tokens(&outcome);
-                    let summary = outcome
-                        .output_text
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map_or_else(
-                            || format!("iteration {next_iter} completed (dry_run={dry_run})"),
-                            |s| truncate_chars(s, MAX_SUMMARY_CHARS),
-                        );
-                    (true, tokens, summary)
-                }
-                Err(err) => {
-                    let safe = record_error(status, &err.to_string());
-                    (false, 0, format!("iteration {next_iter} failed: {safe}"))
-                }
-            }
+        Err(SomaError::Gateway(GatewayError::Cancelled)) => return,
+        Err(err) => {
+            let safe = record_error(&ctx.status, &err.to_string());
+            (false, 0, format!("iteration {next_iter} failed: {safe}"))
         }
     };
 
+    record_goal_outcome(&ctx.status, bridge, &goal.id, ok, tokens, &summary, now_ms);
+}
+
+fn record_goal_outcome(
+    status: &Arc<RwLock<AutomationRunnerStatus>>,
+    bridge: &SessionBridge,
+    goal_id: &str,
+    ok: bool,
+    tokens: u64,
+    summary: &str,
+    now_ms: u64,
+) {
     match bridge
         .goals()
-        .record_iteration(&goal.id, ok, tokens, &summary, now_ms)
+        .record_iteration(goal_id, ok, tokens, summary, now_ms)
     {
         Ok(_) => {
             let mut st = status.write();

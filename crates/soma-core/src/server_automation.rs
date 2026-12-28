@@ -12,14 +12,41 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    BridgeBody, CreateGoalRequest, CreateScheduleRequest, SessionBridge, SomaError,
-    ToggleScheduleRequest, redact_diagnostics_text,
+    BridgeBody, CreateGoalRequest, CreateScheduleRequest, RuntimeOwner, SessionBridge,
+    ShutdownKind, SomaError, ToggleScheduleRequest, redact_diagnostics_text,
 };
 
 #[derive(Debug, Default, Deserialize)]
 struct StartAutomationRequest {
     #[serde(default)]
     tick_interval_ms: Option<u64>,
+    #[serde(default)]
+    owner_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    resume: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StopAutomationRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    owner_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    shutdown_kind: Option<ShutdownKind>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientStateRequest {
+    open: bool,
+    #[serde(default)]
+    owner_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 const DEFAULT_AUTOMATION_TICK_MS: u64 = 5_000;
@@ -47,17 +74,59 @@ pub(crate) async fn try_route(
             &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
         )),
         (&Method::POST, ["v1", "automation", "start"]) => {
-            let tick_ms = match read_optional_json::<StartAutomationRequest>(req).await {
-                Ok(Some(v)) => v.tick_interval_ms.unwrap_or(DEFAULT_AUTOMATION_TICK_MS),
-                Ok(None) => DEFAULT_AUTOMATION_TICK_MS,
+            let body = match read_optional_json::<StartAutomationRequest>(req).await {
+                Ok(Some(v)) => v,
+                Ok(None) => StartAutomationRequest::default(),
                 Err(err) => return Some(error_response(err)),
             };
+            let tick_ms = body.tick_interval_ms.unwrap_or(DEFAULT_AUTOMATION_TICK_MS);
+            let owner_override = owner_override_from_scope(
+                bridge,
+                body.owner_id.as_deref(),
+                body.project_id.as_deref(),
+            );
+            let weak = Arc::downgrade(bridge);
+            let res = if body.resume.unwrap_or(false) {
+                bridge.automation_runner().resume(
+                    weak,
+                    Duration::from_millis(tick_ms),
+                    owner_override,
+                )
+            } else {
+                bridge.automation_runner().start_with_options(
+                    weak,
+                    Duration::from_millis(tick_ms),
+                    owner_override,
+                    false,
+                )
+            };
+            Some(match res {
+                Ok(()) => json_response(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
+                ),
+                Err(err) => error_response(err),
+            })
+        }
+        (&Method::POST, ["v1", "automation", "resume"]) => {
+            let body = match read_optional_json::<StartAutomationRequest>(req).await {
+                Ok(Some(v)) => v,
+                Ok(None) => StartAutomationRequest::default(),
+                Err(err) => return Some(error_response(err)),
+            };
+            let tick_ms = body.tick_interval_ms.unwrap_or(DEFAULT_AUTOMATION_TICK_MS);
+            let owner_override = owner_override_from_scope(
+                bridge,
+                body.owner_id.as_deref(),
+                body.project_id.as_deref(),
+            );
             let weak = Arc::downgrade(bridge);
             Some(
-                match bridge
-                    .automation_runner()
-                    .start(weak, Duration::from_millis(tick_ms))
-                {
+                match bridge.automation_runner().resume(
+                    weak,
+                    Duration::from_millis(tick_ms),
+                    owner_override,
+                ) {
                     Ok(()) => json_response(
                         StatusCode::OK,
                         &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
@@ -67,10 +136,86 @@ pub(crate) async fn try_route(
             )
         }
         (&Method::POST, ["v1", "automation", "stop"]) => {
-            bridge.automation_runner().stop();
+            let body = match read_optional_json::<StopAutomationRequest>(req).await {
+                Ok(Some(v)) => v,
+                Ok(None) => StopAutomationRequest::default(),
+                Err(err) => return Some(error_response(err)),
+            };
+            let kind = body.shutdown_kind.unwrap_or(ShutdownKind::ExplicitStop);
+            let outcome = bridge
+                .automation_runner()
+                .stop_and_drain(
+                    kind,
+                    body.reason.as_deref(),
+                    body.owner_id.as_deref(),
+                    body.project_id.as_deref(),
+                )
+                .await;
             Some(json_response(
                 StatusCode::OK,
-                &json!({ "ok": true, "runner": bridge.automation_runner().status() }),
+                &json!({
+                    "ok": true,
+                    "stopped": outcome.stopped,
+                    "idempotent_noop": outcome.idempotent_noop,
+                    "owner_mismatch": outcome.owner_mismatch,
+                    "runner": outcome.status,
+                }),
+            ))
+        }
+        (&Method::POST, ["v1", "automation", "client-state"]) => {
+            let body = match read_json::<ClientStateRequest>(req).await {
+                Ok(v) => v,
+                Err(err) => return Some(error_response(err)),
+            };
+            if !body.open {
+                let outcome = bridge
+                    .automation_runner()
+                    .stop_and_drain(
+                        ShutdownKind::UserExit,
+                        Some("synoe client closed"),
+                        body.owner_id.as_deref(),
+                        body.project_id.as_deref(),
+                    )
+                    .await;
+                let runner = if !outcome.owner_mismatch {
+                    bridge.automation_runner().set_client_open(false);
+                    bridge.automation_runner().status()
+                } else {
+                    outcome.status
+                };
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "stopped": outcome.stopped,
+                        "idempotent_noop": outcome.idempotent_noop,
+                        "owner_mismatch": outcome.owner_mismatch,
+                        "runner": runner,
+                    }),
+                ));
+            }
+            if !bridge
+                .automation_runner()
+                .owner()
+                .matches_scope(body.owner_id.as_deref(), body.project_id.as_deref())
+            {
+                return Some(json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "owner_mismatch": true,
+                        "runner": bridge.automation_runner().status(),
+                    }),
+                ));
+            }
+            bridge.automation_runner().set_client_open(true);
+            Some(json_response(
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "owner_mismatch": false,
+                    "runner": bridge.automation_runner().status(),
+                }),
             ))
         }
         (&Method::GET, ["v1", "schedules"]) => {
@@ -178,6 +323,26 @@ pub(crate) async fn try_route(
         }
         _ => None,
     }
+}
+
+fn owner_override_from_scope(
+    bridge: &SessionBridge,
+    owner_id: Option<&str>,
+    project_id: Option<&str>,
+) -> Option<RuntimeOwner> {
+    let clean_owner = owner_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_project = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if clean_owner.is_none() && clean_project.is_none() {
+        return None;
+    }
+    let mut owner = bridge.automation_runner().owner();
+    if let Some(cid) = clean_owner {
+        owner.client_id = cid.to_string();
+    }
+    if let Some(pid) = clean_project {
+        owner.project_id = pid.to_string();
+    }
+    Some(owner)
 }
 
 fn now_ms() -> u64 {

@@ -11,7 +11,7 @@ use http::Method;
 #[cfg(feature = "embedded-bridge")]
 use soma_core::{
     AttachClientRequest, AxonEngineConfig, BridgeConfig, BridgeEvent, CreateSessionRequest,
-    SessionBridge, SwitchViewModeRequest, ViewMode,
+    SessionBridge, ShutdownKind, SwitchViewModeRequest, ViewMode,
 };
 use soma_desktop::{
     AppWindowSpec, DesktopServerConfig, DesktopServerHandle, NativeTuiSpawner, TuiSpawner,
@@ -48,6 +48,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(cli.engine_url.clone())
         },
         data_dir: cli.data_dir.clone(),
+    };
+    #[cfg(feature = "embedded-bridge")]
+    let embedded_bridge = match &backend {
+        DesktopBackend::Embedded(bridge) => Some(Arc::clone(bridge)),
+        DesktopBackend::Attached { .. } => None,
     };
     let handle = start_desktop_server(backend, spawner, server_cfg).await?;
     let base_url = handle.base_url();
@@ -87,6 +92,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let mut buf = String::new();
         let _ = std::io::stdin().read_line(&mut buf);
+    }
+    #[cfg(feature = "embedded-bridge")]
+    if let Some(bridge) = embedded_bridge {
+        let _ = bridge
+            .shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit"))
+            .await;
     }
     handle.shutdown();
     Ok(())

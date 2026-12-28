@@ -55,7 +55,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axon_budget::{BudgetLedger, BudgetLimits, ModelPricingCatalog, PrefixUsageCalibrator};
 use axon_client_context::{AttachmentStore, ContextOrchestrator, FileAttachmentStore};
@@ -308,7 +308,6 @@ pub struct SessionBridge {
 
 impl Drop for SessionBridge {
     fn drop(&mut self) {
-        self.automation_runner.stop();
         self.bg_processes.stop_all();
         self.lsp.shutdown_all();
         self.mcp.shutdown_all();
@@ -498,6 +497,19 @@ impl SessionBridge {
         let goals = Arc::new(crate::goal_loop::GoalLoopStore::open(
             config.data_dir.clone(),
         )?);
+        let runtime_owner =
+            crate::RuntimeOwner::for_bridge(Some(&workspace_root), &config.data_dir);
+        let automation_runner = Arc::new(crate::AutomationRunner::open(
+            config.data_dir.clone(),
+            runtime_owner,
+        )?);
+        if automation_runner.status().recovered_from_crash {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let _ = goals
+                .pause_active_after_crash("paused after abnormal crash; awaiting user resume", now);
+        }
         let mut orchestrator = ContextOrchestrator::default();
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
@@ -538,7 +550,7 @@ impl SessionBridge {
             terminals: Arc::new(crate::pty_manager::SessionTerminalManager::new()),
             schedules,
             goals,
-            automation_runner: Arc::new(crate::automation_runner::AutomationRunner::new()),
+            automation_runner,
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
             lsp_diagnostics: RwLock::new(Vec::new()),
@@ -614,6 +626,27 @@ impl SessionBridge {
     #[must_use]
     pub fn automation_runner(&self) -> Arc<crate::automation_runner::AutomationRunner> {
         Arc::clone(&self.automation_runner)
+    }
+
+    /// Stops the automation runtime with an explicit shutdown kind and reason.
+    pub fn shutdown_runtime(
+        &self,
+        kind: crate::ShutdownKind,
+        reason: Option<&str>,
+    ) -> crate::StopOutcome {
+        self.automation_runner
+            .stop_with_reason(kind, reason, None, None)
+    }
+
+    /// Stops the automation runtime and awaits in-flight dispatches to drain.
+    pub async fn shutdown_runtime_and_drain(
+        &self,
+        kind: crate::ShutdownKind,
+        reason: Option<&str>,
+    ) -> crate::StopOutcome {
+        self.automation_runner
+            .stop_and_drain(kind, reason, None, None)
+            .await
     }
 
     pub(super) fn event_publisher(&self) -> crate::stream_replay::EventPublisher {
