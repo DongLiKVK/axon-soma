@@ -292,6 +292,8 @@ pub struct SessionBridge {
     pub(super) schedules: Arc<crate::scheduler::ScheduleStore>,
     pub(super) goals: Arc<crate::goal_loop::GoalLoopStore>,
     pub(super) tasks: Arc<crate::task_store::TaskStore>,
+    pub(super) recovery: Arc<crate::task_recovery::TaskRecoveryStore>,
+    pub(super) model_requests: Arc<crate::task_recovery::ModelRequestLedger>,
     pub(super) automation_runner: Arc<crate::automation_runner::AutomationRunner>,
     pub(super) auto_memory_recall: RwLock<crate::AutoMemoryRecallConfig>,
     pub(super) model_tiers: RwLock<BTreeMap<String, String>>,
@@ -505,12 +507,21 @@ impl SessionBridge {
             runtime_owner,
         )?);
         let tasks = Arc::new(crate::task_store::TaskStore::open(config.data_dir.clone())?);
+        let recovery = Arc::new(crate::task_recovery::TaskRecoveryStore::open(
+            config.data_dir.clone(),
+        )?);
+        let model_requests = Arc::new(crate::task_recovery::ModelRequestLedger::open(
+            config.data_dir.clone(),
+        )?);
+        let startup_now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let _ = model_requests.reconcile_orphaned_on_startup(startup_now);
         if automation_runner.status().recovered_from_crash {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            let _ = goals
-                .pause_active_after_crash("paused after abnormal crash; awaiting user resume", now);
+            let _ = goals.pause_active_after_crash(
+                "paused after abnormal crash; awaiting user resume",
+                startup_now,
+            );
             let prev_inst = fs::read(config.data_dir.join("automation_lifecycle.json"))
                 .ok()
                 .and_then(|bytes| {
@@ -532,7 +543,12 @@ impl SessionBridge {
                         attempt_id: task.current_attempt_id.clone(),
                         verification_id: None,
                     },
-                    now,
+                    startup_now,
+                );
+                let _ = recovery.mark_interrupted_on_crash(
+                    &task.id,
+                    "abnormal crash detected; explicit recovery required",
+                    startup_now,
                 );
             }
         }
@@ -577,6 +593,8 @@ impl SessionBridge {
             schedules,
             goals,
             tasks,
+            recovery,
+            model_requests,
             automation_runner,
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
@@ -653,6 +671,24 @@ impl SessionBridge {
     #[must_use]
     pub fn tasks(&self) -> Arc<crate::task_store::TaskStore> {
         Arc::clone(&self.tasks)
+    }
+
+    /// Returns a shared handle to the persistent task recovery checkpoint store.
+    #[must_use]
+    pub fn recovery(&self) -> Arc<crate::task_recovery::TaskRecoveryStore> {
+        Arc::clone(&self.recovery)
+    }
+
+    /// Returns a shared handle to the persistent outbound model request ledger.
+    #[must_use]
+    pub fn model_requests(&self) -> Arc<crate::task_recovery::ModelRequestLedger> {
+        Arc::clone(&self.model_requests)
+    }
+
+    /// Returns the workspace root directory bound to this bridge.
+    #[must_use]
+    pub fn workspace_root(&self) -> PathBuf {
+        self.ops.workspace_root()
     }
 
     /// Returns a shared handle to the background automation runner.

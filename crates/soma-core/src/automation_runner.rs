@@ -19,7 +19,7 @@ use crate::{
     AttemptStatus, AutomationLifecycleStore, CreateSessionRequest, CreateTaskRequest,
     FinishAttemptRequest, GatewayError, PermissionMode, RecordVerificationRequest,
     RuntimeLifecycleState, RuntimeOwner, SessionBridge, ShutdownKind, SomaError,
-    StartAttemptRequest, StopOutcome, SubmitTurnRequest, TaskKind, TaskState,
+    StartAttemptRequest, StepDispatchDecision, StopOutcome, SubmitTurnRequest, TaskKind, TaskState,
     TransitionTaskRequest, TurnOutcome, VerificationVerdict, redact_diagnostics_text,
 };
 
@@ -608,6 +608,9 @@ impl AutomationRunner {
         let ts = now_ms();
         let tasks = bridge.tasks();
         for task in tasks.list_tasks(Some(TaskState::Running), None, None) {
+            if !matches!(task.kind, TaskKind::Schedule | TaskKind::GoalLoop) {
+                continue;
+            }
             if !matches_record_scope(
                 &current_owner,
                 task.owner_id.as_deref(),
@@ -852,6 +855,33 @@ async fn run_due_schedule(
         .as_deref()
         .and_then(|tid| begin_task_attempt(bridge, tid, &run_tag, now_ms));
 
+    let step_id = if job.cron_expr.is_none() {
+        format!("sched-oneshot-{}", job.id)
+    } else {
+        format!("sched-{}-run-{}", job.id, updated_sched.run_count)
+    };
+    let skip_to_state = if updated_sched.enabled {
+        TaskState::Paused
+    } else {
+        TaskState::Completed
+    };
+    let step_label = format!("schedule {run_tag}");
+    if !prepare_step_or_finish(
+        ctx,
+        bridge,
+        &StepGateContext {
+            task_id: task_id.as_deref(),
+            attempt_id: attempt_id.as_deref(),
+            step_id: &step_id,
+            skip_to_state,
+            err_to_state: TaskState::Failed,
+            label: &step_label,
+            now_ms,
+        },
+    ) {
+        return;
+    }
+
     let dry_run = !bridge.gateway_status().configured;
     let req = make_turn_request(job.prompt.clone(), dry_run, now_ms);
     let (status, verdict, to_state, req_count, tokens, summary, err) = match bridge
@@ -867,6 +897,15 @@ async fn run_due_schedule(
                 TaskState::Completed
             };
             let sum = outcome_summary(&outcome, format!("schedule {run_tag} completed"));
+            if let Some(tid) = task_id.as_deref() {
+                let _ = bridge.recovery().confirm_step_completed(
+                    tid,
+                    &step_id,
+                    attempt_id.as_deref(),
+                    Some(&sum),
+                    now_ms,
+                );
+            }
             (
                 AttemptStatus::Succeeded,
                 VerificationVerdict::Passed,
@@ -975,6 +1014,24 @@ async fn run_goal_iteration(
         begin_task_attempt(bridge, tid, &run_tag, now_ms)
     });
 
+    let step_id = format!("goal-{}-iter-{next_iter}", goal.id);
+    let step_label = format!("iteration {next_iter}");
+    if !prepare_step_or_finish(
+        ctx,
+        bridge,
+        &StepGateContext {
+            task_id: task_id.as_deref(),
+            attempt_id: attempt_id.as_deref(),
+            step_id: &step_id,
+            skip_to_state: TaskState::Paused,
+            err_to_state: TaskState::Paused,
+            label: &step_label,
+            now_ms,
+        },
+    ) {
+        return;
+    }
+
     let req = make_turn_request(format_goal_prompt(goal, next_iter), dry_run, now_ms);
     let (status, verdict, to_state, req_count, tokens, summary, err) = match bridge
         .submit_turn_with_cancel(&sid, req, gen_cancel, None)
@@ -986,6 +1043,15 @@ async fn run_goal_iteration(
                 &outcome,
                 format!("iteration {next_iter} completed (dry_run={dry_run})"),
             );
+            if let Some(tid) = task_id.as_deref() {
+                let _ = bridge.recovery().confirm_step_completed(
+                    tid,
+                    &step_id,
+                    attempt_id.as_deref(),
+                    Some(&sum),
+                    now_ms,
+                );
+            }
             let updated =
                 record_goal_outcome(&ctx.status, bridge, &goal.id, true, tokens, &sum, now_ms);
             let to = if updated.is_some_and(|g| g.status == GoalStatus::Completed) {
@@ -1043,6 +1109,75 @@ async fn run_goal_iteration(
             },
             now_ms,
         );
+    }
+}
+
+struct StepGateContext<'a> {
+    task_id: Option<&'a str>,
+    attempt_id: Option<&'a str>,
+    step_id: &'a str,
+    skip_to_state: TaskState,
+    err_to_state: TaskState,
+    label: &'a str,
+    now_ms: u64,
+}
+
+fn prepare_step_or_finish(
+    ctx: &TickContext,
+    bridge: &SessionBridge,
+    gate: &StepGateContext<'_>,
+) -> bool {
+    let Some(tid) = gate.task_id else {
+        return true;
+    };
+    match bridge
+        .recovery()
+        .prepare_step_execution(tid, gate.step_id, gate.attempt_id, gate.now_ms)
+    {
+        Ok(StepDispatchDecision::Execute) => true,
+        Ok(StepDispatchDecision::SkipAlreadyCompleted) => {
+            if let Some(aid) = gate.attempt_id {
+                let sum = format!("{} skipped (already completed)", gate.label);
+                complete_task_attempt(
+                    bridge,
+                    tid,
+                    aid,
+                    AttemptCompletion {
+                        status: AttemptStatus::Succeeded,
+                        verdict: VerificationVerdict::Passed,
+                        to_state: gate.skip_to_state,
+                        req_count: 0,
+                        tokens: 0,
+                        summary: &sum,
+                        err: None,
+                    },
+                    gate.now_ms,
+                );
+            }
+            false
+        }
+        Err(err) => {
+            let safe = record_error(&ctx.status, &err.to_string());
+            if let Some(aid) = gate.attempt_id {
+                let sum = format!("{} blocked by recovery: {safe}", gate.label);
+                complete_task_attempt(
+                    bridge,
+                    tid,
+                    aid,
+                    AttemptCompletion {
+                        status: AttemptStatus::Failed,
+                        verdict: VerificationVerdict::Failed,
+                        to_state: gate.err_to_state,
+                        req_count: 0,
+                        tokens: 0,
+                        summary: &sum,
+                        err: Some(&safe),
+                    },
+                    gate.now_ms,
+                );
+            }
+            false
+        }
     }
 }
 

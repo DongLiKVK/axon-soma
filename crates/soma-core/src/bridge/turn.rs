@@ -1132,6 +1132,27 @@ impl SessionBridge {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(SomaError::Gateway(GatewayError::Cancelled));
         }
+        let ledger_req_id = gw_req.request_id.to_string();
+        let ledger_provider = if use_router
+            && let Some(target) = active_router
+                .as_ref()
+                .and_then(|r| r.tier_config(selected_tier))
+                .and_then(|tc| tc.targets.first())
+        {
+            target.gateway.provider_id.clone()
+        } else {
+            active_gateway
+                .as_ref()
+                .map(|g| g.client.config().provider_id.clone())
+                .unwrap_or_else(|| "routed".to_string())
+        };
+        self.record_model_dispatch(
+            &ledger_req_id,
+            session_id,
+            &gw_req.model,
+            &ledger_provider,
+            timestamp_ms,
+        );
         let (gw_res, resolved_provider_id, api_format_str, route_receipt) = loop {
             let (gw_res, resolved_provider_id, api_format_str, route_receipt) = if use_router
                 && let Some(router) = active_router.as_ref()
@@ -1483,6 +1504,7 @@ impl SessionBridge {
         };
         let gw_latency_ms = gw_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         drop(hb_guard);
+        self.reconcile_model_outcome(&ledger_req_id, &gw_res, timestamp_ms);
 
         let resp = match gw_res {
             Ok(resp) => resp,
@@ -1818,5 +1840,69 @@ impl SessionBridge {
             },
             resp.tool_calls,
         ))
+    }
+
+    fn record_model_dispatch(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        model: &str,
+        provider_id: &str,
+        timestamp_ms: u64,
+    ) {
+        let task_id = self
+            .tasks
+            .list_tasks(Some(crate::TaskState::Running), None, None)
+            .into_iter()
+            .find(|t| t.session_id.as_deref() == Some(session_id))
+            .map(|t| t.id);
+        let _ = self
+            .model_requests
+            .record_dispatched(crate::ModelRequestDispatch {
+                request_id: request_id.to_string(),
+                task_id,
+                session_id: session_id.to_string(),
+                model: model.to_string(),
+                provider_id: provider_id.to_string(),
+                dispatched_at_ms: timestamp_ms,
+            });
+    }
+
+    fn reconcile_model_outcome(
+        &self,
+        request_id: &str,
+        gw_res: &Result<axon_protocol::GatewayResponse, GatewayError>,
+        timestamp_ms: u64,
+    ) {
+        let (status, input_tokens, output_tokens, error) = match gw_res {
+            Ok(resp) => (
+                crate::ModelRequestStatus::Succeeded,
+                resp.usage.total_input_tokens.unwrap_or(0),
+                resp.usage.output_tokens.unwrap_or(0),
+                None,
+            ),
+            Err(GatewayError::Cancelled) => (
+                crate::ModelRequestStatus::Cancelled,
+                0,
+                0,
+                Some("cancelled".to_string()),
+            ),
+            Err(err) => (
+                crate::ModelRequestStatus::Failed,
+                0,
+                0,
+                Some(crate::redact_diagnostics_text(&err.to_string())),
+            ),
+        };
+        let _ = self
+            .model_requests
+            .reconcile_outcome(crate::ModelRequestOutcome {
+                request_id: request_id.to_string(),
+                status,
+                input_tokens,
+                output_tokens,
+                error,
+                reconciled_at_ms: timestamp_ms,
+            });
     }
 }
