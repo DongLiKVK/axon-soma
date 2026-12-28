@@ -865,6 +865,11 @@ function renderTaskCard(task) {
     ? makePill('历史 / 待复验（证据过期 / stale）', 'synoe-pill--warn', '⚠')
     : null;
 
+  const deliveryPill =
+    task.deliveryLabel && fState !== 'delivered'
+      ? makePill(task.deliveryLabel, 'synoe-pill--info', '◇')
+      : null;
+
   const miniDots = el(
     'div',
     { className: 'synoe-mini-chain', 'aria-label': '六项证据进度' },
@@ -901,7 +906,7 @@ function renderTaskCard(task) {
     [
       el('div', { className: 'synoe-task-top' }, [
         el('div', { className: 'synoe-task-title', text: task.title || key }),
-        el('div', { className: 'synoe-pill-wrap' }, [stalePill, statusBadge]),
+        el('div', { className: 'synoe-pill-wrap' }, [stalePill, deliveryPill, statusBadge]),
       ]),
       el('div', { className: 'synoe-task-meta' }, [
         el('span', { className: 'synoe-mono', text: task.jobId || key }),

@@ -1317,4 +1317,57 @@
   .synoe-section-body {
     padding: 11px 12px;
   }
+
+  .synoe-phase-head {
+    flex-wrap: wrap;
+  }
+
+  .synoe-phase-right {
+    width: 100%;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .synoe-cond-row,
+  .synoe-task-top,
+  .synoe-substage-head,
+  .synoe-pagination {
+    flex-wrap: wrap;
+  }
+}
+
+.synoe-main,
+.synoe-section,
+.synoe-workspace-grid > *,
+.synoe-needsme-grid > *,
+.synoe-matrix-grid > *,
+.synoe-summary-grid > *,
+.synoe-kv-grid > *,
+.synoe-phase-item,
+.synoe-phase-head,
+.synoe-cond-row,
+.synoe-cond-main,
+.synoe-task-card,
+.synoe-detail-sticky {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.synoe-mono,
+.synoe-banner-code,
+.synoe-cond-meta,
+.synoe-file-item,
+.synoe-task-meta,
+.synoe-kv-val,
+.synoe-pill {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.synoe-pill {
+  max-width: 100%;
+}
+
+#synoe-progress-view {
+  overflow-x: clip;
 }
