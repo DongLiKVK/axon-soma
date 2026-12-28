@@ -16,9 +16,11 @@ use tokio::time::MissedTickBehavior;
 use crate::goal_loop::{GoalLoopRecord, GoalStatus};
 use crate::scheduler::ScheduleRecord;
 use crate::{
-    AutomationLifecycleStore, CreateSessionRequest, GatewayError, PermissionMode,
-    RuntimeLifecycleState, RuntimeOwner, SessionBridge, ShutdownKind, SomaError, StopOutcome,
-    SubmitTurnRequest, TurnOutcome, redact_diagnostics_text,
+    AttemptStatus, AutomationLifecycleStore, CreateSessionRequest, CreateTaskRequest,
+    FinishAttemptRequest, GatewayError, PermissionMode, RecordVerificationRequest,
+    RuntimeLifecycleState, RuntimeOwner, SessionBridge, ShutdownKind, SomaError,
+    StartAttemptRequest, StopOutcome, SubmitTurnRequest, TaskKind, TaskState,
+    TransitionTaskRequest, TurnOutcome, VerificationVerdict, redact_diagnostics_text,
 };
 
 const MIN_TICK_INTERVAL_MS: u64 = 25;
@@ -495,6 +497,7 @@ impl AutomationRunner {
             }
         }
 
+        self.finalize_aborted_attempts(reason);
         self.status.write().active_loop_count = self.active_loops.load(Ordering::SeqCst);
         outcome.status = self.status();
         outcome
@@ -591,6 +594,53 @@ impl AutomationRunner {
             status: self.status(),
         };
         (outcome, taken_handle)
+    }
+
+    fn finalize_aborted_attempts(&self, reason: Option<&str>) {
+        let Some(bridge) = self.active_bridge.lock().as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let current_owner = self.owner.read().clone();
+        let sum = reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cancelled by runtime stop");
+        let ts = now_ms();
+        let tasks = bridge.tasks();
+        for task in tasks.list_tasks(Some(TaskState::Running), None, None) {
+            if !matches_record_scope(
+                &current_owner,
+                task.owner_id.as_deref(),
+                task.project_id.as_deref(),
+            ) {
+                continue;
+            }
+            let Some(att_id) = task.current_attempt_id.as_deref() else {
+                continue;
+            };
+            let is_started = tasks
+                .list_attempts(&task.id)
+                .iter()
+                .any(|a| a.attempt_id == att_id && a.status == AttemptStatus::Started);
+            if !is_started {
+                continue;
+            }
+            complete_task_attempt(
+                &bridge,
+                &task.id,
+                att_id,
+                AttemptCompletion {
+                    status: AttemptStatus::Cancelled,
+                    verdict: VerificationVerdict::Skipped,
+                    to_state: TaskState::Paused,
+                    req_count: 0,
+                    tokens: 0,
+                    summary: sum,
+                    err: None,
+                },
+                ts,
+            );
+        }
     }
 
     fn cancel_in_flight_sessions(&self) {
@@ -777,25 +827,94 @@ async fn run_due_schedule(
     };
 
     // Advance/disable the schedule only after passing the pre-submit dispatch gate.
-    if let Err(err) = bridge.schedules().trigger_run(&job.id, now_ms) {
-        record_error(&ctx.status, &err.to_string());
-        return;
-    }
+    let updated_sched = match bridge.schedules().trigger_run(&job.id, now_ms) {
+        Ok(sched) => sched,
+        Err(err) => {
+            record_error(&ctx.status, &err.to_string());
+            return;
+        }
+    };
+
+    let run_tag = format!("sched-{}", updated_sched.run_count);
+    let task_id = ensure_automation_task(
+        bridge,
+        TaskSeed {
+            kind: TaskKind::Schedule,
+            source_id: &job.id,
+            title: &job.name,
+            owner_id: job.owner_id.as_deref(),
+            project_id: job.project_id.as_deref(),
+            session_id: &sid,
+        },
+        now_ms,
+    );
+    let attempt_id = task_id
+        .as_deref()
+        .and_then(|tid| begin_task_attempt(bridge, tid, &run_tag, now_ms));
 
     let dry_run = !bridge.gateway_status().configured;
     let req = make_turn_request(job.prompt.clone(), dry_run, now_ms);
-    match bridge
+    let (status, verdict, to_state, req_count, tokens, summary, err) = match bridge
         .submit_turn_with_cancel(&sid, req, gen_cancel, None)
         .await
     {
-        Ok(_) => {
+        Ok(outcome) => {
             let mut st = ctx.status.write();
             st.schedules_executed = st.schedules_executed.saturating_add(1);
+            let to = if updated_sched.enabled {
+                TaskState::Paused
+            } else {
+                TaskState::Completed
+            };
+            let sum = outcome_summary(&outcome, format!("schedule {run_tag} completed"));
+            (
+                AttemptStatus::Succeeded,
+                VerificationVerdict::Passed,
+                to,
+                u64::from(!dry_run),
+                extract_tokens(&outcome),
+                sum,
+                None,
+            )
         }
-        Err(SomaError::Gateway(GatewayError::Cancelled)) => {}
+        Err(SomaError::Gateway(GatewayError::Cancelled)) => (
+            AttemptStatus::Cancelled,
+            VerificationVerdict::Skipped,
+            TaskState::Paused,
+            0,
+            0,
+            format!("schedule {run_tag} cancelled"),
+            None,
+        ),
         Err(err) => {
-            let _ = record_error(&ctx.status, &err.to_string());
+            let safe = record_error(&ctx.status, &err.to_string());
+            (
+                AttemptStatus::Failed,
+                VerificationVerdict::Failed,
+                TaskState::Failed,
+                u64::from(!dry_run),
+                0,
+                format!("schedule {run_tag} failed"),
+                Some(safe),
+            )
         }
+    };
+    if let (Some(tid), Some(aid)) = (task_id.as_deref(), attempt_id.as_deref()) {
+        complete_task_attempt(
+            bridge,
+            tid,
+            aid,
+            AttemptCompletion {
+                status,
+                verdict,
+                to_state,
+                req_count,
+                tokens,
+                summary: &summary,
+                err: err.as_deref(),
+            },
+            now_ms,
+        );
     }
 }
 
@@ -816,7 +935,7 @@ async fn run_goal_iteration(
     if let Err(err) = ensure_session(bridge, &sid, &goal.permission_mode, now_ms) {
         let safe = record_error(&ctx.status, &err.to_string());
         let summary = format!("iteration {next_iter} session error: {safe}");
-        record_goal_outcome(&ctx.status, bridge, &goal.id, false, 0, &summary, now_ms);
+        let _ = record_goal_outcome(&ctx.status, bridge, &goal.id, false, 0, &summary, now_ms);
         return;
     }
 
@@ -835,32 +954,247 @@ async fn run_goal_iteration(
         return;
     };
 
+    let task_id = ensure_automation_task(
+        bridge,
+        TaskSeed {
+            kind: TaskKind::GoalLoop,
+            source_id: &goal.id,
+            title: &goal.title,
+            owner_id: goal.owner_id.as_deref(),
+            project_id: goal.project_id.as_deref(),
+            session_id: &sid,
+        },
+        now_ms,
+    );
+    let attempt_id = task_id.as_deref().and_then(|tid| {
+        let next_attempt = bridge
+            .tasks()
+            .get_task(tid)
+            .map_or(1, |t| t.attempt_count.saturating_add(1));
+        let run_tag = format!("goal-{next_iter}-att-{next_attempt}");
+        begin_task_attempt(bridge, tid, &run_tag, now_ms)
+    });
+
     let req = make_turn_request(format_goal_prompt(goal, next_iter), dry_run, now_ms);
-    let (ok, tokens, summary) = match bridge
+    let (status, verdict, to_state, req_count, tokens, summary, err) = match bridge
         .submit_turn_with_cancel(&sid, req, gen_cancel, None)
         .await
     {
         Ok(outcome) => {
             let tokens = extract_tokens(&outcome);
-            let summary = outcome
-                .output_text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or_else(
-                    || format!("iteration {next_iter} completed (dry_run={dry_run})"),
-                    |s| truncate_chars(s, MAX_SUMMARY_CHARS),
-                );
-            (true, tokens, summary)
+            let sum = outcome_summary(
+                &outcome,
+                format!("iteration {next_iter} completed (dry_run={dry_run})"),
+            );
+            let updated =
+                record_goal_outcome(&ctx.status, bridge, &goal.id, true, tokens, &sum, now_ms);
+            let to = if updated.is_some_and(|g| g.status == GoalStatus::Completed) {
+                TaskState::Completed
+            } else {
+                TaskState::Paused
+            };
+            (
+                AttemptStatus::Succeeded,
+                VerificationVerdict::Passed,
+                to,
+                u64::from(!dry_run),
+                tokens,
+                sum,
+                None,
+            )
         }
-        Err(SomaError::Gateway(GatewayError::Cancelled)) => return,
+        Err(SomaError::Gateway(GatewayError::Cancelled)) => (
+            AttemptStatus::Cancelled,
+            VerificationVerdict::Skipped,
+            TaskState::Paused,
+            0,
+            0,
+            format!("iteration {next_iter} cancelled"),
+            None,
+        ),
         Err(err) => {
             let safe = record_error(&ctx.status, &err.to_string());
-            (false, 0, format!("iteration {next_iter} failed: {safe}"))
+            let sum = format!("iteration {next_iter} failed: {safe}");
+            let _ = record_goal_outcome(&ctx.status, bridge, &goal.id, false, 0, &sum, now_ms);
+            (
+                AttemptStatus::Failed,
+                VerificationVerdict::Failed,
+                TaskState::Failed,
+                u64::from(!dry_run),
+                0,
+                sum,
+                Some(safe),
+            )
         }
     };
+    if let (Some(tid), Some(aid)) = (task_id.as_deref(), attempt_id.as_deref()) {
+        complete_task_attempt(
+            bridge,
+            tid,
+            aid,
+            AttemptCompletion {
+                status,
+                verdict,
+                to_state,
+                req_count,
+                tokens,
+                summary: &summary,
+                err: err.as_deref(),
+            },
+            now_ms,
+        );
+    }
+}
 
-    record_goal_outcome(&ctx.status, bridge, &goal.id, ok, tokens, &summary, now_ms);
+struct TaskSeed<'a> {
+    kind: TaskKind,
+    source_id: &'a str,
+    title: &'a str,
+    owner_id: Option<&'a str>,
+    project_id: Option<&'a str>,
+    session_id: &'a str,
+}
+
+fn ensure_automation_task(
+    bridge: &SessionBridge,
+    seed: TaskSeed<'_>,
+    now_ms: u64,
+) -> Option<String> {
+    let tasks = bridge.tasks();
+    if let Some(existing) = tasks.find_by_source(seed.kind, seed.source_id) {
+        return Some(existing.id);
+    }
+    tasks
+        .create_task(
+            CreateTaskRequest {
+                title: seed.title.to_string(),
+                kind: Some(seed.kind),
+                source_id: Some(seed.source_id.to_string()),
+                owner_id: seed.owner_id.map(str::to_string),
+                project_id: seed.project_id.map(str::to_string),
+                session_id: Some(seed.session_id.to_string()),
+                event_id: Some(format!("auto-create:{:?}:{}", seed.kind, seed.source_id)),
+            },
+            now_ms,
+        )
+        .ok()
+        .map(|res| res.record.id)
+}
+
+fn begin_task_attempt(
+    bridge: &SessionBridge,
+    task_id: &str,
+    run_tag: &str,
+    now_ms: u64,
+) -> Option<String> {
+    let tasks = bridge.tasks();
+    let task = tasks.get_task(task_id)?;
+    if matches!(
+        task.state,
+        TaskState::Pending | TaskState::Paused | TaskState::Failed
+    ) {
+        let _ = tasks.transition(
+            task_id,
+            TransitionTaskRequest {
+                to_state: TaskState::Running,
+                event_id: format!("auto-run:{task_id}:{run_tag}"),
+                reason: Some(format!("automation run {run_tag}")),
+                actor: Some("automation_runner".to_string()),
+                attempt_id: None,
+                verification_id: None,
+            },
+            now_ms,
+        );
+    }
+    tasks
+        .start_attempt(
+            task_id,
+            StartAttemptRequest {
+                event_id: format!("auto-att:{task_id}:{run_tag}"),
+            },
+            now_ms,
+        )
+        .ok()
+        .map(|res| res.record.attempt_id)
+}
+
+struct AttemptCompletion<'a> {
+    status: AttemptStatus,
+    verdict: VerificationVerdict,
+    to_state: TaskState,
+    req_count: u64,
+    tokens: u64,
+    summary: &'a str,
+    err: Option<&'a str>,
+}
+
+fn complete_task_attempt(
+    bridge: &SessionBridge,
+    task_id: &str,
+    attempt_id: &str,
+    done: AttemptCompletion<'_>,
+    now_ms: u64,
+) {
+    let tasks = bridge.tasks();
+    let sum = if done.summary.trim().is_empty() {
+        format!("{:?}", done.status)
+    } else {
+        done.summary.to_string()
+    };
+    let _ = tasks.finish_attempt(
+        task_id,
+        attempt_id,
+        FinishAttemptRequest {
+            status: done.status,
+            event_id: format!("auto-fin:{attempt_id}:{:?}", done.status),
+            model_request_count: done.req_count,
+            tokens_used: done.tokens,
+            summary: Some(sum.clone()),
+            error: done.err.map(str::to_string),
+        },
+        now_ms,
+    );
+    let verification_id = tasks
+        .record_verification(
+            task_id,
+            RecordVerificationRequest {
+                attempt_id: Some(attempt_id.to_string()),
+                verdict: done.verdict,
+                checker: "automation_runner".to_string(),
+                summary: sum.clone(),
+                details: done.err.map(str::to_string),
+                event_id: format!("auto-ver:{attempt_id}:{:?}", done.verdict),
+            },
+            now_ms,
+        )
+        .ok()
+        .map(|res| res.record.verification_id);
+    if tasks
+        .get_task(task_id)
+        .is_some_and(|t| t.state.can_transition_to(done.to_state))
+    {
+        let _ = tasks.transition(
+            task_id,
+            TransitionTaskRequest {
+                to_state: done.to_state,
+                event_id: format!("auto-end:{attempt_id}:{:?}", done.to_state),
+                reason: Some(sum),
+                actor: Some("automation_runner".to_string()),
+                attempt_id: Some(attempt_id.to_string()),
+                verification_id,
+            },
+            now_ms,
+        );
+    }
+}
+
+fn outcome_summary(outcome: &TurnOutcome, fallback: String) -> String {
+    outcome
+        .output_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(fallback, |s| truncate_chars(s, MAX_SUMMARY_CHARS))
 }
 
 fn record_goal_outcome(
@@ -871,17 +1205,19 @@ fn record_goal_outcome(
     tokens: u64,
     summary: &str,
     now_ms: u64,
-) {
+) -> Option<GoalLoopRecord> {
     match bridge
         .goals()
         .record_iteration(goal_id, ok, tokens, summary, now_ms)
     {
-        Ok(_) => {
+        Ok(rec) => {
             let mut st = status.write();
             st.goal_iterations_executed = st.goal_iterations_executed.saturating_add(1);
+            Some(rec)
         }
         Err(err) => {
             record_error(status, &err.to_string());
+            None
         }
     }
 }

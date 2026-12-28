@@ -291,6 +291,7 @@ pub struct SessionBridge {
     pub(super) terminals: Arc<crate::pty_manager::SessionTerminalManager>,
     pub(super) schedules: Arc<crate::scheduler::ScheduleStore>,
     pub(super) goals: Arc<crate::goal_loop::GoalLoopStore>,
+    pub(super) tasks: Arc<crate::task_store::TaskStore>,
     pub(super) automation_runner: Arc<crate::automation_runner::AutomationRunner>,
     pub(super) auto_memory_recall: RwLock<crate::AutoMemoryRecallConfig>,
     pub(super) model_tiers: RwLock<BTreeMap<String, String>>,
@@ -503,12 +504,37 @@ impl SessionBridge {
             config.data_dir.clone(),
             runtime_owner,
         )?);
+        let tasks = Arc::new(crate::task_store::TaskStore::open(config.data_dir.clone())?);
         if automation_runner.status().recovered_from_crash {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             let _ = goals
                 .pause_active_after_crash("paused after abnormal crash; awaiting user resume", now);
+            let prev_inst = fs::read(config.data_dir.join("automation_lifecycle.json"))
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::PersistedLifecycleRecord>(&bytes).ok()
+                })
+                .and_then(|rec| rec.previous_instance_id)
+                .filter(|id| !id.trim().is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            for task in tasks.list_tasks(Some(crate::TaskState::Running), None, None) {
+                let _ = tasks.transition(
+                    &task.id,
+                    crate::TransitionTaskRequest {
+                        to_state: crate::TaskState::Paused,
+                        event_id: format!("crash-recover:{prev_inst}:{}", task.id),
+                        reason: Some(
+                            "paused after abnormal crash; awaiting user resume".to_string(),
+                        ),
+                        actor: Some("runtime-recovery".to_string()),
+                        attempt_id: task.current_attempt_id.clone(),
+                        verification_id: None,
+                    },
+                    now,
+                );
+            }
         }
         let mut orchestrator = ContextOrchestrator::default();
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
@@ -550,6 +576,7 @@ impl SessionBridge {
             terminals: Arc::new(crate::pty_manager::SessionTerminalManager::new()),
             schedules,
             goals,
+            tasks,
             automation_runner,
             auto_memory_recall: RwLock::new(auto_memory_recall),
             model_tiers: RwLock::new(model_tiers),
@@ -620,6 +647,12 @@ impl SessionBridge {
     #[must_use]
     pub fn goals(&self) -> Arc<crate::goal_loop::GoalLoopStore> {
         Arc::clone(&self.goals)
+    }
+
+    /// Returns a shared handle to the persistent unified task store.
+    #[must_use]
+    pub fn tasks(&self) -> Arc<crate::task_store::TaskStore> {
+        Arc::clone(&self.tasks)
     }
 
     /// Returns a shared handle to the background automation runner.

@@ -32,10 +32,13 @@ pub mod sandbox;
 pub mod scheduler;
 mod server;
 mod server_automation;
+mod server_tasks;
 mod server_workspace;
 pub mod skills_discovery;
 pub mod stream_replay;
 pub mod summarizer;
+pub mod task_state;
+pub mod task_store;
 mod text_match;
 pub mod web_fetch;
 mod workspace_ops;
@@ -85,6 +88,8 @@ pub use server::*;
 pub use skills_discovery::{
     CustomCommandEntry, SkillIndexEntry, WorkspaceInstructionEntry, WorkspaceInstructionsReport,
 };
+pub use task_state::*;
+pub use task_store::*;
 pub use text_match::*;
 pub use web_fetch::WebFetchResult;
 pub use workspace_ops::*;
