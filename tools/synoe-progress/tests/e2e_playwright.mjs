@@ -284,9 +284,10 @@ async function main() {
 
     // P02: Phase 0-5 roadmap, 0A-0.5B & M01-M10 (M09 split), 范围待细化, 已通过阶段数 / 7
     const expandBtns = page.locator('details:not([open]) > summary');
-    const expandCount = await expandBtns.count();
-    for (let i = 0; i < Math.min(expandCount, 30); i++) {
-      await expandBtns.nth(i).click().catch(() => {});
+    let expandLoops = 0;
+    while (expandLoops++ < 20 && (await expandBtns.count()) > 0) {
+      await expandBtns.first().click().catch(() => {});
+      await page.waitForTimeout(30);
     }
     await page.waitForTimeout(150);
     const p02Text = await page.locator('body').innerText();
@@ -337,12 +338,14 @@ async function main() {
 
     // P10 (Wide 1440x900) + screenshot
     await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.waitForTimeout(100);
     const wideOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
     await page.screenshot({ path: path.join(screenshotDir, 'dashboard-wide.png'), fullPage: false });
 
     // P10 (Narrow 390x844) + screenshot
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => window.scrollTo(0, 0));
     await page.waitForTimeout(150);
     const narrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
     await page.screenshot({ path: path.join(screenshotDir, 'dashboard-narrow.png'), fullPage: false });

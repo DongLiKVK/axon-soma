@@ -1163,6 +1163,9 @@ function switchView(nextView, anchorId = null) {
       window.scrollTo({ top: state.docScrollY, behavior: 'auto' });
     }
   } else {
+    if (/^#(sec\d+|home)$/i.test(window.location.hash)) {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
     window.scrollTo({ top: state.progressScrollY, behavior: 'auto' });
   }
 }
