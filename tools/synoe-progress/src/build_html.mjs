@@ -383,7 +383,9 @@ export async function buildStandaloneHtmlFile({
   if (snapshotPath) {
     embeddedSnapshot = await readJsonIfExists(snapshotPath);
   } else if (dataDir) {
-    embeddedSnapshot = await readJsonIfExists(path.join(dataDir, 'snapshot.json'));
+    embeddedSnapshot =
+      (await readJsonIfExists(path.join(dataDir, 'projection.json'))) ??
+      (await readJsonIfExists(path.join(dataDir, 'snapshot.json')));
   }
 
   const demoSnapshot = await loadOptionalDemoSnapshot();

@@ -395,15 +395,27 @@ async function fetchAxonJobs(axonUrl, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
     }
 
     const body = await response.json();
-    const rawList = Array.isArray(body)
-      ? body
-      : Array.isArray(body?.jobs)
-        ? body.jobs
-        : Array.isArray(body?.items)
-          ? body.items
-          : Array.isArray(body?.data)
-            ? body.data
-            : [];
+    let rawList = [];
+    if (Array.isArray(body)) {
+      rawList = body;
+    } else if (Array.isArray(body?.active) || Array.isArray(body?.recent)) {
+      const seen = new Set();
+      for (const item of [...(body?.active ?? []), ...(body?.recent ?? [])]) {
+        if (!item || typeof item !== 'object') continue;
+        const id = item.jobId ?? item.job_id ?? item.id;
+        if (id) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+        }
+        rawList.push(item);
+      }
+    } else if (Array.isArray(body?.jobs)) {
+      rawList = body.jobs;
+    } else if (Array.isArray(body?.items)) {
+      rawList = body.items;
+    } else if (Array.isArray(body?.data)) {
+      rawList = body.data;
+    }
 
     const jobs = [];
     for (const item of rawList) {

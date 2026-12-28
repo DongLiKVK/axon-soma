@@ -162,7 +162,7 @@ export function sanitizeAxonJob(rawJob) {
     costTier,
     ownedFiles: toSafeFileList(rawJob.ownedFiles ?? rawJob.owned_files),
     changedFiles: toSafeFileList(rawJob.changedFiles ?? rawJob.changed_files),
-    elapsedMs: toFiniteNumber(rawJob.elapsedMs ?? rawJob.elapsed_ms, 0),
+    elapsedMs: toFiniteNumber(rawJob.elapsedMs ?? rawJob.elapsed_ms ?? rawJob.latencyMs ?? rawJob.latency_ms, 0),
     enqueuedAtMs: toFiniteNumber(rawJob.enqueuedAtMs ?? rawJob.enqueued_at_ms, null),
     startedAtMs: toFiniteNumber(rawJob.startedAtMs ?? rawJob.started_at_ms, null),
     lastActivityAtMs: toFiniteNumber(rawJob.lastActivityAtMs ?? rawJob.last_activity_at_ms, null),
@@ -542,12 +542,29 @@ export function createAxonAdapter(options = {}) {
       fetchJsonReadOnly('/api/status'),
       fetchJsonReadOnly('/api/jobs'),
     ]);
-    const jobs = Array.isArray(jobsPayload)
-      ? jobsPayload
-      : Array.isArray(jobsPayload?.jobs)
-        ? jobsPayload.jobs
-        : [];
+    const jobs = extractAxonJobsList(jobsPayload);
     return { health, status, jobs };
+  }
+
+  function extractAxonJobsList(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (!payload || typeof payload !== 'object') return [];
+    if (Array.isArray(payload.active) || Array.isArray(payload.recent)) {
+      const seen = new Set();
+      const merged = [];
+      for (const item of [...(payload.active ?? []), ...(payload.recent ?? [])]) {
+        if (!item || typeof item !== 'object') continue;
+        const id = item.jobId ?? item.job_id ?? item.id;
+        if (id) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+        }
+        merged.push(item);
+      }
+      return merged;
+    }
+    if (Array.isArray(payload.jobs)) return payload.jobs;
+    return [];
   }
 
   function computeNextInterval() {
@@ -585,11 +602,7 @@ export function createAxonAdapter(options = {}) {
         const upstream = await fetchUpstream();
         upstreamHealth = upstream?.health ?? { ok: true };
         upstreamStatus = upstream?.status ?? {};
-        const rawJobs = Array.isArray(upstream?.jobs)
-          ? upstream.jobs
-          : Array.isArray(upstream?.jobs?.jobs)
-            ? upstream.jobs.jobs
-            : [];
+        const rawJobs = extractAxonJobsList(upstream?.jobs);
         sanitizedJobs = rawJobs.map(sanitizeAxonJob).filter(Boolean);
 
         consecutiveErrors = 0;
