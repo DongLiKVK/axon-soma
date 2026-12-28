@@ -69,20 +69,23 @@ function redactForSample(value, seen = new WeakSet()) {
   if (typeof value !== 'object') return value;
   if (seen.has(value)) return '[CIRCULAR]';
   seen.add(value);
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactForSample(item, seen));
-  }
-
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (SENSITIVE_KEY_RE.test(k)) {
-      out[k] = '[REDACTED]';
-    } else {
-      out[k] = redactForSample(v, seen);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactForSample(item, seen));
     }
+
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactForSample(v, seen);
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out;
 }
 
 export async function registerBinding(dataDir, opts = {}) {
