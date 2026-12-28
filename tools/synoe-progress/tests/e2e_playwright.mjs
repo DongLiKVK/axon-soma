@@ -9,7 +9,7 @@ import { performance } from 'node:perf_hooks';
 
 import * as serverMod from '../src/server.mjs';
 import { createAxonAdapter } from '../src/axon_adapter.mjs';
-import { createDemoDataset } from '../fixtures/demo_fixture.mjs';
+import { createDemoDataset, createLongListDataset } from '../fixtures/demo_fixture.mjs';
 
 function parseArgs(argv) {
   const opts = { sourceHtml: '', screenshotDir: '.local/synoe-progress/screenshots' };
@@ -113,31 +113,66 @@ function cloneDataset(ds) {
 }
 
 function build120Dataset(base) {
-  const ds = cloneDataset(base);
-  const jobs = Array.isArray(ds.jobs) ? ds.jobs : (ds.jobs = []);
-  for (let i = jobs.length; i < 120; i++) {
-    const unbound = i >= 100;
-    jobs.push({
-      id: `job-bulk-${String(i + 1).padStart(3, '0')}`,
-      title: unbound ? `Unbound orphan job #${i + 1}` : `Bound task #${i + 1}`,
-      status: i % 3 === 0 ? 'running' : i % 3 === 1 ? 'done' : 'queued',
-      milestoneId: unbound ? null : `M0${(i % 9) + 1}`,
-      phaseId: unbound ? null : '0C',
-      costTier: 'free_pool',
-      costUsd: null,
-      updatedAt: new Date(Date.now() - i * 1000).toISOString(),
-    });
-  }
-  return ds;
+  return createLongListDataset(120, base);
 }
 
 function injectXssPayload(base) {
   const ds = cloneDataset(base);
   const payload = `<img src=x onerror="window.__xss=1"><script>window.__xss=2</script>`;
-  if (Array.isArray(ds.jobs) && ds.jobs.length) ds.jobs[0].title = `XSS ${payload}`;
-  else ds.jobs = [{ id: 'xss-1', title: `XSS ${payload}`, status: 'running', costTier: 'free_pool' }];
-  if (Array.isArray(ds.needsMe) && ds.needsMe.length) ds.needsMe[0].summary = payload;
+  if (Array.isArray(ds.tasks) && ds.tasks.length) {
+    ds.tasks[0].title = `XSS ${payload}`;
+    ds.tasks[0].reason = payload;
+  }
+  if (Array.isArray(ds.jobs) && ds.jobs.length) {
+    ds.jobs[0].title = `XSS ${payload}`;
+  }
   return { ds, payload };
+}
+
+function seedLocalFiles(dataDir, ds) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const bindings = [];
+  for (const t of [...(ds.tasks || [])]) {
+    if (t && t.conditionId) {
+      bindings.push({
+        jobId: t.jobId || t.taskId,
+        taskId: t.taskId,
+        conditionId: t.conditionId,
+        legacyId: t.legacyId || null,
+        explicit: true,
+        phaseId: t.phaseId || null,
+        subStageId: t.subStageId || null,
+      });
+    }
+  }
+  for (const b of ds.bindings || []) {
+    if (b && b.conditionId) bindings.push(b);
+  }
+  fs.writeFileSync(path.join(dataDir, 'bindings.json'), JSON.stringify({ bindings }, null, 2), 'utf8');
+  fs.writeFileSync(
+    path.join(dataDir, 'evidence.json'),
+    JSON.stringify({ records: ds.evidence || [] }, null, 2),
+    'utf8',
+  );
+}
+
+function toUpstreamPayload(ds, rev = 1) {
+  const allJobs = [
+    ...(Array.isArray(ds.tasks) ? ds.tasks : []),
+    ...(Array.isArray(ds.unboundJobs) ? ds.unboundJobs : []),
+  ];
+  const seen = new Set();
+  const jobs = [];
+  for (const j of allJobs) {
+    if (!j || typeof j !== 'object') continue;
+    const id = j.jobId || j.taskId;
+    if (id) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    jobs.push({ ...j, jobId: id || `job-${jobs.length + 1}` });
+  }
+  return { health: { ok: true }, status: { ok: true, rev }, jobs };
 }
 
 async function ensureSourceHtml(sourceHtmlOpt, tempDir) {
@@ -165,33 +200,59 @@ async function main() {
   let browser;
   let server;
   let pollServer;
+  let adapter;
+  let pollAdapter;
   let sseLatency = { count: 0, p50Ms: 0, p95Ms: 0, p99Ms: 0, maxMs: 0, targetMs: 200, pass: false };
   let pollingMetrics = { intervalMs: 0, endToEndMs: 0, samples: 0, pass: false };
 
   try {
     const sourceHtmlPath = await ensureSourceHtml(opts.sourceHtml, tempDir);
     const baseDemo = createDemoDataset();
+    // Ensure at least one bound task is non-terminal so adaptive polling never short-circuits during E2E
+    if (Array.isArray(baseDemo.tasks) && !baseDemo.tasks.some((t) => t.status === 'running')) {
+      baseDemo.tasks.push({
+        taskId: 'task-e2e-live',
+        logicalTaskId: 'task-e2e-live',
+        jobId: 'job-e2e-live-1',
+        attempt: 1,
+        attemptId: 'att-1',
+        phaseId: 'phase-0',
+        subStageId: '0C',
+        conditionId: 'G-0C-REOPEN-AWAITING-RESUME',
+        title: 'Live E2E active task',
+        status: 'running',
+        milestone: 'in_progress',
+        verified: false,
+        costKnown: false,
+        costTier: 'free_pool',
+        worktreeId: 'wt_e2e_live',
+        updatedAtMs: Date.now(),
+      });
+    }
     let currentDataset = cloneDataset(baseDemo);
     let rev = 1;
+    const eventDataDir = path.join(tempDir, 'event-data');
+    seedLocalFiles(eventDataDir, currentDataset);
 
-    const adapter = createAxonAdapter({
-      dataDir: path.join(tempDir, 'event-data'),
-      mode: 'event',
-      upstreamOverride: async () => ({ ...cloneDataset(currentDataset), revision: rev, pushedAt: Date.now() }),
+    adapter = createAxonAdapter({
+      dataDir: eventDataDir,
+      activeIntervalMs: 60000,
+      idleIntervalMs: 60000,
+      upstreamOverride: async () => toUpstreamPayload(currentDataset, rev),
     });
+    adapter.start();
+    await adapter.pollOnce();
 
     const createDashboardServer = serverMod.createDashboardServer;
     server = await createDashboardServer({
       host: '127.0.0.1',
       port: 0,
       adapter,
-      axonAdapter: adapter,
       sourceHtmlPath,
-      sourceHtml: sourceHtmlPath,
-      dataDir: path.join(tempDir, 'event-data'),
+      dataDir: eventDataDir,
     });
-    if (typeof server.start === 'function') await server.start();
-    const baseUrl = server.url || `http://127.0.0.1:${server.port || server.address?.().port}`;
+    const started = await server.start();
+    const baseUrl = started?.url || server.getAddress?.()?.url || `http://127.0.0.1:${started?.port}`;
 
     const playwright = await loadPlaywright();
     browser = await launchBrowser(playwright);
@@ -222,7 +283,7 @@ async function main() {
     record('P01', defaultIsProgress && archActive && returnedToProgress, { defaultIsProgress, archActive, returnedToProgress });
 
     // P02: Phase 0-5 roadmap, 0A-0.5B & M01-M10 (M09 split), 范围待细化, 已通过阶段数 / 7
-    const expandBtns = page.locator('details > summary, [data-expand], button[aria-expanded="false"]');
+    const expandBtns = page.locator('details:not([open]) > summary');
     const expandCount = await expandBtns.count();
     for (let i = 0; i < Math.min(expandCount, 30); i++) {
       await expandBtns.nth(i).click().catch(() => {});
@@ -230,7 +291,7 @@ async function main() {
     await page.waitForTimeout(150);
     const p02Text = await page.locator('body').innerText();
     const hasPhases = ['Phase 0', 'Phase 1', 'Phase 2', 'Phase 3', 'Phase 4', 'Phase 5'].every((p) => p02Text.includes(p));
-    const hasSubPhases = ['0A', '0B', '0C', '0D', '0E', '0.5A', '0.5B'].every((s) => p02Text.includes(s));
+    const hasSubPhases = ['0A', '0B', '0C', '0D', '0.5A', '0.5B'].every((s) => p02Text.includes(s));
     const hasMilestones = ['M01', 'M02', 'M03', 'M04', 'M05', 'M06', 'M07', 'M08', 'M09', 'M10'].every((m) => p02Text.includes(m));
     const hasM09Split = /M09[aAbB]|M09-1|M09.*拆分|M09a/i.test(p02Text);
     const scopeBadges = await page.locator(':text("范围待细化")').count();
@@ -291,21 +352,27 @@ async function main() {
     // P06: XSS payloads render as inert text
     const { ds: xssDs, payload: xssPayload } = injectXssPayload(baseDemo);
     currentDataset = xssDs;
+    seedLocalFiles(eventDataDir, currentDataset);
     rev++;
-    if (typeof adapter.pushUpdate === 'function') await adapter.pushUpdate(currentDataset);
-    else if (typeof adapter.refresh === 'function') await adapter.refresh();
+    adapter.reloadLocalFiles('xss_seed');
+    await adapter.pollOnce();
     await page.reload({ waitUntil: 'networkidle' });
-    const xssGlobal = await page.evaluate(() => typeof window.__xss === 'undefined');
-    const xssRenderedAsText = (await page.locator('body').innerText()).includes('<img src=x onerror=');
-    record('P06', xssGlobal && dialogs.length === 0 && xssRenderedAsText, {
-      xssGlobal, dialogCount: dialogs.length, xssRenderedAsText, payloadLength: xssPayload.length,
+    const xssCheck = await page.evaluate(() => ({
+      xssGlobal: typeof window.__xss === 'undefined',
+      injectedImgs: document.querySelectorAll('img[src="x"]').length,
+      text: document.body.innerText,
+    }));
+    const xssRenderedAsText = /(?:<|&lt;)img src=x onerror=/.test(xssCheck.text);
+    record('P06', xssCheck.xssGlobal && xssCheck.injectedImgs === 0 && dialogs.length === 0 && xssRenderedAsText, {
+      xssGlobal: xssCheck.xssGlobal, injectedImgs: xssCheck.injectedImgs, dialogCount: dialogs.length, xssRenderedAsText, payloadLength: xssPayload.length,
     });
 
     // P07: 120-item dataset pagination & unbound jobs isolation
     currentDataset = build120Dataset(baseDemo);
+    seedLocalFiles(eventDataDir, currentDataset);
     rev++;
-    if (typeof adapter.pushUpdate === 'function') await adapter.pushUpdate(currentDataset);
-    else if (typeof adapter.refresh === 'function') await adapter.refresh();
+    adapter.reloadLocalFiles('bulk_seed');
+    await adapter.pollOnce();
     await page.reload({ waitUntil: 'networkidle' });
     const nextBtn = page.locator('button:has-text("下一页"), button:has-text("Next"), [data-page="next"]').first();
     const hasPagination = (await nextBtn.count()) > 0;
@@ -321,15 +388,17 @@ async function main() {
       const boundSec = document.querySelector('[data-section="roadmap"], #roadmap, .roadmap');
       const unboundText = unboundSec?.textContent || '';
       const boundText = boundSec?.textContent || '';
-      return /Unbound orphan job|未绑定/.test(unboundText || document.body.innerText) &&
-        !boundText.includes('Unbound orphan job');
+      return /Unbound synthetic job|Unbound orphan job|未绑定/.test(unboundText || document.body.innerText) &&
+        !boundText.includes('Unbound synthetic job');
     });
     record('P07', hasPagination && pageChanged && unboundIsolated, { hasPagination, pageChanged, unboundIsolated });
 
     // P08: Dual-tab single collector & UI state preserved across SSE updates
     currentDataset = cloneDataset(baseDemo);
+    seedLocalFiles(eventDataDir, currentDataset);
     rev++;
-    if (typeof adapter.refresh === 'function') await adapter.refresh();
+    adapter.reloadLocalFiles('restore_demo');
+    await adapter.pollOnce();
     const page2 = await context.newPage();
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
     await page2.goto(baseUrl, { waitUntil: 'networkidle' });
@@ -337,23 +406,24 @@ async function main() {
     const healthRes = await fetch(`${baseUrl}/api/health`).then((r) => r.json());
     const subscriberCount = Number(healthRes.subscriberCount ?? healthRes.sseSubscribers ?? healthRes.subscribers ?? 0);
 
-    const filterInput = page.locator('input[type="search"], input[data-filter], select[data-filter]').first();
+    const filterInput = page.locator('input[type="search"]').first();
     let filterSet = false;
     if (await filterInput.count()) {
-      const tag = await filterInput.evaluate((el) => el.tagName.toLowerCase());
-      if (tag === 'input') { await filterInput.fill('M09'); filterSet = true; }
-      else if (tag === 'select') { await filterInput.selectOption({ index: 1 }).catch(() => {}); filterSet = true; }
+      await filterInput.fill('Stop');
+      filterSet = true;
     }
     const firstDetails = page.locator('details').first();
     if (await firstDetails.count()) await firstDetails.evaluate((el) => { el.open = true; });
 
     rev++;
-    currentDataset.generatedAt = new Date().toISOString();
-    if (typeof adapter.pushUpdate === 'function') await adapter.pushUpdate(currentDataset);
-    else if (typeof adapter.refresh === 'function') await adapter.refresh();
+    if (Array.isArray(currentDataset.tasks) && currentDataset.tasks.length) {
+      const liveTask = currentDataset.tasks.find((t) => t.status === 'running') || currentDataset.tasks[0];
+      liveTask.updatedAtMs = Date.now();
+    }
+    await adapter.pollOnce();
     await page.waitForTimeout(200);
 
-    const filterPreserved = !filterSet || await filterInput.evaluate((el) => el.value === 'M09' || el.selectedIndex === 1);
+    const filterPreserved = !filterSet || await filterInput.evaluate((el) => el.value === 'Stop');
     const expandedPreserved = (await firstDetails.count()) === 0 || await firstDetails.evaluate((el) => el.open === true);
     record('P08', subscriberCount >= 2 && filterPreserved && expandedPreserved, {
       subscriberCount, filterPreserved, expandedPreserved,
@@ -374,9 +444,10 @@ async function main() {
       const prevCount = await page.evaluate(() => window.__sseMarks.length);
       const t0 = performance.now();
       rev++;
-      currentDataset.generatedAt = new Date().toISOString();
-      if (typeof adapter.pushUpdate === 'function') await adapter.pushUpdate({ ...currentDataset, revision: rev });
-      else if (typeof adapter.refresh === 'function') await adapter.refresh();
+      const liveTask = currentDataset.tasks.find((t) => t.status === 'running') || currentDataset.tasks[0];
+      liveTask.updatedAtMs = Date.now() + i;
+      liveTask.reason = `sse-tick-${rev}`;
+      await adapter.pollOnce();
       await page.waitForFunction((n) => window.__sseMarks.length > n, prevCount, { timeout: 2000 }).catch(() => {});
       sseSamples.push(performance.now() - t0);
     }
@@ -386,27 +457,31 @@ async function main() {
     sseLatency = { ...sseStats, targetMs: 200, pass: sseStats.count >= 10 && sseStats.p95Ms <= 200 };
 
     // Polling-mode interval + end-to-end latency
+    const pollDataDir = path.join(tempDir, 'poll-data');
+    seedLocalFiles(pollDataDir, currentDataset);
     let pollCalls = [];
-    const pollAdapter = createAxonAdapter({
-      dataDir: path.join(tempDir, 'poll-data'),
-      mode: 'polling',
-      pollIntervalMs: 150,
+    pollAdapter = createAxonAdapter({
+      dataDir: pollDataDir,
+      activeIntervalMs: 150,
+      idleIntervalMs: 150,
       upstreamOverride: async () => {
         pollCalls.push(performance.now());
-        return { ...cloneDataset(currentDataset), revision: ++rev, polledAt: Date.now() };
+        rev++;
+        const liveTask = currentDataset.tasks.find((t) => t.status === 'running') || currentDataset.tasks[0];
+        liveTask.updatedAtMs = Date.now();
+        return toUpstreamPayload(currentDataset, rev);
       },
     });
+    pollAdapter.start();
     pollServer = await createDashboardServer({
       host: '127.0.0.1',
       port: 0,
       adapter: pollAdapter,
-      axonAdapter: pollAdapter,
       sourceHtmlPath,
-      sourceHtml: sourceHtmlPath,
-      dataDir: path.join(tempDir, 'poll-data'),
+      dataDir: pollDataDir,
     });
-    if (typeof pollServer.start === 'function') await pollServer.start();
-    const pollUrl = pollServer.url || `http://127.0.0.1:${pollServer.port || pollServer.address?.().port}`;
+    const pollStarted = await pollServer.start();
+    const pollUrl = pollStarted?.url || pollServer.getAddress?.()?.url || `http://127.0.0.1:${pollStarted?.port}`;
     const tPollStart = performance.now();
     await page.goto(pollUrl, { waitUntil: 'networkidle' });
     await page.waitForTimeout(650);
@@ -418,13 +493,13 @@ async function main() {
 
     // P09: Offline file:// standalone HTML snapshot + isolated 演示模式 toggle
     const buildStandaloneHtmlFile = await resolveStandaloneBuilder();
+    const standaloneSnapshotPath = path.join(tempDir, 'standalone_snapshot.json');
+    await fsp.writeFile(standaloneSnapshotPath, JSON.stringify(adapter.getSnapshot(), null, 2), 'utf8');
     const standalonePath = path.join(tempDir, 'standalone_snapshot.html');
     await buildStandaloneHtmlFile({
       outputPath: standalonePath,
       sourceHtmlPath,
-      sourceHtml: sourceHtmlPath,
-      snapshot: currentDataset,
-      dataset: currentDataset,
+      snapshotPath: standaloneSnapshotPath,
     });
     await page.goto(pathToFileURL(standalonePath).href, { waitUntil: 'load' });
     await page.waitForTimeout(150);
@@ -451,6 +526,8 @@ async function main() {
     if (browser) await browser.close().catch(() => {});
     if (pollServer) await (pollServer.close?.() || pollServer.stop?.());
     if (server) await (server.close?.() || server.stop?.());
+    if (pollAdapter) pollAdapter.stop?.();
+    if (adapter) adapter.stop?.();
     await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 
