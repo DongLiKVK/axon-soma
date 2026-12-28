@@ -1,0 +1,708 @@
+{
+  "schemaVersion": "1.1.0",
+  "planId": "synoe-v1.1",
+  "projectName": "Synoe V1.1",
+  "totalPhases": 7,
+  "milestones": [
+    "execution_completed",
+    "candidate_produced",
+    "tests_passed",
+    "review_passed",
+    "acceptance_passed",
+    "delivered"
+  ],
+  "legacyMappingPolicy": {
+    "allowedExplicit": {
+      "1a": [
+        "G-0C-STOP-NO-NEW-DISPATCH"
+      ]
+    },
+    "forbidAutoMap": [
+      "1b",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5"
+    ],
+    "note": "仅 1a 显式映射至 G-0C-STOP-NO-NEW-DISPATCH，禁止按名称/时间/文件自动归类 1b 及 Phase 1-5"
+  },
+  "phases": [
+    {
+      "id": "0",
+      "title": "Phase 0 核心底座与生命周期闭环",
+      "scopeStatus": "defined",
+      "subStages": [
+        "0A",
+        "0B",
+        "0C",
+        "0D"
+      ],
+      "chapterAnchors": [
+        "sec8",
+        "sec10",
+        "sec12",
+        "sec18",
+        "sec19"
+      ]
+    },
+    {
+      "id": "0.5",
+      "title": "Phase 0.5 消费控制与故障验收",
+      "scopeStatus": "defined",
+      "subStages": [
+        "0.5A",
+        "0.5B"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19",
+        "sec20"
+      ]
+    },
+    {
+      "id": "1",
+      "title": "Phase 1 编排执行与基础协同",
+      "scopeStatus": "scope_to_be_refined",
+      "subStages": [],
+      "chapterAnchors": [
+        "sec8",
+        "sec10",
+        "sec20"
+      ]
+    },
+    {
+      "id": "2",
+      "title": "Phase 2 上下文治理与记忆增强",
+      "scopeStatus": "scope_to_be_refined",
+      "subStages": [],
+      "chapterAnchors": [
+        "sec10",
+        "sec12",
+        "sec20"
+      ]
+    },
+    {
+      "id": "3",
+      "title": "Phase 3 多端桥接与扩展能力",
+      "scopeStatus": "scope_to_be_refined",
+      "subStages": [],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec20"
+      ]
+    },
+    {
+      "id": "4",
+      "title": "Phase 4 观测审计与质量门禁",
+      "scopeStatus": "scope_to_be_refined",
+      "subStages": [],
+      "chapterAnchors": [
+        "sec18",
+        "sec19",
+        "sec20"
+      ]
+    },
+    {
+      "id": "5",
+      "title": "Phase 5 交付发布与运维收口",
+      "scopeStatus": "scope_to_be_refined",
+      "subStages": [],
+      "chapterAnchors": [
+        "sec19",
+        "sec20"
+      ]
+    }
+  ],
+  "subStages": [
+    {
+      "id": "0A",
+      "phaseId": "0",
+      "title": "0A 状态与账本",
+      "chapterAnchors": [
+        "sec8",
+        "sec10"
+      ]
+    },
+    {
+      "id": "0B",
+      "phaseId": "0",
+      "title": "0B 任务恢复",
+      "chapterAnchors": [
+        "sec10",
+        "sec12"
+      ]
+    },
+    {
+      "id": "0C",
+      "phaseId": "0",
+      "title": "0C 生命周期",
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ]
+    },
+    {
+      "id": "0D",
+      "phaseId": "0",
+      "title": "0D 验收最小链",
+      "chapterAnchors": [
+        "sec18",
+        "sec19"
+      ]
+    },
+    {
+      "id": "0.5A",
+      "phaseId": "0.5",
+      "title": "0.5A 消费控制",
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec20"
+      ]
+    },
+    {
+      "id": "0.5B",
+      "phaseId": "0.5",
+      "title": "0.5B 故障验收",
+      "chapterAnchors": [
+        "sec18",
+        "sec19",
+        "sec20"
+      ]
+    }
+  ],
+  "conditions": [
+    {
+      "id": "G-0A-STATE-MACHINE-UNIFIED",
+      "phaseId": "0",
+      "subStageId": "0A",
+      "title": "统一状态机与合法跃迁约束",
+      "applicable": true,
+      "rationale": "确保所有任务状态跃迁走单一权威状态机并拒绝非法跳转。",
+      "dependsOn": [],
+      "chapterAnchors": [
+        "sec8"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0A-LEDGER-ATOMIC-WRITE",
+      "phaseId": "0",
+      "subStageId": "0A",
+      "title": "账本原子落盘与幂等写入",
+      "applicable": true,
+      "rationale": "状态变更与账本落盘需原子提交，避免半写入导致恢复失真。",
+      "dependsOn": [
+        "G-0A-STATE-MACHINE-UNIFIED"
+      ],
+      "chapterAnchors": [
+        "sec8",
+        "sec10"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0A-GENERATION-EPOCH-FENCE",
+      "phaseId": "0",
+      "subStageId": "0A",
+      "title": "代次隔离与旧代次写入拦截",
+      "applicable": true,
+      "rationale": "通过单调递增代次标识阻断过期回调与旧轮写入污染当前状态。",
+      "dependsOn": [
+        "G-0A-LEDGER-ATOMIC-WRITE"
+      ],
+      "chapterAnchors": [
+        "sec8",
+        "sec10"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0A-LEDGER-SNAPSHOT-VERIFY",
+      "phaseId": "0",
+      "subStageId": "0A",
+      "title": "账本快照一致性校验",
+      "applicable": true,
+      "rationale": "退出及恢复前校验账本摘要与事件序号连续性，及时发现损坏或漏记。",
+      "dependsOn": [
+        "G-0A-LEDGER-ATOMIC-WRITE"
+      ],
+      "chapterAnchors": [
+        "sec10"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0B-PENDING-TASK-SCAN",
+      "phaseId": "0",
+      "subStageId": "0B",
+      "title": "重启扫描识别未终态任务",
+      "applicable": true,
+      "rationale": "启动时仅依据持久化账本识别未终态任务，不依赖易失内存状态。",
+      "dependsOn": [
+        "G-0A-LEDGER-ATOMIC-WRITE"
+      ],
+      "chapterAnchors": [
+        "sec10"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0B-RECOVERY-PLAN-PREVIEW",
+      "phaseId": "0",
+      "subStageId": "0B",
+      "title": "待恢复清单只读呈现且无副作用",
+      "applicable": true,
+      "rationale": "向用户展示待恢复任务清单期间不得触发隐式重试或外部调用。",
+      "dependsOn": [
+        "G-0B-PENDING-TASK-SCAN"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec12"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0B-MANUAL-RESUME-IDEMPOTENT",
+      "phaseId": "0",
+      "subStageId": "0B",
+      "title": "人工确认恢复幂等续跑与断点衔接",
+      "applicable": true,
+      "rationale": "用户显式确认后以新代次幂等续跑未完成步骤，避免重复执行已完成子步。",
+      "dependsOn": [
+        "G-0B-RECOVERY-PLAN-PREVIEW",
+        "G-0A-GENERATION-EPOCH-FENCE"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec12"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0C-STOP-NO-NEW-DISPATCH",
+      "phaseId": "0",
+      "subStageId": "0C",
+      "title": "停止后旧轮无新增派发",
+      "applicable": true,
+      "rationale": "收到停止信号后立即推进代次并关闭调度入口，确保旧轮不再产生任何新增派发。",
+      "dependsOn": [
+        "G-0A-GENERATION-EPOCH-FENCE"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0C-DESKTOP-EXIT",
+      "phaseId": "0",
+      "subStageId": "0C",
+      "title": "桌面退出仅停本实例并核账",
+      "applicable": true,
+      "rationale": "桌面端退出仅收敛当前实例所属执行上下文并完成账本核对，不误伤其他实例。",
+      "dependsOn": [
+        "G-0C-STOP-NO-NEW-DISPATCH",
+        "G-0A-LEDGER-SNAPSHOT-VERIFY"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0C-FORCE-KILL-TREE",
+      "phaseId": "0",
+      "subStageId": "0C",
+      "title": "强杀清空执行树且保留无关共享服务",
+      "applicable": true,
+      "rationale": "强制终止时必须按进程树归属彻底回收子进程，同时保留无关共享守护服务存活。",
+      "dependsOn": [
+        "G-0C-STOP-NO-NEW-DISPATCH"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0C-REOPEN-RECOVERY",
+      "phaseId": "0",
+      "subStageId": "0C",
+      "title": "重开仅显待恢复且点击前零新增请求",
+      "applicable": true,
+      "rationale": "应用重开后仅展示待恢复视图，在用户显式点击恢复前保持零新增外部请求与派发。",
+      "dependsOn": [
+        "G-0B-RECOVERY-PLAN-PREVIEW",
+        "G-0C-DESKTOP-EXIT"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0C-INFLIGHT-RECONCILE",
+      "phaseId": "0",
+      "subStageId": "0C",
+      "title": "原在途逐笔列示与旧代次不可重放",
+      "applicable": true,
+      "rationale": "退出或中断前的原在途请求需逐笔入账列示，且旧代次结果或重试不可重放生效。",
+      "dependsOn": [
+        "G-0A-GENERATION-EPOCH-FENCE",
+        "G-0C-STOP-NO-NEW-DISPATCH"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec12",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0D-MINIMAL-E2E-CHAIN",
+      "phaseId": "0",
+      "subStageId": "0D",
+      "title": "最小端到端任务闭环与证据落盘",
+      "applicable": true,
+      "rationale": "打通派发、执行、停止、核账到验收归档的最小闭环并生成结构化证据。",
+      "dependsOn": [
+        "G-0A-STATE-MACHINE-UNIFIED",
+        "G-0C-STOP-NO-NEW-DISPATCH"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0D-EVIDENCE-TRACEABLE",
+      "phaseId": "0",
+      "subStageId": "0D",
+      "title": "验收证据与账本记录逐条可追溯",
+      "applicable": true,
+      "rationale": "每条验收结论均绑定明确账本事件、测试输出与复核回执，杜绝空回执通过。",
+      "dependsOn": [
+        "G-0D-MINIMAL-E2E-CHAIN",
+        "G-0A-LEDGER-SNAPSHOT-VERIFY"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0D-GATE-REPRODUCIBLE",
+      "phaseId": "0",
+      "subStageId": "0D",
+      "title": "最小验收链本地可重复执行且零外部依赖",
+      "applicable": true,
+      "rationale": "确保最小验收链可在离线隔离环境稳定复现，作为后续阶段的回归基线。",
+      "dependsOn": [
+        "G-0D-MINIMAL-E2E-CHAIN"
+      ],
+      "chapterAnchors": [
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5A-BUDGET-CAP-ENFORCE",
+      "phaseId": "0.5",
+      "subStageId": "0.5A",
+      "title": "预算上限与免费池配额硬熔断",
+      "applicable": true,
+      "rationale": "达到预算或配额上限时立即阻断新派发并记录熔断原因，防止超额消费。",
+      "dependsOn": [
+        "G-0A-LEDGER-ATOMIC-WRITE"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec20"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5A-COST-TIER-GUARD",
+      "phaseId": "0.5",
+      "subStageId": "0.5A",
+      "title": "成本档位隔离与未授权禁升付费",
+      "applicable": true,
+      "rationale": "严格限定默认免费池路由，未经显式授权禁止自动升级至付费档位。",
+      "dependsOn": [
+        "G-0.5A-BUDGET-CAP-ENFORCE"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18"
+      ],
+      "requiresRealIntegration": false
+    },
+    {
+      "id": "G-0.5A-RATE-CONCURRENCY-LIMIT",
+      "phaseId": "0.5",
+      "subStageId": "0.5A",
+      "title": "并发槽位限流与背压排队控制",
+      "applicable": true,
+      "rationale": "限制同时在途任务与槽位占用，过载时执行确定性背压排队而非失控扇出。",
+      "dependsOn": [
+        "G-0A-STATE-MACHINE-UNIFIED"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5A-USAGE-RECONCILE",
+      "phaseId": "0.5",
+      "subStageId": "0.5A",
+      "title": "消费计量与账本对账零漂移",
+      "applicable": true,
+      "rationale": "按任务与代次汇总真实调用消耗并与账本逐笔核对，确保计费统计无遗漏重复。",
+      "dependsOn": [
+        "G-0.5A-BUDGET-CAP-ENFORCE",
+        "G-0A-LEDGER-SNAPSHOT-VERIFY"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec20"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5B-FAULT-INJECT-TIMEOUT",
+      "phaseId": "0.5",
+      "subStageId": "0.5B",
+      "title": "上游超时与断连降级回退可恢复",
+      "applicable": true,
+      "rationale": "在超时、断连或上游不可达故障下可观测降级并保留可恢复状态，不产生孤儿任务。",
+      "dependsOn": [
+        "G-0B-MANUAL-RESUME-IDEMPOTENT",
+        "G-0.5A-RATE-CONCURRENCY-LIMIT"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5B-CONCURRENCY-RACE-GUARD",
+      "phaseId": "0.5",
+      "subStageId": "0.5B",
+      "title": "并发竞态反例验证与真实并发通过",
+      "applicable": true,
+      "rationale": "需先构造可复现并发反例暴露竞态，再通过真实并发集成验证无状态错乱或双重派发。",
+      "dependsOn": [
+        "G-0A-GENERATION-EPOCH-FENCE",
+        "G-0.5A-RATE-CONCURRENCY-LIMIT"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19",
+        "sec20"
+      ],
+      "requiresRealIntegration": true
+    },
+    {
+      "id": "G-0.5B-CRASH-RESTART-RECOVERY",
+      "phaseId": "0.5",
+      "subStageId": "0.5B",
+      "title": "进程异常崩溃后账本无损与安全接管",
+      "applicable": true,
+      "rationale": "模拟进程非正常崩溃并重启，验证账本完整性、在途核账及人工确认恢复全链路可靠。",
+      "dependsOn": [
+        "G-0C-FORCE-KILL-TREE",
+        "G-0C-REOPEN-RECOVERY",
+        "G-0C-INFLIGHT-RECONCILE"
+      ],
+      "chapterAnchors": [
+        "sec19",
+        "sec20"
+      ],
+      "requiresRealIntegration": true
+    }
+  ],
+  "acceptanceMatrix": [
+    {
+      "id": "M01",
+      "title": "状态机与账本原子性验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0A-STATE-MACHINE-UNIFIED",
+        "G-0A-LEDGER-ATOMIC-WRITE",
+        "G-0A-LEDGER-SNAPSHOT-VERIFY"
+      ],
+      "chapterAnchors": [
+        "sec8",
+        "sec10",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M02",
+      "title": "代次围栏与旧代次防重放验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0A-GENERATION-EPOCH-FENCE",
+        "G-0C-INFLIGHT-RECONCILE"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec12",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M03",
+      "title": "重启扫描与待恢复清单验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0B-PENDING-TASK-SCAN",
+        "G-0B-RECOVERY-PLAN-PREVIEW",
+        "G-0B-MANUAL-RESUME-IDEMPOTENT"
+      ],
+      "chapterAnchors": [
+        "sec10",
+        "sec12",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M04",
+      "title": "停止后旧轮零新增派发验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0C-STOP-NO-NEW-DISPATCH"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M05",
+      "title": "桌面退出本实例收敛与重开零请求验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0C-DESKTOP-EXIT",
+        "G-0C-REOPEN-RECOVERY"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M06",
+      "title": "强杀执行树清空与共享服务保留验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0C-FORCE-KILL-TREE"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M07",
+      "title": "最小验收链端到端证据闭环验收",
+      "phaseId": "0",
+      "conditionIds": [
+        "G-0D-MINIMAL-E2E-CHAIN",
+        "G-0D-EVIDENCE-TRACEABLE",
+        "G-0D-GATE-REPRODUCIBLE"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M08",
+      "title": "预算硬熔断、档位隔离与计量对账验收",
+      "phaseId": "0.5",
+      "conditionIds": [
+        "G-0.5A-BUDGET-CAP-ENFORCE",
+        "G-0.5A-COST-TIER-GUARD",
+        "G-0.5A-USAGE-RECONCILE"
+      ],
+      "chapterAnchors": [
+        "sec12",
+        "sec18",
+        "sec19",
+        "sec20"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    },
+    {
+      "id": "M09",
+      "title": "并发竞态双轨验收（反例与真实并发）",
+      "phaseId": "0.5",
+      "conditionIds": [
+        "G-0.5A-RATE-CONCURRENCY-LIMIT",
+        "G-0.5B-CONCURRENCY-RACE-GUARD"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19",
+        "sec20"
+      ],
+      "concurrencySplit": true,
+      "subChecks": [
+        "defined_counterexample",
+        "real_concurrency_passed"
+      ]
+    },
+    {
+      "id": "M10",
+      "title": "故障注入与崩溃重启无损恢复验收",
+      "phaseId": "0.5",
+      "conditionIds": [
+        "G-0.5B-FAULT-INJECT-TIMEOUT",
+        "G-0.5B-CRASH-RESTART-RECOVERY"
+      ],
+      "chapterAnchors": [
+        "sec18",
+        "sec19",
+        "sec20"
+      ],
+      "concurrencySplit": false,
+      "subChecks": []
+    }
+  ]
+}
