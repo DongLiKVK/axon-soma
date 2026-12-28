@@ -1,0 +1,29 @@
+{
+  "expected_outcome": "duplicate_noop",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "first": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-dup-1",
+    "attempt_id": "att-1",
+    "command_id": "cmd-dup-001",
+    "generation": 1,
+    "kind": "control.start_task",
+    "payload": { "action": "start", "lane": "lightweight_edit" }
+  },
+  "second": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-dup-1",
+    "attempt_id": "att-1",
+    "command_id": "cmd-dup-001",
+    "generation": 1,
+    "kind": "control.start_task",
+    "payload": { "lane": "lightweight_edit", "action": "start" }
+  }
+}

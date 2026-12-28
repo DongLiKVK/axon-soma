@@ -1,0 +1,28 @@
+{
+  "protocol_version": 1,
+  "project_id": "proj-synoe-alpha",
+  "session_id": "sess-001",
+  "goal_id": "goal-phase1",
+  "task_id": "task-ctrl-1",
+  "attempt_id": "att-1",
+  "command_id": "cmd-edt-001",
+  "generation": 1,
+  "kind": "edit.apply_patch",
+  "payload": {
+    "target_file": "README.md",
+    "pre_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "mode": "preview_only"
+  },
+  "schema_digest": "51a235668e85504df3df03a2c319af487f013726c478fed2049a9fe38f92820e",
+  "contract_version": "1.1.2",
+  "policy_version": "pol-v1",
+  "emitted_at_ms": 1700000005000,
+  "content_ref": {
+    "ref_id": "cref:proj-synoe-alpha:patch-001",
+    "project_id": "proj-synoe-alpha",
+    "purpose": "unified_diff",
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "byte_len": 8192,
+    "expires_at_ms": 1700003600000
+  }
+}

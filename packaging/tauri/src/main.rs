@@ -22,7 +22,7 @@ use soma_core::{
 };
 use soma_desktop::{
     DEFAULT_ATTACHED_DESKTOP_PORT, DesktopBackend, DesktopServerConfig, DesktopServerHandle,
-    NativeTuiSpawner, TuiSpawner, parse_loopback_http_url, start_desktop_server,
+    DesktopSupervisor, NativeTuiSpawner, TuiSpawner, parse_loopback_http_url, start_desktop_server,
 };
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -31,12 +31,14 @@ const LIFECYCLE_STALE_AFTER: Duration = Duration::from_secs(12);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct BackendGuard {
+    supervisor: Arc<DesktopSupervisor>,
     server: Arc<DesktopServerHandle>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 impl BackendGuard {
     fn shutdown(&self) {
+        let _ = self.supervisor.shutdown_and_reap("tauri host exit");
         self.server.abort();
         if let Ok(mut slot) = self.runtime.lock()
             && let Some(rt) = slot.take()
@@ -172,6 +174,16 @@ fn main() {
                 );
             }
             diagnostics::install_panic_hook(data_dir.clone());
+            let supervisor = Arc::new(DesktopSupervisor::open(data_dir.clone())?);
+            if let Ok(report) = supervisor.inspect_reopen_state()
+                && report.requires_confirmation
+            {
+                eprintln!(
+                    "[axon-soma] recovery confirmation required before resuming ({} pending finding(s), conflicts={})",
+                    report.findings.len(),
+                    report.has_conflicts
+                );
+            }
             let workspace_root = resolve_workspace_root(app, &data_dir);
 
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -183,17 +195,20 @@ fn main() {
                 start_loopback_server(&runtime, backend, preferred_port, engine_url, data_dir)?;
             let base_url = server.base_url();
 
+            let watchdog_supervisor = Arc::clone(&supervisor);
             let watchdog_server = Arc::clone(&server);
             let watchdog_app = app.handle().clone();
             runtime.spawn(async move {
                 watchdog_server
                     .wait_for_all_windows_closed(LIFECYCLE_GRACE_PERIOD, LIFECYCLE_STALE_AFTER)
                     .await;
+                let _ = watchdog_supervisor.shutdown_and_reap("tauri windows closed");
                 watchdog_server.abort();
                 watchdog_app.exit(0);
             });
 
             app.manage(BackendGuard {
+                supervisor,
                 server,
                 runtime: Mutex::new(Some(runtime)),
             });

@@ -37,6 +37,8 @@ mod server_workspace;
 pub mod skills_discovery;
 pub mod stream_replay;
 pub mod summarizer;
+pub mod synoe_due_intent;
+pub mod synoe_policy;
 pub mod task_recovery;
 pub mod task_state;
 pub mod task_store;

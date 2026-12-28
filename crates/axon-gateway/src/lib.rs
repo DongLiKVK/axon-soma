@@ -3,6 +3,7 @@
 //! L4 pure-Rust HTTP/1.1 + `rustls` gateway transport, SSE decoder, and cache probes.
 
 mod anthropic;
+pub mod controlled_egress;
 mod gemini;
 #[allow(dead_code)]
 mod hardening;

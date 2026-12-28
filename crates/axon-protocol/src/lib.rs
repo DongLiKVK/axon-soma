@@ -12,6 +12,7 @@ mod encoding;
 mod gateway;
 pub mod redaction;
 mod segments;
+pub mod synoe_v1;
 mod tools;
 mod version;
 

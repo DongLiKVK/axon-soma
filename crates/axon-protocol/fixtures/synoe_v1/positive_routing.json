@@ -1,0 +1,21 @@
+{
+  "protocol_version": 1,
+  "project_id": "proj-synoe-alpha",
+  "session_id": "sess-001",
+  "goal_id": "goal-phase1",
+  "task_id": "task-ctrl-1",
+  "attempt_id": "att-1",
+  "command_id": "cmd-rte-001",
+  "generation": 1,
+  "kind": "routing.select_lane",
+  "payload": {
+    "selected_lane": "lightweight_edit",
+    "rule_version": "router-v1",
+    "reason": "single_file_non_interface_change",
+    "extra_planning_calls": 0
+  },
+  "schema_digest": "51a235668e85504df3df03a2c319af487f013726c478fed2049a9fe38f92820e",
+  "contract_version": "1.1.2",
+  "policy_version": "pol-v1",
+  "emitted_at_ms": 1700000004000
+}

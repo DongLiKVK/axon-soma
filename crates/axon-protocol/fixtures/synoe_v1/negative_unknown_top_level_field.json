@@ -1,0 +1,19 @@
+{
+  "expected_outcome": "unknown_field",
+  "expected_field": "extra_unmapped",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-unk",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-unk",
+    "generation": 1,
+    "kind": "control.start_task",
+    "payload": { "action": "start" },
+    "extra_unmapped": true
+  }
+}

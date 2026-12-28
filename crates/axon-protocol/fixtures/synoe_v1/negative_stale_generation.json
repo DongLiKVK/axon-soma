@@ -1,0 +1,17 @@
+{
+  "expected_outcome": "stale_generation",
+  "current_generation": 5,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-stale",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-stale",
+    "generation": 2,
+    "kind": "control.start_task",
+    "payload": { "action": "start" }
+  }
+}

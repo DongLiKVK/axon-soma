@@ -1,0 +1,17 @@
+{
+  "expected_outcome": "version_mismatch",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 2,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-ver",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-ver",
+    "generation": 1,
+    "kind": "control.start_task",
+    "payload": { "action": "start" }
+  }
+}

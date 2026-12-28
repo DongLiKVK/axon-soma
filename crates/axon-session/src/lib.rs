@@ -11,11 +11,13 @@ use sha2::{Digest, Sha256};
 
 mod checkpoint;
 mod ledger;
+pub mod synoe_replay;
 #[cfg(test)]
 mod tests;
 
 pub use checkpoint::*;
 pub use ledger::{SessionLedger, SessionSnapshot, TailRecoveryReport};
+pub use synoe_replay::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionError {

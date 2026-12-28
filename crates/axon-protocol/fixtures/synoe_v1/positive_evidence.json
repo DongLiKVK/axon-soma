@@ -1,0 +1,30 @@
+{
+  "protocol_version": 1,
+  "project_id": "proj-synoe-alpha",
+  "session_id": "sess-001",
+  "goal_id": "goal-phase1",
+  "task_id": "task-ctrl-1",
+  "attempt_id": "att-1",
+  "command_id": "cmd-evd-001",
+  "generation": 1,
+  "kind": "evidence.verification_receipt",
+  "payload": {
+    "verdict": "pass",
+    "passed": 12,
+    "failed": 0,
+    "skipped": 0,
+    "evidence_version": "v1.1.2"
+  },
+  "schema_digest": "51a235668e85504df3df03a2c319af487f013726c478fed2049a9fe38f92820e",
+  "contract_version": "1.1.2",
+  "policy_version": "pol-v1",
+  "emitted_at_ms": 1700000003000,
+  "content_ref": {
+    "ref_id": "cref:proj-synoe-alpha:receipt-001",
+    "project_id": "proj-synoe-alpha",
+    "purpose": "verification_log",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "byte_len": 2048,
+    "expires_at_ms": 1700003600000
+  }
+}

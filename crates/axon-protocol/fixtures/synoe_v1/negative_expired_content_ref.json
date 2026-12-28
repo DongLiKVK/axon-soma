@@ -1,0 +1,25 @@
+{
+  "expected_outcome": "expired_content_ref",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-exp",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-exp",
+    "generation": 1,
+    "kind": "evidence.verification_receipt",
+    "payload": { "verdict": "pass" },
+    "content_ref": {
+      "ref_id": "cref:proj-synoe-alpha:old-001",
+      "project_id": "proj-synoe-alpha",
+      "purpose": "verification_log",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byte_len": 512,
+      "expires_at_ms": 1700000009000
+    }
+  }
+}

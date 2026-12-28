@@ -691,6 +691,18 @@ impl SessionBridge {
         self.ops.workspace_root()
     }
 
+    /// Reads the full UTF-8 payload for an offloaded [`axon_ops_adapter::ResultHandle`]
+    /// from the result store without expanding the inline preview budget.
+    pub fn read_offloaded_result(
+        &self,
+        handle: &axon_ops_adapter::ResultHandle,
+    ) -> Result<String, SomaError> {
+        use axon_ops_adapter::ResultStore;
+        self.ops
+            .read_range(handle, 0, handle.byte_len)
+            .map_err(|err| SomaError::InvalidRequest(err.to_string()))
+    }
+
     /// Returns a shared handle to the background automation runner.
     #[must_use]
     pub fn automation_runner(&self) -> Arc<crate::automation_runner::AutomationRunner> {

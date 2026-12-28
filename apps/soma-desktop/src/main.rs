@@ -14,8 +14,8 @@ use soma_core::{
     SessionBridge, ShutdownKind, SwitchViewModeRequest, ViewMode,
 };
 use soma_desktop::{
-    AppWindowSpec, DesktopServerConfig, DesktopServerHandle, NativeTuiSpawner, TuiSpawner,
-    launch_app_window_child, start_desktop_server,
+    AppWindowSpec, DesktopServerConfig, DesktopServerHandle, DesktopSupervisor, NativeTuiSpawner,
+    TuiSpawner, launch_app_window_child, start_desktop_server,
 };
 #[cfg(feature = "embedded-bridge")]
 use soma_desktop::{
@@ -35,6 +35,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let report = run_headless_check(&cli).await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
+    }
+
+    let supervisor = Arc::new(DesktopSupervisor::open(cli.data_dir.clone())?);
+    if let Ok(report) = supervisor.inspect_reopen_state()
+        && report.requires_confirmation
+    {
+        eprintln!(
+            "[axon-soma-desktop] recovery confirmation required before resuming ({} pending finding(s), conflicts={})",
+            report.findings.len(),
+            report.has_conflicts
+        );
     }
 
     let (backend, effective_port) = build_backend(&cli)?;
@@ -93,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut buf = String::new();
         let _ = std::io::stdin().read_line(&mut buf);
     }
+    let _ = supervisor.shutdown_and_reap("synoe desktop exit");
     #[cfg(feature = "embedded-bridge")]
     if let Some(bridge) = embedded_bridge {
         let _ = bridge

@@ -1,0 +1,25 @@
+{
+  "expected_outcome": "arbitrary_content_ref_path",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-path",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-path",
+    "generation": 1,
+    "kind": "edit.apply_patch",
+    "payload": { "mode": "preview_only" },
+    "content_ref": {
+      "ref_id": "C:\\Windows\\System32\\drivers\\etc\\hosts",
+      "project_id": "proj-synoe-alpha",
+      "purpose": "unified_diff",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "byte_len": 256,
+      "expires_at_ms": 1700003600000
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "expected_outcome": "json_depth_exceeded",
+  "current_generation": 1,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "proj-synoe-alpha",
+    "session_id": "sess-001",
+    "goal_id": "goal-phase1",
+    "task_id": "task-neg-depth",
+    "attempt_id": "att-1",
+    "command_id": "cmd-neg-depth",
+    "generation": 1,
+    "kind": "event.task_progress",
+    "payload": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": {"n": true}}}}}}}}}}}}}}}}
+  }
+}

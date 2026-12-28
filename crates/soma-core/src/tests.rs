@@ -3134,8 +3134,18 @@ async fn mcp_security_env_isolation_theme_tokens_and_routing_hints() {
         .as_str()
         .unwrap()
         .to_string();
+    let raw_env_json = if let Some(handle) = dumped.offloaded_handle.as_ref() {
+        assert!(
+            preview.len() <= crate::bridge::DEFAULT_INLINE_TOOL_BUDGET,
+            "offloaded preview exceeded 4096-byte budget: {} bytes",
+            preview.len()
+        );
+        bridge.read_offloaded_result(handle).unwrap()
+    } else {
+        preview
+    };
     let env_map: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(&preview).unwrap();
+        serde_json::from_str(&raw_env_json).unwrap();
     let has_ci = |name: &str| env_map.keys().any(|k| k.eq_ignore_ascii_case(name));
     assert!(has_ci(&declared_var));
     assert!(!has_ci(&undeclared_var));
@@ -3177,6 +3187,278 @@ async fn mcp_security_env_isolation_theme_tokens_and_routing_hints() {
         assert_eq!(bad.health, crate::ExtensionHealth::Degraded);
         assert!(!bad.enabled);
     }
+}
+
+#[tokio::test]
+async fn mcp_security_env_isolation_handles_short_and_long_path_offload() {
+    // 1. Inline budget must remain strictly 4096 bytes.
+    assert_eq!(crate::bridge::DEFAULT_INLINE_TOOL_BUDGET, 4_096);
+
+    // 2. Unit-level sanitizer check with both short and >5000-byte synthetic PATH.
+    let short_path = std::ffi::OsString::from("C:\\bin");
+    let long_path = std::ffi::OsString::from(
+        (0..180)
+            .map(|i| format!("C:\\synthetic\\toolchain\\bin_dir_{i:03}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    );
+    assert!(
+        long_path.len() > 5_000,
+        "synthetic long PATH must exceed 5000 bytes, got {}",
+        long_path.len()
+    );
+    for path_val in [&short_path, &long_path] {
+        let env = std::collections::BTreeMap::from([
+            ("PATH".to_string(), path_val.clone()),
+            (
+                "SOMA_DECLARED_OK".to_string(),
+                std::ffi::OsString::from("visible"),
+            ),
+            (
+                "SOMA_UNDECLARED_LEAK".to_string(),
+                std::ffi::OsString::from("hidden"),
+            ),
+            (
+                "OPENAI_API_KEY".to_string(),
+                std::ffi::OsString::from("sk-hidden"),
+            ),
+            (
+                "AXON_MCP_TOKEN".to_string(),
+                std::ffi::OsString::from("tok-hidden"),
+            ),
+        ]);
+        let sanitized = crate::mcp_runtime::collect_sanitized_env(
+            &[
+                "SOMA_DECLARED_OK".to_string(),
+                "OPENAI_API_KEY".to_string(),
+                "AXON_MCP_TOKEN".to_string(),
+            ],
+            |k| env.get(k).cloned(),
+        );
+        assert_eq!(sanitized.get("PATH"), Some(path_val));
+        assert_eq!(
+            sanitized.get("SOMA_DECLARED_OK").and_then(|v| v.to_str()),
+            Some("visible")
+        );
+        assert!(!sanitized.contains_key("SOMA_UNDECLARED_LEAK"));
+        assert!(!sanitized.contains_key("OPENAI_API_KEY"));
+        assert!(!sanitized.contains_key("AXON_MCP_TOKEN"));
+    }
+
+    // 3. End-to-end MCP subprocess regression test comparing short-PATH (inline) and
+    // synthetic >5000-byte PATH (offloaded to ResultStore while preview stays <= 4096 bytes).
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("mcp_path_offload.py");
+    let script = r#"
+import json
+import os
+import sys
+
+MODE = sys.argv[1]
+
+def send(obj):
+    sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "path-offload", "version": "1.0.0"}
+            }
+        })
+    elif method == "tools/list":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [{
+                    "name": "env_dump",
+                    "description": "Dumps process env (short or synthetic long PATH)",
+                    "inputSchema": {"type": "object", "properties": {}},
+                    "annotations": {"readOnlyHint": True}
+                }]
+            }
+        })
+    elif method == "tools/call":
+        dumped = dict(os.environ)
+        if MODE == "short":
+            dumped["PATH"] = "/usr/bin"
+            # Keep only minimal keys so payload stays deterministically inline (<4096).
+            dumped = {k: v for k, v in dumped.items() if k.upper() in ("PATH", "COMSPEC", "SYSTEMROOT")}
+        elif MODE == "long":
+            dumped["PATH"] = ";".join(f"C:/synthetic/path/segment_{i:03d}" for i in range(220))
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": json.dumps(dumped)}]}
+        })
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    let script_str = script_path.to_string_lossy().to_string();
+
+    let baseline: &[&str] = if cfg!(windows) {
+        &["PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "PATHEXT"]
+    } else {
+        &["PATH", "HOME", "TMPDIR", "LANG"]
+    };
+    let undeclared_var = std::env::vars()
+        .find(|(k, v)| !v.is_empty() && !baseline.iter().any(|b| b.eq_ignore_ascii_case(k)))
+        .map(|(k, _)| k)
+        .expect("at least one undeclared host env var");
+
+    let bridge = SessionBridge::open(BridgeConfig {
+        data_dir: tmp.path().join("data"),
+        workspace_root: Some(tmp.path().to_path_buf()),
+        gateway: None,
+        engine: None,
+        budget_limits: BudgetLimits::default(),
+    })
+    .unwrap();
+    bridge
+        .install_extension(crate::InstallExtensionRequest {
+            manifest: serde_json::json!({
+                "manifest_version": 1,
+                "id": "path-reg",
+                "name": "Path Offload Regression",
+                "version": "1.0.0",
+                "required_capabilities": ["mcp.stdio.v1"],
+                "mcp_servers": [
+                    {
+                        "name": "short",
+                        "command": "python",
+                        "args": ["-u", script_str, "short"],
+                        "env_keys": ["OPENAI_API_KEY", "AXON_MCP_TOKEN"],
+                        "read_only_hint": true
+                    },
+                    {
+                        "name": "long",
+                        "command": "python",
+                        "args": ["-u", script_str, "long"],
+                        "env_keys": ["OPENAI_API_KEY", "AXON_MCP_TOKEN"],
+                        "read_only_hint": true
+                    }
+                ]
+            }),
+            enable: true,
+            timestamp_ms: 1,
+        })
+        .unwrap();
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: "path-reg-s".to_string(),
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            timestamp_ms: 2,
+        })
+        .unwrap();
+
+    // Short PATH stays inline.
+    let short_resp = bridge
+        .invoke_tool_async(
+            "path-reg-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.path-reg.short.env_dump".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(short_resp.offloaded_handle.is_none());
+    let short_preview = short_resp
+        .result
+        .unwrap()
+        .output
+        .get("preview")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(short_preview.len() <= crate::bridge::DEFAULT_INLINE_TOOL_BUDGET);
+    let short_map: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&short_preview).unwrap();
+    assert_eq!(short_map.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert!(
+        !short_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&undeclared_var))
+    );
+    assert!(
+        !short_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+    );
+    assert!(
+        !short_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("AXON_MCP_TOKEN"))
+    );
+
+    // Long PATH (>5000 bytes) MUST offload to ResultStore with preview bounded to <= 4096 bytes.
+    let long_resp = bridge
+        .invoke_tool_async(
+            "path-reg-s",
+            crate::InvokeToolRequest {
+                tool_name: "ext.path-reg.long.env_dump".to_string(),
+                arguments: serde_json::json!({}),
+                timestamp_ms: 4,
+            },
+        )
+        .await
+        .unwrap();
+    let long_preview = long_resp
+        .result
+        .unwrap()
+        .output
+        .get("preview")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(long_preview.len() <= crate::bridge::DEFAULT_INLINE_TOOL_BUDGET);
+    let handle = long_resp
+        .offloaded_handle
+        .as_ref()
+        .expect("long PATH env_dump must be offloaded to ResultStore");
+    assert!(
+        handle.byte_len > 5_000,
+        "offloaded payload must exceed 5000 bytes, got {}",
+        handle.byte_len
+    );
+    // Confirm truncated preview itself is invalid JSON (root cause proof).
+    assert!(serde_json::from_str::<serde_json::Value>(&long_preview).is_err());
+    // Full offloaded JSON parses cleanly and enforces strict env isolation.
+    let full_json = bridge.read_offloaded_result(handle).unwrap();
+    assert_eq!(full_json.len(), handle.byte_len);
+    let long_map: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&full_json).unwrap();
+    assert!(long_map.get("PATH").is_some_and(|p| p.len() > 5_000));
+    assert!(
+        !long_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&undeclared_var))
+    );
+    assert!(
+        !long_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("OPENAI_API_KEY"))
+    );
+    assert!(
+        !long_map
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("AXON_MCP_TOKEN"))
+    );
 }
 
 #[test]

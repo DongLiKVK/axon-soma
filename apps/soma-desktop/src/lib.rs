@@ -7,6 +7,7 @@ mod launcher;
 pub mod security;
 mod security_csp;
 mod server;
+pub mod supervisor;
 #[cfg(feature = "embedded-bridge")]
 pub mod v022_commands;
 #[cfg(feature = "embedded-bridge")]
@@ -24,6 +25,7 @@ pub use security::{
     WINDOW_EVENT_MAX_BODY_BYTES,
 };
 pub use server::*;
+pub use supervisor::*;
 #[cfg(feature = "embedded-bridge")]
 pub use v022_commands::*;
 
