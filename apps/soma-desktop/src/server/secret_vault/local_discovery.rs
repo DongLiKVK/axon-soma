@@ -103,18 +103,27 @@ async fn probe_local_service(
         if !resp.status().is_success() {
             return None;
         }
-        let body = resp.into_body().collect().await.ok()?.to_bytes();
-        if body.len() > MAX_LOCAL_DISCOVERY_BODY_BYTES {
-            return None;
+        let mut body = resp.into_body();
+        let mut buf = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.ok()?;
+            if let Ok(chunk) = frame.into_data() {
+                if buf.len().saturating_add(chunk.len()) > MAX_LOCAL_DISCOVERY_BODY_BYTES {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
         }
-        serde_json::from_slice::<serde_json::Value>(&body).ok()
+        serde_json::from_slice::<serde_json::Value>(&buf).ok()
     })
     .await
     .ok()??;
 
     let models = extract_local_model_names(&probe, is_ollama_tags);
     let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    if models.is_empty() && !is_ollama_tags {
+    if is_ollama_tags {
+        probe.get("models").and_then(serde_json::Value::as_array)?;
+    } else if models.is_empty() {
         // Require a recognizable OpenAI-compat models array on generic ports (:8000 / :8080).
         probe.get("data").and_then(serde_json::Value::as_array)?;
     }
@@ -139,22 +148,47 @@ fn extract_local_model_names(val: &serde_json::Value, is_ollama_tags: bool) -> V
     };
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let (primary, secondary) = if is_ollama_tags {
+        ("name", "model")
+    } else {
+        ("id", "name")
+    };
+    fn non_empty_str<'a>(item: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+        item.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
     for item in items {
-        let name = if is_ollama_tags {
-            item.get("name").or_else(|| item.get("model"))
-        } else {
-            item.get("id").or_else(|| item.get("name"))
-        }
-        .and_then(serde_json::Value::as_str);
-        if let Some(raw) = name {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                out.push(trimmed.to_string());
-                if out.len() >= MAX_DISCOVERED_MODELS {
-                    break;
-                }
+        if let Some(trimmed) =
+            non_empty_str(item, primary).or_else(|| non_empty_str(item, secondary))
+            && seen.insert(trimmed.to_string())
+        {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_DISCOVERED_MODELS {
+                break;
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_local_model_names_falls_back_past_null_or_blank() {
+        let v = serde_json::json!({
+            "models": [
+                { "name": null, "model": "llama3:8b" },
+                { "name": "   ", "model": "qwen3:4b" },
+                { "name": 123, "model": "gemma3:4b" }
+            ]
+        });
+        assert_eq!(
+            extract_local_model_names(&v, true),
+            vec!["llama3:8b", "qwen3:4b", "gemma3:4b"]
+        );
+    }
 }

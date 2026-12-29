@@ -1054,8 +1054,12 @@ fn now_epoch_ms() -> u64 {
 
 #[cfg(windows)]
 fn kill_process_tree(pid: u32) -> (bool, String) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     match Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

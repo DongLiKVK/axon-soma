@@ -11,6 +11,7 @@ use super::super::{DesktopBody, error_response, json_response, read_body_with_li
 use super::clean_display_path;
 
 const MAX_TREE_ENTRIES: usize = 300;
+const MAX_TREE_SCAN_ENTRIES: usize = 2_000;
 const SKIP_TREE_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -67,15 +68,27 @@ fn validate_and_resolve_rel_path(
     }
     let canon_root = std::fs::canonicalize(workspace_root)
         .map_err(|err| DesktopError::Io(format!("cannot resolve workspace root: {err}")))?;
-    let trimmed = rel.trim().replace('\\', "/");
-    let stripped = trimmed.trim_start_matches("./").trim_matches('/');
-    if stripped.is_empty() {
-        return Ok((canon_root, String::new()));
-    }
-    if stripped.starts_with('/') || (stripped.len() >= 2 && stripped.as_bytes()[1] == b':') {
+    let raw_trimmed = rel.trim();
+    if raw_trimmed.starts_with('/') || raw_trimmed.starts_with('\\') {
         return Err(DesktopError::InvalidRequest(
             "absolute path is not allowed; pass a workspace-relative path".to_string(),
         ));
+    }
+    #[cfg(windows)]
+    let normalized = raw_trimmed.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw_trimmed.to_string();
+    let after_dot_slash = normalized.trim_start_matches("./");
+    if after_dot_slash.starts_with('/')
+        || (after_dot_slash.len() >= 2 && after_dot_slash.as_bytes()[1] == b':')
+    {
+        return Err(DesktopError::InvalidRequest(
+            "absolute path is not allowed; pass a workspace-relative path".to_string(),
+        ));
+    }
+    let stripped = after_dot_slash.trim_matches('/');
+    if stripped.is_empty() {
+        return Ok((canon_root, String::new()));
     }
     for part in stripped.split('/') {
         if part.is_empty() || part == "." {
@@ -87,7 +100,12 @@ fn validate_and_resolve_rel_path(
             ));
         }
     }
-    let joined = canon_root.join(stripped);
+    let mut joined = canon_root.clone();
+    for part in stripped.split('/') {
+        if !part.is_empty() && part != "." {
+            joined.push(part);
+        }
+    }
     let canon_target = std::fs::canonicalize(&joined)
         .map_err(|_| DesktopError::InvalidRequest(format!("path does not exist: {stripped}")))?;
     if !canon_target.starts_with(&canon_root) {
@@ -159,17 +177,29 @@ fn read_workspace_tree_blocking(
 ) -> Result<WorkspaceTreeResponse, DesktopError> {
     let canon_root = std::fs::canonicalize(workspace_root)
         .map_err(|err| DesktopError::Io(format!("cannot resolve workspace root: {err}")))?;
-    if !target_dir.is_dir() {
+    let canon_target = std::fs::canonicalize(target_dir)
+        .map_err(|_| DesktopError::InvalidRequest(format!("path does not exist: {norm_dir}")))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(DesktopError::InvalidRequest(
+            "path escapes workspace root".to_string(),
+        ));
+    }
+    if !canon_target.is_dir() {
         return Err(DesktopError::InvalidRequest(format!(
             "target is not a directory: {norm_dir}"
         )));
     }
 
-    let read_dir = std::fs::read_dir(target_dir)
+    let read_dir = std::fs::read_dir(&canon_target)
         .map_err(|err| DesktopError::Io(format!("read_dir failed: {err}")))?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(MAX_TREE_ENTRIES.min(64));
+    let mut scan_truncated = false;
     for entry_res in read_dir {
+        if entries.len() >= MAX_TREE_SCAN_ENTRIES {
+            scan_truncated = true;
+            break;
+        }
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -218,7 +248,7 @@ fn read_workspace_tree_blocking(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    let truncated = entries.len() > MAX_TREE_ENTRIES;
+    let truncated = scan_truncated || entries.len() > MAX_TREE_ENTRIES;
     entries.truncate(MAX_TREE_ENTRIES);
 
     Ok(WorkspaceTreeResponse {

@@ -4,6 +4,32 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
+  let raceReqSeq = 0;
+  let annReqSeq = 0;
+
+  function makeRacePreviewToken(sessionId, report) {
+    const w = report && report.winner;
+    if (!sessionId || !w) return null;
+    return {
+      sessionId,
+      winnerId: w.candidate_id || "",
+      worktreePath: w.worktree_path || "",
+      diff: (report.winner_unified_diff && report.winner_unified_diff.trim()) || w.diff_preview || "",
+    };
+  }
+
+  function racePreviewTokenMatches(token, sessionId, report) {
+    const cur = makeRacePreviewToken(sessionId, report);
+    return Boolean(
+      token &&
+      cur &&
+      token.sessionId === cur.sessionId &&
+      token.winnerId === cur.winnerId &&
+      token.worktreePath === cur.worktreePath &&
+      token.diff === cur.diff
+    );
+  }
+
   async function refreshEngine() {
     const standaloneLabel = "独立单机模式（可选接入 Axon 算力池）";
     const banner = $("engine-standalone-banner");
@@ -14,12 +40,13 @@
 
     const applyStandalone = () => {
       state.engineAvailable = false;
+      state.healthySlots = null;
       if (dot) dot.className = "status-dot is-standalone";
       if (label) label.textContent = standaloneLabel;
-      if (menuHint) menuHint.textContent = "独立单机模式";
+      if (menuHint) menuHint.textContent = "单机";
       if (banner) banner.classList.remove("is-hidden");
-      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "standalone";
-      if ($("eng-writer")) $("eng-writer").textContent = "—";
+      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "单机";
+      if ($("eng-writer")) $("eng-writer").textContent = "暂无";
       if ($("eng-ro-idle")) $("eng-ro-idle").textContent = "0";
       if ($("eng-wr-idle")) $("eng-wr-idle").textContent = "0";
       if ($("eng-running")) $("eng-running").textContent = "0";
@@ -28,7 +55,7 @@
         jobsContainer.replaceChildren(
           el("div", {
             className: "empty-hint",
-            text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
+            text: "连接后显示。",
           })
         );
       }
@@ -57,10 +84,11 @@
       }
       if (menuHint) menuHint.textContent = "算力池在线";
       if ($("eng-mode-pid")) {
-        $("eng-mode-pid").textContent = `${status.mode || "daemon"} · ${status.pid || 0}`;
+        $("eng-mode-pid").textContent = status.ok ? "在线" : "单机";
+        $("eng-mode-pid").title = `${status.mode || "daemon"} · pid=${status.pid || 0}`;
       }
       if ($("eng-writer")) {
-        $("eng-writer").textContent = status.writerEnabled ? "enabled" : "disabled";
+        $("eng-writer").textContent = status.writerEnabled ? "已开启" : "已关闭";
       }
       if ($("eng-ro-idle")) $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
       if ($("eng-wr-idle")) $("eng-wr-idle").textContent = String(status.freeWriterIdle ?? 0);
@@ -83,6 +111,16 @@
           for (const j of jobs.slice(0, 6)) {
             const id = j.jobId || j.job_id || j.id || "job";
             const st = j.status || j.state || "unknown";
+            const stLabel =
+              st === "completed"
+                ? "已完成"
+                : st === "failed"
+                  ? "失败"
+                  : st === "running"
+                    ? "运行中"
+                    : st === "queued"
+                      ? "排队中"
+                      : "待处理";
             const badgeClass =
               st === "completed"
                 ? "badge-emerald"
@@ -91,10 +129,11 @@
                   : st === "running"
                     ? "badge-cyan"
                     : "badge-subtle";
+            const titleText = j.taskKind || j.task_kind || j.role || "异步任务";
             jobsContainer.appendChild(
-              el("div", { className: "job-item" }, [
-                el("span", { className: "mono", text: id.slice(0, 18) }),
-                el("span", { className: `badge ${badgeClass}`, text: st }),
+              el("div", { className: "job-item", title: id }, [
+                el("span", { className: "truncate", text: String(titleText) }),
+                el("span", { className: `badge ${badgeClass}`, text: stLabel }),
               ])
             );
           }
@@ -142,16 +181,16 @@
     if (!isOnline) {
       if (modeBadge) {
         modeBadge.className = "badge badge-subtle";
-        modeBadge.textContent = "standalone";
+        modeBadge.textContent = "单机";
       }
       if (onlineEl) onlineEl.textContent = "0";
       if (degradedEl) degradedEl.textContent = "0";
-      if (cpEl) cpEl.textContent = "单机模式";
+      if (cpEl) cpEl.textContent = "单机";
       if (list) {
         list.replaceChildren(
           el("div", {
             className: "empty-hint",
-            text: (data && data.reason) || "单机模式 · 未检测到 :4771，不影响本地对话与工具执行。",
+            text: "连接后显示槽位健康状态。",
           })
         );
       }
@@ -170,13 +209,13 @@
 
     if (modeBadge) {
       modeBadge.className = w.all_degraded_fallback ? "badge badge-amber" : "badge badge-emerald";
-      modeBadge.textContent = w.all_degraded_fallback ? "degraded" : "online";
+      modeBadge.textContent = w.all_degraded_fallback ? "降级" : "在线";
     }
     if (onlineEl) onlineEl.textContent = String(healthyCount);
     if (degradedEl) degradedEl.textContent = String(degradedTotal);
     if (cpEl) {
       cpEl.textContent = cp
-        ? `${cp.slot_id}${cp.is_lan_or_local ? " (LAN)" : ""}`
+        ? `${cp.slot_id}${cp.is_lan_or_local ? " (局域网)" : ""}`
         : data.local_coprocessor_enabled
           ? "未就绪"
           : "已关闭";
@@ -187,26 +226,26 @@
       list.appendChild(el("div", { className: "ext-diag", text: w.diagnostic }));
     }
     const allHealthy = [
-      ...(Array.isArray(w.healthy_slots) ? w.healthy_slots.map((s) => ({ ...s, role: "W" })) : []),
-      ...(Array.isArray(r.healthy_slots) ? r.healthy_slots.map((s) => ({ ...s, role: "R" })) : []),
+      ...(Array.isArray(w.healthy_slots) ? w.healthy_slots.map((s) => ({ ...s, role: "写" })) : []),
+      ...(Array.isArray(r.healthy_slots) ? r.healthy_slots.map((s) => ({ ...s, role: "读" })) : []),
     ];
     for (const s of allHealthy.slice(0, 6)) {
-      const p95 = s.profile && typeof s.profile.p95_ms === "number" ? ` · ${s.profile.p95_ms}ms` : "";
+      const p95 = s.profile && typeof s.profile.p95_ms === "number" ? `${s.profile.p95_ms}ms` : "";
       list.appendChild(
-        el("span", {
-          className: "badge badge-emerald mono",
-          text: `${s.role}:${s.slot_id}${p95}`,
-          title: s.reason || "",
-        })
+        el("span", { className: "slot-chip", title: s.reason || s.slot_id }, [
+          el("span", { className: "slot-chip-dot is-ok", "aria-hidden": "true" }),
+          el("span", { text: String(s.slot_id) }),
+          p95 ? el("span", { className: "slot-chip-meta", text: p95 }) : null,
+        ])
       );
     }
     for (const ex of [...exclW, ...exclR].slice(0, 6)) {
       list.appendChild(
-        el("span", {
-          className: "badge badge-amber mono",
-          text: `✕ ${ex.slot_id}`,
-          title: ex.reason || "degraded",
-        })
+        el("span", { className: "slot-chip", title: ex.reason || "已排除" }, [
+          el("span", { className: "slot-chip-dot is-warn", "aria-hidden": "true" }),
+          el("span", { text: String(ex.slot_id) }),
+          el("span", { className: "slot-chip-meta", text: "离线" }),
+        ])
       );
     }
     if (!allHealthy.length && !degradedTotal) {
@@ -215,9 +254,12 @@
   }
 
   async function refreshLatestRace() {
-    if (!state.activeSessionId) return;
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    const seq = ++raceReqSeq;
     try {
-      const report = await API.getLatestRace(state.activeSessionId);
+      const report = await API.getLatestRace(sessionId);
+      if (seq !== raceReqSeq || state.activeSessionId !== sessionId) return;
       renderRaceReport(report);
     } catch {
       // ignore transient error
@@ -225,8 +267,12 @@
   }
 
   function renderRaceReport(report) {
+    const sessionId = state.activeSessionId || "";
+    const preservePreview = racePreviewTokenMatches(state.raceApplyPreviewToken, sessionId, report);
     state.latestRaceReport = report || null;
-    state.raceApplyPreviewed = false;
+    if (!preservePreview) {
+      state.raceApplyPreviewToken = null;
+    }
     const badge = $("race-status-badge");
     const grid = $("race-candidates-grid");
     const diffBox = $("race-winner-diff-box");
@@ -234,8 +280,8 @@
     const confirmBtn = $("btn-race-confirm-apply");
     const resultBox = $("race-apply-result-box");
 
-    if (confirmBtn) confirmBtn.disabled = true;
-    if (resultBox) {
+    if (confirmBtn) confirmBtn.disabled = !preservePreview;
+    if (resultBox && !preservePreview) {
       resultBox.classList.add("is-hidden");
       resultBox.textContent = "";
     }
@@ -316,8 +362,11 @@
   }
 
   async function previewRaceWinnerApply() {
-    const winner = state.latestRaceReport && state.latestRaceReport.winner;
-    if (!winner) return;
+    const sessionId = state.activeSessionId;
+    const report = state.latestRaceReport;
+    const winner = report && report.winner;
+    if (!sessionId || !winner) return;
+    const token = makeRacePreviewToken(sessionId, report);
     const files = winnerOwnedFiles(winner);
     const resultBox = $("race-apply-result-box");
     const confirmBtn = $("btn-race-confirm-apply");
@@ -327,7 +376,13 @@
         owned_files: files,
         confirmed: false,
       });
-      state.raceApplyPreviewed = true;
+      if (
+        state.activeSessionId !== sessionId ||
+        !racePreviewTokenMatches(token, state.activeSessionId, state.latestRaceReport)
+      ) {
+        return;
+      }
+      state.raceApplyPreviewToken = token;
       if (confirmBtn) confirmBtn.disabled = false;
       if (resultBox) {
         resultBox.classList.remove("is-hidden");
@@ -340,8 +395,17 @@
   }
 
   async function confirmRaceWinnerApply() {
-    const winner = state.latestRaceReport && state.latestRaceReport.winner;
-    if (!winner || !state.raceApplyPreviewed) return;
+    const sessionId = state.activeSessionId;
+    const report = state.latestRaceReport;
+    const winner = report && report.winner;
+    if (
+      !sessionId ||
+      !winner ||
+      !racePreviewTokenMatches(state.raceApplyPreviewToken, sessionId, report)
+    ) {
+      return;
+    }
+    const activeToken = state.raceApplyPreviewToken;
     const files = winnerOwnedFiles(winner);
     const resultBox = $("race-apply-result-box");
     const confirmBtn = $("btn-race-confirm-apply");
@@ -352,29 +416,41 @@
         owned_files: files,
         confirmed: true,
       });
-      if (resultBox) {
+      if (state.raceApplyPreviewToken === activeToken) {
+        state.raceApplyPreviewToken = null;
+      }
+      if (state.activeSessionId === sessionId && resultBox) {
         resultBox.classList.remove("is-hidden");
         resultBox.textContent = `[${res.status}] ${res.message}`;
       }
       showToast(`已显式合入获胜候选 ${winner.candidate_id}`);
-      state.raceApplyPreviewed = false;
     } catch (err) {
-      if (confirmBtn) confirmBtn.disabled = false;
+      if (
+        confirmBtn &&
+        state.activeSessionId === sessionId &&
+        racePreviewTokenMatches(state.raceApplyPreviewToken, sessionId, state.latestRaceReport)
+      ) {
+        confirmBtn.disabled = false;
+      }
       showToast(`确认合入失败: ${err.message}`, true);
     }
   }
 
   async function refreshAnnotations() {
-    if (!state.activeSessionId) return;
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    const seq = ++annReqSeq;
     try {
-      const list = await API.listAnnotations(state.activeSessionId);
-      renderAnnotations(Array.isArray(list) ? list : []);
+      const list = await API.listAnnotations(sessionId);
+      if (seq !== annReqSeq || state.activeSessionId !== sessionId) return;
+      renderAnnotations(Array.isArray(list) ? list : [], sessionId);
     } catch {
       // ignore transient error
     }
   }
 
-  function renderAnnotations(items) {
+  function renderAnnotations(items, ownerSessionId) {
+    const sessionId = ownerSessionId || state.activeSessionId;
     const arr = Array.isArray(items) ? items : [];
     state.annotations = arr;
     if (typeof UI.syncReviewAnnotationsUi === "function") {
@@ -399,13 +475,18 @@
         text: "删除",
       });
       delBtn.addEventListener("click", async () => {
+        if (!sessionId) return;
+        delBtn.disabled = true;
         try {
-          await API.deleteAnnotation(state.activeSessionId, annId);
-          await (typeof UI.refreshAnnotations === "function"
-            ? UI.refreshAnnotations()
-            : refreshAnnotations());
+          await API.deleteAnnotation(sessionId, annId);
+          if (state.activeSessionId === sessionId) {
+            await (typeof UI.refreshAnnotations === "function"
+              ? UI.refreshAnnotations()
+              : refreshAnnotations());
+          }
         } catch (err) {
           showToast(err.message, true);
+          if (delBtn.isConnected) delBtn.disabled = false;
         }
       });
       box.appendChild(
@@ -429,8 +510,114 @@
     }
   }
 
+  let swarmToggleBound = false;
+
+  function bindSwarmCollapseToggle() {
+    if (swarmToggleBound) return;
+    const btn = $("btn-swarm-collapse-toggle");
+    const card = $("swarm-projection-card");
+    const hint = $("swarm-collapse-hint");
+    if (!btn || !card) return;
+    swarmToggleBound = true;
+    btn.addEventListener("click", () => {
+      const nextCollapsed = !card.classList.contains("is-collapsed");
+      card.classList.toggle("is-collapsed", nextCollapsed);
+      btn.setAttribute("aria-expanded", String(!nextCollapsed));
+      if (hint) hint.textContent = nextCollapsed ? "展开" : "收起";
+    });
+  }
+
+  function renderSwarmSwimlanes(workers) {
+    const wrap = $("swarm-swimlane-wrap");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    if (!workers.length) {
+      wrap.classList.add("is-hidden");
+      return;
+    }
+    wrap.classList.remove("is-hidden");
+    const lanes = [
+      { key: "plan", label: "规划", match: (r) => /plan|orch|coord|arch/i.test(r) },
+      { key: "exec", label: "执行", match: (r) => !/plan|orch|coord|arch|review|audit|verify/i.test(r) },
+      { key: "review", label: "评审", match: (r) => /review|audit|verify/i.test(r) },
+    ];
+    const buckets = [0, 1, 2].map((idx) =>
+      workers.filter((w) => lanes[idx].match(String(w.role || "worker")))
+    );
+    const labelCol = el("div", { className: "swarm-lane-labels" });
+    buckets.forEach((items, idx) => {
+      const hasWarn = items.some((w) => w.state === "needs_human");
+      const hasRun = items.some((w) => w.state === "running");
+      const allDone = items.length > 0 && items.every((w) => w.state === "completed");
+      const dotCls = hasWarn ? "is-warn" : hasRun ? "is-active" : allDone ? "is-done" : "";
+      labelCol.appendChild(
+        el("div", { className: "swarm-lane-label" }, [
+          el("span", { className: `swarm-lane-dot ${dotCls}`, "aria-hidden": "true" }),
+          el("span", { text: lanes[idx].label }),
+        ])
+      );
+    });
+
+    const trackArea = el("div", { className: "swarm-track-area" });
+    trackArea.appendChild(
+      el("div", { className: "swarm-ruler", "aria-hidden": "true" }, [
+        el("span", { style: "left:0%", text: "01" }),
+        el("span", { style: "left:33%", text: "02" }),
+        el("span", { style: "left:66%", text: "03" }),
+      ])
+    );
+
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "swarm-handoff-svg");
+    svg.setAttribute("viewBox", "0 0 1000 108");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("aria-hidden", "true");
+    if (buckets[0].length && buckets[1].length) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("class", "swarm-handoff-path");
+      p.setAttribute("d", "M 290 18 C 315 18, 295 54, 320 54");
+      svg.appendChild(p);
+    }
+    if (buckets[1].length && buckets[2].length) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("class", "swarm-handoff-path");
+      p.setAttribute("d", "M 640 54 C 665 54, 645 90, 670 90");
+      svg.appendChild(p);
+    }
+    trackArea.appendChild(svg);
+
+    const slotSpecs = [
+      { left: 2, width: 27, top: 26 },
+      { left: 32, width: 32, top: 62 },
+      { left: 67, width: 26, top: 98 },
+    ];
+    buckets.forEach((items, laneIdx) => {
+      if (!items.length) return;
+      const spec = slotSpecs[laneIdx];
+      const lead = items[0];
+      const isWarn = items.some((w) => w.state === "needs_human");
+      const isRun = items.some((w) => w.state === "running");
+      const isDone = items.every((w) => w.state === "completed");
+      const cls = isWarn ? "is-warn" : isRun ? "is-active" : isDone ? "is-done" : "";
+      const txt = items.length > 1 ? `${lead.role || lanes[laneIdx].label} ×${items.length}` : (lead.role || lanes[laneIdx].label);
+      const bar = el("div", {
+        className: `swarm-bar ${cls}`,
+        style: `left:${spec.left}%;width:${spec.width}%;top:${spec.top}px`,
+        title: items.map((w) => w.job_id || w.role).join(", "),
+        text: txt,
+      });
+      trackArea.appendChild(bar);
+    });
+
+    wrap.appendChild(labelCol);
+    wrap.appendChild(trackArea);
+  }
+
   function renderSwarmProjection(projection) {
+    bindSwarmCollapseToggle();
     const list = $("swarm-workers-list");
+    const card = $("swarm-projection-card");
     if (!list) return;
     const workers =
       projection && Array.isArray(projection.workers) ? projection.workers : [];
@@ -442,15 +629,30 @@
       projection && typeof projection.stopped_count === "number"
         ? projection.stopped_count
         : workers.filter((w) => w.state === "stopped").length;
+    const runningCount = workers.filter((w) => w.state === "running").length;
+    const completedCount = workers.filter((w) => w.state === "completed").length;
+    const pct = workers.length ? Math.round((completedCount / workers.length) * 100) : 0;
 
     const nhEl = $("swarm-needs-human-count");
-    if (nhEl) nhEl.textContent = `needs_human: ${needsHumanCount}`;
+    if (nhEl) nhEl.textContent = `待处理: ${needsHumanCount}`;
     const stEl = $("swarm-stopped-count");
-    if (stEl) stEl.textContent = `stopped: ${stoppedCount}`;
+    if (stEl) stEl.textContent = `已停止: ${stoppedCount}`;
+    if ($("swarm-kv-active")) $("swarm-kv-active").textContent = String(runningCount);
+    if ($("swarm-kv-pending")) $("swarm-kv-pending").textContent = String(needsHumanCount);
+    if ($("swarm-kv-done")) $("swarm-kv-done").textContent = String(completedCount);
+    if ($("swarm-kv-stopped")) $("swarm-kv-stopped").textContent = String(stoppedCount);
+    if ($("swarm-prog-fill")) $("swarm-prog-fill").style.width = `${pct}%`;
+    if ($("swarm-prog-pct")) $("swarm-prog-pct").textContent = `${pct}%`;
+    if (card) card.classList.toggle("is-complete", workers.length > 0 && completedCount === workers.length);
+
+    renderSwarmSwimlanes(workers);
+    if (typeof UI.syncCompanionLiveCapsule === "function") {
+      UI.syncCompanionLiveCapsule({ workers, needsHumanCount, runningCount, completedCount });
+    }
 
     list.replaceChildren();
     if (!workers.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: "暂无 Swarm Worker 投影。" }));
+      list.appendChild(el("div", { className: "empty-hint", text: "暂无并发协作任务。" }));
       return;
     }
     for (const w of workers) {
@@ -470,24 +672,31 @@
             : w.state === "completed"
               ? "badge-emerald"
               : "badge-rose";
-      const badgeLabel = isNeedsHuman ? "needs_human" : isStopped ? "stopped" : String(w.state || "unknown");
+      const badgeLabel = isNeedsHuman
+        ? "待处理"
+        : isStopped
+          ? "已停止"
+          : w.state === "running"
+            ? "运行中"
+            : w.state === "completed"
+              ? "已完成"
+              : w.state === "failed"
+                ? "失败"
+                : String(w.state || "未知");
       const children = [
         el("div", { className: "card-head-inline" }, [
-          el("span", { className: "mono", text: `${w.job_id || "job"} · ${w.role || "worker"}` }),
-          el("span", { className: `badge ${badgeCls}`, text: badgeLabel }),
+          el("span", { className: "truncate", style: "font-weight:600", title: w.job_id || "", text: String(w.role || "协作任务") }),
+          el("span", { className: `badge ${badgeCls}`, title: String(w.state || ""), text: badgeLabel }),
         ]),
       ];
       if (w.slot_id) {
-        children.push(el("div", { className: "mono", text: `slot: ${w.slot_id}` }));
-      }
-      if (w.worktree_path) {
-        children.push(el("div", { className: "mono", text: `worktree: ${w.worktree_path}` }));
+        children.push(el("div", { className: "mono", style: "font-size:11px;color:var(--ink-dim)", text: `节点：${w.slot_id}` }));
       }
       if (w.diff_summary) {
-        children.push(el("div", { text: `diff: ${w.diff_summary}` }));
+        children.push(el("div", { style: "font-size:11.5px;color:var(--ink-muted)", text: w.diff_summary }));
       }
       if (w.block_reason) {
-        children.push(el("div", { className: "ext-diag", text: `reason: ${w.block_reason}` }));
+        children.push(el("div", { className: "ext-diag", text: `原因：${w.block_reason}` }));
       }
       list.appendChild(
         el("article", { className: `swarm-worker-card${stateCls ? ` ${stateCls}` : ""}` }, children)
@@ -502,16 +711,11 @@
     list.replaceChildren();
     const items = Array.isArray(missions) ? missions : [];
     if (!engineOnline && !items.length) {
-      list.appendChild(
-        el("div", {
-          className: "empty-hint",
-          text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
-        })
-      );
+      list.appendChild(el("div", { className: "empty-hint", text: "连接后显示。" }));
       return;
     }
     if (!items.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: "当前无活跃 Mission 编排。" }));
+      list.appendChild(el("div", { className: "empty-hint", text: "当前无活跃协作编排。" }));
       return;
     }
     for (const m of items.slice(0, 8)) {
@@ -530,16 +734,25 @@
             : st === "running"
               ? "badge-cyan"
               : "badge-subtle";
-      const badgeText = needsAction ? "需要澄清/确认" : phase ? `${st} · ${phase}` : st;
+      const stLabel =
+        st === "completed"
+          ? "已完成"
+          : st === "failed"
+            ? "失败"
+            : st === "cancelled"
+              ? "已取消"
+              : st === "running"
+                ? "运行中"
+                : st;
+      const badgeText = needsAction ? "需要确认" : phase ? `${stLabel} · ${phase}` : stLabel;
       const children = [
         el("div", { className: "card-head-inline" }, [
-          el("span", { className: "mono", text: id.slice(0, 22) }),
+          el("span", { className: "truncate", style: "font-weight:600", title: id, text: `协作任务 · ${jobCount} 项子任务` }),
           el("span", { className: `badge ${badgeCls}`, text: badgeText }),
         ]),
-        el("div", { className: "mono", text: `subtasks: ${jobCount}` }),
       ];
       if (reason) {
-        children.push(el("div", { className: "ext-diag", text: `待处理: ${String(reason)}` }));
+        children.push(el("div", { className: "ext-diag", text: `待处理：${String(reason)}` }));
       }
       list.appendChild(
         el(

@@ -621,6 +621,8 @@ fn companion_start_launcher_capsules_contract() {
         ".companion-tab-item",
         ".companion-tab-close",
         "[data-tab-source=\"ai\"]",
+        "--companion-open-w",
+        "min-width: min(var(--companion-open-w), 100vw)",
     ] {
         assert!(
             css.contains(marker),
@@ -647,6 +649,18 @@ fn companion_start_launcher_capsules_contract() {
             "embedded UI JS missing companion start launcher marker: {marker}"
         );
     }
+
+    let (_, render_chat_bytes) =
+        crate::assets::lookup_asset("/render_chat.js").expect("render_chat.js asset");
+    let render_chat = String::from_utf8_lossy(render_chat_bytes);
+    assert!(
+        render_chat.contains("const visibleSegs = segs.filter("),
+        "render_chat.js must filter turn_appended segments to visible user/assistant messages"
+    );
+    assert!(
+        !render_chat.contains("[${s.kind}]"),
+        "render_chat.js must not leak internal segment kinds like [developer]/[system] into chat feed"
+    );
 }
 
 #[test]
@@ -693,5 +707,90 @@ fn chat_timeline_and_reasoning_fold_contract() {
             all_js.contains(marker),
             "embedded UI JS missing fold contract marker: {marker}"
         );
+    }
+}
+
+#[tokio::test]
+async fn startup_auto_restores_gateway_key_from_vault_without_frontend() {
+    let (_, html_bytes) = crate::assets::lookup_asset("/index.html").expect("index.html asset");
+    let html = String::from_utf8_lossy(html_bytes);
+    assert!(
+        html.contains(r#"id="gw-storage-vault" value="vault" checked"#),
+        "index.html must default storage mode radio to OS encrypted vault"
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let bridge1 = open_temp_bridge(&tmp);
+        let handle1 = start_desktop_server(
+            DesktopBackend::Embedded(bridge1),
+            Arc::new(DryRunTuiSpawner),
+            DesktopServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                engine_url: None,
+                data_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect("start first desktop server");
+        let (st_act, _, _) = send_http(
+            handle1.addr(),
+            Method::POST,
+            "/desktop/gateway/activate",
+            Some(serde_json::json!({
+                "provider_id": "auto-vault-test",
+                "endpoint_url": "http://127.0.0.1:19999/v1",
+                "default_model": "test-model",
+                "api_format": "openai_compat",
+                "api_key": "sk-vault-auto-123",
+                "save_to_vault": true,
+                "use_vault": false,
+                "vault_key_id": "auto-vault-test"
+            })),
+        )
+        .await;
+        assert_eq!(st_act, StatusCode::OK);
+        let (st_cfg, _, _) = send_http(
+            handle1.addr(),
+            Method::POST,
+            "/v1/config",
+            Some(serde_json::json!({
+                "gateway": {
+                    "provider_id": "auto-vault-test",
+                    "endpoint_url": "http://127.0.0.1:19999/v1",
+                    "default_model": "test-model",
+                    "api_format": "openai_compat"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_cfg, StatusCode::OK);
+        handle1.shutdown();
+
+        // Fresh bridge with no frontend localStorage and no activate call.
+        let bridge2 = open_temp_bridge(&tmp);
+        assert!(!bridge2.gateway_status().has_auth);
+        let handle2 = start_desktop_server(
+            DesktopBackend::Embedded(bridge2),
+            Arc::new(DryRunTuiSpawner),
+            DesktopServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                engine_url: None,
+                data_dir: tmp.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect("start second desktop server");
+        let (st, _, body) = send_http(handle2.addr(), Method::GET, "/v1/gateway", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let gw: serde_json::Value = serde_json::from_slice(&body).expect("parse gateway");
+        assert_eq!(gw["configured"], true);
+        assert_eq!(gw["has_auth"], true);
+        assert_eq!(gw["provider_id"], "auto-vault-test");
+        assert_eq!(gw["default_model"], "test-model");
+        handle2.shutdown();
     }
 }

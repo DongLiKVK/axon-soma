@@ -20,8 +20,32 @@
 </head>
 <body>
   <div class="shell">
+    <!-- Native Frameless Window Controls (Shown only inside custom-titlebar native shell) -->
+    <div class="win-controls" id="native-win-controls" role="group" aria-label="窗口控制">
+      <button type="button" class="win-ctrl-btn" id="btn-win-minimize" title="最小化" aria-label="最小化">
+        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
+          <line x1="1" y1="5.5" x2="10" y2="5.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/>
+        </svg>
+      </button>
+      <button type="button" class="win-ctrl-btn" id="btn-win-maximize" title="最大化" aria-label="最大化" aria-pressed="false">
+        <svg class="win-icon-max" width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.1"/>
+        </svg>
+        <svg class="win-icon-restore" width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
+          <path d="M3.2 3.2V1.5h6.3v6.3H7.8" fill="none" stroke="currentColor" stroke-width="1.05"/>
+          <rect x="1.5" y="3.2" width="6.3" height="6.3" fill="none" stroke="currentColor" stroke-width="1.05"/>
+        </svg>
+      </button>
+      <button type="button" class="win-ctrl-btn is-close" id="btn-win-close" title="关闭" aria-label="关闭">
+        <svg width="11" height="11" viewBox="0 0 11 11" aria-hidden="true">
+          <line x1="1.6" y1="1.6" x2="9.4" y2="9.4" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/>
+          <line x1="9.4" y1="1.6" x2="1.6" y2="9.4" stroke="currentColor" stroke-width="1.15" stroke-linecap="square"/>
+        </svg>
+      </button>
+    </div>
+
     <!-- Geek TUI Top Bar (Hidden in Studio so the sidebar runs full height) -->
-    <header class="topbar geek-only">
+    <header class="topbar geek-only" data-win-drag="true">
       <div class="topbar-left">
         <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-geek" title="点击切回 Studio 模式 (Ctrl+Shift+T)" aria-label="点击切回 Studio 模式">
           <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
@@ -62,7 +86,7 @@
     <div class="workbench" id="workbench" data-stage-view="chat">
       <!-- Gemini-Style Full-Height Left Sidebar (Open by Default on Desktop) -->
       <aside class="left-rail" id="left-rail" aria-label="导航侧栏">
-        <div class="rail-header studio-only">
+        <div class="rail-header studio-only" data-win-drag="true">
           <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-studio" title="点击切换到 TUI 模式 (Ctrl+Shift+T)" aria-label="点击切换到 TUI 模式">
             <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
               <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="currentColor" stroke-width="4.2"/>
@@ -174,7 +198,7 @@
 
         <section class="rail-section rail-sessions">
           <div class="section-head">
-            <h2>工作区</h2>
+            <h2>项目与对话</h2>
             <span class="sessions-overview-chip mono is-hidden" id="sessions-overview-summary"></span>
             <div class="rail-ws-actions studio-only">
               <button type="button" class="icon-btn icon-btn-xs" id="btn-filter-sessions" title="筛选对话与工作区" aria-label="筛选对话" aria-expanded="false" aria-controls="session-filter-input">
@@ -231,7 +255,7 @@
 
       <!-- Spacious Conversational Stage -->
       <main class="center-stage">
-        <div class="stage-topbar studio-only">
+        <div class="stage-topbar studio-only" data-win-drag="true">
           <div class="stage-topbar-left">
             <button type="button" class="icon-btn is-hidden" id="btn-expand-sidebar" title="展开侧栏 (Ctrl+B)" aria-label="展开侧栏" aria-expanded="false" aria-controls="left-rail">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -297,29 +321,10 @@
         <section class="welcome-hero studio-only" id="welcome-hero">
           <div class="hero-inner">
             <h1 class="hero-title">需要我为你做些什么？</h1>
-            <p class="hero-subtitle">直接说出你的想法，从读懂项目、修改代码到代码评审，每一步都清晰可控</p>
-            <div class="welcome-starters" id="welcome-starters" aria-label="快速开始">
-              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理当前项目的目录结构、核心入口和运行方式">
-                <span class="starter-card-title">认识当前项目</span>
-                <span class="starter-card-desc">快速看懂目录结构与核心入口</span>
-              </button>
-              <button type="button" class="starter-chip" data-starter-action="review">
-                <span class="starter-card-title">检查本地改动</span>
-                <span class="starter-card-desc">对比未提交代码并逐行评审</span>
-              </button>
-              <button type="button" class="starter-chip" data-starter-prompt="帮我梳理下一步实现方案并先给出执行计划（不要直接改文件）">
-                <span class="starter-card-title">先出方案再动手</span>
-                <span class="starter-card-desc">只做拆解与规划，不直接改文件</span>
-              </button>
-              <button type="button" class="starter-chip" data-starter-prompt="/tools">
-                <span class="starter-card-title">看看能帮我做什么</span>
-                <span class="starter-card-desc">查看当前工作区已就绪的能力</span>
-              </button>
-            </div>
           </div>
         </section>
 
-        <div class="stream-container" id="event-stream" role="log" aria-live="polite"></div>
+        <div class="stream-container is-hidden" id="event-stream" role="log" aria-live="polite"></div>
 
         <!-- Non-Blocking Pending Approval Jump Bar -->
         <button type="button" class="pending-approval-bar studio-only is-hidden" id="pending-approval-bar" aria-live="polite">
@@ -397,7 +402,6 @@
               </div>
             </form>
           </div>
-          <div class="composer-kbd-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行 · / 命令 · @ 文件 · Shift+Tab 切权限 · Esc 停止</div>
         </div>
 
         <!-- Geek TUI Prompt -->
@@ -411,7 +415,7 @@
       <!-- DSH-Style Dedicated Docked Right Side Panel -->
       <aside class="right-drawer studio-only is-collapsed" id="right-drawer" data-panel-view="tokens" aria-label="管理与控制台子页">
         <div class="drawer-resizer" id="right-drawer-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节侧栏宽度" tabindex="0"></div>
-        <div class="drawer-header">
+        <div class="drawer-header" data-win-drag="true">
           <div class="drawer-header-left">
             <button type="button" class="drawer-back-btn" id="btn-drawer-home" title="返回开始面板">
               <svg class="icon-compass" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -469,19 +473,19 @@
             </div>
             <div class="ws-overview-grid">
               <div class="metric-card">
-                <span class="metric-label">Git 分支</span>
-                <span class="metric-value mono truncate" id="ws-git-branch">—</span>
+                <span class="metric-label">当前分支</span>
+                <span class="metric-value is-compact mono truncate" id="ws-git-branch">暂无</span>
               </div>
               <div class="metric-card">
-                <span class="metric-label">HEAD</span>
-                <span class="metric-value mono" id="ws-git-head">—</span>
+                <span class="metric-label">当前提交</span>
+                <span class="metric-value is-compact mono" id="ws-git-head">暂无</span>
               </div>
               <div class="metric-card">
                 <span class="metric-label">未提交变更</span>
                 <span class="metric-value mono" id="ws-git-dirty">0</span>
               </div>
               <div class="metric-card">
-                <span class="metric-label">Worktrees</span>
+                <span class="metric-label">工作树</span>
                 <span class="metric-value mono" id="ws-git-worktrees-count">0</span>
               </div>
             </div>
@@ -627,21 +631,21 @@
         <div class="drawer-pane" id="pane-dispatch">
           <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>本地算力池 (:4771)</h3>
+              <h3>算力池</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-engine">刷新</button>
             </div>
             <div class="standalone-banner" id="engine-standalone-banner">
-              <strong id="engine-standalone-title">独立单机模式（可选接入 Axon 算力池）</strong>
-              <span class="standalone-banner-desc">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</span>
+              <strong id="engine-standalone-title">当前未连接本地算力池</strong>
+              <span class="standalone-banner-desc">派发与多代理协作会在算力池启动后自动恢复，不影响单机对话。</span>
             </div>
             <div class="engine-grid" id="engine-metrics">
               <div class="metric-card">
-                <span class="metric-label">模式 / PID</span>
-                <span class="metric-value mono" id="eng-mode-pid">standalone</span>
+                <span class="metric-label">运行状态</span>
+                <span class="metric-value is-compact" id="eng-mode-pid">单机</span>
               </div>
               <div class="metric-card">
                 <span class="metric-label">写入权限</span>
-                <span class="metric-value mono" id="eng-writer">—</span>
+                <span class="metric-value is-compact" id="eng-writer">暂无</span>
               </div>
               <div class="metric-card">
                 <span class="metric-label">空闲只读槽</span>
@@ -660,13 +664,13 @@
                 <span class="metric-value mono" id="eng-queued">0</span>
               </div>
             </div>
-            <div class="subhead">Mission 编排</div>
+            <div class="subhead">协作编排</div>
             <div class="jobs-list" id="engine-missions-list">
-              <div class="empty-hint">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</div>
+              <div class="empty-hint">连接后显示。</div>
             </div>
             <div class="subhead">近期任务</div>
             <div class="jobs-list" id="engine-jobs-list">
-              <div class="empty-hint">子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。</div>
+              <div class="empty-hint">连接后显示。</div>
             </div>
           </div>
 
@@ -691,15 +695,15 @@
 
           <div class="inspector-card healthy-slots-bar" id="healthy-slots-bar">
             <div class="card-head-inline">
-              <h3>Healthy Slots</h3>
+              <h3>健康槽位</h3>
               <div class="ext-badges">
-                <span class="badge badge-subtle" id="healthy-slots-mode-badge">standalone</span>
+                <span class="badge badge-subtle" id="healthy-slots-mode-badge">单机</span>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-healthy-slots">刷新</button>
               </div>
             </div>
             <div class="healthy-slots-strip">
               <div class="metric-card">
-                <span class="metric-label">在线健康槽</span>
+                <span class="metric-label">在线槽位</span>
                 <span class="metric-value mono" id="healthy-slots-online">0</span>
               </div>
               <div class="metric-card">
@@ -708,28 +712,28 @@
               </div>
               <div class="metric-card">
                 <span class="metric-label">协处理器</span>
-                <span class="metric-value mono truncate" id="healthy-slots-coprocessor">单机</span>
+                <span class="metric-value is-compact truncate" id="healthy-slots-coprocessor">单机</span>
               </div>
             </div>
             <div class="healthy-slots-chips" id="healthy-slots-detail-list">
-              <div class="empty-hint">单机模式 · 未检测到 :4771，不影响本地对话与工具执行。</div>
+              <div class="empty-hint">连接后显示槽位健康状态。</div>
             </div>
           </div>
 
           <div class="inspector-card" id="race-review-card">
             <div class="card-head-inline">
-              <h3>Best-of-N Race 审查台</h3>
+              <h3>竞速对比</h3>
               <div class="ext-badges">
-                <span class="badge badge-subtle" id="race-status-badge">idle</span>
+                <span class="badge badge-subtle" id="race-status-badge">空闲</span>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-race">刷新</button>
               </div>
             </div>
-            <div class="honesty-note">自动对比候选的验证命令退出码、owned_files 边界与改动行数；绝不自动合入主工作区。</div>
+            <div class="honesty-note">自动对比各候选的验证结果与改动边界，仅在你确认后合入。</div>
             <div class="race-candidates-grid" id="race-candidates-grid">
-              <div class="empty-hint">当前会话尚无 Best-of-N 竞速记录。</div>
+              <div class="empty-hint">当前会话暂无竞速对比记录。</div>
             </div>
-            <div class="subhead">获胜候选 Unified Diff</div>
-            <pre class="code-box" id="race-winner-diff-box">暂无获胜 Diff。</pre>
+            <div class="subhead">获胜候选差异</div>
+            <pre class="code-box" id="race-winner-diff-box">暂无获胜差异。</pre>
             <div class="race-apply-bar is-hidden" id="race-apply-actions">
               <button type="button" class="btn btn-secondary btn-xs" id="btn-race-preview-apply">预览合入</button>
               <button type="button" class="btn btn-primary btn-xs" id="btn-race-confirm-apply" disabled>确认合入获胜者</button>
@@ -737,16 +741,32 @@
             <pre class="code-box is-hidden" id="race-apply-result-box"></pre>
           </div>
 
-          <div class="inspector-card" id="swarm-projection-card">
-            <div class="card-head-inline">
-              <h3>并发 Swarm 投影</h3>
-              <div class="ext-badges">
-                <span class="badge badge-amber" id="swarm-needs-human-count">needs_human: 0</span>
-                <span class="badge badge-subtle" id="swarm-stopped-count">stopped: 0</span>
+          <div class="inspector-card swarm-capsule-card" id="swarm-projection-card">
+            <button type="button" class="swarm-capsule-head" id="btn-swarm-collapse-toggle" aria-expanded="true" aria-controls="swarm-collapse-body">
+              <span class="swarm-capsule-head-left">
+                <h3>并发协作</h3>
+                <span class="badge badge-amber" id="swarm-needs-human-count">待处理: 0</span>
+                <span class="badge badge-subtle" id="swarm-stopped-count">已停止: 0</span>
+              </span>
+              <span class="swarm-capsule-head-right">
+                <span class="swarm-prog-track" aria-hidden="true"><span class="swarm-prog-fill" id="swarm-prog-fill"></span></span>
+                <span class="mono" style="font-size:11px;color:var(--ink-dim)" id="swarm-prog-pct">0%</span>
+                <span class="badge badge-subtle" id="swarm-collapse-hint">收起</span>
+              </span>
+            </button>
+            <div class="swarm-collapse-body" id="swarm-collapse-body">
+              <div class="swarm-collapse-inner">
+                <div class="swarm-swimlane-wrap is-hidden" id="swarm-swimlane-wrap" aria-label="角色交接泳道图"></div>
+                <div class="swarm-workers-list" id="swarm-workers-list">
+                  <div class="empty-hint">暂无并发协作任务。</div>
+                </div>
+                <div class="swarm-foot-grid" id="swarm-foot-grid">
+                  <div class="swarm-kv"><span class="swarm-kv-k">活跃任务</span><span class="swarm-kv-v mono" id="swarm-kv-active">0</span></div>
+                  <div class="swarm-kv"><span class="swarm-kv-k">待处理</span><span class="swarm-kv-v mono" id="swarm-kv-pending">0</span></div>
+                  <div class="swarm-kv"><span class="swarm-kv-k">已完成</span><span class="swarm-kv-v mono" id="swarm-kv-done">0</span></div>
+                  <div class="swarm-kv"><span class="swarm-kv-k">已停止</span><span class="swarm-kv-v mono" id="swarm-kv-stopped">0</span></div>
+                </div>
               </div>
-            </div>
-            <div class="swarm-workers-list" id="swarm-workers-list">
-              <div class="empty-hint">暂无 Swarm Worker 投影。</div>
             </div>
           </div>
           <div id="pool-v022-panel-root"></div>
@@ -803,46 +823,62 @@
         <div class="drawer-pane" id="pane-tokens">
           <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>Token Calls 汇总</h3>
+              <h3>用量汇总</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-usage-calls">刷新</button>
             </div>
             <div class="engine-grid" id="usage-summary-grid">
               <div class="metric-card">
-                <span class="metric-label">总调用 / 真实计费</span>
-                <span class="metric-value mono" id="usage-total-calls">0 / 0</span>
+                <div class="metric-head">
+                  <span class="metric-label">总调用</span>
+                  <span class="badge badge-subtle" id="usage-total-badge">真实 0</span>
+                </div>
+                <span class="metric-value mono" id="usage-total-calls">0</span>
+                <div class="metric-sparkline" id="usage-calls-spark" aria-hidden="true"></div>
               </div>
               <div class="metric-card">
-                <span class="metric-label">缓存命中率 (总 / 真实)</span>
-                <span class="metric-value mono" id="usage-cache-hit">—</span>
+                <div class="metric-head">
+                  <span class="metric-label">缓存命中率</span>
+                  <span class="badge badge-subtle" id="usage-cache-badge">真实 暂无</span>
+                </div>
+                <span class="metric-value mono" id="usage-cache-hit">暂无</span>
+                <div class="metric-track" aria-hidden="true"><div class="metric-fill is-ok" id="usage-cache-fill"></div></div>
               </div>
               <div class="metric-card">
-                <span class="metric-label">输入 / 命中缓存</span>
-                <span class="metric-value mono" id="usage-in-cached">0 / 0</span>
+                <div class="metric-head">
+                  <span class="metric-label">输入用量</span>
+                  <span class="badge badge-subtle" id="usage-in-badge">命中 0</span>
+                </div>
+                <span class="metric-value mono" id="usage-in-cached">0</span>
+                <div class="metric-track" aria-hidden="true"><div class="metric-fill" id="usage-in-fill"></div></div>
               </div>
               <div class="metric-card">
-                <span class="metric-label">输出 / 推理 Token</span>
-                <span class="metric-value mono" id="usage-out-reason">0 / 0</span>
+                <div class="metric-head">
+                  <span class="metric-label">输出用量</span>
+                  <span class="badge badge-subtle" id="usage-out-badge">推理 0</span>
+                </div>
+                <span class="metric-value mono" id="usage-out-reason">0</span>
+                <div class="metric-track" aria-hidden="true"><div class="metric-fill is-accent" id="usage-out-fill"></div></div>
               </div>
             </div>
-            <div class="subhead">按模型汇总</div>
+            <div class="subhead">按模型</div>
             <div class="usage-agg-list" id="usage-by-model">
               <div class="empty-hint">暂无模型调用记录。</div>
             </div>
-            <div class="subhead">按用途汇总</div>
+            <div class="subhead">按用途</div>
             <div class="usage-agg-list" id="usage-by-purpose">
               <div class="empty-hint">暂无用途分类记录。</div>
             </div>
           </div>
 
           <div class="inspector-card">
-            <h3>单次调用明细</h3>
-            <div class="usage-filter-bar" id="usage-provenance-filter" role="group" aria-label="Usage 调用来源筛选">
-              <button type="button" class="usage-filter-btn is-active" data-usage-filter="all" aria-pressed="true">全部 (0)</button>
-              <button type="button" class="usage-filter-btn" data-usage-filter="RealProviderReceipt" aria-pressed="false">Real (0)</button>
-              <button type="button" class="usage-filter-btn" data-usage-filter="SimulatedMockServer" aria-pressed="false">Mock (0)</button>
+            <h3>近期调用</h3>
+            <div class="usage-filter-bar" id="usage-provenance-filter" role="group" aria-label="调用来源筛选">
+              <button type="button" class="usage-filter-btn is-active" data-usage-filter="all" aria-pressed="true">全部 0</button>
+              <button type="button" class="usage-filter-btn" data-usage-filter="RealProviderReceipt" aria-pressed="false">真实计费 0</button>
+              <button type="button" class="usage-filter-btn" data-usage-filter="SimulatedMockServer" aria-pressed="false">离线模拟 0</button>
             </div>
             <div class="usage-calls-list" id="usage-calls-list">
-              <div class="empty-hint">尚无 Token 调用记录。</div>
+              <div class="empty-hint">暂无调用记录。</div>
             </div>
           </div>
         </div>
@@ -851,16 +887,16 @@
         <div class="drawer-pane" id="pane-checkpoints">
           <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>Checkpoints &amp; Rewind</h3>
+              <h3>快照与回滚</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-checkpoints">刷新</button>
             </div>
-            <div class="honesty-note">回滚前先点击“预览 Diff”核对变更，再确认恢复。</div>
+            <div class="honesty-note">回滚前先点击“预览差异”核对变更，再确认恢复。</div>
             <div class="checkpoints-list" id="checkpoints-list">
-              <div class="empty-hint">当前会话暂无 Checkpoint 快照。</div>
+              <div class="empty-hint">当前会话暂无快照记录。</div>
             </div>
             <div class="rewind-preview-wrap is-hidden" id="rewind-preview-wrap">
               <div class="card-head-inline">
-                <span class="subhead" id="rewind-preview-title">Rewind 预览</span>
+                <span class="subhead" id="rewind-preview-title">回滚预览</span>
                 <button type="button" class="btn btn-primary btn-xs" id="btn-confirm-rewind">确认恢复</button>
               </div>
               <pre class="code-box" id="rewind-preview-box"></pre>
@@ -868,10 +904,10 @@
           </div>
 
           <form class="inspector-card" id="fork-session-form">
-            <h3>Fork Session（分叉会话）</h3>
+            <h3>分叉会话</h3>
             <div class="form-row-2">
-              <input type="number" id="fork-target-turn" min="0" value="0" placeholder="目标轮次 (target_turn)" required>
-              <input type="text" id="fork-new-session-id" placeholder="新会话 ID" required>
+              <input type="number" id="fork-target-turn" min="0" value="0" placeholder="目标轮次" required>
+              <input type="text" id="fork-new-session-id" placeholder="新会话名称" required>
             </div>
             <button type="submit" class="btn btn-primary btn-xs full-width" id="btn-fork-session">创建分叉会话</button>
           </form>
@@ -881,23 +917,23 @@
         <div class="drawer-pane" id="pane-harness">
           <div class="inspector-card">
             <div class="card-head-inline">
-              <h3>配置来源 &amp; 沙箱诊断</h3>
+              <h3>配置来源与沙箱诊断</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-harness">刷新</button>
             </div>
             <div class="harness-diag-list" id="config-source-report">
-              <div class="empty-hint">加载配置与 AGENTS.md 发现结果…</div>
+              <div class="empty-hint">加载配置与规则发现结果…</div>
             </div>
-            <div class="subhead">Sandbox 探针</div>
+            <div class="subhead">沙箱探针</div>
             <div class="harness-diag-list" id="sandbox-probe-box">
               <div class="empty-hint">检测沙箱能力…</div>
             </div>
           </div>
 
           <div class="inspector-card">
-            <h3>Skills &amp; Commands</h3>
-            <div class="subhead">SKILL.md 发现列表</div>
+            <h3>技能与命令</h3>
+            <div class="subhead">技能列表</div>
             <div class="skills-list" id="skills-list">
-              <div class="empty-hint">未发现本地 SKILL.md。</div>
+              <div class="empty-hint">未发现本地技能文件。</div>
             </div>
             <div class="subhead">自定义斜杠命令</div>
             <div class="commands-list" id="commands-list">
@@ -906,7 +942,7 @@
           </div>
 
           <form class="inspector-card" id="permission-rules-form">
-            <h3>权限规则 (Allow / Deny)</h3>
+            <h3>权限规则</h3>
             <label class="field-label" for="rule-allow-tools">允许工具 (allow_tools，逗号分隔)</label>
             <input type="text" id="rule-allow-tools" placeholder="例如：read_file, list_files">
             <label class="field-label" for="rule-deny-tools">拒绝工具 (deny_tools，逗号分隔)</label>
@@ -923,7 +959,7 @@
           </form>
 
           <div class="inspector-card">
-            <h3>后台进程 (BG Processes)</h3>
+            <h3>后台进程</h3>
             <div class="bg-processes-list" id="bg-processes-list">
               <div class="empty-hint">当前会话无后台进程。</div>
             </div>
@@ -966,7 +1002,7 @@
       <!-- Dedicated Right Companion Sidebar (Start / Files / Terminal / Subagents / Browser / Waiting / Plugins) -->
       <aside class="companion-sidebar studio-only is-collapsed" id="companion-sidebar" data-companion-tab="start" aria-label="右侧会话工作台">
         <div class="companion-resizer" id="companion-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调节右侧边栏宽度" tabindex="0"></div>
-        <div class="companion-header">
+        <div class="companion-header" data-win-drag="true">
           <div class="companion-tabs" id="companion-tabs" role="tablist" aria-label="右侧边栏视图">
             <button type="button" class="companion-tab companion-start-tab is-active" role="tab" aria-selected="true" data-companion-tab="start" id="tab-companion-start" title="返回右侧工作台开始页">
               <svg class="companion-start-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1011,6 +1047,22 @@
             <button type="button" class="icon-btn icon-btn-xs" id="btn-companion-fullscreen" title="全屏展开或还原右侧工作台" aria-label="全屏展开右侧工作台" aria-pressed="false">⤢</button>
             <button type="button" class="icon-btn icon-btn-xs" id="btn-close-companion" title="收起右侧边栏 (Ctrl+.)" aria-label="收起右侧边栏">×</button>
           </div>
+        </div>
+
+        <div class="companion-live-wrap is-hidden" id="companion-live-wrap">
+          <button type="button" class="companion-live-capsule" id="companion-live-capsule" title="查看当前活跃任务">
+            <span class="companion-live-top">
+              <span class="companion-live-title" id="companion-live-title">正在执行</span>
+              <span class="companion-live-right">
+                <span class="companion-live-track" aria-hidden="true"><span class="companion-live-fill" id="companion-live-fill"></span></span>
+                <span class="mono" style="font-size:11px;color:var(--ink-muted)" id="companion-live-badge">0</span>
+              </span>
+            </span>
+            <span class="companion-live-bottom">
+              <span id="companion-live-role">待查看</span>
+              <span id="companion-live-cta">打开 →</span>
+            </span>
+          </button>
         </div>
 
         <div class="companion-pane companion-start-pane is-active" id="companion-pane-start" role="tabpanel" aria-labelledby="tab-companion-start">
@@ -1653,7 +1705,7 @@
           <div class="gw-hub-main">
             <div class="gw-local-discover-bar is-hidden" id="gw-local-discover-bar" role="status"></div>
 
-            <form class="dialog-form" id="gateway-config-form" aria-labelledby="gateway-dialog-title">
+            <form class="dialog-form" id="gateway-config-form" autocomplete="off" aria-labelledby="gateway-dialog-title">
               <div class="quick-chips" role="group" aria-label="主流模型预设">
                 <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
                 <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
@@ -1672,7 +1724,7 @@
               <div class="form-row-2">
                 <div class="gw-field">
                   <label for="gw-profile-name">服务商备注名（可选）</label>
-                  <input type="text" id="gw-profile-name" name="profile_name" placeholder="如：DeepSeek / 公司中转" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  <input type="text" id="gw-profile-name" name="profile_name" placeholder="如：DeepSeek / 公司中转" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
                 </div>
                 <div class="gw-field">
                   <label for="gw-api-format">接口协议</label>
@@ -1688,12 +1740,12 @@
               <div class="form-row-2">
                 <div class="gw-field">
                   <label for="gw-provider-id">服务商标识</label>
-                  <input type="text" id="gw-provider-id" name="provider_id" placeholder="如：openai" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                  <input type="text" id="gw-provider-id" name="provider_id" placeholder="如：openai" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
                 </div>
                 <div class="gw-field">
                   <label for="gw-model">默认模型</label>
                   <div class="gw-key-row">
-                    <input type="text" id="gw-model" name="default_model" placeholder="如：gpt-4o-mini" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                    <input type="text" id="gw-model" name="default_model" placeholder="如：gpt-4o-mini" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-gw-fetch-models">拉取模型</button>
                   </div>
                 </div>
@@ -1701,7 +1753,7 @@
 
               <div class="gw-field">
                 <label for="gw-endpoint-url">接口地址</label>
-                <input type="url" id="gw-endpoint-url" name="endpoint_url" placeholder="https://api.openai.com/v1" autocorrect="off" autocapitalize="none" spellcheck="false" required>
+                <input type="url" id="gw-endpoint-url" name="endpoint_url" placeholder="https://api.openai.com/v1" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" required>
                 <div class="gw-endpoint-fix-bar is-hidden" id="gw-endpoint-fix-bar" role="status">
                   <span id="gw-endpoint-fix-text"></span>
                   <button type="button" class="btn btn-secondary btn-xs" id="btn-gw-fix-endpoint">补全 /v1</button>
@@ -1719,7 +1771,7 @@
               <div class="gw-field">
                 <label for="gw-api-key">API Key（本地 Ollama / LM Studio 可留空）</label>
                 <div class="gw-key-row">
-                  <input type="password" id="gw-api-key" name="api_key" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="填入 API Key（加密保存时下次留空即可）">
+                  <input type="text" id="gw-api-key" name="api_key" class="gw-secret-input is-secret-masked" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" placeholder="填入 API Key（加密保存时下次留空即可）">
                   <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-gw-key" aria-pressed="false" aria-label="显示或隐藏 API Key">显示</button>
                 </div>
                 <div class="gw-vault-key-hint is-hidden" id="gw-vault-key-hint">
@@ -1731,12 +1783,12 @@
               <fieldset class="gw-storage-fieldset">
                 <legend>密钥与配置保存方式</legend>
                 <label class="gw-storage-option" for="gw-storage-memory">
-                  <input type="radio" name="gw-storage-mode" id="gw-storage-memory" value="memory" checked>
-                  <span>仅内存模式（默认 · 关闭即清，绝不写入磁盘）</span>
+                  <input type="radio" name="gw-storage-mode" id="gw-storage-memory" value="memory">
+                  <span>仅内存模式（关闭即清，绝不写入磁盘）</span>
                 </label>
                 <label class="gw-storage-option" for="gw-storage-vault">
-                  <input type="radio" name="gw-storage-mode" id="gw-storage-vault" value="vault">
-                  <span>系统加密保存（Windows DPAPI · 重启自动恢复，不明文落盘）</span>
+                  <input type="radio" name="gw-storage-mode" id="gw-storage-vault" value="vault" checked>
+                  <span>系统加密保存（默认 · Windows DPAPI / Keychain，重启自动恢复，不明文落盘）</span>
                 </label>
                 <label class="gw-storage-option" for="gw-storage-local">
                   <input type="radio" name="gw-storage-mode" id="gw-storage-local" value="local_safe">
@@ -1746,7 +1798,7 @@
 
               <div class="gw-field is-hidden" id="gw-env-row">
                 <label for="gw-api-key-env">环境变量名（下次启动自动读取）</label>
-                <input type="text" id="gw-api-key-env" name="api_key_env" placeholder="如：OPENAI_API_KEY" autocorrect="off" autocapitalize="none" spellcheck="false">
+                <input type="text" id="gw-api-key-env" name="api_key_env" placeholder="如：OPENAI_API_KEY" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
               </div>
 
               <div class="gw-test-status is-hidden" id="gw-test-status" role="status" aria-live="polite"></div>
@@ -1755,7 +1807,7 @@
                 <button type="button" class="btn btn-ghost btn-sm" id="btn-gw-clear">清空</button>
                 <div class="gw-actions-right">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-gw-test">测试连通性</button>
-                  <button type="submit" class="btn btn-primary btn-sm" id="btn-gw-save">保存并启用</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-gw-save">保存并启用</button>
                 </div>
               </div>
             </form>

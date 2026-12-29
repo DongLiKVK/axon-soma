@@ -625,7 +625,6 @@ async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
         "id=\"composer-suggest-popover\"",
         "id=\"btn-scroll-bottom\"",
         "id=\"permission-quick-popover\"",
-        "id=\"welcome-starters\"",
         "id=\"right-drawer-resizer\"",
         "id=\"btn-rail-refresh\"",
         "id=\"btn-brand-mode-studio\"",

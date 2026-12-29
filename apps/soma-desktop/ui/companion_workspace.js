@@ -15,8 +15,21 @@
   let lastSubagentJobs = [];
   let expandedDirs = new Set([""]);
   let activeFileSessionId = "";
+  let treeCacheEpoch = 0;
+  let filesReqSeq = 0;
+  let overviewReqSeq = 0;
+  let subagentDetailReqSeq = 0;
+  let selectedSubagentJobId = "";
   const dirTreeCache = new Map();
   const sessionFileTabs = new Map();
+
+  function currentFilesFilter() {
+    return String(($("companion-files-filter") && $("companion-files-filter").value) || "").trim();
+  }
+
+  function isTreeViewActive() {
+    return filesMode === "files" && !currentFilesFilter();
+  }
 
   function loadPersistedFileTabs() {
     try {
@@ -37,8 +50,11 @@
                 title: String(t.title || t.path),
                 content: "",
                 isDiff: Boolean(t.isDiff || t.kind === "diff"),
+                line: null,
                 loaded: false,
                 loading: false,
+                loadSeq: 0,
+                isError: false,
               }))
           : [];
         sessionFileTabs.set(sid, {
@@ -94,8 +110,13 @@
     return bucket;
   }
 
-  function normalizeWorkspaceFilePath(raw) {
+  function normalizeWorkspaceFilePath(raw, opts) {
+    const literal = Boolean(opts && opts.literal);
     let text = String(raw || "").trim();
+    if (literal) {
+      text = text.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "").trim();
+      return { path: text, line: 0 };
+    }
     text = text.replace(/^@+/, "");
     let line = 0;
     const hashMatch = /#L(\d+)(?:C\d+)?$/i.exec(text);
@@ -178,13 +199,36 @@
     }
   }
 
+  function isToolErrorResponse(res) {
+    if (!res || typeof res !== "object") return false;
+    if (res.ok === false || res.is_error === true) return true;
+    if (res.status === "error" || res.status === "failed" || res.status === "denied") return true;
+    if (typeof res.error === "string" && res.error.trim()) return true;
+    const inner = res.result;
+    if (inner && typeof inner === "object") {
+      if (inner.ok === false || inner.is_error === true) return true;
+      if (typeof inner.error === "string" && inner.error.trim()) return true;
+    }
+    return false;
+  }
+
   async function loadTabContent(tab) {
-    if (!tab || tab.loading) return;
+    if (!tab) return;
     const expectedSid = String(activeFileSessionId || state.activeSessionId || "_global");
+    const seq = (tab.loadSeq = Number(tab.loadSeq || 0) + 1);
     tab.loading = true;
+    tab.isError = false;
+    const isStillCurrent = () => {
+      if (tab.loadSeq !== seq) return false;
+      const curSid = String(activeFileSessionId || state.activeSessionId || "_global");
+      if (curSid !== expectedSid) return false;
+      const bucket = getSessionTabsBucket(curSid);
+      return bucket.tabs.includes(tab);
+    };
     try {
       if (tab.kind === "diff") {
         const res = await API.getWorkspaceDiff();
+        if (!isStillCurrent()) return;
         const files = Array.isArray(res && res.files) ? res.files : [];
         const match = files.find((f) => String(f.path || "") === tab.path);
         if (match) {
@@ -192,14 +236,18 @@
           const delCount = Number(match.deletions ?? match.removed ?? 0);
           tab.title = `${match.path} (+${addCount}/-${delCount})`;
           tab.content = renderDiffFileContent(match);
+          tab.isError = false;
+          tab.loaded = true;
         } else {
           tab.content = "（未找到该文件的当前工作区差异）";
+          tab.isError = true;
+          tab.loaded = false;
         }
         tab.isDiff = true;
-        tab.loaded = true;
       } else {
         if (!state.activeSessionId) {
           tab.content = "（当前无活跃会话，无法读取文件）";
+          tab.isError = true;
           tab.loaded = false;
           return;
         }
@@ -208,24 +256,38 @@
           arguments: { path: tab.path },
           timestamp_ms: Date.now(),
         });
+        if (!isStillCurrent()) return;
         if (res && res.status === "approval_required") {
           tab.content = "读取该文件需要审批，请在对话流中确认。";
+          tab.isError = true;
+          tab.loaded = false;
+        } else if (isToolErrorResponse(res)) {
+          tab.content = extractToolText(res) || "读取文件失败。";
+          tab.isError = true;
           tab.loaded = false;
         } else {
           tab.content = extractToolText(res);
+          tab.isError = false;
           tab.loaded = true;
         }
       }
     } catch (err) {
+      if (!isStillCurrent()) return;
       tab.content = `读取失败：${err.message}`;
+      tab.isError = true;
       tab.loaded = false;
     } finally {
-      tab.loading = false;
-      const curSid = String(activeFileSessionId || state.activeSessionId || "_global");
-      if (curSid === expectedSid) {
-        const bucket = getSessionTabsBucket(curSid);
+      if (tab.loadSeq === seq) {
+        tab.loading = false;
+      }
+      if (isStillCurrent()) {
+        const bucket = getSessionTabsBucket(expectedSid);
         if (bucket.activeKey === tab.key) {
-          showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
+          showFilePreview(tab.title, tab.content, tab.path, {
+            isDiff: tab.isDiff,
+            line: tab.line || 0,
+            isError: Boolean(tab.isError),
+          });
         }
       }
     }
@@ -240,26 +302,40 @@
     renderFileTabsBar();
     persistFileTabs();
     if (tab.loaded) {
-      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
+      showFilePreview(tab.title, tab.content, tab.path, {
+        isDiff: tab.isDiff,
+        line: tab.line || 0,
+        isError: Boolean(tab.isError),
+      });
     } else {
-      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
+      showFilePreview(tab.title, "正在读取…", tab.path, {
+        isDiff: tab.isDiff,
+        line: tab.line || 0,
+        isError: true,
+      });
       loadTabContent(tab);
     }
   }
 
   function openFileTab(relPath, opts) {
-    const normalized = normalizeWorkspaceFilePath(relPath);
+    const literal = Boolean(opts && opts.literal);
+    const normalized = normalizeWorkspaceFilePath(relPath, { literal });
     const cleanPath = normalized.path;
     if (!cleanPath) return;
     const kind = opts && opts.kind === "diff" ? "diff" : "file";
     const key = `${kind}:${cleanPath}`;
+    const targetLine = literal ? null : normalized.line || (opts && opts.line) || null;
     const bucket = getSessionTabsBucket();
     let tab = bucket.tabs.find((t) => t.key === key);
     const hasProvidedContent = Boolean(opts && typeof opts.content === "string");
     if (!tab) {
       if (bucket.tabs.length >= MAX_TABS_PER_SESSION) {
         const evictIdx = bucket.tabs.findIndex((t) => t.key !== bucket.activeKey);
-        bucket.tabs.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+        const [evicted] = bucket.tabs.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+        if (evicted) {
+          evicted.loadSeq = Number(evicted.loadSeq || 0) + 1;
+          evicted.loading = false;
+        }
       }
       tab = {
         key,
@@ -268,17 +344,27 @@
         title: (opts && opts.title) || (kind === "diff" ? `${cleanPath} · Diff` : cleanPath),
         content: hasProvidedContent ? opts.content : "",
         isDiff: kind === "diff",
+        line: targetLine,
         loaded: hasProvidedContent,
         loading: false,
+        loadSeq: 0,
+        isError: false,
       };
       bucket.tabs.push(tab);
     } else {
+      tab.line = targetLine;
       if (opts && opts.title) tab.title = opts.title;
       if (hasProvidedContent) {
+        tab.loadSeq = Number(tab.loadSeq || 0) + 1;
+        tab.loading = false;
         tab.content = opts.content;
         tab.loaded = true;
+        tab.isError = false;
       } else if (opts && opts.forceReload) {
+        tab.loadSeq = Number(tab.loadSeq || 0) + 1;
+        tab.loading = false;
         tab.loaded = false;
+        tab.isError = false;
       }
     }
     bucket.activeKey = tab.key;
@@ -286,9 +372,17 @@
     renderFileTabsBar();
     persistFileTabs();
     if (tab.loaded) {
-      showFilePreview(tab.title, tab.content, tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
+      showFilePreview(tab.title, tab.content, tab.path, {
+        isDiff: tab.isDiff,
+        line: tab.line || 0,
+        isError: Boolean(tab.isError),
+      });
     } else {
-      showFilePreview(tab.title, "正在读取…", tab.path, { isDiff: tab.isDiff, line: tab.line || 0 });
+      showFilePreview(tab.title, "正在读取…", tab.path, {
+        isDiff: tab.isDiff,
+        line: tab.line || 0,
+        isError: true,
+      });
       loadTabContent(tab);
     }
   }
@@ -297,7 +391,11 @@
     const bucket = getSessionTabsBucket();
     const idx = bucket.tabs.findIndex((t) => t.key === key);
     if (idx < 0) return;
-    bucket.tabs.splice(idx, 1);
+    const [removed] = bucket.tabs.splice(idx, 1);
+    if (removed) {
+      removed.loadSeq = Number(removed.loadSeq || 0) + 1;
+      removed.loading = false;
+    }
     if (bucket.activeKey === key) {
       const next = bucket.tabs[idx] || bucket.tabs[idx - 1] || null;
       bucket.activeKey = next ? next.key : "";
@@ -306,9 +404,17 @@
       persistFileTabs();
       if (next) {
         if (next.loaded) {
-          showFilePreview(next.title, next.content, next.path, { isDiff: next.isDiff });
+          showFilePreview(next.title, next.content, next.path, {
+            isDiff: next.isDiff,
+            line: next.line || 0,
+            isError: Boolean(next.isError),
+          });
         } else {
-          showFilePreview(next.title, "正在读取…", next.path, { isDiff: next.isDiff });
+          showFilePreview(next.title, "正在读取…", next.path, {
+            isDiff: next.isDiff,
+            line: next.line || 0,
+            isError: true,
+          });
           loadTabContent(next);
         }
       } else {
@@ -323,6 +429,10 @@
 
   function closeAllFileTabs() {
     const bucket = getSessionTabsBucket();
+    for (const tab of bucket.tabs) {
+      tab.loadSeq = Number(tab.loadSeq || 0) + 1;
+      tab.loading = false;
+    }
     bucket.tabs = [];
     bucket.activeKey = "";
     bucket.updatedAt = Date.now();
@@ -332,7 +442,8 @@
   }
 
   function openFileInCompanion(rawPath, opts) {
-    const parsed = normalizeWorkspaceFilePath(rawPath);
+    const literal = Boolean(opts && opts.literal);
+    const parsed = normalizeWorkspaceFilePath(rawPath, { literal });
     if (!parsed.path) return;
     if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
     if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(true, "files");
@@ -340,7 +451,9 @@
       kind: (opts && opts.kind) || "file",
       content: opts && opts.diffText,
       title: opts && opts.title,
-      line: parsed.line || (opts && opts.line) || 0,
+      line: literal ? null : parsed.line || (opts && opts.line) || null,
+      literal,
+      forceReload: Boolean(opts && opts.forceReload),
     });
   }
 
@@ -365,10 +478,14 @@
     if (activeTabObj.loaded) {
       showFilePreview(activeTabObj.title, activeTabObj.content, activeTabObj.path, {
         isDiff: activeTabObj.isDiff,
+        line: activeTabObj.line || 0,
+        isError: Boolean(activeTabObj.isError),
       });
     } else if (filesVisible) {
       showFilePreview(activeTabObj.title, "正在读取…", activeTabObj.path, {
         isDiff: activeTabObj.isDiff,
+        line: activeTabObj.line || 0,
+        isError: true,
       });
       loadTabContent(activeTabObj);
     } else {
@@ -376,12 +493,13 @@
         activeTabObj.title,
         "切换到此标签或点击文件以载入内容。",
         activeTabObj.path,
-        { isDiff: activeTabObj.isDiff }
+        { isDiff: activeTabObj.isDiff, isError: true }
       );
     }
   }
 
   function resetCompanionFileTree() {
+    treeCacheEpoch += 1;
     dirTreeCache.clear();
     expandedDirs = new Set([""]);
   }
@@ -451,7 +569,8 @@
     const content = String(text || "（空内容）");
     const targetLine = opts && Number(opts.line) > 0 ? Math.floor(Number(opts.line)) : 0;
     const isDiff = Boolean(opts && opts.isDiff);
-    const mdAllowed = !isDiff && isMarkdownPath(quotePath) && typeof UI.renderRichText === "function";
+    const isError = Boolean(opts && opts.isError);
+    const mdAllowed = !isDiff && !isError && isMarkdownPath(quotePath) && typeof UI.renderRichText === "function";
 
     const renderCodeWithLineJump = (container, rawText, jumpLine) => {
       const lines = String(rawText || "").split("\n");
@@ -486,15 +605,20 @@
       bodyEl.replaceChildren();
       if (isDiff) {
         for (const line of content.split("\n")) {
-          const cls = line.startsWith("+")
-            ? "diff-line diff-add"
-            : line.startsWith("-")
-              ? "diff-line diff-del"
-              : line.startsWith("@@")
-                ? "diff-line diff-hunk"
-                : "diff-line";
+          const cls =
+            line.startsWith("+++ ") || line.startsWith("--- ")
+              ? "diff-line"
+              : line.startsWith("+")
+                ? "diff-line diff-add"
+                : line.startsWith("-")
+                  ? "diff-line diff-del"
+                  : line.startsWith("@@")
+                    ? "diff-line diff-hunk"
+                    : "diff-line";
           bodyEl.appendChild(el("span", { className: cls, text: line }));
         }
+      } else if (isError) {
+        bodyEl.textContent = content;
       } else if (!isDiff && isImagePath(quotePath)) {
         const ext = extBadgeText(quotePath) || "IMG";
         bodyEl.appendChild(
@@ -573,13 +697,16 @@
   }
 
   async function ensureDirLoaded(dirPath) {
+    const epoch = treeCacheEpoch;
     if (dirTreeCache.has(dirPath)) return dirTreeCache.get(dirPath);
     const res = await API.getWorkspaceTree(dirPath, false);
     const payload = {
       entries: Array.isArray(res && res.entries) ? res.entries : [],
       truncated: Boolean(res && res.truncated),
     };
-    dirTreeCache.set(dirPath, payload);
+    if (epoch === treeCacheEpoch) {
+      dirTreeCache.set(dirPath, payload);
+    }
     return payload;
   }
 
@@ -613,6 +740,7 @@
         );
         dirBtn.style.paddingLeft = `${padLeft}px`;
         dirBtn.addEventListener("click", async () => {
+          const epoch = treeCacheEpoch;
           if (expandedDirs.has(entry.path)) {
             expandedDirs.delete(entry.path);
           } else {
@@ -621,11 +749,13 @@
               try {
                 await ensureDirLoaded(entry.path);
               } catch (err) {
+                if (epoch !== treeCacheEpoch) return;
                 showToast(`读取目录失败: ${err.message}`, true);
                 expandedDirs.delete(entry.path);
               }
             }
           }
+          if (epoch !== treeCacheEpoch || !isTreeViewActive()) return;
           renderTreeFromCache();
         });
         const revealBtn = el("button", {
@@ -662,7 +792,7 @@
           ]
         );
         fileBtn.style.paddingLeft = `${padLeft + 14}px`;
-        fileBtn.addEventListener("click", () => previewWorkspaceFile(entry.path));
+        fileBtn.addEventListener("click", () => previewWorkspaceFile(entry.path, { literal: true }));
         const quoteBtn = el("button", {
           type: "button",
           className: "btn btn-ghost btn-xs companion-file-quote-btn",
@@ -716,9 +846,9 @@
     showToast(`已插入引用：@${clean}`);
   }
 
-  async function previewWorkspaceFile(relPath) {
+  async function previewWorkspaceFile(relPath, opts) {
     if (!state.activeSessionId || !relPath) return;
-    openFileTab(relPath, { kind: "file" });
+    openFileTab(relPath, { kind: "file", ...(opts || {}) });
   }
 
   function renderDiffFileContent(fileObj) {
@@ -754,7 +884,7 @@
     }
   }
 
-  async function refreshCompanionFiles(modeOverride) {
+  async function refreshCompanionFiles(modeOverride, opts) {
     if (modeOverride === "files" || modeOverride === "diff") {
       filesMode = modeOverride;
       const bucket = getSessionTabsBucket();
@@ -766,11 +896,13 @@
     renderFileTabsBar();
     const list = $("companion-files-list");
     if (!list) return;
-    const filterText = String(($("companion-files-filter") && $("companion-files-filter").value) || "").trim();
+    const reqSeq = ++filesReqSeq;
+    const filterText = currentFilesFilter();
 
     if (filesMode === "diff") {
       try {
         const res = await API.getWorkspaceDiff();
+        if (reqSeq !== filesReqSeq) return;
         const files = Array.isArray(res && res.files) ? res.files : [];
         cachedDiffFiles = files;
         const q = filterText.toLowerCase();
@@ -808,6 +940,7 @@
           row.addEventListener("click", () => {
             openFileTab(f.path, {
               kind: "diff",
+              literal: true,
               title: `${f.path} (+${addCount}/-${delCount})`,
               content: renderDiffFileContent(f),
             });
@@ -815,6 +948,7 @@
           list.appendChild(row);
         }
       } catch (err) {
+        if (reqSeq !== filesReqSeq) return;
         list.replaceChildren(
           el("div", { className: "empty-hint", text: `读取变更失败：${err.message}` })
         );
@@ -823,10 +957,26 @@
     }
 
     if (!filterText) {
+      const epoch = treeCacheEpoch;
+      const shouldReloadExpanded = Boolean(opts && opts.reloadExpanded);
       try {
         await ensureDirLoaded("");
+        if (reqSeq !== filesReqSeq || epoch !== treeCacheEpoch || !isTreeViewActive()) return;
+        if (shouldReloadExpanded) {
+          const subDirs = Array.from(expandedDirs).filter((d) => d !== "");
+          if (subDirs.length) {
+            const results = await Promise.allSettled(subDirs.map((d) => ensureDirLoaded(d)));
+            if (reqSeq !== filesReqSeq || epoch !== treeCacheEpoch || !isTreeViewActive()) return;
+            for (let i = 0; i < subDirs.length; i += 1) {
+              if (results[i].status === "rejected") {
+                expandedDirs.delete(subDirs[i]);
+              }
+            }
+          }
+        }
         renderTreeFromCache();
       } catch (err) {
+        if (reqSeq !== filesReqSeq || epoch !== treeCacheEpoch) return;
         list.replaceChildren(
           el("div", { className: "empty-hint", text: `读取目录树失败：${err.message}` })
         );
@@ -836,6 +986,7 @@
 
     try {
       const res = await API.listWorkspaceFiles(filterText, 50);
+      if (reqSeq !== filesReqSeq) return;
       const rawFiles = Array.isArray(res)
         ? res
         : Array.isArray(res && res.files)
@@ -888,23 +1039,32 @@
           if (isDir) {
             const filterInput = $("companion-files-filter");
             if (filterInput) filterInput.value = "";
+            const clickSeq = ++filesReqSeq;
+            const epoch = treeCacheEpoch;
             expandAncestorsAndFocusDir(relPath);
             for (const dirKey of Array.from(expandedDirs)) {
               if (!dirTreeCache.has(dirKey)) {
                 try {
                   await ensureDirLoaded(dirKey);
-                } catch {}
+                } catch {
+                  if (epoch === treeCacheEpoch && dirKey !== "") {
+                    expandedDirs.delete(dirKey);
+                  }
+                }
+                if (clickSeq !== filesReqSeq || epoch !== treeCacheEpoch || !isTreeViewActive()) return;
               }
             }
+            if (clickSeq !== filesReqSeq || epoch !== treeCacheEpoch || !isTreeViewActive()) return;
             renderTreeFromCache();
           } else {
-            previewWorkspaceFile(relPath);
+            previewWorkspaceFile(relPath, { literal: true });
           }
         });
         row.lastChild.addEventListener("click", () => quotePathToComposer(relPath));
         list.appendChild(row);
       }
     } catch (err) {
+      if (reqSeq !== filesReqSeq) return;
       list.replaceChildren(
         el("div", { className: "empty-hint", text: `读取文件列表失败：${err.message}` })
       );
@@ -940,13 +1100,17 @@
   }
 
   function closeSubagentDetail() {
+    subagentDetailReqSeq += 1;
+    selectedSubagentJobId = "";
     const box = $("companion-subagent-detail");
     if (box) box.classList.add("is-hidden");
   }
 
   async function inspectSubagentJob(job) {
     if (!job) return;
+    const reqSeq = ++subagentDetailReqSeq;
     const jobId = String(job.job_id || job.jobId || job.id || "");
+    selectedSubagentJobId = jobId;
     const parts = [];
     if (job.role) parts.push(`角色：${job.role}`);
     if (job.status) parts.push(`状态：${job.status}`);
@@ -955,6 +1119,12 @@
     if (job.output_text) parts.push(`\n输出：\n${job.output_text}`);
     showSubagentDetail(jobId || "子任务详情", parts.join("\n") || "正在读取…");
 
+    const isStillSelected = () => {
+      const box = $("companion-subagent-detail");
+      const stillVisible = Boolean(box && !box.classList.contains("is-hidden"));
+      return reqSeq === subagentDetailReqSeq && selectedSubagentJobId === jobId && stillVisible;
+    };
+
     if (job.worktree_path && jobId && state.activeSessionId) {
       try {
         const res = await API.invokeTool(state.activeSessionId, {
@@ -962,6 +1132,7 @@
           arguments: { job_id: jobId },
           timestamp_ms: Date.now(),
         });
+        if (!isStillSelected()) return;
         const diffText = extractToolText(res);
         if (diffText) {
           showSubagentDetail(
@@ -970,6 +1141,7 @@
           );
         }
       } catch (err) {
+        if (!isStillSelected()) return;
         showSubagentDetail(
           jobId,
           `${parts.join("\n")}\n\n（读取 Worktree Diff 失败：${err.message}）`
@@ -981,14 +1153,18 @@
   function prefillFollowUpInComposer(jobId) {
     const input = $("studio-input");
     if (!input) return;
-    const prefix = `请基于子任务 ${jobId} 的结果继续：`;
-    input.value = prefix;
+    const followUp = `请基于子任务 ${jobId} 的结果继续：`;
+    const cur = input.value || "";
+    const next = cur.trim()
+      ? `${cur}${cur.endsWith("\n") ? "" : "\n"}${followUp}`
+      : followUp;
+    input.value = next;
     if (typeof UI.saveSessionDraft === "function") {
-      UI.saveSessionDraft(state.activeSessionId, prefix);
+      UI.saveSessionDraft(state.activeSessionId, next);
     }
     if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
     input.focus();
-    input.setSelectionRange(prefix.length, prefix.length);
+    input.setSelectionRange(next.length, next.length);
   }
 
   async function refreshCompanionSubagents() {
@@ -1110,19 +1286,32 @@
     const cards = state.subagentFeedCards || (state.subagentFeedCards = new Map());
     const jobId = String(ev.job_id);
     const status = String(ev.status || "updated");
-    const summary = ev.summary ? String(ev.summary) : `状态：${status}`;
+    const statusLabelMap = {
+      running: "运行中",
+      completed: "已完成",
+      failed: "执行失败",
+      queued: "排队中",
+      needs_human: "待处理",
+      stopped: "已停止",
+      cancelled: "已取消",
+      updated: "已更新",
+    };
+    const statusText = statusLabelMap[status] || status;
+    const summary = ev.summary ? String(ev.summary) : `状态：${statusText}`;
     const existing = cards.get(jobId);
 
     if (existing && existing.card.isConnected) {
       existing.badge.className = `badge ${subagentStatusBadgeClass(status)}`;
-      existing.badge.textContent = status;
+      existing.badge.textContent = statusText;
       existing.body.textContent = summary;
+      if (typeof UI.syncCompanionLiveCapsule === "function") UI.syncCompanionLiveCapsule();
       return;
     }
 
     const badge = el("span", {
       className: `badge ${subagentStatusBadgeClass(status)}`,
-      text: status,
+      title: status,
+      text: statusText,
     });
     const body = el("div", { className: "subagent-inline-body", text: summary });
     const openBtn = el("button", {
@@ -1137,10 +1326,10 @@
     });
     const card = el(
       "article",
-      { className: "feed-card kind-subagent", "data-subagent-job": jobId },
+      { className: "feed-card kind-subagent", "data-subagent-job": jobId, title: jobId },
       [
         el("div", { className: "subagent-inline-head" }, [
-          el("span", { className: "mono subagent-inline-title", text: `子任务 · ${jobId}` }),
+          el("span", { className: "subagent-inline-title truncate", text: ev.role ? `子任务 · ${ev.role}` : "子任务执行" }),
           badge,
         ]),
         body,
@@ -1149,6 +1338,7 @@
     );
     stream.appendChild(card);
     cards.set(jobId, { card, badge, body });
+    if (typeof UI.syncCompanionLiveCapsule === "function") UI.syncCompanionLiveCapsule();
     state.hasConversation = true;
     if (typeof UI.syncWelcomeVisibility === "function") UI.syncWelcomeVisibility(false);
     if (state.streamAutoScroll && typeof UI.scrollStreamToBottom === "function") {
@@ -1167,17 +1357,19 @@
     if (!ovName && !wtList) return;
 
     if (typeof UI.renderRecentWorkspaces === "function") UI.renderRecentWorkspaces();
+    const reqSeq = ++overviewReqSeq;
     try {
       const info = await API.getWorkspaceGitInfo();
+      if (reqSeq !== overviewReqSeq) return;
       const wsRoot = (info && info.workspace_root) || state.workspaceRoot || "";
       if (ovName) {
         ovName.textContent =
           typeof UI.workspaceBasename === "function" ? UI.workspaceBasename(wsRoot) : wsRoot || "当前工作区";
       }
-      if (ovPath) ovPath.textContent = wsRoot || "—";
+      if (ovPath) ovPath.textContent = wsRoot || "暂无";
       if (info && info.is_git) {
-        if (branchEl) branchEl.textContent = info.branch || "detached";
-        if (headEl) headEl.textContent = info.head_sha || "—";
+        if (branchEl) branchEl.textContent = info.branch || "游离提交";
+        if (headEl) headEl.textContent = info.head_sha || "暂无";
         if (dirtyEl) {
           const total = Number(info.changed_count || 0);
           const staged = Number(info.staged_count || 0);
@@ -1241,6 +1433,20 @@
         }
       }
     } catch (err) {
+      if (reqSeq !== overviewReqSeq) return;
+      const wsRoot = state.workspaceRoot || "";
+      if (ovName) {
+        ovName.textContent = wsRoot
+          ? typeof UI.workspaceBasename === "function"
+            ? UI.workspaceBasename(wsRoot)
+            : wsRoot
+          : "当前工作区";
+      }
+      if (ovPath) ovPath.textContent = wsRoot || "—";
+      if (branchEl) branchEl.textContent = "—";
+      if (headEl) headEl.textContent = "—";
+      if (dirtyEl) dirtyEl.textContent = "—";
+      if (wtCountEl) wtCountEl.textContent = "—";
       if (wtList) {
         wtList.replaceChildren(el("div", { className: "empty-hint", text: `读取 Git 状态失败：${err.message}` }));
       }
@@ -1257,8 +1463,37 @@
     const filesRefresh = $("btn-companion-files-refresh");
     if (filesRefresh) {
       filesRefresh.addEventListener("click", () => {
+        treeCacheEpoch += 1;
         dirTreeCache.clear();
-        refreshCompanionFiles();
+        const bucket = getSessionTabsBucket();
+        for (const tab of bucket.tabs) {
+          tab.loadSeq = Number(tab.loadSeq || 0) + 1;
+          tab.loading = false;
+          tab.loaded = false;
+          tab.isError = false;
+        }
+        const activeTab = bucket.tabs.find((t) => t.key === bucket.activeKey);
+        if (activeTab) {
+          if (activeTab.kind === "file") {
+            const savedLine = activeTab.line;
+            openFileTab(activeTab.path, {
+              kind: "file",
+              literal: true,
+              forceReload: true,
+            });
+            if (savedLine) {
+              activeTab.line = savedLine;
+            }
+          } else {
+            showFilePreview(activeTab.title, "正在读取…", activeTab.path, {
+              isDiff: activeTab.isDiff,
+              line: activeTab.line || 0,
+              isError: true,
+            });
+            loadTabContent(activeTab);
+          }
+        }
+        refreshCompanionFiles(undefined, { reloadExpanded: true });
       });
     }
     const filesReview = $("btn-companion-files-review");

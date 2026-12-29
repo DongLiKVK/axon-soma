@@ -9,6 +9,7 @@
   let popoverOpen = false;
   let compactInFlight = false;
   let outsideBound = false;
+  let meterReqSeq = 0;
 
   function getState() {
     return UI.state || {};
@@ -99,6 +100,7 @@
   }
 
   function renderPopoverContent(pop, breakdown) {
+    const hasData = Boolean(breakdown);
     const data = breakdown || {
       context_window_tokens: 128000,
       used_tokens: 0,
@@ -119,7 +121,9 @@
       makeNode(
         "span",
         "cm-pop-total mono",
-        `${formatTokens(data.used_tokens)} / ${formatTokens(win)} (${pct.toFixed(1)}%)`
+        hasData
+          ? `${formatTokens(data.used_tokens)} / ${formatTokens(win)} (${pct.toFixed(1)}%)`
+          : "不可用"
       )
     );
 
@@ -173,7 +177,7 @@
 
   async function handleCompactNow(btn) {
     if (compactInFlight) return;
-    const sid = latestSessionId || getState().activeSessionId;
+    const sid = getState().activeSessionId || latestSessionId;
     if (!sid || !API || typeof API.compactSession !== "function") {
       toast("当前无活动会话，无法压缩", true);
       return;
@@ -240,6 +244,10 @@
       pop.classList.remove("is-hidden");
       positionPopover(pill, pop);
       pill.setAttribute("aria-expanded", "true");
+      const sid = getState().activeSessionId || latestSessionId;
+      if (sid) {
+        void refreshContextMeter(sid);
+      }
     });
 
     bindGlobalDismiss();
@@ -275,19 +283,48 @@
     return pill;
   }
 
+  function clearContextMeter() {
+    latestBreakdown = null;
+    const pill = document.getElementById("context-meter-pill");
+    if (pill) {
+      pill.style.setProperty("--cm-pct", "0%");
+      pill.classList.remove("is-warn", "is-danger");
+      pill.title = "上下文占用不可用";
+    }
+    const label = document.getElementById("context-meter-label");
+    if (label) {
+      label.textContent = "—";
+    }
+    const pop = document.getElementById("context-meter-popover");
+    if (pop && popoverOpen) {
+      renderPopoverContent(pop, null);
+      if (pill) positionPopover(pill, pop);
+    }
+  }
+
   async function refreshContextMeter(sessionId) {
+    const reqSeq = ++meterReqSeq;
     const st = getState();
     const sid = sessionId || st.activeSessionId;
     if (!sid || !API || typeof API.getContextMeter !== "function") {
+      latestSessionId = null;
+      clearContextMeter();
       return null;
     }
-    latestSessionId = sid;
     try {
       const breakdown = await API.getContextMeter(sid);
-      if (st.activeSessionId && st.activeSessionId !== sid) return null;
+      if (reqSeq !== meterReqSeq || sid !== getState().activeSessionId) {
+        return null;
+      }
+      latestSessionId = sid;
       renderContextMeter(breakdown);
       return breakdown;
     } catch {
+      if (reqSeq !== meterReqSeq || sid !== getState().activeSessionId) {
+        return null;
+      }
+      latestSessionId = null;
+      clearContextMeter();
       return null;
     }
   }

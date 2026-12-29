@@ -1,6 +1,7 @@
 #[cfg(windows)]
 pub(super) const WINDOWS_ICON_WATCHER_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 $icoPath = $env:SOMA_ICON_PATH
 $smallIcoPath = $env:SOMA_SMALL_ICON_PATH
 if ([string]::IsNullOrWhiteSpace($smallIcoPath) -or -not (Test-Path -LiteralPath $smallIcoPath)) { $smallIcoPath = $icoPath }
@@ -141,9 +142,9 @@ public static class SomaWinIcon {
         return res;
     }
 
-    public static void SetIcon(IntPtr hWnd, int kind, IntPtr hIcon) {
+    public static bool SetIcon(IntPtr hWnd, int kind, IntPtr hIcon) {
         IntPtr res;
-        SendMessageTimeoutW(hWnd, 0x0080, new IntPtr(kind), hIcon, 2, 1000, out res);
+        return SendMessageTimeoutW(hWnd, 0x0080, new IntPtr(kind), hIcon, 2, 1000, out res) != IntPtr.Zero;
     }
 }
 "@ | Out-Null
@@ -163,19 +164,62 @@ function Normalize-PathToken([string]$s) {
 
 $profileNeedle = Normalize-PathToken $profileDir
 
+function Test-CommandLineProfileMatch([string]$commandLine, [string]$needle) {
+    if ([string]::IsNullOrEmpty($commandLine) -or [string]::IsNullOrEmpty($needle)) { return $false }
+    $normalized = $commandLine.Replace('/', '\').ToLowerInvariant()
+    $flag = '--user-data-dir='
+    $searchFrom = 0
+    while ($searchFrom -lt $normalized.Length) {
+        $idx = $normalized.IndexOf($flag, $searchFrom, [System.StringComparison]::Ordinal)
+        if ($idx -lt 0) { return $false }
+        $outerQuoted = $false
+        if ($idx -gt 0) {
+            $prev = $normalized[$idx - 1]
+            if ($prev -eq '"') {
+                $outerQuoted = $true
+            } elseif (-not [char]::IsWhiteSpace($prev)) {
+                $searchFrom = $idx + $flag.Length
+                continue
+            }
+        }
+        $valStart = $idx + $flag.Length
+        $quoted = $outerQuoted
+        if (-not $quoted -and $valStart -lt $normalized.Length -and $normalized[$valStart] -eq '"') {
+            $quoted = $true
+            $valStart++
+        }
+        $valEnd = $valStart
+        if ($quoted) {
+            $close = $normalized.IndexOf('"', $valStart)
+            $valEnd = if ($close -ge 0) { $close } else { $normalized.Length }
+        } else {
+            while ($valEnd -lt $normalized.Length -and -not [char]::IsWhiteSpace($normalized[$valEnd]) -and $normalized[$valEnd] -ne '"') {
+                $valEnd++
+            }
+        }
+        $candidate = $normalized.Substring($valStart, $valEnd - $valStart).TrimEnd('\')
+        if ($candidate -eq $needle) {
+            if ($valEnd -ge $normalized.Length) { return $true }
+            $next = $normalized[$valEnd]
+            if ([char]::IsWhiteSpace($next) -or $next -eq '"') { return $true }
+        }
+        $searchFrom = $valEnd + 1
+    }
+    return $false
+}
+
 function Get-TargetPids {
     $set = New-Object 'System.Collections.Generic.HashSet[uint32]'
     if ($childPid -gt 0) { [void]$set.Add([uint32]$childPid) }
     if ($profileNeedle.Length -gt 0) {
         $procs = Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction SilentlyContinue
         foreach ($p in $procs) {
-            $cmd = Normalize-PathToken $p.CommandLine
-            if ($cmd.Contains("--user-data-dir=$profileNeedle")) {
+            if (Test-CommandLineProfileMatch $p.CommandLine $profileNeedle) {
                 [void]$set.Add([uint32]$p.ProcessId)
             }
         }
     }
-    return $set
+    return ,$set
 }
 
 $iconCache = @{}
@@ -199,12 +243,22 @@ function Apply-Icons([IntPtr]$hwnd) {
     [void][SomaWinIcon]::ApplyAppUserModelId($hwnd, $appUserModelId)
     $dpi = [SomaWinIcon]::SafeDpi($hwnd)
     $icons = Get-DpiIcons $dpi
-    if ($icons.Big -ne [IntPtr]::Zero) { [SomaWinIcon]::SetIcon($hwnd, 1, $icons.Big) }
-    if ($icons.Small -ne [IntPtr]::Zero) { [SomaWinIcon]::SetIcon($hwnd, 0, $icons.Small) }
-    $windowState[$hwnd] = @{
-        Dpi = $dpi
-        Big = [SomaWinIcon]::GetIcon($hwnd, 1)
-        Small = [SomaWinIcon]::GetIcon($hwnd, 0)
+    $bigOk = $true
+    $smallOk = $true
+    if ($icons.Big -ne [IntPtr]::Zero) {
+        $bigOk = [SomaWinIcon]::SetIcon($hwnd, 1, $icons.Big)
+    }
+    if ($icons.Small -ne [IntPtr]::Zero) {
+        $smallOk = [SomaWinIcon]::SetIcon($hwnd, 0, $icons.Small)
+    }
+    if ($bigOk -and $smallOk) {
+        $windowState[$hwnd] = @{
+            Dpi = $dpi
+            Big = [SomaWinIcon]::GetIcon($hwnd, 1)
+            Small = [SomaWinIcon]::GetIcon($hwnd, 0)
+        }
+    } else {
+        $windowState.Remove($hwnd)
     }
 }
 
@@ -223,6 +277,7 @@ try {
     if ($matched.Count -eq 0) { exit 0 }
 
     $watchStart = Get-Date
+    $tick = 0
     while ($true) {
         $alive = New-Object 'System.Collections.Generic.List[IntPtr]'
         foreach ($w in @($matched)) {
@@ -233,9 +288,23 @@ try {
                 $windowState.Remove($w)
             }
         }
+        $newlyMatched = New-Object 'System.Collections.Generic.HashSet[IntPtr]'
+        $tick++
+        if ($alive.Count -eq 0 -or ($tick % 4) -eq 0) {
+            $pids = Get-TargetPids
+            $wins = [SomaWinIcon]::FindAppWindows($pids)
+            foreach ($w in $wins) {
+                if ($matched.Add($w)) {
+                    $alive.Add($w)
+                    [void]$newlyMatched.Add($w)
+                    Apply-Icons $w
+                }
+            }
+        }
         if ($alive.Count -eq 0) { break }
 
         foreach ($w in $alive) {
+            if ($newlyMatched.Contains($w)) { continue }
             $dpi = [SomaWinIcon]::SafeDpi($w)
             $st = $windowState[$w]
             $curBig = [SomaWinIcon]::GetIcon($w, 1)

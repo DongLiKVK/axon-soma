@@ -8,8 +8,56 @@
   const MAX_CARD_ITEMS = 8;
   const MAX_SETTINGS_FIELDS = 16;
 
-  let lastSlotEpoch = null;
-  let renderedOnce = false;
+  const HOST_IDS = ["composer-ext-slots", "companion-ext-slots", "settings-ext-slots"];
+
+  function clearHostEpochs() {
+    for (const id of HOST_IDS) {
+      const host = byId(id);
+      if (host && host.dataset) {
+        delete host.dataset.renderedEpoch;
+      }
+    }
+  }
+
+  function encodeIdPart(raw) {
+    const str = String(raw || "");
+    let out = "";
+    for (const ch of str) {
+      const code = ch.codePointAt(0);
+      if (
+        (code >= 0x30 && code <= 0x39) ||
+        (code >= 0x41 && code <= 0x5a) ||
+        (code >= 0x61 && code <= 0x7a)
+      ) {
+        out += ch;
+      } else {
+        out += `_${code.toString(16)}_`;
+      }
+    }
+    return out;
+  }
+
+  function makeSettingDomId(extId, slotId, key) {
+    return `ext-setting-${encodeIdPart(extId)}--${encodeIdPart(slotId)}--${encodeIdPart(key)}`;
+  }
+
+  function hasProtectedTextInput(host) {
+    if (!host) return false;
+    const active = document.activeElement;
+    if (
+      active &&
+      host.contains(active) &&
+      active.tagName === "INPUT" &&
+      active.type === "text"
+    ) {
+      return true;
+    }
+    const inputs = host.querySelectorAll('input[type="text"]');
+    for (const inp of inputs) {
+      if (inp.dataset && inp.dataset.dirty === "true") return true;
+    }
+    return false;
+  }
 
   function makeNode(tag, attrs, children) {
     if (typeof el === "function") return el(tag, attrs, children);
@@ -72,8 +120,7 @@
       }
     }
     if (changed) {
-      renderedOnce = false;
-      lastSlotEpoch = null;
+      clearHostEpochs();
     }
   }
 
@@ -161,9 +208,9 @@
     return card;
   }
 
-  function renderSettingControl(extId, field, stored) {
+  function renderSettingControl(extId, slotId, field, stored) {
     const key = String(field.key || "");
-    const domId = `ext-setting-${extId}-${key}`.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const domId = makeSettingDomId(extId, slotId, key);
     const hasStored = Object.prototype.hasOwnProperty.call(stored, key);
     const current = hasStored ? stored[key] : field.default_value;
 
@@ -204,7 +251,11 @@
       className: "ext-slot-input",
     });
     input.value = current !== undefined && current !== null ? String(current) : "";
+    input.addEventListener("input", () => {
+      input.dataset.dirty = "true";
+    });
     input.addEventListener("change", () => {
+      delete input.dataset.dirty;
       writeExtSetting(extId, key, input.value);
     });
     return makeNode("div", { className: "ext-slot-field" }, [
@@ -216,9 +267,10 @@
   function renderSettingsSlot(entry) {
     const extId = String(entry.extension_id || "");
     const slot = entry.slot || {};
+    const slotId = String(slot.id || "");
     const stored = readExtSettings(extId);
     const children = [
-      makeNode("div", { className: "ext-slot-section-title", text: slot.title || slot.id || "" }),
+      makeNode("div", { className: "ext-slot-section-title", text: slot.title || slotId || "" }),
       makeNode("div", {
         className: "ext-slot-card-source mono",
         text: `${entry.extension_name || extId}`,
@@ -230,11 +282,11 @@
     const fields = Array.isArray(slot.fields) ? slot.fields.slice(0, MAX_SETTINGS_FIELDS) : [];
     for (const field of fields) {
       if (!field || !field.key) continue;
-      children.push(renderSettingControl(extId, field, stored));
+      children.push(renderSettingControl(extId, slotId, field, stored));
     }
     const section = makeNode("section", { className: "ext-slot-section" }, children);
     section.dataset.extId = extId;
-    section.dataset.slotId = String(slot.id || "");
+    section.dataset.slotId = slotId;
     return section;
   }
 
@@ -245,8 +297,17 @@
     if (!composerHost && !companionHost && !settingsHost) return;
 
     const epoch =
-      overview && typeof overview.slot_epoch === "number" ? overview.slot_epoch : null;
-    if (renderedOnce && epoch !== null && epoch === lastSlotEpoch) {
+      overview && typeof overview.slot_epoch === "number" ? String(overview.slot_epoch) : null;
+    const needsRender = (host) => {
+      if (!host) return false;
+      if (epoch === null) return true;
+      return host.dataset.renderedEpoch !== epoch;
+    };
+
+    const doComposer = needsRender(composerHost);
+    const doCompanion = needsRender(companionHost);
+    const doSettings = needsRender(settingsHost);
+    if (!doComposer && !doCompanion && !doSettings) {
       return;
     }
 
@@ -259,22 +320,30 @@
     for (const entry of slots) {
       if (!entry || !entry.slot) continue;
       const target = entry.slot.target;
-      if (target === "composer.action") composerNodes.push(renderComposerSlot(entry));
-      else if (target === "companion.card") companionNodes.push(renderCompanionCardSlot(entry));
-      else if (target === "settings.section") settingsNodes.push(renderSettingsSlot(entry));
+      if (target === "composer.action" && doComposer) composerNodes.push(renderComposerSlot(entry));
+      else if (target === "companion.card" && doCompanion) companionNodes.push(renderCompanionCardSlot(entry));
+      else if (target === "settings.section" && doSettings) settingsNodes.push(renderSettingsSlot(entry));
     }
 
-    if (composerHost) composerHost.replaceChildren(...composerNodes);
-    if (companionHost) companionHost.replaceChildren(...companionNodes);
-    if (settingsHost) settingsHost.replaceChildren(...settingsNodes);
-
-    lastSlotEpoch = epoch;
-    renderedOnce = true;
+    if (doComposer && composerHost) {
+      composerHost.replaceChildren(...composerNodes);
+      if (epoch !== null) composerHost.dataset.renderedEpoch = epoch;
+      else delete composerHost.dataset.renderedEpoch;
+    }
+    if (doCompanion && companionHost) {
+      companionHost.replaceChildren(...companionNodes);
+      if (epoch !== null) companionHost.dataset.renderedEpoch = epoch;
+      else delete companionHost.dataset.renderedEpoch;
+    }
+    if (doSettings && settingsHost && !hasProtectedTextInput(settingsHost)) {
+      settingsHost.replaceChildren(...settingsNodes);
+      if (epoch !== null) settingsHost.dataset.renderedEpoch = epoch;
+      else delete settingsHost.dataset.renderedEpoch;
+    }
   }
 
   function initExtensionSlots() {
-    lastSlotEpoch = null;
-    renderedOnce = false;
+    clearHostEpochs();
   }
 
   Object.assign(UI, {

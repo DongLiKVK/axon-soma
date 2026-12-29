@@ -3,47 +3,17 @@
 
   const UI = (window.SomaUI = window.SomaUI || {});
   const ALLOWED_PROFILES = ["light", "balanced", "full"];
-  const PROFILE_LABELS = {
-    light: "轻载 (light)",
-    balanced: "均衡 (balanced)",
-    full: "全速 (full)",
-  };
+  const PROFILE_LABELS = { light: "轻载", balanced: "均衡", full: "全速" };
 
   let mounted = false;
   let estopArmed = false;
+  let profileReqSeq = 0;
 
-  function makeEl(tag, attrs, children) {
-    const node = document.createElement(tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v === null || v === undefined) continue;
-        if (k === "className") node.className = v;
-        else if (k === "text") node.textContent = String(v);
-        else if (k.startsWith("data-") || k.startsWith("aria-") || k === "role") {
-          node.setAttribute(k, String(v));
-        } else {
-          node[k] = v;
-        }
-      }
-    }
-    if (children) {
-      for (const child of children) {
-        if (child === null || child === undefined) continue;
-        node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
-      }
-    }
-    return node;
-  }
-
-  function byId(id) {
-    return document.getElementById(id);
-  }
-
-  function notify(msg, isError) {
-    if (typeof UI.showToast === "function") {
-      UI.showToast(msg, Boolean(isError));
-    }
-  }
+  const makeEl = (tag, attrs, children) => UI.el(tag, attrs, children);
+  const byId = (id) => document.getElementById(id);
+  const notify = (msg, isError) => {
+    if (typeof UI.showToast === "function") UI.showToast(msg, Boolean(isError));
+  };
 
   async function requestV022(method, path, body) {
     const opts = { method, headers: { Accept: "application/json" } };
@@ -72,17 +42,14 @@
     return data;
   }
 
-  function formatCacheHit(pct) {
-    if (typeof pct !== "number" || Number.isNaN(pct)) return "—";
-    return `${pct.toFixed(1)}%`;
-  }
-
-  function formatLatency(avg, p95) {
-    if (typeof avg !== "number" && typeof p95 !== "number") return "—";
-    const avgStr = typeof avg === "number" ? `${avg}ms` : "—";
-    const p95Str = typeof p95 === "number" ? `${p95}ms` : "—";
-    return `${avgStr} / ${p95Str}`;
-  }
+  const formatCacheHit = (pct) => (typeof pct === "number" && !Number.isNaN(pct) ? `${pct.toFixed(1)}%` : "暂无");
+  const formatLatency = (avg) => (typeof avg === "number" ? `${avg}ms` : "暂无");
+  const formatCompactTok = (n) => {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+    return v >= 10_000 ? `${(v / 1_000).toFixed(1)}k` : String(Math.round(v));
+  };
 
   function setProfileButtonsState(activeMode) {
     document.querySelectorAll("[data-v022-profile]").forEach((btn) => {
@@ -105,27 +72,41 @@
 
   function renderUsageSummary(data) {
     const callsEl = byId("v022-usage-calls");
+    const errBadge = byId("v022-usage-err-badge");
     const tokensEl = byId("v022-usage-tokens");
     const cacheEl = byId("v022-usage-cache-hit");
     const latEl = byId("v022-usage-latency");
+    const p95Badge = byId("v022-usage-p95-badge");
     const statusEl = byId("v022-usage-status");
-    if (!data) {
+    if (!data || typeof data !== "object" || !Object.keys(data).length) {
       if (callsEl) callsEl.textContent = "0";
+      if (errBadge) errBadge.classList.add("is-hidden");
       if (tokensEl) tokensEl.textContent = "0";
-      if (cacheEl) cacheEl.textContent = "—";
-      if (latEl) latEl.textContent = "—";
+      if (cacheEl) cacheEl.textContent = "暂无";
+      if (latEl) latEl.textContent = "暂无";
+      if (p95Badge) p95Badge.classList.add("is-hidden");
+      if (statusEl) statusEl.textContent = "暂无用量数据。";
       return;
     }
-    if (callsEl) {
-      callsEl.textContent = `${data.calls ?? 0} (ok:${data.completed ?? 0} err:${data.failed ?? 0})`;
+    const failedCount = Number(data.failed || 0);
+    if (callsEl) callsEl.textContent = formatCompactTok(data.calls ?? 0);
+    if (errBadge) {
+      errBadge.textContent = `${failedCount} 异常`;
+      errBadge.classList.toggle("is-hidden", failedCount <= 0);
     }
-    if (tokensEl) {
-      tokensEl.textContent = `${data.totalTokens ?? 0} (in:${data.promptTokens ?? 0} out:${data.completionTokens ?? 0})`;
-    }
+    if (tokensEl) tokensEl.textContent = formatCompactTok(data.totalTokens ?? 0);
     if (cacheEl) cacheEl.textContent = formatCacheHit(data.cacheHitRatePct);
     if (latEl) latEl.textContent = formatLatency(data.avgLatencyMs, data.p95LatencyMs);
+    if (p95Badge) {
+      if (typeof data.p95LatencyMs === "number") {
+        p95Badge.textContent = `P95 ${data.p95LatencyMs}ms`;
+        p95Badge.classList.remove("is-hidden");
+      } else {
+        p95Badge.classList.add("is-hidden");
+      }
+    }
     if (statusEl) {
-      statusEl.textContent = "已从 :4771 同步全局逐调用用量摘要。";
+      statusEl.textContent = "已同步全局调用摘要。";
     }
   }
 
@@ -135,22 +116,22 @@
     if (!snap || !snap.profile) {
       if (badge) {
         badge.className = "badge badge-subtle";
-        badge.textContent = "offline";
+        badge.textContent = "离线";
       }
-      if (slotsEl) slotsEl.textContent = "算力池离线，无法读取当前档位。";
+      if (slotsEl) slotsEl.textContent = "连接后显示当前档位并发上限。";
       setProfileButtonsState(null);
       return;
     }
     const mode = String(snap.profile);
     if (badge) {
       badge.className = mode === "full" ? "badge badge-emerald" : mode === "balanced" ? "badge badge-cyan" : "badge badge-amber";
-      badge.textContent = mode;
+      badge.textContent = PROFILE_LABELS[mode] || mode;
     }
     setProfileButtonsState(mode);
     if (slotsEl) {
       const cfg = snap.configuredSlots || {};
       const run = snap.runnableConcurrency || {};
-      slotsEl.textContent = `并发上限: global ${run.global ?? 0}/${cfg.global ?? 0} · writer ${run.writer ?? 0}/${cfg.writer ?? 0} · cli ${run.cli ?? 0}/${cfg.cli ?? 0}`;
+      slotsEl.textContent = `并发上限：全局 ${run.global ?? 0}/${cfg.global ?? 0} · 写入 ${run.writer ?? 0}/${cfg.writer ?? 0}`;
     }
   }
 
@@ -158,8 +139,13 @@
     const pathEl = byId("v022-lineage-path");
     const badgeEl = byId("v022-lineage-badge");
     const noteEl = byId("v022-lineage-note");
-    if (!info) return;
-    if (pathEl) pathEl.textContent = info.jsonlPath || "—";
+    if (!info) {
+      if (pathEl) pathEl.textContent = "暂无";
+      if (badgeEl) { badgeEl.className = "badge badge-subtle"; badgeEl.textContent = "离线"; }
+      if (noteEl) noteEl.textContent = "无法读取故障记录状态。";
+      return;
+    }
+    if (pathEl) pathEl.textContent = info.jsonlPath || "暂无";
     if (badgeEl) {
       badgeEl.className = info.exists ? "badge badge-emerald" : "badge badge-subtle";
       badgeEl.textContent = info.exists ? `${info.recordCount ?? 0} 条` : "待创建";
@@ -174,9 +160,10 @@
       notify(`非法资源档位: ${mode}`, true);
       return;
     }
+    const seq = ++profileReqSeq;
     try {
       const snap = await requestV022("POST", "/desktop/v022/resource-profile", { profile: mode });
-      renderResourceProfile(snap);
+      if (seq === profileReqSeq) renderResourceProfile(snap);
       notify(`已切换资源档位至 ${PROFILE_LABELS[mode] || mode}`);
     } catch (err) {
       notify(`切换资源档位失败: ${err.message}`, true);
@@ -186,12 +173,14 @@
   async function executeEmergencyStop() {
     const receiptBox = byId("v022-estop-receipt");
     const confirmBtn = byId("btn-v022-estop-confirm");
+    const cancelBtn = byId("btn-v022-estop-cancel");
     const runIdInput = byId("v022-estop-run-id");
     const runId = runIdInput ? runIdInput.value.trim() : "";
     const payload = { confirmed: true };
     if (runId) payload.runId = runId;
 
     if (confirmBtn) confirmBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
     try {
       const receipt = await requestV022("POST", "/desktop/v022/emergency-stop", payload);
       if (receiptBox) {
@@ -212,6 +201,7 @@
       notify(`独立强停未完成: ${err.message}`, true);
     } finally {
       if (confirmBtn) confirmBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
     }
   }
 
@@ -232,12 +222,15 @@
 
     const usageCard = makeEl("div", { className: "inspector-card", id: "v022-usage-card" }, [
       makeEl("div", { className: "card-head-inline" }, [
-        makeEl("h3", { text: "v0.2.2 全局用量摘要" }),
+        makeEl("h3", { text: "全局用量" }),
         refreshBtn,
       ]),
       makeEl("div", { className: "engine-grid" }, [
         makeEl("div", { className: "metric-card" }, [
-          makeEl("span", { className: "metric-label", text: "调用总数" }),
+          makeEl("div", { className: "metric-head" }, [
+            makeEl("span", { className: "metric-label", text: "调用总数" }),
+            makeEl("span", { className: "badge badge-rose is-hidden", id: "v022-usage-err-badge", text: "0 异常" }),
+          ]),
           makeEl("span", { className: "metric-value mono", id: "v022-usage-calls", text: "0" }),
         ]),
         makeEl("div", { className: "metric-card" }, [
@@ -246,17 +239,20 @@
         ]),
         makeEl("div", { className: "metric-card" }, [
           makeEl("span", { className: "metric-label", text: "缓存命中率" }),
-          makeEl("span", { className: "metric-value mono", id: "v022-usage-cache-hit", text: "—" }),
+          makeEl("span", { className: "metric-value mono", id: "v022-usage-cache-hit", text: "暂无" }),
         ]),
         makeEl("div", { className: "metric-card" }, [
-          makeEl("span", { className: "metric-label", text: "延迟 (avg / p95)" }),
-          makeEl("span", { className: "metric-value mono", id: "v022-usage-latency", text: "—" }),
+          makeEl("div", { className: "metric-head" }, [
+            makeEl("span", { className: "metric-label", text: "平均延迟" }),
+            makeEl("span", { className: "badge badge-subtle is-hidden", id: "v022-usage-p95-badge", text: "" }),
+          ]),
+          makeEl("span", { className: "metric-value mono", id: "v022-usage-latency", text: "暂无" }),
         ]),
       ]),
       makeEl("div", {
         className: "empty-hint",
         id: "v022-usage-status",
-        text: "等待拉取 :4771 用量摘要。",
+        text: "连接后同步。",
       }),
     ]);
 
@@ -274,14 +270,14 @@
 
     const profileCard = makeEl("div", { className: "inspector-card", id: "v022-profile-card" }, [
       makeEl("div", { className: "card-head-inline" }, [
-        makeEl("h3", { text: "三档资源模式" }),
-        makeEl("span", { className: "badge badge-subtle", id: "v022-profile-current", text: "offline" }),
+        makeEl("h3", { text: "资源档位" }),
+        makeEl("span", { className: "badge badge-subtle", id: "v022-profile-current", text: "离线" }),
       ]),
-      makeEl("div", { className: "form-actions" }, profileBtns),
+      makeEl("div", { className: "seg-profile-group" }, profileBtns),
       makeEl("div", {
-        className: "empty-hint mono",
+        className: "empty-hint",
         id: "v022-profile-slots",
-        text: "尚未连接 :4771 资源档位接口。",
+        text: "连接后显示并发上限。",
       }),
     ]);
 
@@ -289,7 +285,7 @@
       type: "button",
       id: "btn-v022-estop-arm",
       className: "btn btn-secondary btn-xs full-width",
-      text: "独立强停 (需二次确认)",
+      text: "发起紧急停止（需确认）",
     });
     armBtn.addEventListener("click", () => setEstopArmed(true));
 
@@ -311,20 +307,20 @@
 
     const estopCard = makeEl("div", { className: "inspector-card", id: "v022-estop-card" }, [
       makeEl("div", { className: "card-head-inline" }, [
-        makeEl("h3", { text: "独立强停 (Emergency Stop)" }),
-        makeEl("span", { className: "badge badge-amber", text: "守护进程无关" }),
+        makeEl("h3", { text: "紧急停止" }),
+        makeEl("span", { className: "badge badge-amber", text: "独立控制" }),
       ]),
       makeEl("div", {
         className: "honesty-note",
-        text: "直接调用独立 CLI 终止托管进程组；必须经过显式二次确认。",
+        text: "直接终止托管进程组，需二次确认。",
       }),
       armBtn,
       makeEl("div", { className: "is-hidden", id: "v022-estop-confirm-bar" }, [
         makeEl("input", {
           type: "text",
           id: "v022-estop-run-id",
-          placeholder: "可选 runId（留空表示强停全部）",
-          "aria-label": "Emergency stop runId",
+          placeholder: "可选任务 ID（留空表示强停全部）",
+          "aria-label": "紧急停止任务 ID",
         }),
         makeEl("div", { className: "form-actions" }, [cancelBtn, confirmBtn]),
       ]),
@@ -337,10 +333,10 @@
 
     const lineageCard = makeEl("div", { className: "inspector-card", id: "v022-lineage-card" }, [
       makeEl("div", { className: "card-head-inline" }, [
-        makeEl("h3", { text: "故障谱系 JSONL 回灌" }),
+        makeEl("h3", { text: "故障记录" }),
         makeEl("span", { className: "badge badge-subtle", id: "v022-lineage-badge", text: "待加载" }),
       ]),
-      makeEl("div", { className: "mono ext-desc", id: "v022-lineage-path", text: "—" }),
+      makeEl("div", { className: "mono ext-desc", id: "v022-lineage-path", text: "暂无" }),
       makeEl("div", {
         className: "honesty-note",
         id: "v022-lineage-note",
@@ -353,31 +349,25 @@
 
   async function refreshPoolV022Panel() {
     mountPoolV022Panel();
-    const [usageRes, profileRes, lineageRes] = await Promise.allSettled([
-      requestV022("GET", "/desktop/v022/usage-summary"),
-      requestV022("GET", "/desktop/v022/resource-profile"),
-      requestV022("GET", "/desktop/v022/failure-lineage"),
-    ]);
-
-    if (usageRes.status === "fulfilled") {
-      renderUsageSummary(usageRes.value);
-    } else {
-      renderUsageSummary(null);
-      const statusEl = byId("v022-usage-status");
-      if (statusEl) {
-        statusEl.textContent = `离线/未就绪: ${usageRes.reason ? usageRes.reason.message : "unknown"}`;
-      }
-    }
-
-    if (profileRes.status === "fulfilled") {
-      renderResourceProfile(profileRes.value);
-    } else {
-      renderResourceProfile(null);
-    }
-
-    if (lineageRes.status === "fulfilled") {
-      renderFailureLineage(lineageRes.value);
-    }
+    const pSeq = ++profileReqSeq;
+    const online = !(UI.state && UI.state.engineAvailable === false);
+    const usageJob = online
+      ? requestV022("GET", "/desktop/v022/usage-summary").then(renderUsageSummary, (err) => {
+          renderUsageSummary(null);
+          const s = byId("v022-usage-status"); if (s) s.textContent = `离线/未就绪: ${err ? err.message : "unknown"}`;
+        })
+      : (renderUsageSummary(null), ((s) => s && (s.textContent = "单机模式，连接算力池后自动同步。"))(byId("v022-usage-status")));
+    const profileJob = online
+      ? requestV022("GET", "/desktop/v022/resource-profile").then(
+          (snap) => pSeq === profileReqSeq && renderResourceProfile(snap),
+          () => pSeq === profileReqSeq && renderResourceProfile(null)
+        )
+      : renderResourceProfile(null);
+    const lineageJob = requestV022("GET", "/desktop/v022/failure-lineage").then(renderFailureLineage, (err) => {
+      renderFailureLineage(null);
+      const n = byId("v022-lineage-note"); if (n) n.textContent = `读取失败: ${err ? err.message : "unknown"}`;
+    });
+    await Promise.allSettled([usageJob, profileJob, lineageJob]);
   }
 
   Object.assign(UI, {

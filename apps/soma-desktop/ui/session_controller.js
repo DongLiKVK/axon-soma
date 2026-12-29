@@ -2,9 +2,15 @@
   "use strict";
 
   const UI = (window.SomaUI = window.SomaUI || {});
+  let sessionListReqSeq = 0;
+  let draftOwnerSessionId = null;
+  let workspaceSyncSeq = 0;
 
   async function refreshSessions() {
-    UI.state.sessions = await UI.API.listSessions();
+    const reqSeq = ++sessionListReqSeq;
+    const list = await UI.API.listSessions();
+    if (reqSeq !== sessionListReqSeq) return;
+    UI.state.sessions = list;
     UI.renderSessions();
   }
 
@@ -18,12 +24,6 @@
       if (mySeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
       state.activeDetail = detail;
       UI.renderHeaderAndRibbon(detail);
-      if (!state.sseWasDisconnected && !state.turnRunning) {
-        const summarySeq = Number(detail && detail.summary && detail.summary.last_seq);
-        if (Number.isFinite(summarySeq) && summarySeq > (state.lastRenderedSeq || 0)) {
-          state.lastRenderedSeq = summarySeq;
-        }
-      }
     } catch (err) {
       if (mySeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
       UI.recordRuntimeError("refreshActiveDetail", err);
@@ -97,8 +97,27 @@
     const showToast = UI.showToast;
     const adoptSessionMode = Boolean(opts && opts.adoptSessionMode);
     const prevSessionId = state.activeSessionId;
-    if (prevSessionId && prevSessionId !== sessionId && typeof UI.saveSessionDraft === "function") {
-      UI.saveSessionDraft(prevSessionId);
+    const prevLastRenderedSeq = state.lastRenderedSeq;
+    if (draftOwnerSessionId === null && prevSessionId) {
+      draftOwnerSessionId = prevSessionId;
+    }
+    if (
+      draftOwnerSessionId &&
+      draftOwnerSessionId !== sessionId &&
+      typeof UI.saveSessionDraft === "function"
+    ) {
+      UI.saveSessionDraft(draftOwnerSessionId);
+    }
+    if (prevSessionId !== sessionId) {
+      if (typeof UI.restoreSessionDraft === "function") {
+        UI.restoreSessionDraft(sessionId);
+      } else {
+        const inputEl = $("studio-input");
+        if (inputEl) inputEl.value = "";
+      }
+      draftOwnerSessionId = sessionId;
+    } else if (!draftOwnerSessionId) {
+      draftOwnerSessionId = sessionId;
     }
     const prevTurnCount =
       state.activeDetail &&
@@ -133,6 +152,14 @@
       });
     } catch (err) {
       if (isStale()) return;
+      state.activeSessionId = prevSessionId;
+      state.lastRenderedSeq = prevLastRenderedSeq;
+      if (prevSessionId && prevSessionId !== sessionId) {
+        if (typeof UI.restoreSessionDraft === "function") {
+          UI.restoreSessionDraft(prevSessionId);
+        }
+        draftOwnerSessionId = prevSessionId;
+      }
       UI.recordRuntimeError("selectSession.attachClient", err, {
         toast: true,
         toastPrefix: "切换会话失败",
@@ -153,11 +180,45 @@
       typeof UI.normalizeWsPathKey === "function" &&
       UI.normalizeWsPathKey(sessionWs) !== UI.normalizeWsPathKey(state.workspaceRoot || "")
     ) {
+      const wsSyncSeq = ++workspaceSyncSeq;
       try {
         const synced = await API.setWorkspace(sessionWs);
-        if (!isStale() && synced && synced.workspace_root && typeof UI.onWorkspaceChanged === "function") {
-          UI.onWorkspaceChanged(synced.workspace_root, { skipSessionRefresh: true });
-          showToast(`已随会话切换工作区：${UI.workspaceBasename(synced.workspace_root)}`);
+        const syncedRoot =
+          synced && synced.workspace_root ? String(synced.workspace_root).trim() : "";
+        if (
+          !isStale() &&
+          wsSyncSeq === workspaceSyncSeq &&
+          syncedRoot &&
+          typeof UI.onWorkspaceChanged === "function"
+        ) {
+          UI.onWorkspaceChanged(syncedRoot, { skipSessionRefresh: true });
+          showToast(`已随会话切换工作区：${UI.workspaceBasename(syncedRoot)}`);
+        } else if (wsSyncSeq === workspaceSyncSeq && syncedRoot) {
+          const currentWs =
+            (state.activeDetail &&
+              state.activeDetail.summary &&
+              state.activeDetail.summary.workspace_root &&
+              String(state.activeDetail.summary.workspace_root).trim()) ||
+            state.workspaceRoot ||
+            "";
+          if (
+            currentWs &&
+            UI.normalizeWsPathKey(syncedRoot) !== UI.normalizeWsPathKey(currentWs)
+          ) {
+            const compensateSeq = ++workspaceSyncSeq;
+            API.setWorkspace(currentWs)
+              .then((restored) => {
+                if (
+                  compensateSeq === workspaceSyncSeq &&
+                  restored &&
+                  restored.workspace_root &&
+                  typeof UI.onWorkspaceChanged === "function"
+                ) {
+                  UI.onWorkspaceChanged(restored.workspace_root, { skipSessionRefresh: true });
+                }
+              })
+              .catch(() => {});
+          }
         }
       } catch {
         // Non-blocking: old session workspace might no longer exist on disk.
@@ -238,7 +299,11 @@
     ) {
       UI.applyViewMode(detail.summary.view_mode, true);
     }
-    await refreshSessions();
+    try {
+      await refreshSessions();
+    } catch {
+      // Non-blocking: transient list failure must not abort SSE connection and draft restoration.
+    }
     if (isStale()) return;
     if (
       prevSessionId &&
@@ -286,8 +351,9 @@
       });
     if (isStale()) return;
     UI.connectSse(sessionId);
-    if (typeof UI.restoreSessionDraft === "function") {
+    if (draftOwnerSessionId !== sessionId && typeof UI.restoreSessionDraft === "function") {
       UI.restoreSessionDraft(sessionId);
+      draftOwnerSessionId = sessionId;
     }
     if (typeof UI.renderQueueDock === "function") {
       UI.renderQueueDock();
@@ -441,15 +507,20 @@
       }
       return;
     }
+    const reqSessionId = state.activeSessionId;
+    const reqSelSeq = state.selectionSeq;
     try {
-      const summary = await UI.API.switchViewMode(state.activeSessionId, targetMode);
+      const summary = await UI.API.switchViewMode(reqSessionId, targetMode);
+      if (reqSelSeq !== state.selectionSeq || reqSessionId !== state.activeSessionId) return;
       UI.applyViewMode(summary.view_mode, false);
       if (summary.view_mode === "studio" || summary.view_mode === "geek_tui") {
         try { localStorage.setItem("soma.viewMode", summary.view_mode); } catch {}
       }
       await refreshSessions();
+      if (reqSelSeq !== state.selectionSeq || reqSessionId !== state.activeSessionId) return;
       showToast(`已切换至 ${summary.view_mode}`);
     } catch (err) {
+      if (reqSelSeq !== state.selectionSeq || reqSessionId !== state.activeSessionId) return;
       showToast(`切换失败: ${err.message}`, true);
     }
   }

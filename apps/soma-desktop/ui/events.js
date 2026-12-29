@@ -8,6 +8,18 @@
   const TURN_FAILURE_DEDUPE_MS = 4000;
   const sseCoalesceMap = new Map();
   let backfillInFlight = false;
+  let backfillSelSeq = null;
+  let backfillPending = null;
+
+  function cancelStreamingRaf(sc) {
+    if (sc && sc.rafId !== null && sc.rafId !== undefined) {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(sc.rafId);
+      }
+      sc.rafId = null;
+      sc.rafPending = false;
+    }
+  }
 
   const AI_FILE_TOOLS = new Set([
     "read_file",
@@ -166,15 +178,78 @@
   async function backfillSessionAfterReconnect(sessionId, expectedSeq) {
     const isStale = () =>
       expectedSeq !== state.selectionSeq || state.activeSessionId !== sessionId;
-    if (backfillInFlight || isStale()) return;
+    if (isStale()) return;
+    if (backfillInFlight) {
+      if (
+        !backfillPending ||
+        expectedSeq >= backfillPending.expectedSeq ||
+        backfillSelSeq !== expectedSeq
+      ) {
+        backfillPending = { sessionId, expectedSeq };
+      }
+      return;
+    }
     backfillInFlight = true;
+    backfillSelSeq = expectedSeq;
+    const sinceSeq = state.lastRenderedSeq || 0;
     try {
-      const page = await API.listSessionRecords(sessionId, { limit: 50 });
-      if (isStale()) return;
+      const BACKFILL_PAGE_LIMIT = 50;
+      const BACKFILL_MAX_PAGES = 10;
+      const BACKFILL_MAX_RECORDS = 500;
+      const collectedBySeq = new Map();
+      let oldestFetchedSeq = null;
 
-      const recs = page && Array.isArray(page.records) ? page.records : [];
-      const sinceSeq = state.lastRenderedSeq || 0;
-      const missed = recs
+      const addPageRecords = (pg) => {
+        const recs = pg && Array.isArray(pg.records) ? pg.records : [];
+        for (const rec of recs) {
+          const s = Number(rec && rec.seq);
+          if (Number.isFinite(s) && !collectedBySeq.has(s)) {
+            collectedBySeq.set(s, rec);
+          }
+        }
+        const o =
+          pg && pg.oldest_seq !== undefined && pg.oldest_seq !== null
+            ? Number(pg.oldest_seq)
+            : NaN;
+        if (Number.isFinite(o)) {
+          oldestFetchedSeq = oldestFetchedSeq === null ? o : Math.min(oldestFetchedSeq, o);
+        }
+      };
+
+      let page = await API.listSessionRecords(sessionId, { limit: BACKFILL_PAGE_LIMIT });
+      if (isStale()) return;
+      const firstPage = page;
+      let pagesFetched = 1;
+      addPageRecords(page);
+
+      while (
+        page &&
+        page.has_more &&
+        Number.isFinite(Number(page.oldest_seq)) &&
+        Number(page.oldest_seq) > sinceSeq + 1 &&
+        pagesFetched < BACKFILL_MAX_PAGES &&
+        collectedBySeq.size < BACKFILL_MAX_RECORDS
+      ) {
+        const nextBefore = Number(page.oldest_seq);
+        const nextPage = await API.listSessionRecords(sessionId, {
+          beforeSeq: nextBefore,
+          limit: BACKFILL_PAGE_LIMIT,
+        });
+        if (isStale()) return;
+        pagesFetched += 1;
+        const nextOldest =
+          nextPage && nextPage.oldest_seq !== undefined && nextPage.oldest_seq !== null
+            ? Number(nextPage.oldest_seq)
+            : NaN;
+        addPageRecords(nextPage);
+        if (!Number.isFinite(nextOldest) || nextOldest >= nextBefore) {
+          page = nextPage;
+          break;
+        }
+        page = nextPage;
+      }
+
+      const missed = Array.from(collectedBySeq.values())
         .filter((rec) => {
           const s = Number(rec && rec.seq);
           return Number.isFinite(s) && s > sinceSeq;
@@ -198,14 +273,18 @@
         advanceLastRenderedSeq(rec.seq);
       }
 
-      if (page && typeof page.total_records === "number") {
-        state.totalRecords = page.total_records;
+      if (firstPage && typeof firstPage.total_records === "number") {
+        state.totalRecords = firstPage.total_records;
       }
-      if (page && typeof page.has_more === "boolean") {
-        state.hasMore = page.has_more;
-      }
-      if (page && page.oldest_seq !== undefined && state.oldestSeq === null) {
-        state.oldestSeq = page.oldest_seq;
+      if (state.oldestSeq === null) {
+        if (page && typeof page.has_more === "boolean") {
+          state.hasMore = page.has_more;
+        }
+        if (oldestFetchedSeq !== null) {
+          state.oldestSeq = oldestFetchedSeq;
+        } else if (firstPage && firstPage.oldest_seq !== undefined) {
+          state.oldestSeq = firstPage.oldest_seq;
+        }
       }
       if (typeof UI.updatePagingBar === "function") {
         UI.updatePagingBar();
@@ -280,6 +359,16 @@
       }
     } finally {
       backfillInFlight = false;
+      backfillSelSeq = null;
+      const pending = backfillPending;
+      backfillPending = null;
+      if (
+        pending &&
+        pending.expectedSeq === state.selectionSeq &&
+        pending.sessionId === state.activeSessionId
+      ) {
+        void backfillSessionAfterReconnect(pending.sessionId, pending.expectedSeq);
+      }
     }
   }
 
@@ -375,27 +464,22 @@
   function scheduleQueueDrainAfterTurn(sessionId, allowNormalFifo) {
     const sid = sessionId || state.activeSessionId;
     if (!sid || sid !== state.activeSessionId) return;
-    if (typeof UI.consumePendingSteer === "function") {
-      const steer = UI.consumePendingSteer(sid);
-      if (steer && steer.item && steer.item.text) {
-        setTimeout(() => {
-          if (state.activeSessionId === sid && !state.turnRunning) {
-            void submitQueuedMessage(steer.item.text);
-          }
-        }, 0);
-        return;
+    setTimeout(() => {
+      if (state.activeSessionId !== sid || state.turnRunning) return;
+      if (typeof UI.consumePendingSteer === "function") {
+        const steer = UI.consumePendingSteer(sid);
+        if (steer && steer.item && steer.item.text) {
+          void submitQueuedMessage(steer.item.text);
+          return;
+        }
       }
-    }
-    if (allowNormalFifo && typeof UI.dequeueNextMessage === "function") {
-      const next = UI.dequeueNextMessage(sid);
-      if (next && next.text) {
-        setTimeout(() => {
-          if (state.activeSessionId === sid && !state.turnRunning) {
-            void submitQueuedMessage(next.text);
-          }
-        }, 0);
+      if (allowNormalFifo && typeof UI.dequeueNextMessage === "function") {
+        const next = UI.dequeueNextMessage(sid);
+        if (next && next.text) {
+          void submitQueuedMessage(next.text);
+        }
       }
-    }
+    }, 0);
   }
 
   function handleBridgeEvent(ev, expectedSeq) {
@@ -471,6 +555,7 @@
           UI.finalizeReasoningFold("completed");
         }
         if (!state.streamingCard || state.streamingCard.turnIndex !== ev.turn_index) {
+          cancelStreamingRaf(state.streamingCard);
           const streamTitle =
             state.viewMode === "geek_tui"
               ? `STREAMING · TURN #${ev.turn_index}`
@@ -478,7 +563,13 @@
           const card = UI.appendFeed("turn", streamTitle, ev.delta || "", ["streaming=true"], false);
           card.classList.add("is-streaming");
           card.dataset.rawText = ev.delta || "";
-          state.streamingCard = { turnIndex: ev.turn_index, card, text: ev.delta || "", rafPending: false };
+          state.streamingCard = {
+            turnIndex: ev.turn_index,
+            card,
+            text: ev.delta || "",
+            rafPending: false,
+            rafId: null,
+          };
           if (state.viewMode !== "geek_tui" && typeof UI.renderAssistantBody === "function") {
             const firstBody = card.querySelector(".feed-body");
             if (firstBody) {
@@ -491,8 +582,10 @@
           if (!state.streamingCard.rafPending) {
             state.streamingCard.rafPending = true;
             const sc = state.streamingCard;
-            requestAnimationFrame(() => {
+            sc.rafId = requestAnimationFrame(() => {
+              sc.rafId = null;
               sc.rafPending = false;
+              if (state.streamingCard !== sc) return;
               const bodyNode = sc.card.querySelector(".feed-body");
               if (bodyNode) {
                 if (state.viewMode !== "geek_tui") {
@@ -525,28 +618,46 @@
           if (typeof UI.markTimelineTurnEmptyComplete === "function") {
             UI.markTimelineTurnEmptyComplete(ev.usage);
           }
-          if (ev.session_id && ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+          if (ev.session_id) {
             const meta = UI.getSessionMeta(ev.session_id);
-            meta.cacheHitRatePct =
-              (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
+            meta.running = Boolean(state.liveTurnInFlight);
+            if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+              meta.cacheHitRatePct =
+                (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
+            }
           }
           state.reasoningCard = null;
           state.toolOutputCard = null;
+          if (!state.liveTurnInFlight) UI.setTurnRunning(false);
+          scheduleRenderSessions();
           if (typeof UI.refreshContextMeter === "function") {
             UI.refreshContextMeter(state.activeSessionId);
           }
           if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
             UI.refreshUsageCalls();
           }
+          scheduleQueueDrainAfterTurn(ev.session_id, true);
           break;
         }
-        if (typeof UI.completeTurnTimeline === "function") {
+        if (state.liveTurnInFlight) {
+          if (typeof UI.finalizeReasoningFold === "function") {
+            UI.finalizeReasoningFold("completed");
+          }
+          if (state.activeTurnTimeline && ev.usage && typeof ev.usage === "object") {
+            state.activeTurnTimeline.lastUsage = ev.usage;
+          }
+        } else if (typeof UI.completeTurnTimeline === "function") {
           UI.completeTurnTimeline(ev.turn_index, "completed", ev.usage);
         }
-        const cleanCopyText =
-          typeof UI.stripThinkBlocks === "function" ? UI.stripThinkBlocks(rawOut) || rawOut : rawOut;
+        const hasThinkMarkup = /<think(?:ing)?>/i.test(rawOut);
+        const strippedOut =
+          typeof UI.stripThinkBlocks === "function" ? UI.stripThinkBlocks(rawOut) : rawOut;
+        const cleanCopyText = hasThinkMarkup ? strippedOut : strippedOut || rawOut;
+        let finishedCard = null;
         if (hasStreamingForTurn) {
+          cancelStreamingRaf(state.streamingCard);
           const card = state.streamingCard.card;
+          finishedCard = card;
           const finalText = rawOut;
           card.classList.remove("is-streaming");
           card.dataset.rawText = cleanCopyText;
@@ -579,13 +690,17 @@
           const doneCard = UI.appendFeed("turn", doneTitle, rawOut, [
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
+          finishedCard = doneCard;
           if (doneCard) {
             doneCard.dataset.rawText = cleanCopyText;
           }
         }
+        if (state.liveTurnInFlight && finishedCard && typeof UI.registerInterimAssistantCard === "function") {
+          UI.registerInterimAssistantCard(finishedCard);
+        }
         if (ev.session_id) {
           const meta = UI.getSessionMeta(ev.session_id);
-          meta.running = false;
+          meta.running = Boolean(state.liveTurnInFlight);
           if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
             meta.cacheHitRatePct =
               (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
@@ -593,7 +708,7 @@
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
-        UI.setTurnRunning(false);
+        if (!state.liveTurnInFlight) UI.setTurnRunning(false);
         if (typeof UI.notifyDesktopIfBackground === "function") {
           const snippet = String(cleanCopyText || "").replace(/\s+/g, " ").trim().slice(0, 120);
           UI.notifyDesktopIfBackground("Axon Soma 回复完成", snippet || "当前回合已完成", "turn_completed");
@@ -626,6 +741,7 @@
           UI.completeTurnTimeline(ev.turn_index, "failed", { error: rawErr });
         }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+          cancelStreamingRaf(state.streamingCard);
           state.streamingCard.card.classList.remove("is-streaming");
           state.streamingCard = null;
         }
@@ -648,7 +764,7 @@
             errStr.includes("502") ||
             errStr.includes("503") ||
             errStr.includes("401");
-          if ((state.gateway && state.gateway.configured) || looksLikeGatewayError) {
+          if (looksLikeGatewayError) {
             state.gatewayReachable = false;
             state.gatewayBannerDismissed = false;
             if (typeof UI.syncGatewayBanner === "function") UI.syncGatewayBanner();
@@ -679,6 +795,7 @@
           UI.completeTurnTimeline(ev.turn_index, "cancelled", { reason: ev.reason });
         }
         if (state.streamingCard && state.streamingCard.turnIndex === ev.turn_index) {
+          cancelStreamingRaf(state.streamingCard);
           state.streamingCard.card.classList.remove("is-streaming");
           const titleNode = state.streamingCard.card.querySelector(".feed-title");
           if (titleNode) titleNode.textContent = `TURN CANCELLED #${ev.turn_index}`;
@@ -1052,6 +1169,7 @@
     }
     UI.scrollStreamToBottom(true);
     UI.clearStagedAttachments();
+    state.liveTurnInFlight = true;
     UI.setTurnRunning(true);
     try {
       await API.submitTurn(state.activeSessionId, {
@@ -1065,6 +1183,7 @@
       });
       await UI.refreshActiveDetail();
     } finally {
+      state.liveTurnInFlight = false;
       if (typeof UI.finalizePendingTimeline === "function") {
         UI.finalizePendingTimeline();
       }

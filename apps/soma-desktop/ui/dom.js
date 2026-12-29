@@ -491,6 +491,26 @@
     scheduleUiPrefsSync({ color_scheme: effectiveChoice === "system" ? null : effectiveChoice });
   }
 
+  let lastNativeThemeSent = null;
+
+  function syncNativeWindowTheme() {
+    const nativeWin = window.__SOMA_NATIVE_WINDOW__;
+    if (
+      !nativeWin ||
+      !nativeWin.customTitlebar ||
+      !window.ipc ||
+      typeof window.ipc.postMessage !== "function"
+    ) {
+      return;
+    }
+    const theme = state.viewMode === "geek_tui" ? "dark" : effectiveIsDark() ? "dark" : "light";
+    if (theme === lastNativeThemeSent) return;
+    lastNativeThemeSent = theme;
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: "window_theme", theme }));
+    } catch {}
+  }
+
   function syncThemeControls(choice, osDark) {
     const active = choice || currentThemeChoice();
     document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
@@ -502,6 +522,7 @@
     if (glyph) glyph.textContent = dark ? "☾" : "☀";
     const label = $("theme-label");
     if (label) label.textContent = dark ? "深色" : "浅色";
+    syncNativeWindowTheme();
   }
 
   function closeSettingsPopover() {
@@ -567,6 +588,7 @@
       const statusBadge = $("status-mode-badge");
       if (statusBadge) statusBadge.textContent = `[${normalized.toUpperCase()}]`;
       applyExtensionThemeTokens();
+      syncNativeWindowTheme();
       if (normalized === "geek_tui") {
         closeSettingsPopover();
         if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
@@ -591,16 +613,16 @@
     const raw = String(prov || "EstimatedUnavailable");
     const norm = raw.toLowerCase();
     if (norm.includes("real")) {
-      return { text: "RealProviderReceipt", cls: "badge-emerald" };
+      return { text: "RealProviderReceipt", label: "真实计费", cls: "badge-emerald" };
     }
     if (norm.includes("simulated") || norm.includes("mock")) {
-      return { text: "SimulatedMockServer", cls: "badge-amber" };
+      return { text: "SimulatedMockServer", label: "离线模拟", cls: "badge-amber" };
     }
-    return { text: "EstimatedUnavailable", cls: "badge-subtle" };
+    return { text: "EstimatedUnavailable", label: "估算", cls: "badge-subtle" };
   }
 
   function fmtPct(val) {
-    if (typeof val !== "number" || Number.isNaN(val)) return "—";
+    if (typeof val !== "number" || Number.isNaN(val)) return "暂无";
     return `${val.toFixed(1)}%`;
   }
 
@@ -610,7 +632,7 @@
 
     if (!sandboxProbe) {
       pill.classList.add("is-off");
-      labelNode.textContent = "沙箱 · 检测中";
+      labelNode.textContent = "沙箱检测中";
       if (degradedNode) degradedNode.classList.add("is-hidden");
       pill.title = "OS 沙箱能力检测中（点击打开治理面板）";
       pill.setAttribute("aria-label", "OS 沙箱状态：检测中");
@@ -648,7 +670,7 @@
         degradedNode.textContent = "阻断";
         degradedNode.classList.remove("is-hidden");
       }
-      const desc = `OS 沙箱 Fail-Closed 硬阻断：${backend} (${active}) — ${reason || "未检测到内核隔离后端"}`;
+      const desc = `OS 沙箱已阻断：${backend} (${active})：${reason || "未检测到内核隔离后端"}`;
       pill.title = desc;
       pill.setAttribute("aria-label", desc);
     } else {
@@ -658,7 +680,7 @@
         degradedNode.textContent = "降级";
         degradedNode.classList.remove("is-hidden");
       }
-      const desc = `OS 沙箱降级：${backend} (${active}) — ${reason}`;
+      const desc = `OS 沙箱降级：${backend} (${active})：${reason}`;
       pill.title = desc;
       pill.setAttribute("aria-label", desc);
     }
@@ -699,15 +721,15 @@
     }
     if (failClosed && isStrict) {
       return {
-        text: "FAIL-CLOSED",
+        text: "严格阻断",
         cls: "badge-rose",
-        title: `OS 沙箱 Fail-Closed 硬阻断：${backend} (${active}) — ${reason || "未检测到内核隔离后端"}`,
+        title: `OS 沙箱严格阻断：${backend} (${active})：${reason || "未检测到内核隔离后端"}`,
       };
     }
     return {
-      text: `DEGRADED (${active})`,
+      text: `已降级 (${active})`,
       cls: "badge-amber",
-      title: `OS 沙箱降级：${backend} (${active}) — ${reason || "用户态隔离"}`,
+      title: `OS 沙箱降级：${backend} (${active})：${reason || "用户态隔离"}`,
     };
   }
 
@@ -760,6 +782,7 @@
     effectiveIsDark,
     toggleThemeComfort,
     syncThemeControls,
+    syncNativeWindowTheme,
     scheduleUiPrefsSync,
     hydrateUiPrefs,
     closeSettingsPopover,

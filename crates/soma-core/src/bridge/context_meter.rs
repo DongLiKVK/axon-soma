@@ -164,14 +164,60 @@ impl SessionBridge {
     pub fn context_meter(&self, session_id: &str) -> Result<ContextOccupancyBreakdown, SomaError> {
         let detail = self.resume_session(session_id)?;
         let cfg = self.config_view().config;
-        let window_tokens = find_model_profile(
-            &cfg.model_profiles,
-            &detail.summary.provider_id,
-            &detail.summary.model_id,
-        )
-        .and_then(|profile| profile.context_window_tokens)
-        .filter(|&tokens| tokens > 0)
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
+        let active_gw = self.gateway.read().clone();
+        let session_tier = self
+            .sessions
+            .read()
+            .get(session_id)
+            .map_or(axon_gateway::ModelTier::Executor, |s| s.model_tier);
+
+        let raw_model = detail.summary.model_id.trim();
+        let raw_provider = detail.summary.provider_id.trim();
+        let is_placeholder_model =
+            raw_model.is_empty() || matches!(raw_model, "axon-default" | "unconfigured");
+        let is_placeholder_provider =
+            raw_provider.is_empty() || matches!(raw_provider, "axon-local" | "unconfigured");
+
+        let base_model = if is_placeholder_model && let Some(ref gw) = active_gw {
+            gw.client.config().default_model.clone()
+        } else {
+            detail.summary.model_id.clone()
+        };
+        let effective_model = self.resolve_effective_model_for_tier(session_tier, &base_model);
+        let effective_provider = if is_placeholder_provider && let Some(ref gw) = active_gw {
+            gw.client.config().provider_id.clone()
+        } else {
+            detail.summary.provider_id.clone()
+        };
+        let effective_endpoint = active_gw
+            .as_ref()
+            .map(|gw| gw.client.config().endpoint_url.as_str());
+
+        let profile =
+            find_model_profile(&cfg.model_profiles, &effective_provider, &effective_model).or_else(
+                || {
+                    if effective_provider != detail.summary.provider_id
+                        || effective_model != detail.summary.model_id
+                    {
+                        find_model_profile(
+                            &cfg.model_profiles,
+                            &detail.summary.provider_id,
+                            &detail.summary.model_id,
+                        )
+                    } else {
+                        None
+                    }
+                },
+            );
+        let explicit = profile
+            .and_then(|p| p.context_window_tokens)
+            .filter(|&tokens| tokens > 0);
+        let window_tokens = axon_gateway::resolve_context_window_tokens(
+            effective_endpoint,
+            &effective_model,
+            explicit,
+            DEFAULT_CONTEXT_WINDOW_TOKENS,
+        );
 
         let (mut buckets, folded_after_usage) = estimate_rollout_buckets(&detail.records);
 

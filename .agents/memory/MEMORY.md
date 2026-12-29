@@ -1,0 +1,2 @@
+- [desktop-rebuild](desktop-rebuild.md) — 用户偏好（已确认）：在 axon-soma 中修改 apps/soma-desktop（含 ui/）或相关 crate 并通过验证后，默认自动结
+- [product-naming](product-naming.md) — 产品命名（2026-12-29 用户确认）：原 Soma Desktop（apps/soma-desktop）今后统一改称 Synoe；在沟通、

@@ -1,16 +1,16 @@
 #[cfg(target_os = "windows")]
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    os::windows::process::CommandExt,
-    path::Path,
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
-};
-#[cfg(target_os = "windows")]
 use {
+    super::windows_dpapi_cs as cs,
     crate::DesktopError,
     serde::{Deserialize, Serialize},
+    std::collections::BTreeMap,
+    std::io::Write,
+    std::os::windows::process::CommandExt,
+    std::path::Path,
+    std::process::{Command, Stdio},
+    std::sync::Mutex,
+    std::sync::atomic::{AtomicU64, Ordering},
+    std::time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
@@ -19,19 +19,23 @@ const VAULT_VERSION: u32 = 1;
 pub(super) const DPAPI_SCHEME: &str = "windows_dpapi_current_user_v1";
 #[cfg(target_os = "windows")]
 pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(target_os = "windows")]
+static VAULT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "windows")]
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "windows")]
 pub(super) const WIN_DPAPI_PROTECT_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security
-$raw = [Console]::In.ReadToEnd().Trim(); if (-not $raw) { exit 2 }
+$ErrorActionPreference = 'Stop'; if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+Add-Type -AssemblyName System.Security; $raw = [Console]::In.ReadToEnd().Trim(); if (-not $raw) { exit 2 }
 $b = [Convert]::FromBase64String($raw); $e = [Text.Encoding]::UTF8.GetBytes('axon-soma-dpapi-v1')
 $c = [Security.Cryptography.ProtectedData]::Protect($b, $e, 'CurrentUser')
 [Console]::Out.Write([Convert]::ToBase64String($c))"#;
 
 #[cfg(target_os = "windows")]
 pub(super) const WIN_DPAPI_UNPROTECT_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security
-$raw = [Console]::In.ReadToEnd().Trim(); if (-not $raw) { exit 2 }
+$ErrorActionPreference = 'Stop'; if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+Add-Type -AssemblyName System.Security; $raw = [Console]::In.ReadToEnd().Trim(); if (-not $raw) { exit 2 }
 $c = [Convert]::FromBase64String($raw); $e = [Text.Encoding]::UTF8.GetBytes('axon-soma-dpapi-v1')
 $b = [Security.Cryptography.ProtectedData]::Unprotect($c, $e, 'CurrentUser')
 [Console]::Out.Write([Convert]::ToBase64String($b))"#;
@@ -82,20 +86,21 @@ fn read_vault_file(path: &Path) -> Result<VaultFile, DesktopError> {
 
 #[cfg(target_os = "windows")]
 fn write_vault_file(path: &Path, file: &VaultFile) -> Result<(), DesktopError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| io_err("failed to create vault dir", e))?;
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p).map_err(|e| io_err("failed to create vault dir", e))?;
     }
     let data = serde_json::to_vec_pretty(file).map_err(|e| io_err("failed to encode vault", e))?;
-    let tmp = path.with_extension("dpapi.json.tmp");
-    std::fs::write(&tmp, &data).map_err(|e| io_err("failed to write vault temp file", e))?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("dpapi.{}.{seq}.tmp", std::process::id()));
+    let res = std::fs::write(&tmp, &data)
+        .map_err(|e| io_err("failed to write vault temp file", e))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).map_err(|e| io_err("failed to persist key vault", e))
+        });
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        std::fs::write(path, &data)
-            .map_err(|we| io_err("failed to persist key vault", format!("{err}; {we}")))?;
     }
-    Ok(())
+    res
 }
 
 #[cfg(target_os = "windows")]
@@ -109,7 +114,7 @@ pub(super) fn list_saved_providers(path: &Path) -> Vec<String> {
 fn vault_dir_for(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+        .unwrap_or(Path::new("."))
 }
 
 #[cfg(target_os = "windows")]
@@ -118,10 +123,12 @@ pub(super) fn save_secret(
     key_id: &str,
     secret: &str,
 ) -> Result<Vec<String>, DesktopError> {
-    let ciphertext_b64 = dpapi_protect_at(vault_dir_for(path), secret.as_bytes())?;
+    let b64 = axon_protocol::base64_encode(secret.as_bytes());
+    let ciphertext_b64 = dpapi_op(vault_dir_for(path), true, &b64)?;
     let updated_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut vault = read_vault_file(path)?;
     vault.version = VAULT_VERSION;
     vault.entries.insert(
@@ -144,17 +151,20 @@ pub(super) fn load_secret(path: &Path, key_id: &str) -> Result<Option<String>, D
     };
     if entry.scheme != DPAPI_SCHEME {
         return Err(DesktopError::Io(
-            "unsupported key vault encryption scheme".to_string(),
+            "unsupported key vault encryption scheme".into(),
         ));
     }
-    let plain = dpapi_unprotect_at(vault_dir_for(path), &entry.ciphertext_b64)?;
+    let plain_b64 = dpapi_op(vault_dir_for(path), false, entry.ciphertext_b64.trim())?;
+    let plain = axon_protocol::base64_decode(&plain_b64)
+        .map_err(|_| DesktopError::Io("failed to decode decrypted DPAPI payload".into()))?;
     String::from_utf8(plain)
         .map(Some)
-        .map_err(|_| DesktopError::Io("decrypted key vault entry is not valid UTF-8".to_string()))
+        .map_err(|_| DesktopError::Io("decrypted key vault entry is not valid UTF-8".into()))
 }
 
 #[cfg(target_os = "windows")]
 pub(super) fn delete_secret(path: &Path, key_id: &str) -> Result<Vec<String>, DesktopError> {
+    let _guard = VAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut vault = read_vault_file(path)?;
     vault.entries.remove(key_id);
     if path.exists() || !vault.entries.is_empty() {
@@ -168,6 +178,7 @@ pub(super) fn run_dpapi_script(script: &str, input_b64: &str) -> Result<String, 
     let run = |exe: &str| {
         let mut child = Command::new(exe)
             .creation_flags(CREATE_NO_WINDOW)
+            .env("NO_COLOR", "1")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -176,7 +187,7 @@ pub(super) fn run_dpapi_script(script: &str, input_b64: &str) -> Result<String, 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input_b64.as_bytes())?;
         }
-        child.wait_with_output()
+        cs::wait_output_with_timeout(child, cs::DPAPI_RUN_TIMEOUT)
     };
     let out = run("pwsh.exe")
         .or_else(|_| run("powershell.exe"))
@@ -197,29 +208,18 @@ pub(super) fn run_dpapi_script(script: &str, input_b64: &str) -> Result<String, 
 }
 
 #[cfg(target_os = "windows")]
-fn dpapi_protect_at(vault_dir: &Path, plain: &[u8]) -> Result<String, DesktopError> {
-    let plain_b64 = axon_protocol::base64_encode(plain);
-    if let Some(helper) = super::windows_dpapi_cs::ensure_dpapi_helper_exe(vault_dir)
-        && let Ok(out) = super::windows_dpapi_cs::run_dpapi_helper(&helper, "protect", &plain_b64)
+fn dpapi_op(vault_dir: &Path, protect: bool, b64: &str) -> Result<String, DesktopError> {
+    let (op, script) = if protect {
+        ("protect", WIN_DPAPI_PROTECT_SCRIPT)
+    } else {
+        ("unprotect", WIN_DPAPI_UNPROTECT_SCRIPT)
+    };
+    if let Some(helper) = cs::ensure_dpapi_helper_exe(vault_dir)
+        && let Ok(out) = cs::run_dpapi_helper(&helper, op, b64)
     {
         return Ok(out);
     }
-    run_dpapi_script(WIN_DPAPI_PROTECT_SCRIPT, &plain_b64)
-}
-
-#[cfg(target_os = "windows")]
-fn dpapi_unprotect_at(vault_dir: &Path, ciphertext_b64: &str) -> Result<Vec<u8>, DesktopError> {
-    let trimmed = ciphertext_b64.trim();
-    let plain_b64 = if let Some(helper) =
-        super::windows_dpapi_cs::ensure_dpapi_helper_exe(vault_dir)
-        && let Ok(out) = super::windows_dpapi_cs::run_dpapi_helper(&helper, "unprotect", trimmed)
-    {
-        out
-    } else {
-        run_dpapi_script(WIN_DPAPI_UNPROTECT_SCRIPT, trimmed)?
-    };
-    axon_protocol::base64_decode(&plain_b64)
-        .map_err(|_| DesktopError::Io("failed to decode decrypted DPAPI payload".into()))
+    run_dpapi_script(script, b64)
 }
 
 #[cfg(all(test, target_os = "windows"))]

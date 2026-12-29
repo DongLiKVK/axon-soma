@@ -1,5 +1,6 @@
 pub(super) const WIN_PICK_FOLDER_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -19,11 +20,45 @@ try {
         $dlg.UseDescriptionForTitle = $true
     }
     $dlg.ShowNewFolderButton = $true
-    $init = $env:SOMA_PICK_INITIAL_DIR
-    if ($init -and (Test-Path -LiteralPath $init -PathType Container)) {
-        $dlg.SelectedPath = $init
+    $init = [string]$env:SOMA_PICK_INITIAL_DIR
+    if ($init) {
+        if ($init.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $init = '\\' + $init.Substring(8)
+        } elseif ($init.StartsWith('\\?\')) {
+            $init = $init.Substring(4)
+        }
+        $init = $init.Replace('/', '\').Trim()
+        try {
+            if ($init -and (Test-Path -LiteralPath $init -PathType Container)) {
+                $resolved = (Get-Item -LiteralPath $init).FullName
+                if ($resolved.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $resolved = '\\' + $resolved.Substring(8)
+                } elseif ($resolved.StartsWith('\\?\')) {
+                    $resolved = $resolved.Substring(4)
+                }
+                if ($dlg.PSObject.Properties['InitialDirectory']) {
+                    $dlg.InitialDirectory = $resolved
+                }
+                $dlg.SelectedPath = $resolved
+            }
+        } catch {
+            if ($dlg.PSObject.Properties['InitialDirectory']) {
+                $dlg.InitialDirectory = ''
+            }
+            $dlg.SelectedPath = ''
+        }
     }
-    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
+    $result = $null
+    try {
+        $result = $dlg.ShowDialog($owner)
+    } catch {
+        if ($dlg.PSObject.Properties['InitialDirectory']) {
+            $dlg.InitialDirectory = ''
+        }
+        $dlg.SelectedPath = ''
+        $result = $dlg.ShowDialog($owner)
+    }
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) {
         [Console]::Out.Write($dlg.SelectedPath)
     }
 } finally {
@@ -33,6 +68,9 @@ try {
 "#;
 
 pub(super) const WIN_CAPTURE_FULLSCREEN_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -40,12 +78,34 @@ $outPath = $env:SOMA_CAPTURE_OUT
 if (-not $outPath) { exit 2 }
 $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
 if ($bounds.Width -le 0 -or $bounds.Height -le 0) { exit 3 }
+function Save-SomaCapture($bitmap, $path) {
+    $maxBytes = 8 * 1024 * 1024
+    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    if ((Get-Item -LiteralPath $path).Length -le $maxBytes) { return }
+    $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+        Where-Object { $_.MimeType -eq 'image/jpeg' } |
+        Select-Object -First 1
+    if (-not $jpegCodec) {
+        throw 'captured screenshot exceeds 8 MiB inline image limit and JPEG encoder is unavailable'
+    }
+    foreach ($q in @([int64]88, [int64]75)) {
+        $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+        try {
+            $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $q)
+            $bitmap.Save($path, $jpegCodec, $ep)
+        } finally {
+            $ep.Dispose()
+        }
+        if ((Get-Item -LiteralPath $path).Length -le $maxBytes) { return }
+    }
+    throw 'captured screenshot exceeds 8 MiB inline image limit'
+}
 $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 try {
-    $g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size)
-    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    [Console]::Out.Write("{0}x{1}" -f $bounds.Width, $bounds.Height)
+    $g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
+    Save-SomaCapture $bmp $outPath
+    [Console]::Out.Write("$($bounds.Width)x$($bounds.Height)")
 } finally {
     $g.Dispose()
     $bmp.Dispose()
@@ -53,6 +113,9 @@ try {
 "#;
 
 pub(super) const WIN_CAPTURE_REGION_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -62,14 +125,15 @@ if (-not $outPath) { exit 2 }
 $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
 if ($bounds.Width -le 0 -or $bounds.Height -le 0) { exit 3 }
 
+$fullRect = New-Object System.Drawing.Rectangle(0, 0, $bounds.Width, $bounds.Height)
 $full = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $fg = [System.Drawing.Graphics]::FromImage($full)
-$fg.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size)
+$fg.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bounds.Size, [System.Drawing.CopyPixelOperation]::SourceCopy)
 $fg.Dispose()
 
 $dim = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $dg = [System.Drawing.Graphics]::FromImage($dim)
-$dg.DrawImage($full, 0, 0)
+$dg.DrawImage($full, $fullRect, $fullRect, [System.Drawing.GraphicsUnit]::Pixel)
 $shade = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(110, 0, 0, 0))
 $dg.FillRectangle($shade, 0, 0, $bounds.Width, $bounds.Height)
 $shade.Dispose()
@@ -84,14 +148,14 @@ $state = @{
 }
 
 $form = New-Object System.Windows.Forms.Form
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Bounds = $bounds
+$form.BackColor = [System.Drawing.Color]::Black
 $form.TopMost = $true
 $form.ShowInTaskbar = $false
 $form.Cursor = [System.Windows.Forms.Cursors]::Cross
-$form.BackgroundImage = $dim
-$form.BackgroundImageLayout = [System.Windows.Forms.ImageLayout]::None
 $form.KeyPreview = $true
 $pi = $form.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
 if ($pi) { $pi.SetValue($form, $true, $null) }
@@ -144,10 +208,11 @@ $form.Add_MouseUp({
 })
 $form.Add_Paint({
     param($s, $e)
+    $e.Graphics.DrawImage($dim, $fullRect, $fullRect, [System.Drawing.GraphicsUnit]::Pixel)
     if ($state.Rect.Width -gt 0 -and $state.Rect.Height -gt 0) {
         $e.Graphics.DrawImage($full, $state.Rect, $state.Rect, [System.Drawing.GraphicsUnit]::Pixel)
         $e.Graphics.DrawRectangle($pen, $state.Rect)
-        $txt = "{0} x {1} (Esc 取消)" -f $state.Rect.Width, $state.Rect.Height
+        $txt = "$($state.Rect.Width) x $($state.Rect.Height) (Esc 取消)"
         $sz = $e.Graphics.MeasureString($txt, $labelFont)
         $tx = $state.Rect.X
         $ty = [Math]::Max(4, $state.Rect.Y - [int]$sz.Height - 8)
@@ -156,6 +221,28 @@ $form.Add_Paint({
     }
 })
 
+function Save-SomaCapture($bitmap, $path) {
+    $maxBytes = 8 * 1024 * 1024
+    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    if ((Get-Item -LiteralPath $path).Length -le $maxBytes) { return }
+    $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+        Where-Object { $_.MimeType -eq 'image/jpeg' } |
+        Select-Object -First 1
+    if (-not $jpegCodec) {
+        throw 'captured screenshot exceeds 8 MiB inline image limit and JPEG encoder is unavailable'
+    }
+    foreach ($q in @([int64]88, [int64]75)) {
+        $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+        try {
+            $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, $q)
+            $bitmap.Save($path, $jpegCodec, $ep)
+        } finally {
+            $ep.Dispose()
+        }
+        if ((Get-Item -LiteralPath $path).Length -le $maxBytes) { return }
+    }
+    throw 'captured screenshot exceeds 8 MiB inline image limit'
+}
 try {
     [void]$form.ShowDialog()
     if ($state.Confirmed -and $state.Rect.Width -ge 4 -and $state.Rect.Height -ge 4) {
@@ -164,8 +251,8 @@ try {
         $cg = [System.Drawing.Graphics]::FromImage($crop)
         try {
             $cg.DrawImage($full, (New-Object System.Drawing.Rectangle(0, 0, $r.Width, $r.Height)), $r, [System.Drawing.GraphicsUnit]::Pixel)
-            $crop.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-            [Console]::Out.Write("{0}x{1}" -f $r.Width, $r.Height)
+            Save-SomaCapture $crop $outPath
+            [Console]::Out.Write("$($r.Width)x$($r.Height)")
         } finally {
             $cg.Dispose()
             $crop.Dispose()
@@ -183,6 +270,7 @@ try {
 "#;
 
 pub(super) const WIN_NOTIFY_SCRIPT: &str = r#"
+if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
 $title = $env:SOMA_TOAST_TITLE
 $body = $env:SOMA_TOAST_BODY
 if (-not $title) { exit 2 }

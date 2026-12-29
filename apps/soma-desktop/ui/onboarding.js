@@ -19,6 +19,9 @@
   const wizard = {
     step: 1,
     workspacePath: "",
+    wsDirty: false,
+    apiKey: "",
+    saveVault: null,
     selectedPreset: "deepseek",
     selectedLocal: null,
     selectedPerm: "safe_auto",
@@ -26,6 +29,8 @@
     discovered: [],
   };
   let dialogEl = null;
+  let finishing = false;
+  let initSeq = 0;
 
   const api = () => UI.API || window.SomaAPI;
   const el = (tag, attrs, children) => UI.el(tag, attrs, children);
@@ -43,34 +48,18 @@
 
   function buildStepIndicator() {
     const labels = ["1. 工作区", "2. 模型与密钥", "3. 权限模式"];
-    return el(
-      "div",
-      { className: "onboarding-steps", role: "tablist", "aria-label": "配置步骤" },
-      labels.map((label, idx) => {
-        const n = idx + 1;
-        const cls = `onboarding-step-pill${wizard.step === n ? " is-active" : wizard.step > n ? " is-done" : ""}`;
-        const btn = el("button", { type: "button", className: cls, role: "tab", "aria-selected": wizard.step === n ? "true" : "false", text: label });
-        btn.addEventListener("click", () => {
-          wizard.step = n;
-          renderWizardBody();
-        });
-        return btn;
-      })
-    );
+    return el("div", { className: "onboarding-steps", role: "tablist", "aria-label": "配置步骤" }, labels.map((label, idx) => {
+      const n = idx + 1;
+      const cls = `onboarding-step-pill${wizard.step === n ? " is-active" : wizard.step > n ? " is-done" : ""}`;
+      const btn = el("button", { type: "button", className: cls, role: "tab", "aria-selected": wizard.step === n ? "true" : "false", text: label });
+      btn.addEventListener("click", () => { wizard.step = n; renderWizardBody(); });
+      return btn;
+    }));
   }
 
   function renderWorkspaceStep() {
-    const input = el("input", {
-      type: "text",
-      id: "ob-workspace-input",
-      className: "mono",
-      value: wizard.workspacePath,
-      placeholder: "输入项目目录绝对路径",
-      "aria-label": "工作区路径",
-    });
-    input.addEventListener("input", () => {
-      wizard.workspacePath = input.value;
-    });
+    const input = el("input", { type: "text", id: "ob-workspace-input", className: "mono", value: wizard.workspacePath, placeholder: "输入项目目录绝对路径", "aria-label": "工作区路径" });
+    input.addEventListener("input", () => { wizard.workspacePath = input.value; wizard.wsDirty = true; });
 
     const pickBtn = el("button", { type: "button", className: "btn btn-secondary btn-xs", text: "浏览文件夹…" });
     pickBtn.addEventListener("click", async () => {
@@ -79,6 +68,7 @@
         const picked = res && (res.path || res.selected_path || res.folder);
         if (picked) {
           wizard.workspacePath = picked;
+          wizard.wsDirty = true;
           input.value = picked;
           setStatus("ob-ws-status", `已选择：${picked}`, false);
         }
@@ -94,6 +84,7 @@
       try {
         const res = await api().setWorkspace(clean);
         wizard.workspacePath = (res && res.workspace_root) || clean;
+        wizard.wsDirty = true;
         input.value = wizard.workspacePath;
         if (typeof UI.onWorkspaceChanged === "function") UI.onWorkspaceChanged(wizard.workspacePath);
         setStatus("ob-ws-status", `工作区已切换：${wizard.workspacePath}`, false);
@@ -125,12 +116,7 @@
         el("span", { className: "onboarding-option-desc mono", text: firstModel ? `${svc.endpoint_url} · ${firstModel}` : svc.endpoint_url }),
       ]);
       card.addEventListener("click", () => {
-        wizard.selectedLocal = {
-          provider_id: svc.provider_id,
-          endpoint_url: svc.endpoint_url,
-          api_format: svc.api_format || "openai_compat",
-          default_model: firstModel || "local-model",
-        };
+        wizard.selectedLocal = { provider_id: svc.provider_id, endpoint_url: svc.endpoint_url, api_format: svc.api_format || "openai_compat", default_model: firstModel || "local-model" };
         renderWizardBody();
       });
       container.appendChild(card);
@@ -155,6 +141,10 @@
       try {
         const res = await api().discoverLocalModels();
         wizard.discovered = Array.isArray(res && res.discovered) ? res.discovered : [];
+        if (wizard.selectedLocal && !wizard.discovered.some((s) => s.provider_id === wizard.selectedLocal.provider_id)) {
+          wizard.selectedLocal = null;
+          keyInput.placeholder = "填入云端 API Key";
+        }
         renderLocalResults(localList);
         setStatus("ob-model-status", `扫描完成：发现 ${wizard.discovered.length} 个本地服务。`, false);
       } catch (err) {
@@ -177,43 +167,55 @@
     });
 
     const keyInput = el("input", {
-      type: "password",
-      id: "ob-api-key",
-      autocomplete: "off",
-      placeholder: wizard.selectedLocal ? `已选中 ${wizard.selectedLocal.provider_id}，可留空` : "填入云端 API Key",
-      "aria-label": "API Key",
+      type: "text", id: "ob-api-key", className: "gw-secret-input is-secret-masked", value: wizard.apiKey,
+      autocomplete: "off", spellcheck: "false", autocapitalize: "off",
+      "data-lpignore": "true", "data-1p-ignore": "true", "data-bwignore": "true", "data-form-type": "other",
+      placeholder: wizard.selectedLocal ? `已选中 ${wizard.selectedLocal.provider_id}，可留空` : "填入云端 API Key", "aria-label": "API Key",
     });
-    const saveVaultCheck = el("input", {
-      type: "checkbox",
-      id: "ob-save-vault",
-      checked: Boolean(wizard.vaultStatus.supported),
-      disabled: !wizard.vaultStatus.supported,
-    });
+    keyInput.addEventListener("input", () => { wizard.apiKey = keyInput.value; });
+    const canVault = Boolean(wizard.vaultStatus.supported);
+    const saveVaultCheck = el("input", { type: "checkbox", id: "ob-save-vault", checked: canVault && (wizard.saveVault === null ? true : wizard.saveVault), disabled: !canVault });
+    saveVaultCheck.addEventListener("change", () => { wizard.saveVault = saveVaultCheck.checked; });
 
     const applyBtn = el("button", { type: "button", className: "btn btn-primary btn-xs", text: "保存并启用模型" });
     applyBtn.addEventListener("click", async () => {
       const apiKey = keyInput.value.trim();
       const saveToVault = Boolean(saveVaultCheck.checked && wizard.vaultStatus.supported && apiKey);
       const preset = presetOf(wizard.selectedPreset);
-      const payload =
-        wizard.selectedLocal && !apiKey
-          ? { ...wizard.selectedLocal, save_to_vault: false, use_vault: false }
-          : preset && apiKey
-            ? {
-                provider_id: preset.provider_id,
-                endpoint_url: preset.endpoint_url,
-                default_model: preset.default_model,
-                api_format: preset.api_format,
-                api_key: apiKey,
-                save_to_vault: saveToVault,
-                use_vault: false,
-                vault_key_id: preset.provider_id,
-              }
-            : null;
+      const isLocal = Boolean(wizard.selectedLocal && !apiKey);
+      const payload = isLocal
+        ? { ...wizard.selectedLocal, save_to_vault: false, use_vault: false }
+        : preset && apiKey
+          ? {
+              provider_id: preset.provider_id, endpoint_url: preset.endpoint_url, default_model: preset.default_model,
+              api_format: preset.api_format, api_key: apiKey, save_to_vault: saveToVault, use_vault: false, vault_key_id: preset.provider_id,
+            }
+          : null;
       if (!payload) return setStatus("ob-model-status", "请选择本地服务或填写云端 API Key。", true);
       applyBtn.disabled = true;
+      keyInput.value = "";
+      wizard.apiKey = "";
       try {
-        await api().activateDesktopGateway(payload);
+        const res = await api().activateDesktopGateway(payload);
+        const storageMode = saveToVault ? "vault" : "memory";
+        if (typeof UI.upsertProvider === "function") {
+          const prov = UI.upsertProvider({
+            name: (!isLocal && preset && preset.name) || payload.provider_id, provider_id: payload.provider_id,
+            api_format: payload.api_format || "openai_compat", endpoint_url: payload.endpoint_url,
+            default_model: payload.default_model, models: [payload.default_model], storage_mode: storageMode, api_key_env: "",
+          }, apiKey || "");
+          if (typeof UI.rememberLastActiveModel === "function") UI.rememberLastActiveModel(prov, payload.default_model);
+        }
+        if ((saveToVault || isLocal) && typeof UI.syncModelProfileToBackend === "function") {
+          try {
+            await UI.syncModelProfileToBackend(payload.provider_id, payload.default_model, {}, {
+              provider_id: payload.provider_id, endpoint_url: payload.endpoint_url, default_model: payload.default_model,
+              api_format: payload.api_format || "openai_compat", api_key_env: null,
+            });
+          } catch {}
+        }
+        if (res && Array.isArray(res.saved_providers)) wizard.vaultStatus.saved_providers = res.saved_providers;
+        if (typeof UI.refreshVaultStatus === "function") await UI.refreshVaultStatus();
         if (typeof UI.refreshGatewayStatus === "function") await UI.refreshGatewayStatus();
         setStatus("ob-model-status", saveToVault ? "已启用模型并加密保存至凭据库。" : "已启用模型（内存有效）。", false);
       } catch (err) {
@@ -245,15 +247,8 @@
     const list = el("div", { className: "onboarding-perm-list", role: "radiogroup", "aria-label": "默认权限模式" });
     for (const opt of PERM_OPTIONS) {
       const selected = wizard.selectedPerm === opt.id;
-      const card = el(
-        "button",
-        { type: "button", role: "radio", "aria-checked": selected ? "true" : "false", className: `onboarding-option-card${selected ? " is-selected" : ""}`, "data-perm-mode": opt.id },
-        [el("span", { className: "onboarding-option-title", text: opt.title }), el("span", { className: "onboarding-option-desc", text: opt.desc })]
-      );
-      card.addEventListener("click", () => {
-        wizard.selectedPerm = opt.id;
-        renderWizardBody();
-      });
+      const card = el("button", { type: "button", role: "radio", "aria-checked": selected ? "true" : "false", className: `onboarding-option-card${selected ? " is-selected" : ""}`, "data-perm-mode": opt.id }, [el("span", { className: "onboarding-option-title", text: opt.title }), el("span", { className: "onboarding-option-desc", text: opt.desc })]);
+      card.addEventListener("click", () => { wizard.selectedPerm = opt.id; renderWizardBody(); });
       list.appendChild(card);
     }
     return el("div", { className: "onboarding-pane" }, [
@@ -285,18 +280,26 @@
       nextBtn.addEventListener("click", () => { wizard.step += 1; renderWizardBody(); });
       right.appendChild(nextBtn);
     } else {
-      const finishBtn = el("button", { type: "button", id: "btn-ob-finish", className: "btn btn-primary btn-xs", text: "完成并开始使用" });
+      const finishBtn = el("button", { type: "button", id: "btn-ob-finish", className: "btn btn-primary btn-xs", text: "完成并开始使用", disabled: finishing });
       finishBtn.addEventListener("click", async () => {
-        persistDismissed();
+        if (finishing) return;
+        finishing = true;
+        finishBtn.disabled = true;
         try {
           if (typeof UI.switchPermissionModeRemote === "function") {
             await UI.switchPermissionModeRemote(wizard.selectedPerm);
           } else if (UI.state && UI.state.activeSessionId && typeof api().setPermissionMode === "function") {
             await api().setPermissionMode(UI.state.activeSessionId, wizard.selectedPerm);
           }
-        } catch (err) { toast(`应用权限模式失败：${err.message}`, true); }
-        dialogEl.close();
-        toast("已完成初始化配置。");
+          persistDismissed();
+          dialogEl.close();
+          toast("已完成初始化配置。");
+        } catch (err) {
+          toast(`应用权限模式失败：${err.message}`, true);
+        } finally {
+          finishing = false;
+          if (finishBtn.isConnected) finishBtn.disabled = false;
+        }
       });
       right.appendChild(finishBtn);
     }
@@ -306,37 +309,34 @@
   function ensureDialog() {
     if (dialogEl) return dialogEl;
     const closeBtn = el("button", { type: "button", className: "icon-btn", "aria-label": "关闭", title: "关闭", text: "×" });
-    closeBtn.addEventListener("click", () => {
-      persistDismissed();
-      dialogEl.close();
-    });
-    dialogEl = el(
-      "dialog",
-      { id: "onboarding-dialog", className: "soma-dialog onboarding-dialog", "aria-labelledby": "onboarding-title" },
-      [
-        el("div", { className: "dialog-header" }, [el("h1", { id: "onboarding-title", text: "首次配置向导" }), closeBtn]),
-        el("div", { className: "dialog-body onboarding-body" }),
-        el("div", { className: "onboarding-footer" }),
-      ]
-    );
+    closeBtn.addEventListener("click", () => { persistDismissed(); dialogEl.close(); });
+    dialogEl = el("dialog", { id: "onboarding-dialog", className: "soma-dialog onboarding-dialog", "aria-labelledby": "onboarding-title" }, [
+      el("div", { className: "dialog-header" }, [el("h1", { id: "onboarding-title", text: "首次配置向导" }), closeBtn]),
+      el("div", { className: "dialog-body onboarding-body" }),
+      el("div", { className: "onboarding-footer" }),
+    ]);
     dialogEl.setAttribute("closedby", "any");
+    dialogEl.addEventListener("cancel", persistDismissed);
+    dialogEl.addEventListener("close", persistDismissed);
     document.body.appendChild(dialogEl);
     return dialogEl;
   }
 
   async function openOnboardingWizard() {
     const dlg = ensureDialog();
+    const seq = ++initSeq;
     wizard.step = 1;
+    wizard.wsDirty = false;
     wizard.workspacePath = (UI.state && UI.state.workspaceRoot) || "";
     renderWizardBody();
     if (!dlg.open) dlg.showModal();
     try {
       const tools = await api().getTools();
-      if (tools && tools.workspace_root) wizard.workspacePath = tools.workspace_root;
+      if (seq === initSeq && tools && tools.workspace_root && !wizard.wsDirty) wizard.workspacePath = tools.workspace_root;
     } catch {}
     try {
       const status = await api().getVaultStatus();
-      if (status) {
+      if (seq === initSeq && status) {
         wizard.vaultStatus = {
           supported: Boolean(status.supported),
           backend: status.backend || "unavailable",
@@ -345,7 +345,9 @@
         };
       }
     } catch {}
-    renderWizardBody();
+    if (seq === initSeq && dlg.open && !(wizard.step === 1 && wizard.wsDirty) && !(wizard.step === 2 && document.activeElement && document.activeElement.id === "ob-api-key")) {
+      renderWizardBody();
+    }
   }
 
   function initOnboarding() {

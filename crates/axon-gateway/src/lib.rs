@@ -18,6 +18,8 @@ mod transport_probe;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_dirty_sse;
+#[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
 mod tests_proxy;
@@ -25,7 +27,11 @@ mod tests_proxy;
 mod tests_router_cache;
 
 pub use hardening::extract_reasoning_tokens;
-pub use model_limits::{default_max_output_tokens_for_model, resolve_max_output_tokens};
+pub use model_limits::{
+    default_context_window_tokens_for_model, default_max_output_tokens_for_model,
+    lookup_probed_context_window, record_probed_context_window, resolve_context_window_tokens,
+    resolve_max_output_tokens,
+};
 pub use openai::{OpenAiStreamDelta, derive_prompt_cache_key};
 pub use router::*;
 pub use rustls;

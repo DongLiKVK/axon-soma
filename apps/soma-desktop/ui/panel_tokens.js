@@ -4,9 +4,53 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
+  let usageReqSeq = 0;
+  let checkpointReqSeq = 0;
+
   function matchesProvenanceFilter(call, filter) {
     if (!filter || filter === "all") return true;
     return provenanceBadgeInfo(call && call.provenance).text === filter;
+  }
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function formatCompactNumber(n) {
+    const val = Number(n || 0);
+    if (!Number.isFinite(val) || val <= 0) return "0";
+    if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+    if (val >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
+    return String(Math.round(val));
+  }
+
+  function renderMiniSparkline(host, values) {
+    if (!host) return;
+    host.replaceChildren();
+    const nums = (Array.isArray(values) ? values : [])
+      .map((v) => Number(v))
+      .filter((v) => Number.isFinite(v) && v >= 0);
+    if (nums.length < 2) return;
+    const maxVal = Math.max(1, ...nums);
+    const minVal = Math.min(...nums);
+    const span = Math.max(1, maxVal - minVal);
+    const points = nums.slice(-14).map((val, idx, arr) => {
+      const x = arr.length === 1 ? 60 : 2 + (idx / (arr.length - 1)) * 116;
+      const y = 19 - ((val - minVal) / span) * 15;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 120 22");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("width", "100%");
+    svg.setAttribute("height", "22");
+    const poly = document.createElementNS(SVG_NS, "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", "var(--accent)");
+    poly.setAttribute("stroke-width", "1.6");
+    poly.setAttribute("stroke-linecap", "round");
+    poly.setAttribute("stroke-linejoin", "round");
+    poly.setAttribute("points", points.join(" "));
+    svg.appendChild(poly);
+    host.appendChild(svg);
   }
 
   function renderUsageFilterBar(calls) {
@@ -19,9 +63,9 @@
       SimulatedMockServer: mockCount,
     };
     const labels = {
-      all: `全部 (${counts.all})`,
-      RealProviderReceipt: `Real (${counts.RealProviderReceipt})`,
-      SimulatedMockServer: `Mock (${counts.SimulatedMockServer})`,
+      all: `全部 ${counts.all}`,
+      RealProviderReceipt: `真实计费 ${counts.RealProviderReceipt}`,
+      SimulatedMockServer: `离线模拟 ${counts.SimulatedMockServer}`,
     };
     document.querySelectorAll("[data-usage-filter]").forEach((btn) => {
       const key = btn.dataset.usageFilter || "all";
@@ -40,15 +84,15 @@
     callsBox.replaceChildren();
     const allCalls = Array.isArray(state.usageCallsCache) ? state.usageCallsCache : [];
     if (!allCalls.length) {
-      callsBox.appendChild(el("div", { className: "empty-hint", text: "尚无 Token 调用记录。" }));
+      callsBox.appendChild(el("div", { className: "empty-hint", text: "暂无调用记录。" }));
       return;
     }
     const filtered = allCalls.filter((c) => matchesProvenanceFilter(c, state.usageProvenanceFilter));
     if (!filtered.length) {
       const label = state.usageProvenanceFilter === "RealProviderReceipt"
-        ? "RealProviderReceipt"
+        ? "真实计费"
         : state.usageProvenanceFilter === "SimulatedMockServer"
-          ? "SimulatedMockServer"
+          ? "离线模拟"
           : state.usageProvenanceFilter;
       callsBox.appendChild(
         el("div", { className: "empty-hint", text: `筛选「${label}」下暂无调用记录。` })
@@ -57,16 +101,38 @@
     }
     for (const c of filtered.slice().reverse()) {
       const pBadge = provenanceBadgeInfo(c.provenance);
+      const inTok = Number(c.input_tokens || 0);
+      const cachedTok = Number(c.cached_input_tokens || 0);
+      const hitStr = inTok > 0 ? ` · 命中 ${Math.round((cachedTok / inTok) * 100)}%` : "";
+      const outTok = Number(c.output_tokens || 0);
+      const rsnTok = Number(c.reasoning_tokens || 0);
+      const rsnStr = rsnTok > 0 ? `（含推理 ${formatCompactNumber(rsnTok)}）` : "";
+      const ms = Number(c.latency_ms || 0);
+      const latStr = ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
       callsBox.appendChild(
         el("article", { className: "usage-call-card" }, [
           el("div", { className: "card-head-inline" }, [
-            el("span", { className: "mono truncate", text: `${c.model_id || "model"} · ${c.purpose || "turn"}` }),
-            el("span", { className: `badge ${pBadge.cls}`, text: pBadge.text }),
+            el("span", {
+              className: "truncate",
+              title: `${c.model_id || "model"} · ${c.purpose || "turn"}`,
+              text: `${c.model_id || "默认模型"}`,
+            }),
+            el("span", { className: `badge ${pBadge.cls}`, title: pBadge.text, text: pBadge.label || pBadge.text }),
           ]),
           el("div", {
-            className: "mono usage-call-meta",
-            text: `in:${c.input_tokens ?? "-"} · cached:${c.cached_input_tokens ?? 0} · out:${c.output_tokens ?? "-"} · rsn:${c.reasoning_tokens ?? 0} · ${c.latency_ms ?? 0}ms`,
-          }),
+            className: "card-footer-bar",
+            style: "border-top:0;padding-top:2px",
+          }, [
+            el("span", {
+              className: "card-footer-meta",
+              text: `输入 ${formatCompactNumber(inTok)}${hitStr} · 输出 ${formatCompactNumber(outTok)}${rsnStr}`,
+            }),
+            el("span", {
+              className: "mono",
+              style: "font-size:11px;color:var(--ink-dim);flex-shrink:0",
+              text: latStr,
+            }),
+          ]),
         ])
       );
     }
@@ -80,24 +146,42 @@
   }
 
   async function refreshUsageCalls() {
-    if (!state.activeSessionId) return;
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    const seq = ++usageReqSeq;
     const callsBox = $("usage-calls-list");
     const byModelBox = $("usage-by-model");
     const byPurposeBox = $("usage-by-purpose");
     try {
-      const data = await API.getUsageCalls(state.activeSessionId);
+      const data = await API.getUsageCalls(sessionId);
+      if (seq !== usageReqSeq || state.activeSessionId !== sessionId) return;
       const b = (data && data.breakdown) || {};
       const calls = Array.isArray(data && data.calls) ? data.calls : [];
       state.usageCallsCache = calls;
       state.usageBreakdownCache = b;
 
-      if ($("usage-total-calls")) {
-        $("usage-total-calls").textContent = `${b.total_calls || 0} / ${b.real_billed_calls || 0}`;
-      }
-      if ($("usage-cache-hit")) {
-        $("usage-cache-hit").textContent = `${fmtPct(b.overall_cache_hit_rate_pct)} / ${fmtPct(b.real_cache_hit_rate_pct)}`;
-      }
-      const meta = UI.getSessionMeta(state.activeSessionId);
+      const totalCalls = Number(b.total_calls || 0);
+      const realCalls = Number(b.real_billed_calls || 0);
+      const totalIn = Number(b.total_input_tokens || 0);
+      const totalCached = Number(b.total_cached_input_tokens || 0);
+      const totalOut = Number(b.total_output_tokens || 0);
+      const totalReason = Number(b.total_reasoning_tokens || 0);
+      const cachePct = typeof b.overall_cache_hit_rate_pct === "number" && !Number.isNaN(b.overall_cache_hit_rate_pct)
+        ? Math.max(0, Math.min(100, b.overall_cache_hit_rate_pct))
+        : totalIn > 0
+          ? Math.max(0, Math.min(100, (totalCached / totalIn) * 100))
+          : 0;
+      const reasonPct = totalOut > 0 ? Math.max(0, Math.min(100, (totalReason / totalOut) * 100)) : 0;
+
+      if ($("usage-total-calls")) $("usage-total-calls").textContent = formatCompactNumber(totalCalls);
+      if ($("usage-total-badge")) $("usage-total-badge").textContent = `真实 ${realCalls}`;
+      renderMiniSparkline($("usage-calls-spark"), calls.map((c) => Number(c && c.latency_ms || 0)));
+
+      if ($("usage-cache-hit")) $("usage-cache-hit").textContent = fmtPct(b.overall_cache_hit_rate_pct);
+      if ($("usage-cache-badge")) $("usage-cache-badge").textContent = `真实 ${fmtPct(b.real_cache_hit_rate_pct)}`;
+      if ($("usage-cache-fill")) $("usage-cache-fill").style.width = `${cachePct.toFixed(1)}%`;
+
+      const meta = UI.getSessionMeta(sessionId);
       if (typeof b.real_cache_hit_rate_pct === "number" && !Number.isNaN(b.real_cache_hit_rate_pct)) {
         meta.cacheHitRatePct = b.real_cache_hit_rate_pct;
       } else if (typeof b.overall_cache_hit_rate_pct === "number" && !Number.isNaN(b.overall_cache_hit_rate_pct)) {
@@ -110,12 +194,14 @@
         }
       }
       UI.renderSessions();
-      if ($("usage-in-cached")) {
-        $("usage-in-cached").textContent = `${b.total_input_tokens || 0} / ${b.total_cached_input_tokens || 0}`;
-      }
-      if ($("usage-out-reason")) {
-        $("usage-out-reason").textContent = `${b.total_output_tokens || 0} / ${b.total_reasoning_tokens || 0}`;
-      }
+
+      if ($("usage-in-cached")) $("usage-in-cached").textContent = formatCompactNumber(totalIn);
+      if ($("usage-in-badge")) $("usage-in-badge").textContent = `命中 ${formatCompactNumber(totalCached)}`;
+      if ($("usage-in-fill")) $("usage-in-fill").style.width = `${cachePct.toFixed(1)}%`;
+
+      if ($("usage-out-reason")) $("usage-out-reason").textContent = formatCompactNumber(totalOut);
+      if ($("usage-out-badge")) $("usage-out-badge").textContent = `推理 ${formatCompactNumber(totalReason)}`;
+      if ($("usage-out-fill")) $("usage-out-fill").style.width = `${reasonPct.toFixed(1)}%`;
 
       if (byModelBox) {
         byModelBox.replaceChildren();
@@ -124,12 +210,16 @@
           byModelBox.appendChild(el("div", { className: "empty-hint", text: "暂无模型调用记录。" }));
         } else {
           for (const m of byModel) {
+            const mIn = Number(m.input_tokens || 0);
+            const mCached = Number(m.cached_input_tokens || 0);
+            const mHit = mIn > 0 ? ` · 命中 ${Math.round((mCached / mIn) * 100)}%` : "";
             byModelBox.appendChild(
               el("div", { className: "audit-row" }, [
-                el("span", { className: "mono truncate", text: `${m.model_id} (${m.calls}x)` }),
+                el("span", { className: "truncate", text: m.model_id }),
                 el("span", {
                   className: "mono",
-                  text: `in:${m.input_tokens || 0} cached:${m.cached_input_tokens || 0} out:${m.output_tokens || 0}`,
+                  style: "font-size:11.5px;color:var(--ink-muted);flex-shrink:0",
+                  text: `${m.calls} 次${mHit}`,
                 }),
               ])
             );
@@ -146,10 +236,11 @@
           for (const p of byPurpose) {
             byPurposeBox.appendChild(
               el("div", { className: "audit-row" }, [
-                el("span", { className: "mono truncate", text: `${p.purpose} (${p.calls}x)` }),
+                el("span", { className: "truncate", text: p.purpose }),
                 el("span", {
                   className: "mono",
-                  text: `in:${p.input_tokens || 0} out:${p.output_tokens || 0} rsn:${p.reasoning_tokens || 0}`,
+                  style: "font-size:11.5px;color:var(--ink-muted);flex-shrink:0",
+                  text: `${p.calls} 次 · ${formatCompactNumber((p.input_tokens || 0) + (p.output_tokens || 0))}`,
                 }),
               ])
             );
@@ -160,6 +251,24 @@
       renderUsageFilterBar(calls);
       renderUsageCallsList();
     } catch (err) {
+      if (seq !== usageReqSeq || state.activeSessionId !== sessionId) return;
+      state.usageCallsCache = [];
+      state.usageBreakdownCache = null;
+      if ($("usage-total-calls")) $("usage-total-calls").textContent = "0";
+      if ($("usage-total-badge")) $("usage-total-badge").textContent = "真实 0";
+      if ($("usage-cache-hit")) $("usage-cache-hit").textContent = "暂无";
+      if ($("usage-cache-badge")) $("usage-cache-badge").textContent = "真实 暂无";
+      if ($("usage-cache-fill")) $("usage-cache-fill").style.width = "0%";
+      if ($("usage-in-cached")) $("usage-in-cached").textContent = "0";
+      if ($("usage-in-badge")) $("usage-in-badge").textContent = "命中 0";
+      if ($("usage-in-fill")) $("usage-in-fill").style.width = "0%";
+      if ($("usage-out-reason")) $("usage-out-reason").textContent = "0";
+      if ($("usage-out-badge")) $("usage-out-badge").textContent = "推理 0";
+      if ($("usage-out-fill")) $("usage-out-fill").style.width = "0%";
+      if ($("usage-calls-spark")) $("usage-calls-spark").replaceChildren();
+      if (byModelBox) byModelBox.replaceChildren();
+      if (byPurposeBox) byPurposeBox.replaceChildren();
+      renderUsageFilterBar([]);
       if (callsBox) {
         callsBox.replaceChildren(
           el("div", { className: "empty-hint", text: `加载用量失败: ${err.message}` })
@@ -169,11 +278,14 @@
   }
 
   async function refreshCheckpoints() {
-    if (!state.activeSessionId) return;
+    const sessionId = state.activeSessionId;
+    if (!sessionId) return;
+    const seq = ++checkpointReqSeq;
     const list = $("checkpoints-list");
     if (!list) return;
     try {
-      const items = await API.listCheckpoints(state.activeSessionId);
+      const items = await API.listCheckpoints(sessionId);
+      if (seq !== checkpointReqSeq || state.activeSessionId !== sessionId) return;
       const checkpoints = Array.isArray(items) ? items : [];
       list.replaceChildren();
       if (!checkpoints.length) {
@@ -188,11 +300,13 @@
           text: "预览 Diff",
         });
         previewBtn.addEventListener("click", async () => {
+          const ownerSessionId = sessionId;
           try {
-            const res = await API.rewindSession(state.activeSessionId, {
+            const res = await API.rewindSession(ownerSessionId, {
               checkpoint_id: cp.checkpoint_id,
               preview: true,
             });
+            if (state.activeSessionId !== ownerSessionId) return;
             state.pendingRewindCheckpointId = cp.checkpoint_id;
             const wrap = $("rewind-preview-wrap");
             const title = $("rewind-preview-title");
@@ -212,25 +326,30 @@
           text: "设为分叉点",
         });
         forkHereBtn.addEventListener("click", () => {
+          if (state.activeSessionId !== sessionId) return;
           if ($("fork-target-turn")) $("fork-target-turn").value = String(cp.turn_index ?? 0);
           if ($("fork-new-session-id") && !$("fork-new-session-id").value.trim()) {
-            $("fork-new-session-id").value = `${state.activeSessionId}-fork-t${cp.turn_index ?? 0}`;
+            $("fork-new-session-id").value = `${sessionId}-fork-t${cp.turn_index ?? 0}`;
           }
           showToast(`已填入分叉轮次 #${cp.turn_index ?? 0}`);
         });
 
         list.appendChild(
-          el("article", { className: "checkpoint-card" }, [
+          el("article", { className: "checkpoint-card", title: cp.checkpoint_id }, [
             el("div", { className: "card-head-inline" }, [
-              el("span", { className: "mono truncate", text: `Turn #${cp.turn_index} · ${cp.label || cp.checkpoint_id}` }),
-              el("span", { className: "badge badge-subtle", text: `${filesCount} files` }),
+              el("span", { className: "truncate", style: "font-weight:600", text: `第 ${cp.turn_index} 轮 · ${cp.label || "自动快照"}` }),
+              el("span", { className: "badge badge-subtle", text: `${filesCount} 个文件` }),
             ]),
-            el("div", { className: "ext-desc mono", text: `id=${cp.checkpoint_id}` }),
-            el("div", { className: "ext-actions" }, [forkHereBtn, previewBtn]),
+            el("div", { className: "card-footer-bar" }, [
+              el("span", { className: "card-footer-meta mono", text: shortHash(cp.checkpoint_id) }),
+              el("div", { className: "card-footer-acts" }, [forkHereBtn, previewBtn]),
+            ]),
           ])
         );
       }
     } catch (err) {
+      if (seq !== checkpointReqSeq || state.activeSessionId !== sessionId) return;
+      state.pendingRewindCheckpointId = null;
       list.replaceChildren(
         el("div", { className: "empty-hint", text: `加载 Checkpoints 失败: ${err.message}` })
       );

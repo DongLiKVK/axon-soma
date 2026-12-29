@@ -4,6 +4,7 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const LAST_ACTIVE_STORAGE_KEY = "soma.lastActiveModel.v1";
   const MODEL_PROFILE_STORAGE_KEY = "soma.modelProfiles.v1";
+  const PROBED_CTX_STORAGE_KEY = "soma.probedContextWindows.v1";
 
   const GATEWAY_PRESETS = {
     openai: {
@@ -113,6 +114,12 @@
     "x-api-key",
     "x-goog-api-key",
   ]);
+  const LOCAL_NO_AUTH_PORTS = new Set(["11434", "1234", "8000", "8080"]);
+  const LOCAL_NO_AUTH_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+  let probeSeq = 0;
+  let probeActiveTest = 0;
+  let probeActiveFetch = 0;
 
   function ensureVaultState() {
     const state = UI.state;
@@ -124,13 +131,33 @@
     }
   }
 
+  function normalizeEndpointUrl(endpointUrl) {
+    const raw = String(endpointUrl || "").trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      const origin = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}`;
+      const path = parsed.pathname.replace(/\/+$/, "");
+      return `${origin}${path}${parsed.search}${parsed.hash}`;
+    } catch {
+      const match = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/?#]+)(.*)$/);
+      if (match) {
+        return `${match[1].toLowerCase()}${match[2].toLowerCase()}${match[3].replace(/\/+$/, "")}`;
+      }
+      return raw.replace(/\/+$/, "");
+    }
+  }
+
   function makeProfileId(providerId, endpointUrl, defaultModel) {
-    return `${String(providerId || "custom").trim()}|${String(endpointUrl || "").trim()}|${String(defaultModel || "").trim()}`.toLowerCase();
+    const pid = String(providerId || "custom").trim().toLowerCase();
+    const url = normalizeEndpointUrl(endpointUrl);
+    const model = String(defaultModel || "").trim();
+    return `${pid}|${url}|${model}`;
   }
 
   function makeProviderKey(providerId, endpointUrl) {
     const pid = String(providerId || "custom").trim().toLowerCase();
-    const url = String(endpointUrl || "").trim().replace(/\/+$/, "").toLowerCase();
+    const url = normalizeEndpointUrl(endpointUrl);
     return `${pid}|${url}`;
   }
 
@@ -186,20 +213,18 @@
   }
 
   function isLocalNoAuthEndpoint(endpointUrl, providerId) {
-    const p = String(providerId || "").toLowerCase();
-    const u = String(endpointUrl || "").toLowerCase();
-    return (
-      p === "ollama" ||
-      p === "lmstudio" ||
-      u.includes("127.0.0.1:11434") ||
-      u.includes("localhost:11434") ||
-      u.includes("127.0.0.1:1234") ||
-      u.includes("localhost:1234") ||
-      u.includes("127.0.0.1:8000") ||
-      u.includes("localhost:8000") ||
-      u.includes("127.0.0.1:8080") ||
-      u.includes("localhost:8080")
-    );
+    const p = String(providerId || "").trim().toLowerCase();
+    if (p === "ollama" || p === "lmstudio") return true;
+    const raw = String(endpointUrl || "").trim();
+    if (!raw) return false;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      const host = parsed.hostname.toLowerCase();
+      return LOCAL_NO_AUTH_HOSTS.has(host) && LOCAL_NO_AUTH_PORTS.has(parsed.port);
+    } catch {
+      return false;
+    }
   }
 
   function gatewayNeedsAuth(gw) {
@@ -265,16 +290,11 @@
     const btn = $("btn-gw-save-tiers");
     if (btn) btn.disabled = true;
     try {
-      let baseCfg = {
-        version: 1,
-        sandbox_profile: "workspace_standard",
-      };
-      try {
-        const currentCfg = await UI.API.getConfig();
-        if (currentCfg && currentCfg.config) baseCfg = { ...currentCfg.config };
-      } catch {
-        // Fallback to default wrapper.
+      const currentCfg = await UI.API.getConfig();
+      if (!currentCfg || !currentCfg.config || typeof currentCfg.config !== "object") {
+        throw new Error("未能读取当前用户配置，已取消保存以防止覆盖现有设置");
       }
+      const baseCfg = { ...currentCfg.config };
       const nextTiers = {};
       const readVal = (id) => ($(id) ? $(id).value.trim() : "");
       const planner = readVal("gw-tier-planner");
@@ -354,7 +374,7 @@
     );
     UI.fillGatewayFormFromProvider(prov);
     try {
-      await UI.API.activateDesktopGateway({
+      const res = await UI.API.activateDesktopGateway({
         provider_id: prov.provider_id,
         api_format: prov.api_format,
         endpoint_url: prov.endpoint_url,
@@ -364,12 +384,18 @@
         save_to_vault: false,
         use_vault: false,
       });
+      if (!res || res.ok === false) {
+        throw new Error((res && (res.message || res.error)) || "本地服务激活返回失败");
+      }
       rememberLastActiveModel(prov, defaultModel);
       UI.state.gatewayReachable = true;
       UI.state.gatewayAuthError = false;
       UI.state.allowUnauthenticatedGateway = false;
       UI.state.gatewayBannerDismissed = false;
       await UI.refreshGatewayStatus();
+      if (typeof UI.refreshContextMeter === "function" && UI.state.activeSessionId) {
+        void UI.refreshContextMeter(UI.state.activeSessionId);
+      }
       syncTierRoutingDatalist();
       UI.setGatewayTestStatus("ok", `已导入并连接 ${svc.label}（${models.length} 个模型）`);
       UI.showToast(`已导入 ${svc.label}，当前模型：${defaultModel}`);
@@ -386,12 +412,19 @@
       $("gw-endpoint-url").focus();
       return null;
     }
-    const btn = opts && opts.isFetch ? $("btn-gw-fetch-models") : $("btn-gw-test");
+    const seq = ++probeSeq;
+    const isFetch = Boolean(opts && opts.isFetch);
+    const btn = isFetch ? $("btn-gw-fetch-models") : $("btn-gw-test");
+    if (isFetch) {
+      probeActiveFetch += 1;
+    } else {
+      probeActiveTest += 1;
+    }
     if (btn) btn.disabled = true;
     UI.setEndpointFixSuggestion("");
     UI.setGatewayTestStatus(
       "",
-      opts && opts.isFetch ? "正在拉取可用模型列表…" : "正在探测端点连通性…"
+      isFetch ? "正在拉取可用模型列表…" : "正在探测端点连通性…"
     );
     try {
       const apiKey = $("gw-api-key").value.trim();
@@ -408,13 +441,24 @@
         use_vault: useVault,
         vault_key_id: normalizeVaultKeyId(providerId),
       });
+      if (seq !== probeSeq) return null;
+      if (
+        res &&
+        res.model_context_windows &&
+        typeof res.model_context_windows === "object" &&
+        !Array.isArray(res.model_context_windows)
+      ) {
+        saveProbedContextWindows(providerId, res.model_context_windows, endpoint);
+      }
       if (
         res &&
         Array.isArray(res.models) &&
         res.models.length > 0 &&
         typeof UI.mergeFetchedModels === "function"
       ) {
-        UI.mergeFetchedModels(res.models);
+        UI.mergeFetchedModels(res.models, res.model_context_windows);
+      } else if (typeof UI.updateContextWindowPlaceholder === "function") {
+        UI.updateContextWindowPlaceholder();
       }
       if (res && res.suggested_endpoint) {
         UI.setEndpointFixSuggestion(res.suggested_endpoint);
@@ -428,10 +472,17 @@
       }
       return res;
     } catch (err) {
+      if (seq !== probeSeq) return null;
       UI.setGatewayTestStatus("err", `探测失败：${err.message}`);
       return null;
     } finally {
-      if (btn) btn.disabled = false;
+      if (isFetch) {
+        probeActiveFetch = Math.max(0, probeActiveFetch - 1);
+        if (btn && probeActiveFetch === 0) btn.disabled = false;
+      } else {
+        probeActiveTest = Math.max(0, probeActiveTest - 1);
+        if (btn && probeActiveTest === 0) btn.disabled = false;
+      }
     }
   }
 
@@ -445,9 +496,12 @@
     }
     const last = readLastActiveModel();
     if (!last) return;
-    const canUseVault = hasVaultKeyForProvider(last.provider_id);
+    const hasEnvKey = Boolean(last.api_key_env && String(last.api_key_env).trim());
+    const canUseVault =
+      hasVaultKeyForProvider(last.provider_id) &&
+      last.storage_mode !== "memory";
     const noAuth = isLocalNoAuthEndpoint(last.endpoint_url, last.provider_id);
-    if (!canUseVault && !noAuth) return;
+    if (!canUseVault && !noAuth && !hasEnvKey) return;
     try {
       const res = await UI.API.activateDesktopGateway({
         provider_id: last.provider_id,
@@ -466,6 +520,9 @@
         UI.state.allowUnauthenticatedGateway = false;
         UI.state.gatewayBannerDismissed = false;
         await UI.refreshGatewayStatus();
+        if (typeof UI.refreshContextMeter === "function" && UI.state.activeSessionId) {
+          void UI.refreshContextMeter(UI.state.activeSessionId);
+        }
       }
     } catch {
       // Silent fallback: user can reconfigure manually if endpoint/key changed.
@@ -517,6 +574,197 @@
     return { headers };
   }
 
+  function loadProbedContextWindowsMap() {
+    try {
+      const raw = localStorage.getItem(PROBED_CTX_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveProbedContextWindows(providerId, windowsMap, endpointUrl) {
+    const pid = String(providerId || "").trim().toLowerCase();
+    const normEndpoint = normalizeEndpointUrl(endpointUrl);
+    if (!pid || !windowsMap || typeof windowsMap !== "object") return;
+    const map = loadProbedContextWindowsMap();
+    let changed = false;
+    for (const [modelId, rawVal] of Object.entries(windowsMap)) {
+      const mid = String(modelId || "").trim();
+      const tokens = Math.floor(Number(rawVal));
+      if (!mid || !Number.isFinite(tokens) || tokens < 1024) continue;
+      const key = normEndpoint ? `${normEndpoint}|${pid}|${mid}` : `${pid}|${mid.toLowerCase()}`;
+      if (map[key] !== tokens) {
+        map[key] = tokens;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    try {
+      localStorage.setItem(PROBED_CTX_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  }
+
+  function lookupProbedContextWindow(providerId, modelId, endpointUrl) {
+    const pid = String(providerId || "").trim().toLowerCase();
+    const mid = String(modelId || "").trim();
+    if (!pid || !mid) return null;
+    const map = loadProbedContextWindowsMap();
+    const normEndpoint = normalizeEndpointUrl(endpointUrl);
+    if (normEndpoint) {
+      const scopedVal = Number(map[`${normEndpoint}|${pid}|${mid}`]);
+      if (Number.isFinite(scopedVal) && scopedVal >= 1024) return Math.floor(scopedVal);
+    }
+    const legacyVal = Number(map[`${pid}|${mid.toLowerCase()}`]);
+    return Number.isFinite(legacyVal) && legacyVal >= 1024 ? Math.floor(legacyVal) : null;
+  }
+
+  function hasNonEmptyProfileFields(profile) {
+    if (!profile || typeof profile !== "object") return false;
+    if (profile.reasoning_effort) return true;
+    if (Number(profile.context_window_tokens) > 0) return true;
+    if (profile.proxy_url && String(profile.proxy_url).trim()) return true;
+    const hdrs = profile.extra_headers;
+    return Boolean(hdrs && typeof hdrs === "object" && Object.keys(hdrs).length > 0);
+  }
+
+  function upsertModelProfileInArray(list, providerId, modelId, profile) {
+    const pid = String(providerId || "").trim();
+    const mid = String(modelId || "").trim();
+    const arr = Array.isArray(list) ? list.slice() : [];
+    if (!pid || !mid) return arr;
+
+    const pidLow = pid.toLowerCase();
+    const midLow = mid.toLowerCase();
+    const idx = arr.findIndex(
+      (item) =>
+        item &&
+        String(item.provider_id || "").trim().toLowerCase() === pidLow &&
+        String(item.model_id || "").trim().toLowerCase() === midLow
+    );
+    const existing = idx >= 0 ? arr[idx] : null;
+    const existingProxy =
+      existing && typeof existing.proxy_url === "string" && existing.proxy_url.trim()
+        ? existing.proxy_url.trim()
+        : null;
+    const incomingProxy =
+      profile && typeof profile.proxy_url === "string" && profile.proxy_url.trim()
+        ? profile.proxy_url.trim()
+        : null;
+    const proxyUrl =
+      profile && profile.proxy_url !== undefined ? incomingProxy : existingProxy;
+    const rawCtx = Number(profile && profile.context_window_tokens);
+    const ctxVal = Number.isFinite(rawCtx) && rawCtx >= 1 ? Math.floor(rawCtx) : null;
+    const effort =
+      profile && typeof profile.reasoning_effort === "string" && profile.reasoning_effort.trim()
+        ? profile.reasoning_effort.trim()
+        : null;
+    const extraHeaders =
+      profile && profile.extra_headers && typeof profile.extra_headers === "object"
+        ? profile.extra_headers
+        : {};
+    const entry = {
+      provider_id: pid,
+      model_id: mid,
+      reasoning_effort: effort,
+      context_window_tokens: ctxVal,
+      extra_headers: extraHeaders,
+    };
+    if (proxyUrl) {
+      entry.proxy_url = proxyUrl;
+    }
+
+    if (!hasNonEmptyProfileFields(entry)) {
+      if (idx >= 0) arr.splice(idx, 1);
+    } else if (idx >= 0) {
+      arr[idx] = entry;
+    } else {
+      arr.push(entry);
+    }
+    return arr;
+  }
+
+  async function syncModelProfileToBackend(providerId, modelId, profile, gatewayOverride) {
+    if (!UI.API || typeof UI.API.saveUserConfig !== "function") return null;
+    if (typeof UI.API.getConfig !== "function") {
+      throw new Error("无法读取当前用户配置，已中止同步模型画像");
+    }
+    const currentCfg = await UI.API.getConfig();
+    if (!currentCfg || !currentCfg.config || typeof currentCfg.config !== "object") {
+      throw new Error("未能读取当前用户配置，已中止同步模型画像以防止覆盖现有设置");
+    }
+    const baseCfg = { ...currentCfg.config };
+    baseCfg.model_profiles = upsertModelProfileInArray(
+      baseCfg.model_profiles,
+      providerId,
+      modelId,
+      profile
+    );
+    if (gatewayOverride) {
+      baseCfg.gateway = gatewayOverride;
+    }
+    return UI.API.saveUserConfig(baseCfg);
+  }
+
+  async function syncLocalProfilesToBackendOnStartup() {
+    if (
+      !UI.API ||
+      typeof UI.API.getConfig !== "function" ||
+      typeof UI.API.saveUserConfig !== "function"
+    ) {
+      return false;
+    }
+    const localMap = loadModelProfilesMap();
+    const entries = Object.entries(localMap);
+    if (!entries.length) return false;
+    let baseCfg = null;
+    try {
+      const currentCfg = await UI.API.getConfig();
+      baseCfg = currentCfg && currentCfg.config ? { ...currentCfg.config } : null;
+    } catch {
+      return false;
+    }
+    if (!baseCfg) return false;
+
+    const existingList = Array.isArray(baseCfg.model_profiles)
+      ? baseCfg.model_profiles.slice()
+      : [];
+    const existingKeys = new Set(
+      existingList
+        .filter((p) => p && p.provider_id && p.model_id)
+        .map(
+          (p) =>
+            `${String(p.provider_id).trim()}|${String(p.model_id).trim()}`.toLowerCase()
+        )
+    );
+    let nextList = existingList;
+    let changed = false;
+    for (const [key, prof] of entries) {
+      if (!hasNonEmptyProfileFields(prof)) continue;
+      const sep = key.indexOf("|");
+      if (sep <= 0 || sep >= key.length - 1) continue;
+      const normKey = key.toLowerCase();
+      if (existingKeys.has(normKey)) continue;
+      const pid = key.slice(0, sep).trim();
+      const mid = key.slice(sep + 1).trim();
+      if (!pid || !mid) continue;
+      nextList = upsertModelProfileInArray(nextList, pid, mid, prof);
+      existingKeys.add(normKey);
+      changed = true;
+    }
+    if (!changed) return false;
+    baseCfg.model_profiles = nextList;
+    try {
+      await UI.API.saveUserConfig(baseCfg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   Object.assign(UI, {
     GATEWAY_PRESETS,
     ensureVaultState,
@@ -539,6 +787,9 @@
     autoRestoreGatewayIfPossible,
     loadModelProfilesMap,
     saveModelProfileLocal,
+    lookupProbedContextWindow,
+    syncModelProfileToBackend,
+    syncLocalProfilesToBackendOnStartup,
     parseExtraHeadersText,
   });
 })();

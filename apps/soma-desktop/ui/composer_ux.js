@@ -56,6 +56,7 @@
 
   let slashCatalog = [];
   let dynamicSlashLoadedFor = null;
+  let slashCatalogSeq = 0;
   let suggestItems = [];
   let suggestActiveIdx = 0;
   let suggestContext = null; // { kind: "slash"|"file", start: number, end: number, query: string }
@@ -66,6 +67,7 @@
   let stageDragDepth = 0;
   let queueIdSeq = 0;
   let textAttSeq = 0;
+  let textAttGen = 0;
 
   function loadPersistedDrafts() {
     if (state.sessionDrafts && state.sessionDrafts.size > 0) return;
@@ -344,7 +346,12 @@
     if (!state.turnRunning) {
       const pending = consumePendingSteer(sessionId);
       if (pending && pending.item && typeof UI.submitQueuedMessage === "function") {
-        await UI.submitQueuedMessage(pending.item.text);
+        try {
+          await UI.submitQueuedMessage(pending.item.text);
+        } catch (err) {
+          enqueueMessage(sessionId, pending.item.text);
+          showToast(`立即纠偏发送失败，已放回队列: ${err.message}`, true);
+        }
       }
       return;
     }
@@ -373,8 +380,13 @@
       showToast(`暂不支持该文件类型：${name}`, true);
       return false;
     }
+    const attachSessionId = state.activeSessionId;
+    const attachGen = textAttGen;
     try {
       const content = await readFileAsText(file);
+      if (attachGen !== textAttGen || state.activeSessionId !== attachSessionId) {
+        return false;
+      }
       if (content.includes("\0")) {
         showToast(`检测到二进制内容，已跳过：${name}`, true);
         return false;
@@ -407,6 +419,7 @@
   }
 
   function clearStagedTextAttachments() {
+    textAttGen += 1;
     state.stagedTextAttachments = [];
     renderQueueDock();
     syncComposerSendState();
@@ -432,6 +445,7 @@
       const lang = att.ext ? att.ext.replace(/[^a-z0-9_+-]/gi, "") : "";
       return `[Attached file: ${att.name}]\n${fence}${lang}\n${att.content}\n${fence}`;
     });
+    textAttGen += 1;
     state.stagedTextAttachments = [];
     renderQueueDock();
     syncComposerSendState();
@@ -495,6 +509,11 @@
           removeQueuedMessage(sid, item.id);
           const input = $("studio-input");
           if (input) {
+            const existing = input.value;
+            if (existing.trim().length > 0 && existing.trim() !== item.text.trim()) {
+              enqueueMessage(sid, existing);
+              showToast("原草稿已暂存到待发送队列");
+            }
             input.value = item.text;
             saveSessionDraft(sid, item.text);
             syncComposerSendState();
@@ -536,11 +555,13 @@
 
   async function ensureDynamicSlashCommands() {
     const cacheKey = `${state.workspaceRoot || ""}|${state.activeSessionId || ""}`;
-    if (dynamicSlashLoadedFor === cacheKey) return;
+    if (dynamicSlashLoadedFor === cacheKey) return false;
     dynamicSlashLoadedFor = cacheKey;
+    const mySeq = ++slashCatalogSeq;
     const extras = [];
     try {
       const catalog = await API.getCommandsCatalog();
+      if (mySeq !== slashCatalogSeq) return false;
       if (Array.isArray(catalog)) {
         for (const c of catalog) {
           const cmd = String((c && c.cmd) || "").trim();
@@ -559,6 +580,7 @@
     }
     try {
       const skills = await API.listSkills();
+      if (mySeq !== slashCatalogSeq) return false;
       const list = Array.isArray(skills) ? skills : Array.isArray(skills && skills.skills) ? skills.skills : [];
       for (const s of list) {
         const name = String((s && (s.name || s.id)) || "").trim();
@@ -574,7 +596,9 @@
     } catch {
       // Optional endpoint.
     }
+    if (mySeq !== slashCatalogSeq) return false;
     slashCatalog = extras;
+    return true;
   }
 
   function isComposerSuggestOpen() {
@@ -753,13 +777,31 @@
       seen.add(key);
       merged.push(item);
     }
-    const filtered = q
-      ? merged.filter(
-          (it) =>
-            it.cmd.toLowerCase().includes(q) ||
-            String(it.desc || "").toLowerCase().includes(q)
-        )
-      : merged;
+    let filtered;
+    if (q) {
+      const ranked = [];
+      for (let i = 0; i < merged.length; i += 1) {
+        const it = merged[i];
+        const cmdLower = it.cmd.toLowerCase();
+        const cmdNoSlash = cmdLower.startsWith("/") ? cmdLower.slice(1) : cmdLower;
+        const descLower = String(it.desc || "").toLowerCase();
+        let rank = -1;
+        if (cmdNoSlash === q || cmdLower === q) {
+          rank = 0;
+        } else if (cmdNoSlash.startsWith(q) || cmdLower.startsWith(`/${q}`)) {
+          rank = 1;
+        } else if (cmdNoSlash.includes(q) || cmdLower.includes(q)) {
+          rank = 2;
+        } else if (descLower.includes(q)) {
+          rank = 3;
+        }
+        if (rank >= 0) ranked.push({ it, rank, idx: i });
+      }
+      ranked.sort((a, b) => a.rank - b.rank || a.idx - b.idx);
+      filtered = ranked.map((r) => r.it);
+    } else {
+      filtered = merged;
+    }
     suggestContext = ctx;
     suggestActiveIdx = 0;
     suggestItems = filtered.slice(0, 14).map((it) => ({
@@ -818,10 +860,12 @@
         fileFetchTimer = null;
       }
       updateSlashSuggestions(ctx);
-      ensureDynamicSlashCommands().then(() => {
-        if (suggestContext && suggestContext.kind === "slash") {
-          const cur = detectSuggestContext(input);
-          if (cur && cur.kind === "slash") updateSlashSuggestions(cur);
+      ensureDynamicSlashCommands().then((updated) => {
+        if (!updated || state.viewMode === "geek_tui") return;
+        const cur = detectSuggestContext(input);
+        if (!cur || cur.kind !== "slash") return;
+        if (isComposerSuggestOpen() || (input.value.startsWith("/") && document.activeElement === input)) {
+          updateSlashSuggestions(cur);
         }
       });
     } else if (ctx.kind === "file") {

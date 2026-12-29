@@ -6,7 +6,76 @@
 
   let globalErrorBoundaryInstalled = false;
 
+  function postNativeWindowControl(action) {
+    if (!window.ipc || typeof window.ipc.postMessage !== "function") return;
+    try {
+      window.ipc.postMessage(JSON.stringify({ type: "window_control", action }));
+    } catch {}
+  }
+
+  function initNativeWindowChrome() {
+    const nativeWin = window.__SOMA_NATIVE_WINDOW__;
+    if (
+      !nativeWin ||
+      !nativeWin.customTitlebar ||
+      !window.ipc ||
+      typeof window.ipc.postMessage !== "function"
+    ) {
+      return;
+    }
+    document.documentElement.dataset.nativeWindow = "true";
+
+    const maxBtn = $("btn-win-maximize");
+    const applyMaximizedUi = (maximized) => {
+      const flag = Boolean(maximized);
+      document.documentElement.dataset.windowMaximized = String(flag);
+      if (maxBtn) {
+        const label = flag ? "还原" : "最大化";
+        maxBtn.title = label;
+        maxBtn.setAttribute("aria-label", label);
+        maxBtn.setAttribute("aria-pressed", String(flag));
+      }
+    };
+
+    applyMaximizedUi(Boolean(nativeWin.maximized));
+    window.addEventListener("soma:window-state", (e) => {
+      applyMaximizedUi(Boolean(e && e.detail && e.detail.maximized));
+    });
+
+    const minBtn = $("btn-win-minimize");
+    if (minBtn) minBtn.addEventListener("click", () => postNativeWindowControl("minimize"));
+    if (maxBtn) maxBtn.addEventListener("click", () => postNativeWindowControl("toggle_maximize"));
+    const closeBtn = $("btn-win-close");
+    if (closeBtn) closeBtn.addEventListener("click", () => postNativeWindowControl("close"));
+
+    document.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      const target = e.target;
+      if (!target || typeof target.closest !== "function") return;
+      const dragRegion = target.closest("[data-win-drag='true']");
+      if (!dragRegion) return;
+      if (
+        target.closest(
+          "button, a, input, select, textarea, summary, [role='button'], [role='tab'], [contenteditable], .win-controls, .drawer-resizer, .companion-resizer"
+        )
+      ) {
+        return;
+      }
+      if (e.detail >= 2) {
+        e.preventDefault();
+        postNativeWindowControl("toggle_maximize");
+      } else if (e.detail === 1) {
+        postNativeWindowControl("drag");
+      }
+    });
+
+    if (typeof UI.syncNativeWindowTheme === "function") {
+      UI.syncNativeWindowTheme();
+    }
+  }
+
   function bindEvents() {
+    initNativeWindowChrome();
     const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
     UI.syncThemeControls(UI.currentThemeChoice(), osDark);
 
@@ -230,10 +299,11 @@
         const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
         const imageItems = items.filter((item) => item.kind === "file" && ALLOWED_IMAGE_TYPES.has(item.type));
         if (!imageItems.length) return;
+        const files = imageItems.map((it) => it.getAsFile()).filter(Boolean);
+        if (!files.length) return;
         e.preventDefault();
-        for (const item of imageItems) {
-          const file = item.getAsFile();
-          if (file) await UI.uploadImageFile(file);
+        for (const file of files) {
+          await UI.uploadImageFile(file);
         }
       });
     }
@@ -263,7 +333,7 @@
         } catch (err) {
           showToast(`恢复失败: ${err.message}`, true);
         } finally {
-          confirmRewindBtn.disabled = false;
+          confirmRewindBtn.disabled = !state.pendingRewindCheckpointId;
         }
       });
     }
@@ -300,18 +370,23 @@
 
     const tierSelect = $("composer-tier-select");
     if (tierSelect) {
+      let tierReqSeq = 0;
       tierSelect.addEventListener("change", async () => {
         if (!state.activeSessionId) return;
+        const reqSeq = ++tierReqSeq;
+        const reqSessionId = state.activeSessionId;
         const prev = state.modelTier || "executor";
         const nextTier = tierSelect.value;
         try {
-          const view = await API.setModelTier(state.activeSessionId, nextTier);
+          const view = await API.setModelTier(reqSessionId, nextTier);
+          if (reqSeq !== tierReqSeq || state.activeSessionId !== reqSessionId) return;
           state.modelTier = (view && view.tier) || nextTier;
           tierSelect.value = state.modelTier;
           const eff = view && view.effective_model ? ` · ${view.effective_model}` : "";
           tierSelect.title = `模型路由档位: ${state.modelTier}${eff}`;
           showToast(`已切换模型档位：${state.modelTier}${eff}`);
         } catch (err) {
+          if (reqSeq !== tierReqSeq || state.activeSessionId !== reqSessionId) return;
           tierSelect.value = prev;
           showToast(`切换模型档位失败: ${err.message}`, true);
         }
@@ -779,21 +854,22 @@
           ? UI.consumeStagedTextAttachments(rawTrimmed)
           : rawTrimmed;
       if (!trimmed) return;
+      const submitSessionId = state.activeSessionId;
       try {
         if (typeof UI.closeComposerSuggest === "function") UI.closeComposerSuggest();
-        if (state.turnRunning && state.activeSessionId && typeof UI.enqueueMessage === "function") {
+        if (state.turnRunning && submitSessionId && typeof UI.enqueueMessage === "function") {
           if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
           inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
+          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-          UI.enqueueMessage(state.activeSessionId, trimmed);
+          UI.enqueueMessage(submitSessionId, trimmed);
           showToast("已加入待发送队列（可编辑或立即纠偏）");
           return;
         }
         if (isSlash) {
           if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(trimmed);
           inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
+          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
           await UI.executeSlashCommand(trimmed);
         } else if (state.gateway && state.gateway.configured) {
@@ -804,13 +880,13 @@
           }
           if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
           inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
+          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
           await UI.runLiveTurn(trimmed);
         } else if (state.allowDryRunWithoutGateway) {
           if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
           inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(state.activeSessionId);
+          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
           if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
           await UI.runDryTurn(trimmed);
         } else {
@@ -819,13 +895,25 @@
         }
       } catch (err) {
         if (
+          inputEl &&
+          !inputEl.value.trim() &&
+          state.activeSessionId === submitSessionId &&
+          (rawTrimmed || trimmed)
+        ) {
+          inputEl.value = rawTrimmed || trimmed;
+          if (typeof UI.saveSessionDraft === "function") {
+            UI.saveSessionDraft(submitSessionId, inputEl.value);
+          }
+          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+        }
+        if (
           typeof UI.isDuplicateTurnFailure === "function" &&
-          UI.isDuplicateTurnFailure(state.activeSessionId, err.message)
+          UI.isDuplicateTurnFailure(submitSessionId, err.message)
         ) {
           return;
         }
         if (typeof UI.recordTurnFailure === "function") {
-          UI.recordTurnFailure(state.activeSessionId, err.message);
+          UI.recordTurnFailure(submitSessionId, err.message);
         }
         UI.appendFeed("error", "SUBMIT FAILED", err.message);
         const toastMsg =
@@ -843,6 +931,7 @@
         $("studio-composer-form").requestSubmit();
       } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) return;
         $("studio-composer-form").requestSubmit();
       }
     });
@@ -855,20 +944,24 @@
         if (!geekInput) return;
         const text = geekInput.value;
         if (!text.trim()) return;
+        const submitSessionId = state.activeSessionId;
         geekInput.value = "";
         try {
           if (text.trim().startsWith("/")) await UI.executeSlashCommand(text);
           else if (state.gateway && state.gateway.configured) await UI.runLiveTurn(text);
           else await UI.runDryTurn(text);
         } catch (err) {
+          if (!geekInput.value.trim() && state.activeSessionId === submitSessionId) {
+            geekInput.value = text;
+          }
           if (
             typeof UI.isDuplicateTurnFailure === "function" &&
-            UI.isDuplicateTurnFailure(state.activeSessionId, err.message)
+            UI.isDuplicateTurnFailure(submitSessionId, err.message)
           ) {
             return;
           }
           if (typeof UI.recordTurnFailure === "function") {
-            UI.recordTurnFailure(state.activeSessionId, err.message);
+            UI.recordTurnFailure(submitSessionId, err.message);
           }
           UI.appendFeed("error", "ERR", err.message);
         }
@@ -1387,7 +1480,14 @@
           return;
         }
       }
-      if (e.key === "Tab" && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && !hasOpenModal) {
+      if (
+        e.key === "Tab" && e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !hasOpenModal &&
+        (e.target === $("studio-input") || e.target === document.body)
+      ) {
         const cur =
           (state.activeSessionId && UI.getSessionMeta(state.activeSessionId).permissionMode) ||
           "safe_auto";
@@ -1490,7 +1590,7 @@
       });
 
     try {
-      await UI.refreshSessions();
+      state.sessions = await API.listSessions();
       if (!state.sessions.length) {
         await API.createSession({
           session_id: "default",
@@ -1498,15 +1598,38 @@
           provider_id: "axon-local",
           timestamp_ms: Date.now(),
         });
-        await UI.refreshSessions();
+        state.sessions = await API.listSessions();
       }
-      const preferred =
-        state.sessions.find((s) => s && !UI.isEmptyQuickSessionSummary(s)) || state.sessions[0];
+      const isArchived = (s) =>
+        Boolean(s && typeof UI.isSessionArchived === "function" && UI.isSessionArchived(s.session_id));
+      const isReusableEmpty = (s) =>
+        Boolean(
+          s &&
+          !isArchived(s) &&
+          Number(s.turn_count || 0) === 0 &&
+          !UI.hasSavedDraft(s.session_id)
+        );
+      let preferred =
+        state.sessions.find((s) => isReusableEmpty(s) && s.session_id === "default") ||
+        state.sessions.find((s) => isReusableEmpty(s));
+      if (!preferred) {
+        const newSid = `chat-${String(Date.now()).slice(-6)}`;
+        await API.createSession({
+          session_id: newSid,
+          model_id: "axon-default",
+          provider_id: "axon-local",
+          timestamp_ms: Date.now(),
+        });
+        state.sessions = await API.listSessions();
+        preferred =
+          state.sessions.find((s) => s && s.session_id === newSid) || { session_id: newSid };
+      }
       const staleEmpty = state.sessions.filter(
         (s) =>
           s &&
           s.session_id !== preferred.session_id &&
           UI.isEmptyQuickSessionSummary(s) &&
+          !isArchived(s) &&
           !UI.hasSavedDraft(s.session_id)
       );
       let savedViewMode = null;

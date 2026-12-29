@@ -6,6 +6,29 @@
 
   let todoCollapsed = false;
   const questionCards = new Map();
+  let lastTrackedSessionId = null;
+  let todoRefreshSeq = 0;
+  let questionRefreshSeq = 0;
+
+  function clearQuestionCards() {
+    questionCards.clear();
+  }
+
+  function syncQuestionCardsSession(sessionId) {
+    const nextSid = sessionId || null;
+    if (lastTrackedSessionId !== nextSid) {
+      questionCards.clear();
+      lastTrackedSessionId = nextSid;
+    }
+  }
+
+  function pruneDetachedQuestionCards() {
+    for (const [key, node] of questionCards.entries()) {
+      if (!node || !node.isConnected) {
+        questionCards.delete(key);
+      }
+    }
+  }
 
   function getState() {
     return UI.state || {};
@@ -159,14 +182,17 @@
 
   async function refreshTodoPanel(sessionId) {
     const st = getState();
+    syncQuestionCardsSession(st.activeSessionId);
     const sid = sessionId || st.activeSessionId;
+    const seq = ++todoRefreshSeq;
     if (!sid || !API || typeof API.listTodos !== "function") {
       renderTodoPanel([]);
       return [];
     }
     try {
       const todos = await API.listTodos(sid);
-      if (st.activeSessionId && st.activeSessionId !== sid) return [];
+      const curSt = getState();
+      if (seq !== todoRefreshSeq || curSt.activeSessionId !== sid) return [];
       const list = Array.isArray(todos) ? todos : [];
       renderTodoPanel(list);
       return list;
@@ -180,6 +206,10 @@
     const stream = document.getElementById("event-stream");
     if (!stream) return null;
 
+    const st = getState();
+    syncQuestionCardsSession(st.activeSessionId);
+    pruneDetachedQuestionCards();
+
     const qid = String(question.question_id);
     const existing =
       questionCards.get(qid) ||
@@ -188,7 +218,6 @@
       return existing;
     }
 
-    const st = getState();
     const sid = question.session_id || st.activeSessionId;
     const options = Array.isArray(question.options)
       ? question.options.map((opt) => String(opt || "").trim()).filter(Boolean)
@@ -271,6 +300,7 @@
         hintNode.textContent = "";
       });
       freeformInput.addEventListener("keydown", (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === "Enter" && !ev.shiftKey) {
           ev.preventDefault();
           void handleSubmit();
@@ -300,6 +330,7 @@
     function lockResolved(answerText) {
       resolved = true;
       submitting = false;
+      questionCards.delete(qid);
       setControlsDisabled(true);
       card.classList.add("is-resolved");
       statusBadge.textContent = "已回答";
@@ -367,13 +398,16 @@
 
   async function refreshPendingQuestion(sessionId) {
     const st = getState();
+    syncQuestionCardsSession(st.activeSessionId);
     const sid = sessionId || st.activeSessionId;
+    const seq = ++questionRefreshSeq;
     if (!sid || !API || typeof API.getPendingQuestion !== "function") {
       return null;
     }
     try {
       const question = await API.getPendingQuestion(sid);
-      if (st.activeSessionId && st.activeSessionId !== sid) return null;
+      const curSt = getState();
+      if (seq !== questionRefreshSeq || curSt.activeSessionId !== sid) return null;
       if (question && question.question_id) {
         renderUserQuestionCard(question);
         return question;
@@ -389,5 +423,6 @@
     refreshTodoPanel,
     renderUserQuestionCard,
     refreshPendingQuestion,
+    clearQuestionCards,
   });
 })();

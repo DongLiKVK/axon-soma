@@ -1,0 +1,1 @@
+- [2026-12-28] 用户偏好（已确认）：在 axon-soma 中修改 apps/soma-desktop（含 ui/）或相关 crate 并通过验证后，默认自动结束正在运行的 soma-desktop.exe 进程并执行 cargo build --release -p soma-desktop --locked --offline 重编更新桌面快捷方式指向的 target/release/soma-desktop.exe（前端资源通过 include_str! 内嵌编译），无需再逐次询问是否关窗重编。 <!-- note:mem:d3f70a75feb4 cid:46a15fd7 -->

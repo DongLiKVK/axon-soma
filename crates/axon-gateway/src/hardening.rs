@@ -300,3 +300,100 @@ pub(crate) fn sort_tools_deterministically(schemas: &[ToolSchema]) -> Vec<&ToolS
     });
     keyed.into_iter().map(|(s, _, _)| s).collect()
 }
+
+fn find_dsml_tag_start(s: &str) -> Option<(usize, usize)> {
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find('<') {
+        let pos = off + rel;
+        let a = &s[pos + 1..];
+        let sl = a.strip_prefix('/').unwrap_or(a);
+        if let Some(ap) = sl.strip_prefix('｜').or_else(|| sl.strip_prefix('|'))
+            && ap.get(..4).is_some_and(|t| t.eq_ignore_ascii_case("dsml"))
+        {
+            let rest = &ap[4..];
+            let tp = rest
+                .strip_prefix('｜')
+                .or_else(|| rest.strip_prefix('|'))
+                .map_or(0, |r| rest.len() - r.len());
+            return Some((pos, pos + 1 + (a.len() - ap.len()) + 4 + tp));
+        }
+        off = pos + 1;
+    }
+    None
+}
+
+fn has_unclosed_dsml_tag(mut s: &str) -> bool {
+    while let Some((_, end)) = find_dsml_tag_start(s) {
+        let Some(gt) = s[end..].find('>') else {
+            return true;
+        };
+        s = &s[end + gt + 1..];
+    }
+    false
+}
+
+fn extract_dsml_invoke_name(body: &str) -> Option<&str> {
+    let t = body.trim_start();
+    if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("invoke"))
+        || !t[6..].starts_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let val = t[6..].get(t[6..].to_ascii_lowercase().find("name=")? + 5..)?;
+    let q = val.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = &val[q.len_utf8()..];
+    let name = &inner[..inner.find(q)?];
+    (!name.trim().is_empty()).then_some(name)
+}
+
+fn strip_ctl_trim(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200D}' | '\u{FEFF}'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Strips DeepSeek DSML tags, control/zero-width chars, and surrounding whitespace.
+pub(crate) fn sanitize_tool_name(raw: &str) -> String {
+    let (mut out, mut fallback, mut rest) = (String::with_capacity(raw.len()), None, raw);
+    while let Some((start, end)) = find_dsml_tag_start(rest) {
+        out.push_str(&rest[..start]);
+        let after = &rest[end..];
+        let (body, next) = after
+            .find('>')
+            .map_or((after, ""), |gt| (&after[..gt], &after[gt + 1..]));
+        if !rest[start..end].starts_with("</") && fallback.is_none() {
+            fallback = extract_dsml_invoke_name(body);
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    let clean = strip_ctl_trim(&out);
+    if clean.is_empty() {
+        fallback.map(strip_ctl_trim).unwrap_or_default()
+    } else {
+        clean
+    }
+}
+
+/// Merges streamed tool-name chunks while deduping repeats/prefixes and keeping split DSML tags.
+pub(crate) fn merge_stream_tool_name(current: &mut String, incoming: &str) {
+    if incoming.is_empty() {
+        return;
+    }
+    if current.is_empty() || has_unclosed_dsml_tag(current) {
+        current.push_str(incoming);
+        return;
+    }
+    let (cur, inc) = (sanitize_tool_name(current), sanitize_tool_name(incoming));
+    if inc.is_empty() {
+        if cur.is_empty() && has_unclosed_dsml_tag(incoming) {
+            current.push_str(incoming);
+        }
+    } else if cur.is_empty() || (inc.starts_with(&cur) && cur != inc) {
+        *current = incoming.to_string();
+    } else if cur != inc && !cur.starts_with(&inc) {
+        current.push_str(incoming);
+    }
+}

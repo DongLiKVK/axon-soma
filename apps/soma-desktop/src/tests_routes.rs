@@ -489,6 +489,11 @@ async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
         "command-palette-dialog",
         "cmd-palette-input",
         "topbar-permission-pill",
+        "native-win-controls",
+        "btn-win-minimize",
+        "btn-win-maximize",
+        "btn-win-close",
+        "data-win-drag=\"true\"",
     ] {
         assert!(
             html.contains(marker),
@@ -744,6 +749,75 @@ async fn workspace_tree_git_overview_and_reveal_e2e() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Leading slash absolute path must be rejected (not silently stripped to relative).
+    let (st, _, _) = send_http(
+        addr,
+        Method::GET,
+        "/desktop/workspace-tree?dir=%2Fsrc",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send_http(
+        addr,
+        Method::POST,
+        "/desktop/reveal-path",
+        Some(serde_json::json!({ "rel_path": "/src/a.rs", "dry_run": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn window_event_rejects_malformed_json_and_redacts_handle_debug() {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let dbg = format!("{handle:?}");
+    assert!(
+        dbg.contains("<redacted>"),
+        "debug must redact auth_token: {dbg}"
+    );
+    assert!(
+        !dbg.contains(handle.auth_token()),
+        "debug leaked raw auth_token"
+    );
+
+    let addr = handle.addr();
+    let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri("/desktop/window-closed")
+        .header(hyper::header::HOST, format!("127.0.0.1:{}", addr.port()))
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .header("x-soma-token", handle.auth_token())
+        .body(Full::new(Bytes::from_static(b"{not-json")))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     handle.shutdown();
 }

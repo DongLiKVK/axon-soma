@@ -122,6 +122,9 @@ fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
         return None;
     }
 
+    const CSC_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const CSC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
     let status = Command::new(csc)
         .args([
             "/nologo",
@@ -135,10 +138,32 @@ fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            let deadline = std::time::Instant::now() + CSC_COMPILE_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(exit)) => return Some(exit),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                        std::thread::sleep(CSC_POLL_INTERVAL);
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            }
+        });
     let _ = std::fs::remove_file(&cs_path);
 
-    if matches!(status, Ok(s) if s.success()) && tmp_exe.is_file() {
+    if matches!(status, Some(s) if s.success()) && tmp_exe.is_file() {
         if std::fs::rename(&tmp_exe, &final_path).is_ok() {
             return Some(final_path);
         }
@@ -237,6 +262,7 @@ pub(super) fn spawn_windows_icon_watcher(
         .env("SOMA_ICON_PROFILE", profile_dir)
         .env("SOMA_ICON_CHILD_PID", child_pid.to_string())
         .env("SOMA_ICON_PARENT_PID", std::process::id().to_string())
+        .env("NO_COLOR", "1")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

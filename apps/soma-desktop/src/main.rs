@@ -2,6 +2,7 @@
 
 mod cli;
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,12 +29,17 @@ use cli::{Cli, build_backend};
 #[cfg(feature = "embedded-bridge")]
 use cli::{http_call, now_ms};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     if cli.check {
-        let report = run_headless_check(&cli).await?;
+        let report = rt.block_on(run_headless_check(&cli))?;
         println!("{}", serde_json::to_string_pretty(&report)?);
+        if report["ok"].as_bool() != Some(true) {
+            return Err("headless --check reported failures".into());
+        }
         return Ok(());
     }
 
@@ -65,21 +71,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DesktopBackend::Embedded(bridge) => Some(Arc::clone(bridge)),
         DesktopBackend::Attached { .. } => None,
     };
-    let handle = start_desktop_server(backend, spawner, server_cfg).await?;
+    let handle = rt.block_on(start_desktop_server(backend, spawner, server_cfg))?;
     let base_url = handle.base_url();
-
-    let (shell, _window_child) = if cli.no_launch {
-        ("headless".to_string(), None)
-    } else {
-        let (kind, child) = launch_app_window_child(&AppWindowSpec {
-            url: base_url.clone(),
-            profile_dir: cli.data_dir.join("webview-profile"),
-            width: 1440,
-            height: 920,
-        })?;
-        (kind, Some(child))
+    let spec = AppWindowSpec {
+        url: base_url.clone(),
+        profile_dir: cli.data_dir.join("webview-profile"),
+        width: 1440,
+        height: 920,
     };
 
+    if try_run_native_shell(&cli, &spec, &base_url) {
+        let _ = supervisor.shutdown_and_reap("synoe desktop exit");
+        #[cfg(feature = "embedded-bridge")]
+        if let Some(bridge) = embedded_bridge {
+            let _ = rt.block_on(
+                bridge
+                    .shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit")),
+            );
+        }
+        handle.shutdown();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        return Ok(());
+    }
+
+    let (shell, window_child) = if cli.no_launch {
+        ("headless".to_string(), None)
+    } else {
+        let (kind, child) = launch_app_window_child(&spec)?;
+        (kind, Some(child))
+    };
+    #[cfg(unix)]
+    if let Some(mut child) = window_child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(unix))]
+    let _window_child = window_child;
+
+    print_startup_banner(&cli, &base_url, &shell);
+
+    rt.block_on(async {
+        if !cli.no_launch || cli.auto_exit {
+            wait_for_desktop_exit(
+                &handle,
+                Duration::from_millis(1500),
+                Duration::from_secs(120),
+            )
+            .await;
+        } else {
+            wait_for_headless_exit().await;
+        }
+    });
+    let _ = supervisor.shutdown_and_reap("synoe desktop exit");
+    #[cfg(feature = "embedded-bridge")]
+    if let Some(bridge) = embedded_bridge {
+        let _ = rt.block_on(
+            bridge.shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit")),
+        );
+    }
+    handle.shutdown();
+    rt.shutdown_timeout(Duration::from_secs(2));
+    Ok(())
+}
+
+fn print_startup_banner(cli: &Cli, base_url: &str, shell: &str) {
     println!(
         "{}",
         serde_json::json!({
@@ -92,27 +148,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "engine_configured": !cli.no_engine,
         })
     );
+    let _ = std::io::stdout().flush();
+}
 
-    if !cli.no_launch || cli.auto_exit {
-        wait_for_desktop_exit(
-            &handle,
-            Duration::from_millis(1500),
-            Duration::from_secs(120),
-        )
-        .await;
-    } else {
+#[cfg(all(
+    feature = "native-webview",
+    any(target_os = "windows", target_os = "macos")
+))]
+fn try_run_native_shell(cli: &Cli, spec: &AppWindowSpec, base_url: &str) -> bool {
+    let env_shell = std::env::var("SOMA_DESKTOP_SHELL").ok();
+    let force_edge = cli.shell == "edge" || env_shell.as_deref() == Some("edge");
+    if cli.no_launch || force_edge || !soma_desktop::is_native_webview_available() {
+        return false;
+    }
+    print_startup_banner(cli, base_url, soma_desktop::NATIVE_WEBVIEW_SHELL_KIND);
+    match soma_desktop::run_native_webview_window(spec, &cli.data_dir, Box::new(|| {})) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("soma-desktop: native webview failed ({err}); falling back to browser shell");
+            false
+        }
+    }
+}
+
+#[cfg(not(all(
+    feature = "native-webview",
+    any(target_os = "windows", target_os = "macos")
+)))]
+fn try_run_native_shell(_cli: &Cli, _spec: &AppWindowSpec, _base_url: &str) -> bool {
+    false
+}
+
+/// Waits for a non-empty stdin line in `--no-launch` mode.
+/// On stdin EOF or read error, stays alive instead of exiting immediately.
+/// NOTE: workspace `Cargo.toml` does not enable the `tokio` `signal` feature, so
+/// `tokio::signal::ctrl_c()` cannot be awaited without adding `"signal"` there.
+async fn wait_for_headless_exit() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    std::thread::spawn(move || {
         let mut buf = String::new();
-        let _ = std::io::stdin().read_line(&mut buf);
+        let got_line = matches!(std::io::stdin().read_line(&mut buf), Ok(n) if n > 0);
+        let _ = tx.send(got_line);
+    });
+    if !matches!(rx.await, Ok(true)) {
+        std::future::pending::<()>().await;
     }
-    let _ = supervisor.shutdown_and_reap("synoe desktop exit");
-    #[cfg(feature = "embedded-bridge")]
-    if let Some(bridge) = embedded_bridge {
-        let _ = bridge
-            .shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit"))
-            .await;
-    }
-    handle.shutdown();
-    Ok(())
 }
 
 /// Waits for either all desktop windows to close (or go stale) OR a non-empty stdin line.
@@ -142,8 +222,20 @@ async fn run_headless_check(_cli: &Cli) -> Result<serde_json::Value, Box<dyn std
 }
 
 #[cfg(feature = "embedded-bridge")]
+#[derive(Debug)]
+struct TempDirGuard(std::path::PathBuf);
+
+#[cfg(feature = "embedded-bridge")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(feature = "embedded-bridge")]
 async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let temp_dir = std::env::temp_dir().join(format!("axon-soma-desktop-check-{}", now_ms()));
+    let _temp_guard = TempDirGuard(temp_dir.clone());
     let engine = if cli.no_engine {
         None
     } else {
@@ -271,7 +363,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     let to_studio = serde_json::to_vec(&SwitchViewModeRequest {
         view_mode: ViewMode::Studio,
     })?;
-    let _ = http_call(
+    let studio_return_res = http_call(
         addr,
         Method::POST,
         &format!("/v1/sessions/{sid}/view-mode"),
@@ -279,6 +371,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Some(&token),
     )
     .await?;
+    let studio_return_ok = (200..300).contains(&studio_return_res.0);
 
     let tui_req = serde_json::to_vec(&OpenTuiRequest {
         session_id: sid.to_string(),
@@ -294,10 +387,14 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     let tui_res: OpenTuiResponse = serde_json::from_slice(&tui_res_raw.1)?;
 
     handle.shutdown();
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    drop(_temp_guard);
 
     Ok(serde_json::json!({
-        "ok": ui_assets_ok && health["ok"].as_bool().unwrap_or(false) && sse_saw_geek && tui_res.ok,
+        "ok": ui_assets_ok
+            && health["ok"].as_bool().unwrap_or(false)
+            && sse_saw_geek
+            && studio_return_ok
+            && tui_res.ok,
         "ui_assets_ok": ui_assets_ok,
         "shell_kind": meta.shell_kind,
         "shell_detected": meta.shell_detected,
@@ -306,6 +403,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         "engine_pid": engine_pid,
         "view_mode_roundtrip": "studio -> geek_tui -> studio",
         "sse_received": sse_saw_geek,
+        "studio_return_ok": studio_return_ok,
         "open_tui_preview": tui_res.command_preview,
     }))
 }
