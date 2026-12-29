@@ -453,6 +453,17 @@
     const sessionId = ownerSessionId || state.activeSessionId;
     const arr = Array.isArray(items) ? items : [];
     state.annotations = arr;
+    const isEmpty = !sessionId || arr.length === 0;
+    const feedAnnBtn = $("btn-feed-annotations");
+    if (feedAnnBtn) {
+      feedAnnBtn.disabled = isEmpty;
+      feedAnnBtn.title = isEmpty ? "当前无暂存批注" : "";
+    }
+    const clearAnnBtn = $("btn-clear-annotations");
+    if (clearAnnBtn) {
+      clearAnnBtn.disabled = isEmpty;
+      clearAnnBtn.title = isEmpty ? "当前无暂存批注" : "";
+    }
     if (typeof UI.syncReviewAnnotationsUi === "function") {
       UI.syncReviewAnnotationsUi(arr);
     }

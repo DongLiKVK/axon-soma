@@ -1318,7 +1318,12 @@
     const feedAnnBtn = $("btn-feed-annotations");
     if (feedAnnBtn) {
       feedAnnBtn.addEventListener("click", async () => {
-        if (!state.activeSessionId) return;
+        if (feedAnnBtn.disabled) return;
+        if (!state.activeSessionId || !Array.isArray(state.annotations) || !state.annotations.length) {
+          showToast("暂无暂存批注", true);
+          return;
+        }
+        feedAnnBtn.disabled = true;
         try {
           const dryRun = !(state.gateway && state.gateway.configured);
           await API.feedAnnotations(state.activeSessionId, {
@@ -1331,6 +1336,11 @@
           showToast("已将批注回喂 Agent");
         } catch (err) {
           showToast(err.message, true);
+        } finally {
+          const stillHas = Boolean(
+            state.activeSessionId && Array.isArray(state.annotations) && state.annotations.length
+          );
+          feedAnnBtn.disabled = !stillHas;
         }
       });
     }
@@ -1338,13 +1348,23 @@
     const clearAnnBtn = $("btn-clear-annotations");
     if (clearAnnBtn) {
       clearAnnBtn.addEventListener("click", async () => {
-        if (!state.activeSessionId) return;
+        if (clearAnnBtn.disabled) return;
+        if (!state.activeSessionId || !Array.isArray(state.annotations) || !state.annotations.length) {
+          showToast("暂无暂存批注", true);
+          return;
+        }
+        clearAnnBtn.disabled = true;
         try {
           await API.clearAnnotations(state.activeSessionId);
           await UI.refreshAnnotations();
           showToast("已清空暂存批注");
         } catch (err) {
           showToast(err.message, true);
+        } finally {
+          const stillHas = Boolean(
+            state.activeSessionId && Array.isArray(state.annotations) && state.annotations.length
+          );
+          clearAnnBtn.disabled = !stillHas;
         }
       });
     }

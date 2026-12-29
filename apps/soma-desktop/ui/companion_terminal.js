@@ -450,7 +450,8 @@
   }
 
   function isNotFoundOrUnmountedError(err) {
-    const msg = String((err && err.message) || "");
+    if (err && (err.status === 404 || err.status === 501)) return true;
+    const msg = `${(err && err.rawMessage) || ""} ${(err && err.message) || ""}`;
     return /404|not found|not implemented/i.test(msg);
   }
 
@@ -492,13 +493,23 @@
         return;
       }
 
-      const payload = res && (res.output || res.result || res.stdout || res.content);
+      const payload = res && (res.result || res.output || res.stdout || res.content);
       if (payload && typeof payload === "object") {
-        const stdout = payload.stdout ? String(payload.stdout) : "";
-        const stderr = payload.stderr ? String(payload.stderr) : "";
-        const combined =
-          [stdout, stderr].filter(Boolean).join("\n") || JSON.stringify(payload, null, 2);
-        appendEntry(payload.exit_code && payload.exit_code !== 0 ? "is-err" : "", combined, null, outputEl);
+        if ("output" in payload) {
+          const outText = payload.output !== null && payload.output !== undefined ? String(payload.output) : "";
+          appendEntry(
+            payload.ok === false ? "is-err" : "",
+            outText.trim() ? outText : "（命令已执行，无文本输出）",
+            null,
+            outputEl
+          );
+        } else {
+          const stdout = payload.stdout ? String(payload.stdout) : "";
+          const stderr = payload.stderr ? String(payload.stderr) : "";
+          const combined =
+            [stdout, stderr].filter(Boolean).join("\n") || JSON.stringify(payload, null, 2);
+          appendEntry(payload.exit_code && payload.exit_code !== 0 ? "is-err" : "", combined, null, outputEl);
+        }
       } else if (payload !== undefined && payload !== null && String(payload).trim()) {
         appendEntry("", String(payload), null, outputEl);
       } else {
@@ -610,7 +621,7 @@
       const reqSid = state.activeSessionId;
       pollInFlight = true;
       try {
-        const chunk = await API.terminalPoll(reqSid, { offset: pollOffset });
+        const chunk = await API.terminalPoll(reqSid, pollOffset);
         if (!chunk || destroyed || state.activeSessionId !== reqSid) return;
         if (typeof chunk.next_offset === "number") {
           pollOffset = chunk.next_offset;
@@ -671,6 +682,7 @@
       if (
         !interactiveAvailable ||
         !terminalStarted ||
+        terminalExited ||
         !state.activeSessionId ||
         !API ||
         typeof API.terminalResize !== "function"
@@ -715,6 +727,18 @@
       try {
         if (interactiveAvailable) {
           let fallback = false;
+          if (terminalExited) {
+            try {
+              if (typeof API.terminalClose === "function") {
+                await API.terminalClose(reqSid);
+              }
+            } catch {
+              // Ignore cleanup error before spawning a fresh PTY.
+            }
+            if (destroyed || state.activeSessionId !== reqSid) return;
+            terminalStarted = false;
+            terminalExited = false;
+          }
           try {
             await API.terminalWrite(reqSid, { data: `${command}\n` });
             if (destroyed || state.activeSessionId !== reqSid) return;

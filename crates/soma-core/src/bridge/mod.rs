@@ -458,6 +458,7 @@ impl SessionBridge {
             Some(gw_cfg) => Some(RuntimeGateway {
                 client: GatewayClient::new(gw_cfg.clone())?,
                 api_format: GatewayApiFormat::OpenaiCompat,
+                api_key_env: None,
                 reasoning_effort: None,
                 thinking_budget_tokens: None,
             }),
@@ -472,6 +473,11 @@ impl SessionBridge {
                     api_format: resolved_cfg
                         .gateway_api_format
                         .unwrap_or(GatewayApiFormat::OpenaiCompat),
+                    api_key_env: resolved_cfg
+                        .config
+                        .gateway
+                        .as_ref()
+                        .and_then(|g| g.api_key_env.clone()),
                     reasoning_effort: resolved_cfg
                         .config
                         .gateway

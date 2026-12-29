@@ -924,3 +924,123 @@ fn right_drawer_close_avoids_sidebar_flash() {
         "collapsed .right-drawer must disable width-shrink transition: {collapsed_rule}"
     );
 }
+
+#[test]
+fn approval_card_contract_blocks_non_persistable_rules_upfront() {
+    let js = include_str!("../ui/render_approvals.js");
+    for marker in [
+        "persist_rule_blocked_reason",
+        "resolveRulePersistState",
+        "localizeApprovalRuleReason",
+        "is-rule-blocked",
+        "approval-rule-note",
+    ] {
+        assert!(
+            js.contains(marker),
+            "render_approvals.js must contain '{marker}'"
+        );
+    }
+    assert!(
+        !js.contains("allButtons.some((b) => b.disabled)"),
+        "render_approvals.js must not gate doResolve on pre-disabled scope buttons"
+    );
+
+    let css = include_str!("../ui/styles/02-stream-chat.css");
+    assert!(
+        css.contains(".btn-approve-scope.is-rule-blocked"),
+        "02-stream-chat.css must style .btn-approve-scope.is-rule-blocked"
+    );
+    assert!(
+        css.contains(".approval-rule-note"),
+        "02-stream-chat.css must style .approval-rule-note"
+    );
+}
+
+#[test]
+fn desktop_ui_contract_sweep_guards_preconditions_and_payloads() {
+    let api_js = include_str!("../ui/api.js");
+    for marker in [
+        "localizeApiError",
+        "err.status = res.status",
+        "err.rawMessage = rawMsg",
+    ] {
+        assert!(api_js.contains(marker), "api.js must contain '{marker}'");
+    }
+
+    let gw_js = include_str!("../ui/gateway_drawer.js");
+    assert!(
+        gw_js.contains("resolvedApiKeyEnv") && gw_js.contains("loadProviders()"),
+        "gateway_drawer.js retry must resolve api_key_env fallback"
+    );
+
+    let events_js = include_str!("../ui/events.js");
+    assert!(
+        events_js.contains("requireActiveSession"),
+        "events.js slash commands must guard activeSessionId"
+    );
+
+    let palette_js = include_str!("../ui/command_palette.js");
+    assert!(
+        palette_js.contains("if (!targetSid)") && palette_js.contains("return true;"),
+        "command_palette.js switchPermissionModeRemote must guard session and return bool"
+    );
+
+    let composer_js = include_str!("../ui/composer_ux.js");
+    assert!(
+        composer_js.contains("cancelRes.cancelled === false"),
+        "composer_ux.js steerQueuedMessage must handle cancelTurn returning false"
+    );
+
+    let ws_js = include_str!("../ui/companion_workspace.js");
+    assert!(
+        ws_js.contains("extractDiffFiles") && ws_js.contains("ln.text"),
+        "companion_workspace.js must support parsed_files and ln.text"
+    );
+
+    let term_js = include_str!("../ui/companion_terminal.js");
+    for marker in [
+        "\"output\" in payload",
+        "payload.ok === false",
+        "err.status === 404 || err.status === 501",
+        "terminalExited",
+        "API.terminalPoll(reqSid, pollOffset)",
+    ] {
+        assert!(
+            term_js.contains(marker),
+            "companion_terminal.js must contain '{marker}'"
+        );
+    }
+    assert!(
+        !term_js.contains("API.terminalPoll(reqSid, { offset:"),
+        "companion_terminal.js must pass numeric offset to terminalPoll"
+    );
+
+    let rw_js = include_str!("../ui/review_workbench.js");
+    for marker in [
+        "const hasCommitChanges = !state.reviewDiffData.clean && files.length > 0;",
+        "if (submitBtn) submitBtn.disabled = false;",
+    ] {
+        assert!(
+            rw_js.contains(marker),
+            "review_workbench.js must contain '{marker}'"
+        );
+    }
+
+    let harness_js = include_str!("../ui/panel_harness.js");
+    assert!(
+        harness_js.contains("const isCandidate") && harness_js.contains("const isPromoted"),
+        "panel_harness.js must gate memory candidate actions by status"
+    );
+
+    let synoe_js = include_str!("../ui/panel_synoe_phase1.js");
+    assert!(
+        synoe_js.contains("const isTerminal") && synoe_js.contains("const canPause"),
+        "panel_synoe_phase1.js must disable terminal task actions"
+    );
+
+    let auto_js = include_str!("../ui/panel_automation.js");
+    assert!(
+        auto_js.contains("if (!cronVal && !hasRunAt)"),
+        "panel_automation.js must require cron_expr or run_at_ms"
+    );
+}

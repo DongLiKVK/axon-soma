@@ -785,6 +785,7 @@
     const reqSeq = ++reviewReqSeq;
     const metaNode = $("rw-meta-summary");
     const commitBtn = $("btn-rw-open-commit");
+    const prBtn = $("btn-rw-open-pr-draft");
     if (metaNode) metaNode.textContent = "正在读取工作区 Diff…";
     try {
       const res = await API.getWorkspaceDiff();
@@ -816,7 +817,15 @@
       if (!state.reviewSelectedFile || !files.some((f) => f.path === state.reviewSelectedFile)) {
         state.reviewSelectedFile = files.length ? files[0].path : null;
       }
-      if (commitBtn) commitBtn.disabled = false;
+      const hasCommitChanges = !state.reviewDiffData.clean && files.length > 0;
+      if (commitBtn) {
+        commitBtn.disabled = !hasCommitChanges;
+        commitBtn.title = hasCommitChanges ? "" : "当前工作区无未提交变更";
+      }
+      if (prBtn) {
+        prBtn.disabled = false;
+        prBtn.title = "";
+      }
       if (metaNode) {
         metaNode.textContent = `${state.reviewDiffData.branch}${state.reviewDiffData.headSha ? ` @ ${state.reviewDiffData.headSha}` : ""} · ${files.length} 文件 · +${totalAdd} / -${totalDel}`;
       }
@@ -828,7 +837,14 @@
       state.reviewDiffData = null;
       state.reviewSelectedFile = null;
       state.reviewInlineEditor = null;
-      if (commitBtn) commitBtn.disabled = true;
+      if (commitBtn) {
+        commitBtn.disabled = true;
+        commitBtn.title = "工作区 Diff 读取失败";
+      }
+      if (prBtn) {
+        prBtn.disabled = true;
+        prBtn.title = "工作区 Diff 读取失败";
+      }
       renderReviewFileTree();
       renderReviewDiffViewport();
       if (metaNode) metaNode.textContent = `读取失败: ${err.message}`;
@@ -846,16 +862,20 @@
   function openDeliveryConfirmDialog(kind) {
     const dlg = $("review-confirm-dialog");
     if (!dlg || typeof dlg.showModal !== "function") return;
-    if (kind !== "pr_draft" && !state.reviewDiffData) {
-      showToast("工作区 Diff 尚未加载或读取失败，无法提交", true);
+    if (!state.reviewDiffData) {
+      showToast("工作区 Diff 尚未加载或读取失败，请刷新后重试", true);
+      return;
+    }
+    const normalizedKind = kind === "pr_draft" ? "pr_draft" : "commit";
+    const files = Array.isArray(state.reviewDiffData.files)
+      ? state.reviewDiffData.files.map((f) => f.path)
+      : [];
+    if (normalizedKind === "commit" && (state.reviewDiffData.clean || files.length === 0)) {
+      showToast("当前工作区无未提交变更，无需提交", true);
       return;
     }
     deliveryOpSeq += 1;
-    confirmKind = kind === "pr_draft" ? "pr_draft" : "commit";
-    const files =
-      state.reviewDiffData && Array.isArray(state.reviewDiffData.files)
-        ? state.reviewDiffData.files.map((f) => f.path)
-        : [];
+    confirmKind = normalizedKind;
     confirmFiles = files;
 
     const title = $("rw-confirm-title");
@@ -864,6 +884,7 @@
     const prFields = $("rw-confirm-pr-fields");
     const submitBtn = $("btn-rw-confirm-submit");
     const filesBox = $("rw-confirm-files");
+    if (submitBtn) submitBtn.disabled = false;
 
     if (filesBox) {
       filesBox.textContent = files.length ? files.join("\n") : "（当前无未提交变更文件）";

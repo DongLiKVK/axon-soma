@@ -386,24 +386,35 @@
         const lesson = String(c.lesson_content || "");
         const preview = lesson.length > 220 ? `${lesson.slice(0, 220)}…` : lesson;
 
+        const rawStatus = String(c.status || "candidate").toLowerCase();
+        const isCandidate = rawStatus === "candidate";
+        const isPromoted = rawStatus === "promoted";
+
         const gateBtn = el("button", {
           type: "button",
           className: "btn btn-secondary btn-xs",
           text: "回归门禁",
+          disabled: !isCandidate,
+          title: isCandidate ? "" : "仅候选状态可执行回归门禁",
         });
         const promoteBtn = el("button", {
           type: "button",
           className: "btn btn-primary btn-xs",
           text: "晋升",
+          disabled: !isCandidate,
+          title: isCandidate ? "" : "仅候选状态可执行晋升",
         });
         const rollbackBtn = el("button", {
           type: "button",
           className: "btn btn-ghost btn-xs",
           text: "回滚",
+          disabled: !isPromoted,
+          title: isPromoted ? "" : "仅已晋升状态支持回滚",
         });
         const diagNode = el("div", { className: "ext-diag is-hidden" });
 
         gateBtn.addEventListener("click", async () => {
+          if (!isCandidate || gateBtn.disabled) return;
           gateBtn.disabled = true;
           try {
             const verdict = await API.gateEvolvedCandidate(c.candidate_id, {});
@@ -422,11 +433,12 @@
           } catch (err) {
             showToast(`门禁执行失败: ${err.message}`, true);
           } finally {
-            gateBtn.disabled = false;
+            if (gateBtn.isConnected && isCandidate) gateBtn.disabled = false;
           }
         });
 
         promoteBtn.addEventListener("click", async () => {
+          if (!isCandidate || promoteBtn.disabled) return;
           promoteBtn.disabled = true;
           try {
             await API.promoteEvolvedCandidate(c.candidate_id, {});
@@ -434,11 +446,12 @@
             await refreshEvolvedCandidates();
           } catch (err) {
             showToast(`晋升失败: ${err.message}`, true);
-            promoteBtn.disabled = false;
+            if (promoteBtn.isConnected && isCandidate) promoteBtn.disabled = false;
           }
         });
 
         rollbackBtn.addEventListener("click", async () => {
+          if (!isPromoted || rollbackBtn.disabled) return;
           rollbackBtn.disabled = true;
           try {
             await API.rollbackEvolvedCandidate(c.candidate_id, {
@@ -448,7 +461,7 @@
             await refreshEvolvedCandidates();
           } catch (err) {
             showToast(`回滚失败: ${err.message}`, true);
-            rollbackBtn.disabled = false;
+            if (rollbackBtn.isConnected && isPromoted) rollbackBtn.disabled = false;
           }
         });
 

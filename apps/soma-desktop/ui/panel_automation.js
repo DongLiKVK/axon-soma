@@ -76,11 +76,15 @@
         text: s.enabled ? "停用" : "启用",
       });
       toggleBtn.addEventListener("click", async () => {
+        if (toggleBtn.disabled) return;
+        toggleBtn.disabled = true;
         try {
           await window.SomaAPI.toggleSchedule(s.id, { enabled: !s.enabled });
           await refreshAutomationPanel();
         } catch (err) {
           toast(`切换失败: ${err.message}`, true);
+        } finally {
+          if (toggleBtn.isConnected) toggleBtn.disabled = false;
         }
       });
 
@@ -90,12 +94,16 @@
         text: "立即执行",
       });
       runBtn.addEventListener("click", async () => {
+        if (runBtn.disabled) return;
+        runBtn.disabled = true;
         try {
           await window.SomaAPI.runSchedule(s.id);
           toast(`已触发: ${s.name}`);
           await refreshAutomationPanel();
         } catch (err) {
           toast(`执行失败: ${err.message}`, true);
+        } finally {
+          if (runBtn.isConnected) runBtn.disabled = false;
         }
       });
 
@@ -105,12 +113,16 @@
         text: "删除",
       });
       delBtn.addEventListener("click", async () => {
+        if (delBtn.disabled) return;
+        delBtn.disabled = true;
         try {
           await window.SomaAPI.deleteSchedule(s.id);
           toast(`已删除: ${s.name}`);
           await refreshAutomationPanel();
         } catch (err) {
           toast(`删除失败: ${err.message}`, true);
+        } finally {
+          if (delBtn.isConnected) delBtn.disabled = false;
         }
       });
 
@@ -143,11 +155,15 @@
       if (g.status === "pending" || g.status === "paused") {
         const btn = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: g.status === "pending" ? "启动" : "恢复" });
         btn.addEventListener("click", async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await window.SomaAPI.resumeGoal(g.id);
             await refreshAutomationPanel();
           } catch (err) {
             toast(`操作失败: ${err.message}`, true);
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
           }
         });
         actions.push(btn);
@@ -155,11 +171,15 @@
       if (!isTerminal && g.status !== "paused") {
         const btn = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "暂停" });
         btn.addEventListener("click", async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await window.SomaAPI.pauseGoal(g.id);
             await refreshAutomationPanel();
           } catch (err) {
             toast(`暂停失败: ${err.message}`, true);
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
           }
         });
         actions.push(btn);
@@ -167,11 +187,15 @@
       if (!isTerminal) {
         const btn = el("button", { type: "button", className: "btn btn-ghost btn-xs auto-btn-danger", text: "停止" });
         btn.addEventListener("click", async () => {
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await window.SomaAPI.stopGoal(g.id);
             await refreshAutomationPanel();
           } catch (err) {
             toast(`停止失败: ${err.message}`, true);
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
           }
         });
         actions.push(btn);
@@ -230,15 +254,31 @@
 
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const nameVal = nameIn.value.trim();
+      const promptVal = promptIn.value.trim();
+      if (!nameVal || !promptVal) {
+        toast("请填写定时任务名称和指令", true);
+        return;
+      }
       const cronVal = cronIn.value.trim();
       const runAtVal = runAtIn.value ? Date.parse(runAtIn.value) : null;
-      const maxRunsVal = maxRunsIn.value ? Number.parseInt(maxRunsIn.value, 10) : null;
+      const hasRunAt = Number.isFinite(runAtVal);
+      if (!cronVal && !hasRunAt) {
+        toast("请至少填写 Cron 表达式或一次性执行时间", true);
+        return;
+      }
+      const maxRunsRaw = maxRunsIn.value.trim();
+      const maxRunsVal = maxRunsRaw ? Number.parseInt(maxRunsRaw, 10) : null;
+      if (maxRunsRaw && !(Number.isFinite(maxRunsVal) && maxRunsVal > 0)) {
+        toast("最大执行次数必须为正整数", true);
+        return;
+      }
       const payload = {
-        name: nameIn.value.trim(),
-        prompt: promptIn.value.trim(),
+        name: nameVal,
+        prompt: promptVal,
         cron_expr: cronVal || null,
-        run_at_ms: Number.isFinite(runAtVal) ? runAtVal : null,
-        max_runs: Number.isFinite(maxRunsVal) && maxRunsVal > 0 ? maxRunsVal : null,
+        run_at_ms: hasRunAt ? runAtVal : null,
+        max_runs: maxRunsRaw ? maxRunsVal : null,
         permission_mode: modeSel.value,
       };
       if (submitBtn.disabled) return;
@@ -288,16 +328,37 @@
 
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const maxIter = Number.parseInt(maxIterIn.value, 10);
-      const maxFail = Number.parseInt(maxFailIn.value, 10);
-      const budget = budgetIn.value ? Number.parseInt(budgetIn.value, 10) : null;
+      const titleVal = titleIn.value.trim();
+      const objectiveVal = objIn.value.trim();
+      if (!titleVal || !objectiveVal) {
+        toast("请填写目标标题和目标描述", true);
+        return;
+      }
+      const maxIterRaw = maxIterIn.value.trim();
+      const maxFailRaw = maxFailIn.value.trim();
+      const budgetRaw = budgetIn.value.trim();
+      const maxIter = maxIterRaw ? Number.parseInt(maxIterRaw, 10) : 10;
+      const maxFail = maxFailRaw ? Number.parseInt(maxFailRaw, 10) : 3;
+      const budget = budgetRaw ? Number.parseInt(budgetRaw, 10) : null;
+      if (maxIterRaw && !(Number.isFinite(maxIter) && maxIter > 0)) {
+        toast("最大迭代次数必须为正整数", true);
+        return;
+      }
+      if (maxFailRaw && !(Number.isFinite(maxFail) && maxFail > 0)) {
+        toast("连续失败熔断次数必须为正整数", true);
+        return;
+      }
+      if (budgetRaw && !(Number.isFinite(budget) && budget > 0)) {
+        toast("Token 上限必须为正整数", true);
+        return;
+      }
       const payload = {
-        title: titleIn.value.trim(),
-        objective: objIn.value.trim(),
+        title: titleVal,
+        objective: objectiveVal,
         verify_command: cmdIn.value.trim() || null,
-        max_iterations: Number.isFinite(maxIter) && maxIter > 0 ? maxIter : 10,
-        max_consecutive_failures: Number.isFinite(maxFail) && maxFail > 0 ? maxFail : 3,
-        budget_cap_tokens: Number.isFinite(budget) && budget > 0 ? budget : null,
+        max_iterations: maxIter,
+        max_consecutive_failures: maxFail,
+        budget_cap_tokens: budgetRaw ? budget : null,
       };
       if (submitBtn.disabled) return;
       submitBtn.disabled = true;

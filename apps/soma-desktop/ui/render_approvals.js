@@ -93,6 +93,147 @@
     always_rule: "永久规则",
   };
 
+  const SHELL_META_RE = /[|&;><`$\n\r\0]/;
+  const DANGEROUS_RULE_EXECUTABLES = new Set([
+    "rm",
+    "del",
+    "erase",
+    "rmdir",
+    "rd",
+    "sudo",
+    "su",
+    "doas",
+    "chmod",
+    "chown",
+    "mkfs",
+    "dd",
+    "fdisk",
+    "parted",
+    "format",
+    "shutdown",
+    "reboot",
+    "curl",
+    "wget",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "ssh",
+    "scp",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "cmd",
+    "cmd.exe",
+    "pwsh",
+    "pwsh.exe",
+    "powershell",
+    "powershell.exe",
+    "eval",
+    "exec",
+    "python",
+    "python3",
+    "node",
+    "perl",
+    "ruby",
+  ]);
+  const MUTATING_GIT_SUBCOMMANDS = new Set(["push", "reset", "clean", "rebase"]);
+
+  function localizeApprovalRuleReason(rawMsg) {
+    const raw = String(rawMsg || "").trim();
+    const lower = raw.toLowerCase();
+    if (lower.includes("chained or shell-interpolated command")) {
+      return "含管道、串接或变量替换的复合命令无法保存为复用规则";
+    }
+    if (lower.includes("cannot derive approval rule from empty command")) {
+      return "空命令无法保存为复用规则";
+    }
+    if (lower.includes("refusing to persist approval rule for unsafe command")) {
+      return "命中沙箱高危命令策略，无法保存为复用规则";
+    }
+    if (lower.includes("broad or dangerous command rule")) {
+      return "高危或通用解释器/Shell 命令无法保存为复用规则";
+    }
+    if (lower.includes("mutating git subcommand")) {
+      return "会改写仓库状态的 Git 子命令无法保存为复用规则";
+    }
+    if (
+      lower.includes("wildcard command rule") ||
+      lower.includes("wildcard tool rule") ||
+      lower.includes("overly broad write glob")
+    ) {
+      return "规则范围过宽，无法保存为复用规则";
+    }
+    if (
+      lower.includes("overlaps a deny rule") ||
+      lower.includes("matching deny_write_globs")
+    ) {
+      return "与现有拒绝规则冲突，无法保存为复用规则";
+    }
+    if (lower.includes("without target path")) {
+      return "缺少目标文件路径，无法保存为复用规则";
+    }
+    return raw.replace(/^invalid bridge request:\s*/i, "").trim();
+  }
+
+  function resolveRulePersistState(approval) {
+    const blocked =
+      approval && typeof approval.persist_rule_blocked_reason === "string"
+        ? approval.persist_rule_blocked_reason.trim()
+        : "";
+    if (blocked) {
+      return {
+        allowed: false,
+        reason: localizeApprovalRuleReason(blocked),
+        preview: "",
+      };
+    }
+    const preview =
+      approval && typeof approval.persist_rule_preview === "string"
+        ? approval.persist_rule_preview.trim()
+        : "";
+    if (preview) {
+      return { allowed: true, reason: "", preview };
+    }
+    const call = (approval && approval.call) || {};
+    const tool = call.tool_name;
+    if (tool === "run_command" || tool === "start_background_command") {
+      const args = call.arguments || {};
+      const cmd = String(args.command || args.cmd || "").trim();
+      if (!cmd) {
+        return { allowed: false, reason: "空命令无法保存为复用规则", preview: "" };
+      }
+      if (SHELL_META_RE.test(cmd)) {
+        return {
+          allowed: false,
+          reason: "含管道、串接或变量替换的复合命令无法保存为复用规则",
+          preview: "",
+        };
+      }
+      const tokens = cmd.split(/\s+/);
+      const first = (tokens[0] || "").toLowerCase();
+      if (!first || first.includes("*") || DANGEROUS_RULE_EXECUTABLES.has(first)) {
+        return {
+          allowed: false,
+          reason: "高危或通用解释器/Shell 命令无法保存为复用规则",
+          preview: "",
+        };
+      }
+      if (first === "git") {
+        const sub = (tokens[1] || "").toLowerCase();
+        if (MUTATING_GIT_SUBCOMMANDS.has(sub)) {
+          return {
+            allowed: false,
+            reason: "会改写仓库状态的 Git 子命令无法保存为复用规则",
+            preview: "",
+          };
+        }
+      }
+    }
+    return { allowed: true, reason: "", preview: "" };
+  }
+
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
     const approvalSessionId = approval.session_id || state.activeSessionId;
@@ -196,13 +337,37 @@
       className: "btn btn-sm btn-reject",
       text: "拒绝 (Alt+N)",
     });
+    const ruleState = resolveRulePersistState(approval);
+    let ruleNote = null;
+    if (!ruleState.allowed) {
+      const blockedTitle = `仅支持允许一次：${ruleState.reason}`;
+      for (const btn of [approveSessionBtn, approveAlwaysBtn]) {
+        btn.disabled = true;
+        btn.setAttribute("aria-disabled", "true");
+        btn.classList.add("is-rule-blocked");
+        btn.title = blockedTitle;
+      }
+      ruleNote = el("div", {
+        className: "approval-rule-note",
+        text: `仅支持「允许一次」：${ruleState.reason}`,
+      });
+    } else if (ruleState.preview) {
+      approveSessionBtn.title = `本会话内自动允许匹配：${ruleState.preview}`;
+      approveAlwaysBtn.title = `保存为永久允许规则：${ruleState.preview}`;
+    }
     const allButtons = [approveOnceBtn, approveSessionBtn, approveAlwaysBtn, rejectBtn];
+    const actionableButtons = ruleState.allowed
+      ? [approveOnceBtn, approveSessionBtn, approveAlwaysBtn, rejectBtn]
+      : [approveOnceBtn, rejectBtn];
     const actions = el("div", { className: "approval-actions" }, allButtons);
 
+    let resolving = false;
     const doResolve = async (approved, scope) => {
-      if (allButtons.some((b) => b.disabled)) return;
+      if (resolving) return;
       const chosenScope = scope === "session" || scope === "always" ? scope : "once";
-      for (const b of allButtons) b.disabled = true;
+      if (!ruleState.allowed && chosenScope !== "once") return;
+      resolving = true;
+      for (const b of actionableButtons) b.disabled = true;
       try {
         const res = await API.resolveApproval(approvalSessionId, approval.approval_id, {
           approve: Boolean(approved),
@@ -214,8 +379,10 @@
           showToast(approved ? "已确认执行并完成后续回复" : "已拒绝操作并同步后续回复");
         }
       } catch (err) {
-        showToast(`${approved ? "确认" : "拒绝"}失败: ${err.message}`, true);
-        for (const b of allButtons) b.disabled = false;
+        const rawErr = err && err.message ? err.message : String(err);
+        showToast(`${approved ? "确认" : "拒绝"}失败: ${localizeApprovalRuleReason(rawErr)}`, true);
+        resolving = false;
+        for (const b of actionableButtons) b.disabled = false;
       }
     };
 
@@ -231,6 +398,7 @@
       ]),
       body,
       actions,
+      ruleNote,
       el("details", { className: "tech-details" }, [
         el("summary", { text: "查看技术详情" }),
         el("div", { className: "tech-details-body" }, [
@@ -245,7 +413,13 @@
         ]),
       ]),
     ]);
-    state.approvalCards.set(approval.approval_id, { card, statusBadge, actions, resolve: doResolve });
+    state.approvalCards.set(approval.approval_id, {
+      card,
+      statusBadge,
+      actions,
+      ruleNote,
+      resolve: doResolve,
+    });
     syncApprovalHotkeyTarget();
     stream.appendChild(card);
     UI.foldOverflowCards(stream);
@@ -271,6 +445,10 @@
     if (rec.actions) {
       rec.actions.remove();
       rec.actions = null;
+    }
+    if (rec.ruleNote) {
+      rec.ruleNote.remove();
+      rec.ruleNote = null;
     }
     rec.resolve = null;
     syncApprovalHotkeyTarget();

@@ -451,29 +451,52 @@
         depsRow.appendChild(document.createTextNode("依赖: 无前置任务"));
       }
 
+      const st = String(task.status || "").toLowerCase();
+      const isTerminal = st === "completed" || st === "failed" || st === "stopped";
+      const canPause =
+        !busy &&
+        !isTerminal &&
+        (st === "running" ||
+          st === "blocked" ||
+          st === "pending_acceptance" ||
+          st === "pending_delivery");
+      const canStop = !busy && !isTerminal;
+      const canResume =
+        !busy && !isTerminal && (st === "paused" || st === "pending" || st === "blocked");
+      const disabledTip = isTerminal ? "终态任务不可操作" : busy ? "操作执行中" : "当前状态不支持此操作";
+
       const pauseBtn = el("button", {
         type: "button",
         className: "btn btn-secondary btn-xs",
         text: "暂停",
-        disabled: busy || task.status === "paused" || task.status === "stopped",
+        disabled: !canPause,
+        title: canPause ? "" : disabledTip,
       });
-      pauseBtn.addEventListener("click", () => sendTaskControl(task, "pause"));
+      pauseBtn.addEventListener("click", () => {
+        if (canPause) sendTaskControl(task, "pause");
+      });
 
       const stopBtn = el("button", {
         type: "button",
         className: "btn btn-ghost btn-xs",
         text: "停止",
-        disabled: busy || task.status === "stopped",
+        disabled: !canStop,
+        title: canStop ? "" : disabledTip,
       });
-      stopBtn.addEventListener("click", () => sendTaskControl(task, "stop"));
+      stopBtn.addEventListener("click", () => {
+        if (canStop) sendTaskControl(task, "stop");
+      });
 
       const resumeBtn = el("button", {
         type: "button",
         className: "btn btn-primary btn-xs",
         text: "恢复",
-        disabled: busy || task.status === "running",
+        disabled: !canResume,
+        title: canResume ? "" : disabledTip,
       });
-      resumeBtn.addEventListener("click", () => sendTaskControl(task, "resume"));
+      resumeBtn.addEventListener("click", () => {
+        if (canResume) sendTaskControl(task, "resume");
+      });
 
       const cardChildren = [
         el("div", { className: "synoe-task-top" }, [

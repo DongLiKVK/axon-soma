@@ -201,6 +201,28 @@ html[data-mode="studio"] .tech-details[open] {
   filter: brightness(1.06);
 }
 
+.btn-approve-scope:disabled,
+.btn-approve-scope.is-rule-blocked {
+  background: transparent;
+  color: var(--ink-muted);
+  border-color: var(--border);
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: none;
+}
+
+.btn-approve-scope:disabled:hover,
+.btn-approve-scope.is-rule-blocked:hover {
+  filter: none;
+}
+
+.approval-rule-note {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
 .btn-approve {
   padding: 8px 18px;
   border-radius: 999px;
@@ -253,6 +275,11 @@ html[data-mode="geek_tui"] .feed-card.kind-user .feed-body {
   color: var(--ink);
 }
 html[data-mode="geek_tui"] .feed-card.kind-approval { border-left-color: var(--warn); }
+html[data-mode="geek_tui"] .approval-rule-note {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-dim);
+}
 html[data-mode="geek_tui"] .feed-card.kind-error { border-left-color: var(--err); }
 html[data-mode="geek_tui"] .feed-card.kind-turn { border-left-color: var(--border-strong); }
 html[data-mode="geek_tui"] .feed-body {

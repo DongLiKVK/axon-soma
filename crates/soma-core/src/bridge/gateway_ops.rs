@@ -14,6 +14,7 @@ use crate::{
 pub(crate) struct RuntimeGateway {
     pub(super) client: GatewayClient,
     pub(super) api_format: GatewayApiFormat,
+    pub(super) api_key_env: Option<String>,
     pub(super) reasoning_effort: Option<String>,
     pub(super) thinking_budget_tokens: Option<u64>,
 }
@@ -28,6 +29,7 @@ impl RuntimeGateway {
             default_model: Some(cfg.default_model.clone()),
             api_format: Some(self.api_format),
             has_auth: !matches!(cfg.auth, ProviderAuth::None),
+            api_key_env: self.api_key_env.clone(),
             expected_provenance: Some(cfg.expected_provenance),
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_budget_tokens: self.thinking_budget_tokens,
@@ -69,6 +71,7 @@ impl SessionBridge {
                 default_model: None,
                 api_format: None,
                 has_auth: false,
+                api_key_env: None,
                 expected_provenance: None,
                 reasoning_effort: None,
                 thinking_budget_tokens: None,
@@ -97,6 +100,20 @@ impl SessionBridge {
             .default_model
             .ok_or_else(|| SomaError::InvalidRequest("default_model is required".to_string()))?;
         let auth = resolve_gateway_auth_input(req.api_key.as_deref(), req.api_key_env.as_deref())?;
+        let api_key_env = if req
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            None
+        } else {
+            req.api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
         let cfg = GatewayConfig {
             provider_id,
             endpoint_url,
@@ -111,6 +128,7 @@ impl SessionBridge {
         let runtime = RuntimeGateway {
             client,
             api_format: req.api_format,
+            api_key_env,
             reasoning_effort: req.reasoning_effort,
             thinking_budget_tokens: req.thinking_budget_tokens,
         };
@@ -160,5 +178,75 @@ impl SessionBridge {
         };
         let client = GatewayClient::new(cfg)?.with_retry_policy(RetryPolicy::disabled());
         Ok(client.probe_connectivity(api_format_str).await)
+    }
+}
+
+#[cfg(test)]
+mod gateway_status_env_tests {
+    use super::*;
+
+    #[test]
+    fn status_view_exposes_only_env_var_name_never_inline_secret() {
+        let dir = std::env::temp_dir().join(format!(
+            "soma_gw_env_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let bridge = SessionBridge::open(crate::BridgeConfig {
+            data_dir: dir.clone(),
+            workspace_root: Some(dir.clone()),
+            gateway: None,
+            engine: None,
+            budget_limits: axon_budget::BudgetLimits::default(),
+        })
+        .expect("open bridge");
+
+        let env_name = format!("SOMA_TEST_GW_KEY_{}", std::process::id());
+        let fake_secret = "dummy-bearer-value-for-redaction-check";
+        // Verify env var name roundtrips while inline key clears api_key_env.
+        let inline_view = bridge
+            .configure_gateway(ConfigureGatewayRequest {
+                clear: false,
+                api_format: GatewayApiFormat::OpenaiCompat,
+                provider_id: Some("openai".to_string()),
+                endpoint_url: Some("http://127.0.0.1:9999/v1".to_string()),
+                default_model: Some("gpt-test".to_string()),
+                api_key: Some(fake_secret.to_string()),
+                api_key_env: Some(env_name.clone()),
+                timeout_ms: None,
+                expected_provenance: None,
+                reasoning_effort: None,
+                thinking_budget_tokens: None,
+            })
+            .expect("configure inline key gateway");
+        assert!(inline_view.has_auth);
+        assert_eq!(inline_view.api_key_env, None);
+
+        let rt_env = RuntimeGateway {
+            client: GatewayClient::new(GatewayConfig {
+                provider_id: "openai".to_string(),
+                endpoint_url: "http://127.0.0.1:9999/v1".to_string(),
+                default_model: "gpt-test".to_string(),
+                auth: ProviderAuth::Bearer(fake_secret.to_string()),
+                timeout_ms: 5_000,
+                expected_provenance: UsageProvenance::RealProviderReceipt,
+            })
+            .expect("build client"),
+            api_format: GatewayApiFormat::OpenaiCompat,
+            api_key_env: Some(env_name.clone()),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        };
+        let env_view = rt_env.status_view();
+        assert!(env_view.has_auth);
+        assert_eq!(env_view.api_key_env.as_deref(), Some(env_name.as_str()));
+        let serialized = serde_json::to_string(&env_view).expect("serialize status view");
+        assert!(
+            !serialized.contains(fake_secret),
+            "GatewayStatusView must never leak secret value"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

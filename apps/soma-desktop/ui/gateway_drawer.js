@@ -1094,14 +1094,29 @@
         openGatewayDialog({ reason: "missing_auth" });
         return;
       }
+      const hasVaultKey = hasVaultKeyForProvider(gw.provider_id);
+      let resolvedApiKeyEnv = gw.api_key_env || null;
+      if (!resolvedApiKeyEnv && !hasVaultKey) {
+        const savedProviders = loadProviders();
+        const matchProv = savedProviders.find(
+          (p) =>
+            p &&
+            p.api_key_env &&
+            ((gw.provider_id && p.provider_id === gw.provider_id) ||
+              (gw.endpoint_url && p.endpoint_url === gw.endpoint_url))
+        );
+        if (matchProv && matchProv.api_key_env) {
+          resolvedApiKeyEnv = String(matchProv.api_key_env).trim() || null;
+        }
+      }
       const res = await API.testDesktopGateway({
         api_format: gw.api_format || "openai_compat",
         provider_id: gw.provider_id || "custom",
         endpoint_url: gw.endpoint_url || "",
         default_model: gw.default_model || "default",
         api_key: null,
-        api_key_env: gw.api_key_env || null,
-        use_vault: hasVaultKeyForProvider(gw.provider_id),
+        api_key_env: resolvedApiKeyEnv,
+        use_vault: hasVaultKey,
         vault_key_id: normalizeVaultKeyId(gw.provider_id),
       });
       if (res && res.ok) {

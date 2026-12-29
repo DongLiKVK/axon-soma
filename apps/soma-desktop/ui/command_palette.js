@@ -9,23 +9,28 @@
 
   async function switchPermissionModeRemote(mode) {
     const targetSid = state.activeSessionId;
-    if (!targetSid) return;
+    if (!targetSid) {
+      showToast("请先新建或选择一个会话", true);
+      return false;
+    }
     try {
       await API.setPermissionMode(targetSid, mode);
-      if (state.activeSessionId !== targetSid) return;
+      if (state.activeSessionId !== targetSid) return false;
       UI.getSessionMeta(targetSid).permissionMode = mode;
       if (typeof UI.syncPermissionUi === "function") {
         UI.syncPermissionUi(mode);
       }
       UI.renderSessions();
       await UI.refreshActiveDetail();
-      if (state.activeSessionId !== targetSid) return;
+      if (state.activeSessionId !== targetSid) return false;
       const label =
         typeof UI.formatPermissionLabel === "function" ? UI.formatPermissionLabel(mode) : mode;
       showToast(`权限模式已切换：${label}`);
+      return true;
     } catch (err) {
-      if (state.activeSessionId !== targetSid) return;
+      if (state.activeSessionId !== targetSid) return false;
       showToast(`切换权限模式失败: ${err.message}`, true);
+      return false;
     }
   }
 
@@ -54,7 +59,13 @@
         label: "热交接：打开原生终端 (Open Native TUI)",
         hint: "ratatui",
         keywords: "native tui handoff 终端",
-        run: () => UI.runOpenNativeTui(),
+        run: () => {
+          if (!state.activeSessionId) {
+            showToast("请先新建或选择一个会话", true);
+            return;
+          }
+          return UI.runOpenNativeTui();
+        },
       },
       {
         group: "工作台",
@@ -90,6 +101,10 @@
         hint: "Audit JSON",
         keywords: "audit export 审计 账单",
         run: () => {
+          if (!state.activeSessionId) {
+            showToast("请先新建或选择一个会话", true);
+            return;
+          }
           UI.setInspectorOpen(true, "audit");
           return UI.runExportAudit();
         },

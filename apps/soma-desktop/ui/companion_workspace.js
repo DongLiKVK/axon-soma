@@ -229,7 +229,7 @@
       if (tab.kind === "diff") {
         const res = await API.getWorkspaceDiff();
         if (!isStillCurrent()) return;
-        const files = Array.isArray(res && res.files) ? res.files : [];
+        const files = extractDiffFiles(res);
         const match = files.find((f) => String(f.path || "") === tab.path);
         if (match) {
           const addCount = Number(match.additions ?? match.added ?? 0);
@@ -851,6 +851,25 @@
     openFileTab(relPath, { kind: "file", ...(opts || {}) });
   }
 
+  function extractDiffFiles(res) {
+    if (!res || typeof res !== "object") return [];
+    if (Array.isArray(res.parsed_files) && res.parsed_files.length) return res.parsed_files;
+    if (Array.isArray(res.files) && res.files.length) return res.files;
+    const rawDiff = String(res.diff_text || res.unified_diff || res.diff || "");
+    const changed = Array.isArray(res.changed_files) ? res.changed_files : [];
+    if (rawDiff && typeof UI.parseUnifiedDiff === "function") {
+      const parsed = UI.parseUnifiedDiff(rawDiff, changed);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    }
+    return changed
+      .map((entry) => {
+        if (typeof entry === "string") return { path: entry };
+        if (entry && typeof entry === "object" && entry.path) return entry;
+        return null;
+      })
+      .filter(Boolean);
+  }
+
   function renderDiffFileContent(fileObj) {
     if (!fileObj) return "";
     if (typeof fileObj.diff === "string" && fileObj.diff.trim()) return fileObj.diff;
@@ -862,10 +881,18 @@
       const hLines = Array.isArray(h.lines) ? h.lines : [];
       for (const ln of hLines) {
         if (typeof ln === "string") lines.push(ln);
-        else if (ln && typeof ln.content === "string") {
-          const prefix =
-            ln.kind === "add" ? "+" : ln.kind === "del" || ln.kind === "remove" ? "-" : " ";
-          lines.push(`${prefix}${ln.content}`);
+        else if (ln && typeof ln === "object") {
+          const text =
+            typeof ln.text === "string"
+              ? ln.text
+              : typeof ln.content === "string"
+                ? ln.content
+                : null;
+          if (text !== null) {
+            const prefix =
+              ln.kind === "add" ? "+" : ln.kind === "del" || ln.kind === "remove" ? "-" : " ";
+            lines.push(`${prefix}${text}`);
+          }
         }
       }
     }
@@ -903,7 +930,7 @@
       try {
         const res = await API.getWorkspaceDiff();
         if (reqSeq !== filesReqSeq) return;
-        const files = Array.isArray(res && res.files) ? res.files : [];
+        const files = extractDiffFiles(res);
         cachedDiffFiles = files;
         const q = filterText.toLowerCase();
         const shown = q

@@ -356,7 +356,20 @@
       return;
     }
     try {
-      await API.cancelTurn(sessionId);
+      const cancelRes = await API.cancelTurn(sessionId);
+      if (!cancelRes || cancelRes.cancelled === false) {
+        state.turnRunning = false;
+        const pending = consumePendingSteer(sessionId);
+        if (pending && pending.item && typeof UI.submitQueuedMessage === "function") {
+          try {
+            await UI.submitQueuedMessage(pending.item.text);
+          } catch (sendErr) {
+            enqueueMessage(sessionId, pending.item.text);
+            showToast(`立即纠偏发送失败，已放回队列: ${sendErr.message}`, true);
+          }
+        }
+        return;
+      }
       showToast("正在停止当前回合以立即纠偏…");
     } catch (err) {
       item.steer = false;

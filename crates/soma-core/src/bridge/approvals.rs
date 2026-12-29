@@ -131,6 +131,14 @@ enum LearnedRule {
 }
 
 impl LearnedRule {
+    fn preview_label(&self) -> String {
+        match self {
+            Self::CommandPrefix { prefix, .. } => prefix.clone(),
+            Self::WritePathGlob { glob, .. } => glob.clone(),
+            Self::ExactTool { tool_name } => tool_name.clone(),
+        }
+    }
+
     fn to_session_grant(&self) -> SessionApprovalGrant {
         match self {
             Self::CommandPrefix { tool_name, prefix } => SessionApprovalGrant::CommandPrefix {
@@ -842,6 +850,13 @@ impl SessionBridge {
                         args_pretty
                     ));
                 }
+                let existing_rules = self.ops.workspace_rules();
+                let (persist_rule_preview, persist_rule_blocked_reason) =
+                    match derive_safe_rule(&self.ops.workspace_root(), &call, &existing_rules) {
+                        Ok(rule) => (Some(rule.preview_label()), None),
+                        Err(SomaError::InvalidRequest(msg)) => (None, Some(msg)),
+                        Err(err) => (None, Some(err.to_string())),
+                    };
                 let approval = PendingToolApproval {
                     approval_id: format!("appr_{}", Uuid::new_v4().simple()),
                     session_id: session_id.to_string(),
@@ -852,6 +867,8 @@ impl SessionBridge {
                     created_at_ms: timestamp_ms,
                     origin_from_llm,
                     wrapper_tool_name,
+                    persist_rule_blocked_reason,
+                    persist_rule_preview,
                 };
                 {
                     let mut sessions = self.sessions.write();
@@ -1098,4 +1115,49 @@ fn check_owned_files_violation(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod rule_preview_tests {
+    use super::*;
+    use axon_protocol::ToolAccessMode;
+
+    fn make_cmd_call(command: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            call_id: "call_test".to_string(),
+            tool_name: "run_command".to_string(),
+            arguments: serde_json::json!({ "command": command }),
+            access_mode: ToolAccessMode::Mutating,
+            timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn derive_safe_rule_blocks_chained_and_mutating_commands() {
+        let workspace = Path::new(".");
+        let rules = WorkspacePermissionRules::default();
+
+        let chained = make_cmd_call("git status --short | head -20; echo \"---\"");
+        let chained_err = derive_safe_rule(workspace, &chained, &rules)
+            .expect_err("chained command must not persist reusable rule");
+        assert!(
+            chained_err
+                .to_string()
+                .contains("chained or shell-interpolated command"),
+            "unexpected error: {chained_err}"
+        );
+
+        let safe = make_cmd_call("git status --short");
+        let safe_rule = derive_safe_rule(workspace, &safe, &rules)
+            .expect("simple git status command should produce rule");
+        assert_eq!(safe_rule.preview_label(), "git status");
+
+        let mutating = make_cmd_call("git push origin main");
+        let mutating_err = derive_safe_rule(workspace, &mutating, &rules)
+            .expect_err("git push must not persist reusable rule");
+        assert!(
+            mutating_err.to_string().contains("mutating git subcommand"),
+            "unexpected error: {mutating_err}"
+        );
+    }
 }

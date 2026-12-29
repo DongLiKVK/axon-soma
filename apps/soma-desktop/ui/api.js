@@ -1,6 +1,76 @@
 (() => {
   "use strict";
 
+  function localizeApiError(status, rawMsg) {
+    const raw = String(rawMsg || "").trim();
+    const cleaned = raw.replace(/^invalid bridge request:\s*/i, "").trim();
+    const lower = cleaned.toLowerCase();
+
+    if (lower.includes("chained or shell-interpolated command")) {
+      return "含管道、串接或变量替换的复合命令无法保存为复用规则";
+    }
+    if (lower.includes("axon-rs engine is not configured")) {
+      return "尚未配置 Axon 算力引擎（:4771）";
+    }
+    if (lower.includes("provider_id is required")) {
+      return "请填写服务商 ID（provider_id）";
+    }
+    if (lower.includes("endpoint_url is required")) {
+      return "请填写网关端点地址（endpoint_url）";
+    }
+    if (lower.includes("default_model is required")) {
+      return "请填写默认模型名称（default_model）";
+    }
+    if (lower.includes("cron_expr") && lower.includes("run_at")) {
+      return "请至少填写 Cron 表达式或一次性执行时间";
+    }
+    if (lower.includes("no annotations") || lower.includes("annotations is empty")) {
+      return "当前没有可回喂的暂存批注";
+    }
+    if (lower.includes("nothing to commit") || lower.includes("clean working tree")) {
+      return "当前工作区无未提交变更";
+    }
+    if (lower.includes("not a git repository")) {
+      return "当前目录不是 Git 仓库";
+    }
+    if (lower.includes("approval not found")) {
+      return "未找到该待审批项，可能已处理或过期 (404)";
+    }
+    if (lower.includes("extension not found")) {
+      return "未找到指定扩展插件 (404)";
+    }
+    if (lower.includes("candidate not found")) {
+      return "未找到该候选记忆 (404)";
+    }
+    if (lower.includes("session not found")) {
+      return "未找到指定会话，可能已被删除或尚未创建 (404)";
+    }
+    if (status === 401) {
+      return cleaned ? `鉴权失败 (401)：${cleaned}` : "鉴权失败 (401)：请检查密钥配置";
+    }
+    if (status === 403) {
+      return cleaned ? `无权限执行该操作 (403)：${cleaned}` : "无权限执行该操作 (403)";
+    }
+    if (status === 404) {
+      return cleaned ? `资源不存在或接口未就绪 (404)：${cleaned}` : "资源不存在或接口未就绪 (404)";
+    }
+    if (status === 409) {
+      return cleaned ? `状态冲突 (409)：${cleaned}` : "当前状态冲突，请刷新后重试 (409)";
+    }
+    if (status === 429) {
+      return cleaned ? `请求过于频繁 (429)：${cleaned}` : "请求过于频繁，请稍后重试 (429)";
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      return cleaned
+        ? `上游服务暂时不可用 (${status})：${cleaned}`
+        : `上游服务暂时不可用 (${status})`;
+    }
+    if (status >= 500) {
+      return cleaned ? `服务内部错误 (${status})：${cleaned}` : `服务内部错误 (${status})`;
+    }
+    return cleaned || `请求失败 (HTTP ${status})`;
+  }
+
   async function requestJson(method, path, body) {
     const opts = {
       method,
@@ -36,8 +106,11 @@
       }
     }
     if (!res.ok) {
-      const msg = (data && data.error) || `HTTP ${res.status} ${res.statusText}`;
-      throw new Error(msg);
+      const rawMsg = (data && data.error) || `HTTP ${res.status} ${res.statusText}`;
+      const err = new Error(localizeApiError(res.status, rawMsg));
+      err.status = res.status;
+      err.rawMessage = rawMsg;
+      throw err;
     }
     return data;
   }
@@ -303,11 +376,15 @@
         `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/write`,
         payload
       ),
-    terminalPoll: (sessionId, offset) =>
-      requestJson(
+    terminalPoll: (sessionId, offset) => {
+      const raw = offset && typeof offset === "object" ? offset.offset : offset;
+      const n = Number(raw);
+      const safeOffset = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+      return requestJson(
         "GET",
-        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/poll?offset=${encodeURIComponent(String(offset || 0))}`
-      ),
+        `/v1/sessions/${encodeURIComponent(sessionId)}/terminal/poll?offset=${encodeURIComponent(String(safeOffset))}`
+      );
+    },
     terminalResize: (sessionId, payload) =>
       requestJson(
         "POST",

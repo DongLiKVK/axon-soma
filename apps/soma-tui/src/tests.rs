@@ -442,6 +442,8 @@ fn approval_sse_lifecycle_and_header_pending_badge() {
         created_at_ms: 1,
         origin_from_llm: false,
         wrapper_tool_name: None,
+        persist_rule_blocked_reason: None,
+        persist_rule_preview: None,
     };
     state.apply_bridge_event(BridgeEvent::ApprovalRequested {
         session_id: "s1".to_string(),
@@ -762,6 +764,7 @@ fn doctor_report_formats_bridge_engine_gateway_tools_and_extensions() {
         default_model: Some("qwen3:8b".to_string()),
         api_format: Some(soma_core::GatewayApiFormat::OpenaiCompat),
         has_auth: true,
+        api_key_env: None,
         expected_provenance: None,
         reasoning_effort: None,
         thinking_budget_tokens: None,
@@ -1704,6 +1707,8 @@ fn make_pending_approval(
         created_at_ms: 1000,
         origin_from_llm: true,
         wrapper_tool_name: None,
+        persist_rule_blocked_reason: None,
+        persist_rule_preview: None,
     }
 }
 

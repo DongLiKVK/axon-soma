@@ -25,6 +25,8 @@ pub struct GatewayStatusView {
     pub api_format: Option<GatewayApiFormat>,
     pub has_auth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_provenance: Option<UsageProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,

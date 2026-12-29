@@ -1246,6 +1246,13 @@
     const cmd = parts[0].toLowerCase();
     const rest = trimmed.slice(cmd.length).trim();
 
+    const requireActiveSession = () => {
+      if (!state.activeSessionId) {
+        throw new Error("当前没有活跃会话，请先新建或选择一个会话");
+      }
+      return state.activeSessionId;
+    };
+
     try {
       switch (cmd) {
         case "/help":
@@ -1269,7 +1276,7 @@
           break;
         }
         case "/ls":
-          await API.invokeTool(state.activeSessionId, {
+          await API.invokeTool(requireActiveSession(), {
             tool_name: "list_files",
             arguments: rest ? { path: rest } : {},
             timestamp_ms: Date.now(),
@@ -1277,7 +1284,7 @@
           break;
         case "/read":
           if (!rest) throw new Error("用法: /read <path>");
-          await API.invokeTool(state.activeSessionId, {
+          await API.invokeTool(requireActiveSession(), {
             tool_name: "read_file",
             arguments: { path: rest },
             timestamp_ms: Date.now(),
@@ -1285,25 +1292,27 @@
           break;
         case "/grep":
           if (!rest) throw new Error("用法: /grep <query>");
-          await API.invokeTool(state.activeSessionId, {
+          await API.invokeTool(requireActiveSession(), {
             tool_name: "search_text",
             arguments: { query: rest },
             timestamp_ms: Date.now(),
           });
           break;
         case "/approve": {
+          const sid = requireActiveSession();
           const id = rest || Array.from(state.pendingApprovals.keys())[0];
           if (!id) throw new Error("无待审批项");
-          await API.resolveApproval(state.activeSessionId, id, {
+          await API.resolveApproval(sid, id, {
             approve: true,
             timestamp_ms: Date.now(),
           });
           break;
         }
         case "/reject": {
+          const sid = requireActiveSession();
           const id = rest || Array.from(state.pendingApprovals.keys())[0];
           if (!id) throw new Error("无待审批项");
-          await API.resolveApproval(state.activeSessionId, id, {
+          await API.resolveApproval(sid, id, {
             approve: false,
             reason: "rejected via command",
             timestamp_ms: Date.now(),
@@ -1340,7 +1349,7 @@
           break;
         }
         case "/race": {
-          const rep = await API.getLatestRace(state.activeSessionId);
+          const rep = await API.getLatestRace(requireActiveSession());
           if (typeof UI.renderRaceReport === "function") UI.renderRaceReport(rep);
           if (!rep) {
             UI.appendFeed("system", "BEST-OF-N RACE", "(no race recorded in this session yet)", [], false);
@@ -1377,6 +1386,7 @@
           break;
         }
         case "/audit":
+          requireActiveSession();
           await UI.runExportAudit();
           break;
         case "/new":
@@ -1391,6 +1401,7 @@
           break;
         case "/dispatch":
           if (!rest) throw new Error("用法: /dispatch <prompt>");
+          requireActiveSession();
           await runDispatch(rest, "readonly", null);
           break;
         case "/mem": {
