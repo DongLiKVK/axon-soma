@@ -404,12 +404,22 @@
           </div>
         </div>
 
-        <!-- Geek TUI Prompt -->
-        <form class="tui-prompt geek-only" id="geek-prompt-form" autocomplete="off">
-          <span class="prompt-prefix mono" id="geek-prompt-prefix">axon-soma [default] &gt;</span>
-          <input type="text" id="geek-input" class="mono" placeholder="command or message (/help /tools /ls /read /grep /approve /reject /live /gateway /mode)">
-          <button type="submit" class="btn btn-primary btn-xs">RUN</button>
-        </form>
+        <!-- Geek TUI Floating Dual-Line Command Box -->
+        <div class="tui-prompt-dock geek-only">
+          <form class="tui-prompt" id="geek-prompt-form" autocomplete="off">
+            <div class="tui-prompt-main">
+              <span class="prompt-prefix mono" id="geek-prompt-prefix">axon-soma [default] &gt;</span>
+              <input type="text" id="geek-input" class="mono" placeholder="/help  /tools  /ls  /read  /grep  /diff  /mode">
+            </div>
+            <div class="tui-prompt-meta">
+              <div class="tui-prompt-chips">
+                <span class="tui-meta-chip mono" id="geek-meta-perm">safe_auto</span>
+                <span class="tui-meta-chip mono" id="geek-meta-hint">Enter 发送 · Ctrl+K 命令</span>
+              </div>
+              <button type="submit" class="tui-send-keycap" id="btn-geek-send" title="发送 (Enter)" aria-label="发送命令">↵</button>
+            </div>
+          </form>
+        </div>
       </main>
 
       <!-- DSH-Style Dedicated Docked Right Side Panel -->

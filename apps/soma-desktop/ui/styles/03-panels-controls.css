@@ -1434,13 +1434,19 @@ input[type="password"] { font-family: var(--font-mono); }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 12px;
-  background: var(--bg-rail);
-  border-top: 1px solid var(--border-strong);
-  font-size: 10.5px;
-  color: var(--ok);
+  padding: 0 14px;
+  background: var(--bg-canvas);
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-dim);
   min-width: 0;
   overflow: hidden;
+}
+
+#status-mode-badge {
+  color: var(--ink-muted);
+  font-weight: 500;
 }
 
 .status-left, .status-right {

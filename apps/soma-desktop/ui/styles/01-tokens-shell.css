@@ -110,35 +110,42 @@
   --dur-panel: 280ms;
 }
 
-/* Geek TUI mode: sharp high-density terminal for power users */
+/* Geek TUI mode: Monochrome Obsidian terminal workbench */
 html[data-mode="geek_tui"] {
   color-scheme: dark;
-  --soma-mark-image: var(--soma-mark-geek);
-  --bg-canvas: #06080b;
-  --bg-rail: #090c10;
-  --bg-surface: #0b0f15;
-  --bg-elevated: #0b0f15;
-  --bg-user-bubble: #111a20;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --bg-active: rgba(74, 222, 128, 0.12);
-  --bg-input: #06080b;
-  --bg-code: #05070a;
-  --border: #1d2630;
-  --border-strong: #2d3d4c;
-  --ink: #d4e8dc;
-  --ink-muted: #7f9d8f;
-  --ink-dim: #4e665c;
-  --accent: #4ade80;
-  --accent-soft: rgba(74, 222, 128, 0.14);
-  --accent-ink: #041008;
-  --ok: #4ade80;
-  --radius-xs: 0px;
-  --radius-sm: 0px;
-  --radius-md: 0px;
-  --radius-lg: 0px;
-  --radius-pill: 0px;
-  --shadow-soft: none;
-  --shadow-focus: none;
+  --soma-mark-image: var(--soma-mark-dark);
+  --bg-canvas: #0b0b0d;
+  --bg-rail: #101013;
+  --bg-surface: #141418;
+  --bg-elevated: #16161a;
+  --bg-user-bubble: #18181e;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.075);
+  --bg-input: #16161a;
+  --bg-code: #111115;
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --ink: #f0f0f3;
+  --ink-muted: #8a8a96;
+  --ink-dim: #5d5d68;
+  --accent: #f06024;
+  --accent-soft: rgba(240, 96, 36, 0.12);
+  --accent-text: #f0f0f3;
+  --accent-border: rgba(240, 96, 36, 0.42);
+  --accent-ink: #ffffff;
+  --ok: #56c288;
+  --ok-soft: rgba(86, 194, 136, 0.11);
+  --warn: #e5b567;
+  --warn-soft: rgba(229, 181, 103, 0.11);
+  --err: #e06c75;
+  --err-soft: rgba(224, 108, 117, 0.12);
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-pill: 6px;
+  --shadow-soft: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-focus: 0 10px 30px rgba(0, 0, 0, 0.48);
 }
 
 *, *::before, *::after {
@@ -317,7 +324,7 @@ html[data-mode="geek_tui"] .shell {
 
 html[data-mode="geek_tui"] .topbar {
   background: var(--bg-rail);
-  border-bottom: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
 }
 
 .topbar-left, .topbar-right {
@@ -484,9 +491,9 @@ html[data-mode="studio"] .left-rail.is-collapsed {
 
 html[data-mode="geek_tui"] .left-rail {
   display: flex !important;
-  width: 224px;
-  border-right: 1px solid var(--border-strong);
-  padding: 8px;
+  width: 236px;
+  border-right: 1px solid var(--border);
+  padding: 10px 10px 8px;
   opacity: 1;
   pointer-events: auto;
   transition: none;
@@ -524,10 +531,19 @@ html[data-mode="geek_tui"] .left-rail {
 }
 
 html[data-mode="geek_tui"] .btn-new-chat {
-  background: transparent;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
   color: var(--ink);
-  padding: 6px 10px;
+  padding: 7px 12px;
+  font-weight: 500;
+}
+
+html[data-mode="geek_tui"] .btn-new-chat:hover {
+  background: var(--bg-hover);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--ink);
 }
 
 .btn-new-chat:hover {
@@ -651,8 +667,66 @@ html[data-mode="geek_tui"] .btn-new-chat {
 }
 
 html[data-mode="geek_tui"] .session-item {
-  border-radius: 0;
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  border: 1px solid transparent;
+  color: var(--ink-muted);
+}
+
+html[data-mode="geek_tui"] .session-item:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+html[data-mode="geek_tui"] .session-item.is-active {
+  background: #19191f;
+  color: var(--ink);
+  border-color: var(--border);
+  box-shadow: inset 2px 0 0 var(--accent);
+  font-weight: 500;
+}
+
+html[data-mode="geek_tui"] .section-head h2 {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+html[data-mode="geek_tui"] .rail-bottom {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+html[data-mode="geek_tui"] .rail-action {
+  border-radius: var(--radius-sm);
   padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+html[data-mode="geek_tui"] #geek-permission-pill {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--ink-muted);
+}
+
+html[data-mode="geek_tui"] #geek-permission-pill:hover {
+  background: var(--bg-hover);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--ink);
+}
+
+html[data-mode="geek_tui"] #geek-sandbox-pill.is-enforced {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+html[data-mode="geek_tui"] #geek-sandbox-pill.is-enforced:hover {
+  background: var(--bg-hover);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--ink);
 }
 
 .session-item-top {
@@ -1258,7 +1332,7 @@ html[data-native-window="true"][data-mode="geek_tui"] .win-controls {
 }
 
 html[data-native-window="true"][data-mode="geek_tui"] .win-controls::before {
-  background: var(--border-strong);
+  background: var(--border);
 }
 
 .win-ctrl-btn {

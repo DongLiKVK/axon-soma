@@ -642,6 +642,8 @@
     }
     const geekPerm = $("geek-permission-pill-label");
     if (geekPerm) geekPerm.textContent = raw;
+    const geekMetaPerm = $("geek-meta-perm");
+    if (geekMetaPerm) geekMetaPerm.textContent = raw;
     document.querySelectorAll("[data-perm-mode]").forEach((btn) => {
       const isActive = btn.dataset.permMode === raw;
       btn.classList.toggle("is-active", isActive);

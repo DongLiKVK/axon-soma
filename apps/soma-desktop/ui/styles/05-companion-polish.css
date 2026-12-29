@@ -781,8 +781,8 @@ html[data-mode="studio"][data-empty="false"] .composer-kbd-hint {
 }
 
 html[data-mode="geek_tui"] .brand-mode-toggle:hover {
-  background: var(--bg-active);
-  border-color: var(--accent);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
 .brand-mode-toggle:active {
@@ -797,6 +797,15 @@ html[data-mode="geek_tui"] .brand-mode-toggle:hover {
   border: 1px solid var(--accent);
   color: var(--accent);
   flex-shrink: 0;
+}
+
+html[data-mode="geek_tui"] .brand-mode-chip {
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--ink-muted);
+  border-radius: var(--radius-xs);
+  padding: 2px 6px;
+  letter-spacing: 0.06em;
 }
 
 /* Quick Add / Screenshot Popover & Multi-Model Profile Quick Switcher */
