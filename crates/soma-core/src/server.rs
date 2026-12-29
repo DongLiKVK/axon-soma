@@ -253,6 +253,16 @@ pub async fn route_bridge_request(
             "route not found: {path}"
         )));
     }
+    if crate::server_synoe_phase1::handles_path(&parts) {
+        if let Some(resp) =
+            crate::server_synoe_phase1::try_route(&bridge, &method, &parts, &query_str, req).await
+        {
+            return resp;
+        }
+        return error_response(SomaError::SessionNotFound(format!(
+            "route not found: {path}"
+        )));
+    }
 
     match (method, parts.as_slice()) {
         (Method::GET, ["health"]) => {

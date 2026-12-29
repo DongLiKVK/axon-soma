@@ -1,0 +1,652 @@
+/* Synoe Phase 1 Control, DAG, Patch Lifecycle & Acceptance Surface */
+/* Uses existing design tokens from 01-tokens-shell.css; zero external URLs. */
+
+.synoe-topbar-trigger {
+  gap: 6px;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.synoe-topbar-trigger:hover {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.synoe-trigger-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.synoe-phase1-mount {
+  display: contents;
+}
+
+.synoe-dialog {
+  width: min(1160px, calc(100vw - 28px));
+  max-width: calc(100vw - 20px);
+  height: min(88vh, 860px);
+  max-height: calc(100dvh - 24px);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-focus);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.synoe-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.synoe-head-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.synoe-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.synoe-dialog-head h1 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.synoe-head-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.synoe-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.synoe-sync-pill.is-synced {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.synoe-sync-pill.is-catching-up {
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.synoe-sync-pill.is-disconnected {
+  border-color: color-mix(in srgb, var(--err) 55%, var(--border));
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+.synoe-sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.synoe-dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.synoe-error-bar {
+  padding: 8px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--err) 50%, var(--border));
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 12px;
+}
+
+/* Reopen Write-Verification Confirmation Banner */
+.synoe-recovery-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warn) 58%, var(--border));
+  background: var(--warn-soft);
+}
+
+.synoe-recovery-banner.is-confirmed {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: var(--ok-soft);
+}
+
+.synoe-recovery-banner.is-conflict {
+  border-color: color-mix(in srgb, var(--err) 55%, var(--border));
+  background: var(--err-soft);
+}
+
+.synoe-recovery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.synoe-recovery-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.synoe-recovery-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.synoe-recovery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.synoe-recovery-input {
+  width: 200px;
+  max-width: 100%;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.synoe-recovery-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.synoe-finding-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+
+/* KPI Summary Strip */
+.synoe-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.synoe-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.synoe-kpi-label {
+  font-size: 11px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.synoe-kpi-value {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.synoe-kpi-sub {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Main Workspace Grid */
+.synoe-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.synoe-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.synoe-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.synoe-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.synoe-section-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.synoe-section-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+/* Concurrent Progress Bar */
+.synoe-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.synoe-progress-bar {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-rail);
+  overflow: hidden;
+}
+
+.synoe-progress-bar::-webkit-progress-bar {
+  background: var(--bg-rail);
+  border-radius: 999px;
+}
+
+.synoe-progress-bar::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 220ms var(--ease-out-expo);
+}
+
+.synoe-progress-bar::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+/* Task DAG List */
+.synoe-dag-list,
+.synoe-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.synoe-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  min-width: 0;
+}
+
+.synoe-task-card.is-blocked {
+  border-color: color-mix(in srgb, var(--err) 42%, var(--border));
+}
+
+.synoe-task-card.is-running {
+  border-color: var(--accent-border);
+}
+
+.synoe-task-card.is-paused {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--border));
+}
+
+.synoe-task-card.is-pending-acceptance {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+
+.synoe-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.synoe-task-id-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.synoe-depth-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--ink-dim);
+  flex-shrink: 0;
+}
+
+.synoe-task-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.synoe-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.synoe-deps-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+.synoe-dep-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+}
+
+.synoe-block-reason {
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border));
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.synoe-task-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Patch Lifecycle Pipeline (strictly separated; never shows merged) */
+.synoe-patch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+}
+
+.synoe-stage-rail {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.synoe-stage-step {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 4px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-dim);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.synoe-stage-step.is-reached {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.synoe-stage-step.is-current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.synoe-digest-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Key-Value & Acceptance Rows */
+.synoe-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.synoe-kv-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  font-size: 11.5px;
+}
+
+.synoe-kv-label {
+  color: var(--ink-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.synoe-kv-val {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+/* Unverified / External Handoff Items */
+.synoe-unverified-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+}
+
+.synoe-unverified-row.is-external-handoff {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+
+.synoe-unverified-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.synoe-unverified-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.synoe-unverified-reason {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Event Catch-Up Log */
+.synoe-events-log {
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.synoe-event-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-rail);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  flex-wrap: wrap;
+}
+
+.synoe-event-seq {
+  color: var(--accent-text);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.synoe-policy-note {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  background: var(--bg-rail);
+  border-left: 3px solid var(--accent-border);
+  padding: 6px 9px;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+@media (max-width: 960px) {
+  .synoe-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .synoe-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .synoe-dialog {
+    width: calc(100vw - 12px);
+    height: calc(100dvh - 12px);
+  }
+  .synoe-stage-rail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .synoe-kv-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .synoe-progress-bar::-webkit-progress-value {
+    transition: none;
+  }
+}

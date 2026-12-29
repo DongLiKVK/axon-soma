@@ -16,6 +16,7 @@
   <link rel="icon" type="image/svg+xml" href="/titlebar-blank.svg?v=6">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/styles/08-synoe-phase1.css">
 </head>
 <body>
   <div class="shell">
@@ -250,6 +251,10 @@
             </button>
           </div>
           <div class="stage-topbar-right">
+            <button type="button" class="pill-btn pill-btn-xs synoe-topbar-trigger" id="btn-synoe-phase1-toggle" title="打开 Synoe Phase 1 控台">
+              <span class="synoe-trigger-dot" aria-hidden="true"></span>
+              <span>Synoe</span>
+            </button>
             <button type="button" class="pill-btn pill-btn-xs topbar-cmd-btn" id="btn-open-command-palette" title="打开全局命令面板 (Ctrl+K)">
               <span>命令</span>
               <kbd class="menu-kbd">Ctrl+K</kbd>
@@ -1868,6 +1873,9 @@
       <div class="cmd-palette-list" id="cmd-palette-list" role="listbox" aria-label="可用命令"></div>
     </dialog>
 
+    <!-- Synoe Phase 1 Control & Acceptance Surface -->
+    <section id="synoe-phase1-mount" class="synoe-phase1-mount" aria-label="Synoe Phase 1 控制台"></section>
+
     <!-- Engineering Status Bar (Geek TUI Mode Only) -->
     <footer class="statusbar geek-only">
       <div class="status-left">
@@ -1909,6 +1917,7 @@
   <script src="/inline_widgets.js"></script>
   <script src="/panel_context_meter.js"></script>
   <script src="/panel_automation.js"></script>
+  <script src="/panel_synoe_phase1.js"></script>
   <script src="/onboarding.js"></script>
   <script src="/extension_slots.js"></script>
   <script src="/workspace_switcher.js"></script>

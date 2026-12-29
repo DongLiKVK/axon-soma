@@ -16,6 +16,7 @@ const STYLES_CSS: &str = concat!(
     "\n",
     include_str!("../ui/styles/07-model-hub-preview.css"),
 );
+const SYNOE_PHASE1_CSS: &str = include_str!("../ui/styles/08-synoe-phase1.css");
 const API_JS: &str = include_str!("../ui/api.js");
 const DOM_JS: &str = include_str!("../ui/dom.js");
 const UI_UTILS_JS: &str = include_str!("../ui/ui_utils.js");
@@ -44,6 +45,7 @@ const COMMAND_PALETTE_JS: &str = include_str!("../ui/command_palette.js");
 const INLINE_WIDGETS_JS: &str = include_str!("../ui/inline_widgets.js");
 const PANEL_CONTEXT_METER_JS: &str = include_str!("../ui/panel_context_meter.js");
 const PANEL_AUTOMATION_JS: &str = include_str!("../ui/panel_automation.js");
+const PANEL_SYNOE_PHASE1_JS: &str = include_str!("../ui/panel_synoe_phase1.js");
 const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
 const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
 const WORKSPACE_SWITCHER_JS: &str = include_str!("../ui/workspace_switcher.js");
@@ -157,6 +159,7 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/inline_widgets.js",
     "/panel_context_meter.js",
     "/panel_automation.js",
+    "/panel_synoe_phase1.js",
     "/onboarding.js",
     "/extension_slots.js",
     "/workspace_switcher.js",
@@ -170,6 +173,9 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match path {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", INDEX_HTML.as_bytes())),
         "/styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
+        "/styles/08-synoe-phase1.css" => {
+            Some(("text/css; charset=utf-8", SYNOE_PHASE1_CSS.as_bytes()))
+        }
         "/api.js" => Some(("application/javascript; charset=utf-8", API_JS.as_bytes())),
         "/dom.js" => Some(("application/javascript; charset=utf-8", DOM_JS.as_bytes())),
         "/ui_utils.js" => Some((
@@ -275,6 +281,10 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/panel_automation.js" => Some((
             "application/javascript; charset=utf-8",
             PANEL_AUTOMATION_JS.as_bytes(),
+        )),
+        "/panel_synoe_phase1.js" => Some((
+            "application/javascript; charset=utf-8",
+            PANEL_SYNOE_PHASE1_JS.as_bytes(),
         )),
         "/onboarding.js" => Some((
             "application/javascript; charset=utf-8",

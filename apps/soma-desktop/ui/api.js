@@ -338,6 +338,22 @@
     stopGoal: (id) =>
       requestJson("POST", `/v1/goals/${encodeURIComponent(id)}/stop`, {}),
 
+    getSynoeOverview: () => requestJson("GET", "/v1/synoe/overview"),
+    getSynoeEvents: (sinceSeq) => {
+      const n = Number(sinceSeq || 0);
+      const safe = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      return requestJson("GET", `/v1/synoe/events?since_seq=${encodeURIComponent(String(safe))}`);
+    },
+    controlSynoeTask: (taskId, payload) =>
+      requestJson(
+        "POST",
+        `/v1/synoe/tasks/${encodeURIComponent(taskId)}/control`,
+        payload
+      ),
+    confirmSynoeRecovery: (payload) =>
+      requestJson("POST", "/v1/synoe/recovery/confirm", payload),
+    getSynoeAcceptance: () => requestJson("GET", "/v1/synoe/acceptance"),
+
     connectSessionEvents: (sessionId, handlers) => {
       const cursor = handlers && Number(handlers.lastEventId || 0);
       const qs = cursor > 0 ? `?last_event_id=${encodeURIComponent(String(Math.floor(cursor)))}` : "";
