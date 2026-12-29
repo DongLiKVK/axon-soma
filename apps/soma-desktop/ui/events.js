@@ -559,7 +559,7 @@
           const streamTitle =
             state.viewMode === "geek_tui"
               ? `STREAMING · TURN #${ev.turn_index}`
-              : "Axon Soma · 生成中";
+              : "Synoe · 生成中";
           const card = UI.appendFeed("turn", streamTitle, ev.delta || "", ["streaming=true"], false);
           card.classList.add("is-streaming");
           card.dataset.rawText = ev.delta || "";
@@ -666,7 +666,7 @@
             titleNode.textContent =
               state.viewMode === "geek_tui"
                 ? `TURN COMPLETED #${ev.turn_index}`
-                : "Axon Soma";
+                : "Synoe";
           }
           const bodyNode = card.querySelector(".feed-body");
           if (bodyNode) {
@@ -686,7 +686,7 @@
           const doneTitle =
             state.viewMode === "geek_tui"
               ? `TURN COMPLETED #${ev.turn_index}`
-              : "Axon Soma";
+              : "Synoe";
           const doneCard = UI.appendFeed("turn", doneTitle, rawOut, [
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
@@ -711,7 +711,7 @@
         if (!state.liveTurnInFlight) UI.setTurnRunning(false);
         if (typeof UI.notifyDesktopIfBackground === "function") {
           const snippet = String(cleanCopyText || "").replace(/\s+/g, " ").trim().slice(0, 120);
-          UI.notifyDesktopIfBackground("Axon Soma 回复完成", snippet || "当前回合已完成", "turn_completed");
+          UI.notifyDesktopIfBackground("Synoe 回复完成", snippet || "当前回合已完成", "turn_completed");
         }
         if (state.gateway && state.gateway.configured) {
           state.gatewayReachable = true;
@@ -782,7 +782,7 @@
         }
         if (typeof UI.notifyDesktopIfBackground === "function") {
           UI.notifyDesktopIfBackground(
-            "Axon Soma 执行失败",
+            "Synoe 执行失败",
             rawErr.slice(0, 120),
             "turn_failed"
           );
@@ -862,7 +862,7 @@
             typeof UI.friendlyApprovalTitle === "function" && ev.approval
               ? UI.friendlyApprovalTitle(ev.approval)
               : "有操作等待你的确认";
-          UI.notifyDesktopIfBackground("Axon Soma 等待你的审批", t, "approval_requested");
+          UI.notifyDesktopIfBackground("Synoe 等待你的审批", t, "approval_requested");
         }
         scheduleRenderSessions();
         break;
@@ -1209,7 +1209,7 @@
     });
     UI.appendFeed(
       "plan",
-      "Axon Soma · 规划预览",
+      "Synoe · 规划预览",
       content.trim(),
       [
         `turn=#${outcome.turn_index}`,

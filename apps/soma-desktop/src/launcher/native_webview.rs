@@ -27,7 +27,7 @@ pub const NATIVE_WEBVIEW_SHELL_KIND: &str = "native-webview";
 const WINDOW_STATE_FILE: &str = "window-state.json";
 const UI_PREFS_FILE: &str = "desktop-ui-prefs.json";
 const WEBVIEW_DATA_DIR: &str = "webview2-data";
-const WINDOW_TITLE: &str = "Axon Soma";
+const WINDOW_TITLE: &str = "Synoe";
 const MAX_IPC_COMMAND_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

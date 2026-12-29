@@ -177,14 +177,11 @@ fn windows_tui_terminal_command_uses_wt_or_cmd_start() {
     let wt =
         build_windows_terminal_command(Some(Path::new(r"C:\WindowsApps\wt.exe")), bin, url, "s1");
     assert_eq!(wt.program, PathBuf::from(r"C:\WindowsApps\wt.exe"));
-    assert_eq!(
-        wt.args[0..5],
-        ["-w", "new", "--title", "Axon Soma TUI", "--"]
-    );
+    assert_eq!(wt.args[0..5], ["-w", "new", "--title", "Soma TUI", "--"]);
 
     let cmd = build_windows_terminal_command(None, bin, url, "s1");
     assert_eq!(cmd.program, PathBuf::from("cmd.exe"));
-    assert_eq!(cmd.args[0..3], ["/C", "start", "Axon Soma TUI"]);
+    assert_eq!(cmd.args[0..3], ["/C", "start", "Soma TUI"]);
 }
 
 #[test]

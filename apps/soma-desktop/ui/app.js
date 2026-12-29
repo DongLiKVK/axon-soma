@@ -835,7 +835,7 @@
         );
         const input = $("studio-input");
         if (state.composerTab === "turn") {
-          input.placeholder = "问 Axon Soma，或描述你想做的修改…";
+          input.placeholder = "问 Synoe，或描述你想做的修改…";
         } else if (state.composerTab === "live") {
           input.placeholder = "通过已连接的模型开始实时对话…";
         } else if (state.composerTab === "dispatch") {
@@ -1684,13 +1684,13 @@
   function notifyDesktopIfBackground(title, body, tag) {
     if (!state.desktopNotifyEnabled) return;
     if (!document.hidden && typeof document.hasFocus === "function" && document.hasFocus()) return;
-    const cleanTitle = String(title || "Axon Soma").trim().slice(0, 120);
+    const cleanTitle = String(title || "Synoe").trim().slice(0, 120);
     const cleanBody = String(body || "").replace(/\s+/g, " ").trim().slice(0, 180);
     if (!cleanTitle) return;
     API.sendDesktopNotification({
       title: cleanTitle,
       body: cleanBody,
-      tag: tag || "axon-soma",
+      tag: tag || "synoe",
     }).catch(() => {});
   }
 

@@ -204,7 +204,7 @@ async fn serves_embedded_ui_assets() {
     let html_str = String::from_utf8_lossy(&html);
     assert_eq!(st, StatusCode::OK);
     assert!(ct.contains("text/html"));
-    assert!(html_str.contains("Axon Soma"));
+    assert!(html_str.contains("Synoe"));
     assert!(html_str.contains("data-mode=\"studio\""));
     assert!(!html_str.contains("data-gw-preset=\"axon\""));
     assert!(html_str.contains("btn-open-tui"));

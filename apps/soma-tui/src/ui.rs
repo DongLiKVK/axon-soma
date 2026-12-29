@@ -123,7 +123,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let mut spans = vec![
         Span::styled(
-            " AXON SOMA ",
+            " SOMA ",
             Style::default()
                 .fg(Color::Black)
                 .bg(ACCENT)

@@ -65,7 +65,7 @@ pub fn build_windows_terminal_command(
                 "-w".to_string(),
                 "new".to_string(),
                 "--title".to_string(),
-                "Axon Soma TUI".to_string(),
+                "Soma TUI".to_string(),
                 "--".to_string(),
                 bin.to_string_lossy().into_owned(),
                 "--bridge-url".to_string(),
@@ -80,7 +80,7 @@ pub fn build_windows_terminal_command(
         args: vec![
             "/C".to_string(),
             "start".to_string(),
-            "Axon Soma TUI".to_string(),
+            "Soma TUI".to_string(),
             bin.to_string_lossy().into_owned(),
             "--bridge-url".to_string(),
             bridge_url.to_string(),

@@ -214,7 +214,7 @@ fn main() {
             });
 
             let win_cfg = app.config().app.windows.first();
-            let title = win_cfg.map_or("Axon Soma", |w| w.title.as_str());
+            let title = win_cfg.map_or("Synoe", |w| w.title.as_str());
             let width = win_cfg.map_or(1440.0, |w| w.width);
             let height = win_cfg.map_or(920.0, |w| w.height);
             let min_width = win_cfg.and_then(|w| w.min_width).unwrap_or(848.0);
@@ -259,7 +259,7 @@ fn main() {
             _ => {}
         })
         .build(tauri::generate_context!())
-        .expect("error while building Axon Soma Tauri desktop shell");
+        .expect("error while building Synoe Tauri desktop shell");
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)

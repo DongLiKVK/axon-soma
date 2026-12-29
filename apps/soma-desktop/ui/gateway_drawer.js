@@ -1708,7 +1708,7 @@
         id: "gw-extra-headers",
         className: "mono",
         rows: "3",
-        placeholder: "X-Title: Axon Soma",
+        placeholder: "X-Title: Synoe",
         "aria-label": "自定义 Header",
       }),
     ]);

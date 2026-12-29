@@ -206,7 +206,7 @@
         heartbeatFailCount += 1;
         if (heartbeatFailCount >= 2 && !state.desktopDisconnected) {
           state.desktopDisconnected = true;
-          showToast("本地 Soma 桌面服务已断开，请关闭窗口后重新启动应用", true);
+          showToast("本地 Synoe 桌面服务已断开，请关闭窗口后重新启动应用", true);
         }
       });
   }

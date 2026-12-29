@@ -7,7 +7,7 @@ use soma_core::{DEFAULT_AXON_ENGINE_URL, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_POR
 use soma_tui::{TuiLaunchOptions, run_tui};
 
 #[derive(Debug, Parser)]
-#[command(name = "soma-tui", about = "Axon Soma native pure-Rust terminal UI")]
+#[command(name = "soma-tui", about = "Soma native pure-Rust terminal UI")]
 struct Cli {
     #[arg(long, default_value_t = format!("http://{DEFAULT_BRIDGE_HOST}:{DEFAULT_BRIDGE_PORT}"))]
     bridge_url: String,

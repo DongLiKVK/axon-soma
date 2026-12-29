@@ -357,7 +357,7 @@
         }
         return {
           kind: "turn",
-          title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Axon Soma",
+          title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Synoe",
           body: text,
           metaItems,
           time: nowTime(),
@@ -377,7 +377,7 @@
         title:
           state.viewMode === "geek_tui"
             ? `SEQ ${rec.seq} · TURN #${ev.turn_index}`
-            : `Axon Soma · Turn #${ev.turn_index}`,
+            : `Synoe · Turn #${ev.turn_index}`,
         body: segText,
         metaItems,
         time: nowTime(),
@@ -656,7 +656,7 @@
     const studioInput = $("studio-input");
     if (studioInput) {
       studioInput.placeholder =
-        raw === "plan_only" ? "描述任务以生成只读规划方案…" : "问问 Axon Soma";
+        raw === "plan_only" ? "描述任务以生成只读规划方案…" : "问问 Synoe";
     }
   }
 
@@ -1220,7 +1220,7 @@
     $("pill-model-id").textContent = s.model_id;
     $("pill-session-mode").textContent = s.mode;
     const geekPrefix = $("geek-prompt-prefix");
-    if (geekPrefix) geekPrefix.textContent = `axon-soma [${s.session_id}] >`;
+    if (geekPrefix) geekPrefix.textContent = `soma [${s.session_id}] >`;
     $("ribbon-watermark").textContent = s.confirmed_watermark
       ? `#${s.confirmed_watermark.turn_index} · ${shortHash(s.confirmed_watermark.prefix_sha256)}`
       : "none";

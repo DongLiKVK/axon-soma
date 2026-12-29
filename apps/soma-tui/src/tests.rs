@@ -184,7 +184,7 @@ fn ui_renders_header_sidebar_feed_and_compact_layout_without_panic() {
     );
 
     let text = sample_buffer_text(120, 36, &state);
-    assert!(text.contains("AXON SOMA"));
+    assert!(text.contains("SOMA"));
     assert!(text.contains("demo-1"));
     assert!(text.contains("4771 ONLINE"));
     assert!(text.contains("deadbeef"));
@@ -193,7 +193,7 @@ fn ui_renders_header_sidebar_feed_and_compact_layout_without_panic() {
 
     state.show_sidebar = false;
     let compact = sample_buffer_text(80, 24, &state);
-    assert!(compact.contains("AXON SOMA"));
+    assert!(compact.contains("SOMA"));
 }
 
 #[test]
@@ -953,7 +953,7 @@ fn sidebar_resize_bounds_and_four_panel_switching_with_extension_events() {
             assert!(wide.contains("Incompatible"));
         }
         let narrow = sample_buffer_text(80, 24, &state);
-        assert!(narrow.contains("AXON SOMA"));
+        assert!(narrow.contains("SOMA"));
     }
 }
 
@@ -1290,7 +1290,7 @@ fn status_bar_and_header_highlight_degraded_sandbox_and_usage_provenance() {
     assert!(wide.contains("Mock:2"));
 
     let narrow = sample_buffer_text(80, 24, &state);
-    assert!(narrow.contains("AXON SOMA"));
+    assert!(narrow.contains("SOMA"));
     assert!(narrow.contains("Real:3"));
     assert!(narrow.contains("Mock:2"));
 }

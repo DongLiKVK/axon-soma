@@ -21,7 +21,7 @@
       if (err instanceof TypeError) {
         const rawMsg = err.message || "Failed to fetch";
         throw new Error(
-          `本地 Soma 桌面服务已断开或未启动，请关闭当前窗口并重新启动 soma-desktop（原始错误：${rawMsg}）`
+          `本地 Synoe 桌面服务已断开或未启动，请关闭当前窗口并重新启动 soma-desktop（原始错误：${rawMsg}）`
         );
       }
       throw err;

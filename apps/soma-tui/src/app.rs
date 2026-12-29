@@ -551,7 +551,7 @@ impl AppState {
             workspace_files_cache: None,
             feed: vec![FeedEntry {
                 kind: FeedKind::System,
-                title: "AXON SOMA READY".to_string(),
+                title: "SOMA READY".to_string(),
                 body: "Connected to local soma-core bridge. Type a message, @file#L1-20, !cmd, or /help."
                     .to_string(),
                 diff: None,

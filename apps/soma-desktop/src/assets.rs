@@ -62,8 +62,8 @@ const FAVICON_ICO: &[u8] = include_bytes!("../../../packaging/tauri/icons/icon.i
 const ICON_128_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128.png");
 const ICON_256_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128@2x.png");
 const MANIFEST_JSON: &str = r##"{
-  "name": "Axon Soma",
-  "short_name": "Axon Soma",
+  "name": "Synoe",
+  "short_name": "Synoe",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f6f8fc",

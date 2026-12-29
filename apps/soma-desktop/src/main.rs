@@ -279,7 +279,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     let ui_css = http_call(addr, Method::GET, "/styles.css", None, None).await?;
     let ui_js = http_call(addr, Method::GET, "/app.js", None, None).await?;
     let ui_assets_ok = ui_html.0 == 200
-        && String::from_utf8_lossy(&ui_html.1).contains("Axon Soma")
+        && String::from_utf8_lossy(&ui_html.1).contains("Synoe")
         && ui_css.0 == 200
         && ui_js.0 == 200;
 
