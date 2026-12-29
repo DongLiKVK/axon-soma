@@ -24,7 +24,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use axon_protocol::synoe_v1::{CommandIdempotencyGuard, IdempotencyOutcome, SynoeEnvelopeV1};
+use axon_protocol::synoe_v1::{
+    CommandIdempotencyGuard, IdempotencyOutcome, SynoeEnvelopeV1, SynoeV1Error,
+    SynoeValidationContext,
+};
 use axon_protocol::{ProtocolVersion, SessionMode, sha256_hex};
 use axon_session::{InMemoryDurableSink, SessionReplayEvent, SessionReplayHub, SessionSnapshot};
 use parking_lot::Mutex;
@@ -105,6 +108,12 @@ impl TaskControlAction {
     }
 }
 
+/// Control mode label emitted when a request runs through `SynoeEnvelopeV1` with an explicit `run_id`.
+pub const CONTROL_MODE_MANAGED_V1: &str = "managed_v1";
+
+/// Control mode label emitted when a request targets an unbound local task without `run_id`.
+pub const CONTROL_MODE_UNMANAGED_LOCAL: &str = "unmanaged_local";
+
 /// Request body for `POST /v1/synoe/tasks/{id}/control`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskControlRequest {
@@ -113,6 +122,8 @@ pub struct TaskControlRequest {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Response payload for `POST /v1/synoe/tasks/{id}/control`.
@@ -126,6 +137,10 @@ pub struct TaskControlResponse {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub task: DagTaskNode,
     pub event_seq: u64,
 }
@@ -148,6 +163,8 @@ pub struct DagTaskNode {
     pub progress_pct: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -721,6 +738,7 @@ struct OrchestratorInner {
     patches: BTreeMap<String, Phase1PatchRecord>,
     idempotency: CommandIdempotencyGuard,
     accepted_commands: BTreeSet<String>,
+    unmanaged_idempotency: BTreeMap<(String, String), String>,
     verifier: IndependentVerifier,
     integration_conflicts: u64,
     recovery: RecoveryBannerState,
@@ -774,6 +792,7 @@ impl SynoePhase1Orchestrator {
                 patches: BTreeMap::new(),
                 idempotency: CommandIdempotencyGuard::new(),
                 accepted_commands: BTreeSet::new(),
+                unmanaged_idempotency: BTreeMap::new(),
                 verifier: IndependentVerifier::new(),
                 integration_conflicts: 0,
                 recovery,
@@ -795,6 +814,40 @@ impl SynoePhase1Orchestrator {
     pub fn upsert_task(&self, task: DagTaskNode) {
         let mut guard = self.inner.lock();
         guard.tasks.insert(task.task_id.clone(), task);
+    }
+
+    /// Binds a real managed `run_id` to an existing task.
+    ///
+    /// Rejects empty/whitespace `run_id`, unknown tasks, and attempts to rebind an already-bound
+    /// task to a different `run_id`.
+    pub fn bind_managed_run_id(
+        &self,
+        task_id: &str,
+        run_id: impl Into<String>,
+    ) -> Result<(), Phase1Error> {
+        let raw_run_id = run_id.into();
+        let trimmed = raw_run_id.trim();
+        if trimmed.is_empty() {
+            return Err(Phase1Error::InvalidRequest(
+                "run_id must not be empty".to_string(),
+            ));
+        }
+
+        let mut guard = self.inner.lock();
+        let task = guard
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| Phase1Error::TaskNotFound(task_id.to_string()))?;
+        if let Some(ref existing) = task.run_id {
+            if existing != trimmed {
+                return Err(Phase1Error::InvalidRequest(format!(
+                    "task '{task_id}' is already bound to run_id '{existing}'; cannot rebind to '{trimmed}'"
+                )));
+            }
+            return Ok(());
+        }
+        task.run_id = Some(trimmed.to_string());
+        Ok(())
     }
 
     /// Schedules ready tasks whose dependencies are all satisfied into concurrent writer slots.
@@ -854,8 +907,12 @@ impl SynoePhase1Orchestrator {
         started
     }
 
-    /// Executes pause/stop/resume with `CommandIdempotencyGuard` deduplication and monotonic
-    /// `generation` fencing.
+    /// Executes pause/stop/resume with strict separation between the managed `SynoeEnvelopeV1`
+    /// path (`req.run_id == Some(...)`) and the legacy unmanaged local path (`req.run_id == None`).
+    ///
+    /// Tasks bound via [`Self::bind_managed_run_id`] NEVER accept the unmanaged path, blank
+    /// `run_id`, or mismatched `run_id`. The unmanaged path NEVER constructs a fake
+    /// `SynoeEnvelopeV1` or fabricates a `run_id`.
     pub fn control_task(
         &self,
         task_id: &str,
@@ -876,78 +933,151 @@ impl SynoePhase1Orchestrator {
         }
 
         let mut guard = self.inner.lock();
-        if !guard.tasks.contains_key(task_id) {
-            return Err(Phase1Error::TaskNotFound(task_id.to_string()));
-        }
+        let bound_run_id = guard
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| Phase1Error::TaskNotFound(task_id.to_string()))?
+            .run_id
+            .clone();
 
-        // Build canonical SynoeEnvelopeV1 to reuse M1 CommandIdempotencyGuard verbatim.
-        let mut payload = Map::new();
-        payload.insert("action".to_string(), Value::from(req.action.as_str()));
-        if let Some(ref reason) = req.reason {
-            payload.insert("reason".to_string(), Value::from(reason.as_str()));
-        }
-        let env = SynoeEnvelopeV1 {
-            protocol_version: 1,
-            project_id: guard.project_id.clone(),
-            session_id: guard.session_id.clone(),
-            goal_id: "phase1".to_string(),
-            task_id: task_id.to_string(),
-            attempt_id: format!("gen-{}", req.generation),
-            command_id: cmd_id.to_string(),
-            generation: req.generation,
-            kind: "task_control".to_string(),
-            payload,
-            schema_digest: None,
-            contract_version: Some("V1.1.2".to_string()),
-            policy_version: Some("v1".to_string()),
-            emitted_at_ms: Some(now_ms),
-            content_ref: None,
+        let (control_mode, response_run_id, is_duplicate_noop) = match req.run_id.as_deref() {
+            Some(raw_run_id) => {
+                let run_id = raw_run_id.trim();
+                if run_id.is_empty() {
+                    return Err(Phase1Error::InvalidRequest(
+                        "run_id must not be empty".to_string(),
+                    ));
+                }
+                if let Some(ref bound) = bound_run_id
+                    && bound != run_id
+                {
+                    return Err(Phase1Error::InvalidRequest(format!(
+                        "run_id mismatch for task '{task_id}': bound '{bound}', got '{run_id}'"
+                    )));
+                }
+
+                // Managed path: build canonical SynoeEnvelopeV1 with the caller's real run_id
+                // and validate via SynoeEnvelopeV1::validate before deduplication.
+                let mut payload = Map::new();
+                payload.insert("action".to_string(), Value::from(req.action.as_str()));
+                if let Some(ref reason) = req.reason {
+                    payload.insert("reason".to_string(), Value::from(reason.as_str()));
+                }
+                let env = SynoeEnvelopeV1 {
+                    protocol_version: 1,
+                    project_id: guard.project_id.clone(),
+                    session_id: guard.session_id.clone(),
+                    goal_id: "phase1".to_string(),
+                    run_id: Some(run_id.to_string()),
+                    task_id: task_id.to_string(),
+                    attempt_id: format!("gen-{}", req.generation),
+                    command_id: cmd_id.to_string(),
+                    generation: req.generation,
+                    kind: "task_control".to_string(),
+                    payload,
+                    schema_digest: None,
+                    contract_version: Some("1.1.2".to_string()),
+                    policy_version: Some("v1".to_string()),
+                    emitted_at_ms: Some(now_ms),
+                    content_ref: None,
+                };
+
+                // Only previously accepted commands bypass the generation fence for idempotent
+                // duplicate_noop / conflict detection. Brand-new stale commands MUST be rejected
+                // BEFORE recording into CommandIdempotencyGuard so retries continue returning 409.
+                let already_accepted = guard.accepted_commands.contains(cmd_id);
+                let validation_gen = if already_accepted {
+                    req.generation
+                } else {
+                    guard.generation
+                };
+                env.validate(SynoeValidationContext::new(validation_gen, now_ms))
+                    .map_err(|err| match err {
+                        SynoeV1Error::StaleGeneration { current, actual } => {
+                            Phase1Error::StaleGeneration { current, actual }
+                        }
+                        other => Phase1Error::InvalidRequest(other.to_string()),
+                    })?;
+
+                let idemp_outcome = guard
+                    .idempotency
+                    .check_and_record(&env)
+                    .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
+
+                let dup = match idemp_outcome {
+                    IdempotencyOutcome::ConflictingPayload { command_id, .. } => {
+                        return Err(Phase1Error::ConflictingCommand { command_id });
+                    }
+                    IdempotencyOutcome::DuplicateNoop => true,
+                    IdempotencyOutcome::Accepted => {
+                        guard.accepted_commands.insert(cmd_id.to_string());
+                        false
+                    }
+                };
+                (CONTROL_MODE_MANAGED_V1, Some(run_id.to_string()), dup)
+            }
+            None => {
+                if bound_run_id.is_some() {
+                    return Err(Phase1Error::InvalidRequest(
+                        "managed task requires explicit run_id; unmanaged control path denied"
+                            .to_string(),
+                    ));
+                }
+
+                // Unmanaged local path: never synthesize a fake SynoeEnvelopeV1 or run_id.
+                let key = (task_id.to_string(), cmd_id.to_string());
+                let digest = unmanaged_control_digest(
+                    task_id,
+                    cmd_id,
+                    req.generation,
+                    req.action,
+                    req.reason.as_deref(),
+                )?;
+                let existing = guard.unmanaged_idempotency.get(&key).cloned();
+                if existing.is_none() && req.generation < guard.generation {
+                    return Err(Phase1Error::StaleGeneration {
+                        current: guard.generation,
+                        actual: req.generation,
+                    });
+                }
+
+                let dup = match existing {
+                    Some(prev_digest) if prev_digest == digest => true,
+                    Some(_) => {
+                        return Err(Phase1Error::ConflictingCommand {
+                            command_id: cmd_id.to_string(),
+                        });
+                    }
+                    None => {
+                        guard.unmanaged_idempotency.insert(key, digest);
+                        false
+                    }
+                };
+                (CONTROL_MODE_UNMANAGED_LOCAL, None, dup)
+            }
         };
 
-        // Only previously accepted commands bypass the generation fence for idempotent
-        // duplicate_noop / conflict detection. Brand-new stale commands MUST be rejected
-        // BEFORE recording into CommandIdempotencyGuard so retries continue returning 409.
-        let already_accepted = guard.accepted_commands.contains(cmd_id);
-        if !already_accepted && req.generation < guard.generation {
-            return Err(Phase1Error::StaleGeneration {
-                current: guard.generation,
-                actual: req.generation,
+        if is_duplicate_noop {
+            let task = guard
+                .tasks
+                .get(task_id)
+                .cloned()
+                .ok_or_else(|| Phase1Error::TaskNotFound(task_id.to_string()))?;
+            let latest_seq = self.replay.snapshot().last_seq;
+            return Ok(TaskControlResponse {
+                ok: true,
+                task_id: task_id.to_string(),
+                action: req.action,
+                command_id: cmd_id.to_string(),
+                idempotency: "duplicate_noop".to_string(),
+                generation: task.generation,
+                stop_confirmed_at_ms: task.stop_confirmed_at_ms,
+                control_mode: Some(control_mode.to_string()),
+                run_id: response_run_id,
+                task,
+                event_seq: latest_seq,
             });
         }
-
-        let idemp_outcome = guard
-            .idempotency
-            .check_and_record(&env)
-            .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
-
-        let idempotency_label = match idemp_outcome {
-            IdempotencyOutcome::ConflictingPayload { command_id, .. } => {
-                return Err(Phase1Error::ConflictingCommand { command_id });
-            }
-            IdempotencyOutcome::DuplicateNoop => {
-                let task = guard
-                    .tasks
-                    .get(task_id)
-                    .cloned()
-                    .ok_or_else(|| Phase1Error::TaskNotFound(task_id.to_string()))?;
-                let latest_seq = self.replay.snapshot().last_seq;
-                return Ok(TaskControlResponse {
-                    ok: true,
-                    task_id: task_id.to_string(),
-                    action: req.action,
-                    command_id: cmd_id.to_string(),
-                    idempotency: "duplicate_noop".to_string(),
-                    generation: task.generation,
-                    stop_confirmed_at_ms: task.stop_confirmed_at_ms,
-                    task,
-                    event_seq: latest_seq,
-                });
-            }
-            IdempotencyOutcome::Accepted => {
-                guard.accepted_commands.insert(cmd_id.to_string());
-                "accepted".to_string()
-            }
-        };
 
         let new_generation = guard.generation.max(req.generation).saturating_add(1);
         guard.generation = new_generation;
@@ -982,19 +1112,22 @@ impl SynoePhase1Orchestrator {
         };
         drop(guard);
 
+        let mut event_payload = json!({
+            "task_id": task_id,
+            "action": req.action.as_str(),
+            "command_id": cmd_id,
+            "generation": new_generation,
+            "stop_confirmed_at_ms": stop_ts,
+            "control_mode": control_mode,
+        });
+        if let Some(ref run_id) = response_run_id
+            && let Some(obj) = event_payload.as_object_mut()
+        {
+            obj.insert("run_id".to_string(), Value::from(run_id.as_str()));
+        }
         let ev = self
             .replay
-            .publish_event(
-                "task_control",
-                json!({
-                    "task_id": task_id,
-                    "action": req.action.as_str(),
-                    "command_id": cmd_id,
-                    "generation": new_generation,
-                    "stop_confirmed_at_ms": stop_ts,
-                }),
-                now_ms,
-            )
+            .publish_event("task_control", event_payload, now_ms)
             .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
 
         Ok(TaskControlResponse {
@@ -1002,9 +1135,11 @@ impl SynoePhase1Orchestrator {
             task_id: task_id.to_string(),
             action: req.action,
             command_id: cmd_id.to_string(),
-            idempotency: idempotency_label,
+            idempotency: "accepted".to_string(),
             generation: new_generation,
             stop_confirmed_at_ms: stop_ts,
+            control_mode: Some(control_mode.to_string()),
+            run_id: response_run_id,
             task: task_snapshot,
             event_seq: ev.seq,
         })
@@ -1338,6 +1473,24 @@ pub fn default_unverified_items() -> Vec<UnverifiedItem> {
     ]
 }
 
+fn unmanaged_control_digest(
+    task_id: &str,
+    command_id: &str,
+    generation: u64,
+    action: TaskControlAction,
+    reason: Option<&str>,
+) -> Result<String, Phase1Error> {
+    let encoded = serde_json::to_vec(&json!({
+        "task_id": task_id,
+        "command_id": command_id,
+        "generation": generation,
+        "action": action.as_str(),
+        "reason": reason,
+    }))
+    .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
+    Ok(sha256_hex(&encoded))
+}
+
 fn seed_baseline_tasks() -> BTreeMap<String, DagTaskNode> {
     let items = [
         DagTaskNode {
@@ -1351,6 +1504,7 @@ fn seed_baseline_tasks() -> BTreeMap<String, DagTaskNode> {
             writer_slot: None,
             progress_pct: 100,
             patch_id: None,
+            run_id: None,
             updated_at_ms: 0,
         },
         DagTaskNode {
@@ -1364,6 +1518,7 @@ fn seed_baseline_tasks() -> BTreeMap<String, DagTaskNode> {
             writer_slot: Some("writer-1".to_string()),
             progress_pct: 40,
             patch_id: None,
+            run_id: None,
             updated_at_ms: 0,
         },
         DagTaskNode {
@@ -1377,6 +1532,7 @@ fn seed_baseline_tasks() -> BTreeMap<String, DagTaskNode> {
             writer_slot: None,
             progress_pct: 0,
             patch_id: None,
+            run_id: None,
             updated_at_ms: 0,
         },
         DagTaskNode {
@@ -1390,6 +1546,7 @@ fn seed_baseline_tasks() -> BTreeMap<String, DagTaskNode> {
             writer_slot: None,
             progress_pct: 0,
             patch_id: None,
+            run_id: None,
             updated_at_ms: 0,
         },
     ];

@@ -13,9 +13,10 @@ use hyper::body::Bytes;
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use soma_core::synoe_phase1_orchestrator::{
-    CandidatePatch, CliSampleCondition, IndependentVerifier, IntegrationOutcome, PairedCliSample,
-    PatchLifecycleStage, Phase1Error, Phase1PatchRecord, SerialIntegrationQueue,
-    SynoePhase1Orchestrator, TamperReason, VerificationSubmission, capture_worktree_diff,
+    CONTROL_MODE_MANAGED_V1, CONTROL_MODE_UNMANAGED_LOCAL, CandidatePatch, CliSampleCondition,
+    IndependentVerifier, IntegrationOutcome, PairedCliSample, PatchLifecycleStage, Phase1Error,
+    Phase1PatchRecord, SerialIntegrationQueue, SynoePhase1Orchestrator, TamperReason,
+    TaskControlAction, TaskControlRequest, VerificationSubmission, capture_worktree_diff,
     create_candidate_git_worktree, digest_file_map, list_modified_files,
     remove_candidate_git_worktree, summarize_paired_cli_samples,
 };
@@ -568,6 +569,8 @@ async fn http_synoe_phase1_routes_cover_control_events_recovery_and_acceptance()
     .await;
     assert_eq!(code, 200);
     assert_eq!(pause_resp["idempotency"], "accepted");
+    assert_eq!(pause_resp["control_mode"], CONTROL_MODE_UNMANAGED_LOCAL);
+    assert!(pause_resp.get("run_id").is_none());
     assert_eq!(pause_resp["task"]["status"], "paused");
     let gen2 = pause_resp["generation"].as_u64().unwrap();
     assert!(gen2 >= 2);
@@ -703,4 +706,309 @@ async fn http_synoe_phase1_routes_cover_control_events_recovery_and_acceptance()
     assert_eq!(code, 404);
 
     server.shutdown();
+}
+
+#[test]
+fn control_task_managed_run_id_binding_validation_and_idempotency() {
+    let tmp = TempDir::new().unwrap();
+    let orch = SynoePhase1Orchestrator::open_for_bridge(tmp.path().join("orch-managed"));
+
+    // Reject unknown task, blank run_id, and rebinding to a different run_id.
+    assert!(matches!(
+        orch.bind_managed_run_id("missing-task", "run-real-001"),
+        Err(Phase1Error::TaskNotFound(_))
+    ));
+    assert!(matches!(
+        orch.bind_managed_run_id("task-phase1-contract", "   "),
+        Err(Phase1Error::InvalidRequest(_))
+    ));
+    orch.bind_managed_run_id("task-phase1-contract", "run-real-001")
+        .unwrap();
+    // Re-binding identical run_id is idempotent.
+    orch.bind_managed_run_id("task-phase1-contract", "run-real-001")
+        .unwrap();
+    assert!(matches!(
+        orch.bind_managed_run_id("task-phase1-contract", "run-other"),
+        Err(Phase1Error::InvalidRequest(_))
+    ));
+
+    // Managed task rejects missing (None), blank, and mismatched run_id.
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-missing".to_string(),
+                generation: 1,
+                reason: None,
+                run_id: None,
+            },
+            1_000,
+        ),
+        Err(Phase1Error::InvalidRequest(msg)) if msg.contains("unmanaged control path denied")
+    ));
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-blank".to_string(),
+                generation: 1,
+                reason: None,
+                run_id: Some("   ".to_string()),
+            },
+            1_000,
+        ),
+        Err(Phase1Error::InvalidRequest(msg)) if msg.contains("run_id must not be empty")
+    ));
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-mismatch".to_string(),
+                generation: 1,
+                reason: None,
+                run_id: Some("run-other".to_string()),
+            },
+            1_000,
+        ),
+        Err(Phase1Error::InvalidRequest(msg)) if msg.contains("run_id mismatch")
+    ));
+
+    // Oversized envelope is rejected by SynoeEnvelopeV1::validate (6,144 UTF-8 byte ceiling).
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-oversized".to_string(),
+                generation: 1,
+                reason: Some("x".repeat(7_000)),
+                run_id: Some("run-real-001".to_string()),
+            },
+            1_000,
+        ),
+        Err(Phase1Error::InvalidRequest(_))
+    ));
+
+    // Valid managed request passes env.validate (contract_version = "1.1.2") and emits managed_v1.
+    let accepted = orch
+        .control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-cmd-1".to_string(),
+                generation: 1,
+                reason: Some("operator pause".to_string()),
+                run_id: Some("run-real-001".to_string()),
+            },
+            1_010,
+        )
+        .unwrap();
+    assert_eq!(accepted.idempotency, "accepted");
+    assert_eq!(
+        accepted.control_mode.as_deref(),
+        Some(CONTROL_MODE_MANAGED_V1)
+    );
+    assert_eq!(accepted.run_id.as_deref(), Some("run-real-001"));
+    assert_eq!(accepted.task.run_id.as_deref(), Some("run-real-001"));
+    let gen2 = accepted.generation;
+    assert!(gen2 >= 2);
+
+    // Exact duplicate retry returns duplicate_noop with managed_v1 and real run_id.
+    let dup = orch
+        .control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-cmd-1".to_string(),
+                generation: 1,
+                reason: Some("operator pause".to_string()),
+                run_id: Some("run-real-001".to_string()),
+            },
+            1_020,
+        )
+        .unwrap();
+    assert_eq!(dup.idempotency, "duplicate_noop");
+    assert_eq!(dup.control_mode.as_deref(), Some(CONTROL_MODE_MANAGED_V1));
+    assert_eq!(dup.run_id.as_deref(), Some("run-real-001"));
+
+    // Same command_id with conflicting payload returns ConflictingCommand.
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Stop,
+                command_id: "m-cmd-1".to_string(),
+                generation: gen2,
+                reason: Some("operator pause".to_string()),
+                run_id: Some("run-real-001".to_string()),
+            },
+            1_030,
+        ),
+        Err(Phase1Error::ConflictingCommand { command_id }) if command_id == "m-cmd-1"
+    ));
+
+    // Brand-new stale command on managed path is rejected twice without polluting idempotency.
+    for _ in 0..2 {
+        assert!(matches!(
+            orch.control_task(
+                "task-phase1-contract",
+                TaskControlRequest {
+                    action: TaskControlAction::Stop,
+                    command_id: "m-stale".to_string(),
+                    generation: 1,
+                    reason: None,
+                    run_id: Some("run-real-001".to_string()),
+                },
+                1_040,
+            ),
+            Err(Phase1Error::StaleGeneration { .. })
+        ));
+    }
+
+    // Managed request on an unbound task validates with caller's run_id without mutating binding,
+    // and run_id participates in canonical digest conflict detection.
+    let unbound_managed = orch
+        .control_task(
+            "task-phase1-integration",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-unbound-1".to_string(),
+                generation: gen2,
+                reason: None,
+                run_id: Some("run-unbound-a".to_string()),
+            },
+            1_050,
+        )
+        .unwrap();
+    assert_eq!(
+        unbound_managed.control_mode.as_deref(),
+        Some(CONTROL_MODE_MANAGED_V1)
+    );
+    assert_eq!(unbound_managed.run_id.as_deref(), Some("run-unbound-a"));
+    assert_eq!(unbound_managed.task.run_id, None);
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-integration",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "m-unbound-1".to_string(),
+                generation: gen2,
+                reason: None,
+                run_id: Some("run-unbound-b".to_string()),
+            },
+            1_060,
+        ),
+        Err(Phase1Error::ConflictingCommand { command_id }) if command_id == "m-unbound-1"
+    ));
+}
+
+#[test]
+fn control_task_unmanaged_local_path_preserves_idempotency_and_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let orch = SynoePhase1Orchestrator::open_for_bridge(tmp.path().join("orch-unmanaged"));
+
+    // Unmanaged local call explicitly labels unmanaged_local and leaves run_id None.
+    let first = orch
+        .control_task(
+            "task-phase1-integration",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "shared-cmd-1".to_string(),
+                generation: 1,
+                reason: Some("local click".to_string()),
+                run_id: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    assert_eq!(first.idempotency, "accepted");
+    assert_eq!(
+        first.control_mode.as_deref(),
+        Some(CONTROL_MODE_UNMANAGED_LOCAL)
+    );
+    assert_eq!(first.run_id, None);
+    assert_eq!(first.task.run_id, None);
+    let gen2 = first.generation;
+    assert!(gen2 >= 2);
+
+    // Exact duplicate returns duplicate_noop with unmanaged_local and run_id None.
+    let dup = orch
+        .control_task(
+            "task-phase1-integration",
+            TaskControlRequest {
+                action: TaskControlAction::Pause,
+                command_id: "shared-cmd-1".to_string(),
+                generation: 1,
+                reason: Some("local click".to_string()),
+                run_id: None,
+            },
+            2_010,
+        )
+        .unwrap();
+    assert_eq!(dup.idempotency, "duplicate_noop");
+    assert_eq!(
+        dup.control_mode.as_deref(),
+        Some(CONTROL_MODE_UNMANAGED_LOCAL)
+    );
+    assert_eq!(dup.run_id, None);
+
+    // Conflicting payload on same unmanaged (task_id, command_id) returns ConflictingCommand.
+    assert!(matches!(
+        orch.control_task(
+            "task-phase1-integration",
+            TaskControlRequest {
+                action: TaskControlAction::Stop,
+                command_id: "shared-cmd-1".to_string(),
+                generation: gen2,
+                reason: Some("local click".to_string()),
+                run_id: None,
+            },
+            2_020,
+        ),
+        Err(Phase1Error::ConflictingCommand { command_id }) if command_id == "shared-cmd-1"
+    ));
+
+    // Brand-new stale command on unmanaged path is rejected twice without recording.
+    for _ in 0..2 {
+        assert!(matches!(
+            orch.control_task(
+                "task-phase1-integration",
+                TaskControlRequest {
+                    action: TaskControlAction::Stop,
+                    command_id: "u-stale".to_string(),
+                    generation: 1,
+                    reason: None,
+                    run_id: None,
+                },
+                2_030,
+            ),
+            Err(Phase1Error::StaleGeneration { .. })
+        ));
+    }
+
+    // Same command_id on the managed path does NOT collide with the unmanaged local record.
+    orch.bind_managed_run_id("task-phase1-contract", "run-isolated-001")
+        .unwrap();
+    let managed_same_cmd = orch
+        .control_task(
+            "task-phase1-contract",
+            TaskControlRequest {
+                action: TaskControlAction::Stop,
+                command_id: "shared-cmd-1".to_string(),
+                generation: gen2,
+                reason: Some("managed stop".to_string()),
+                run_id: Some("run-isolated-001".to_string()),
+            },
+            2_040,
+        )
+        .unwrap();
+    assert_eq!(managed_same_cmd.idempotency, "accepted");
+    assert_eq!(
+        managed_same_cmd.control_mode.as_deref(),
+        Some(CONTROL_MODE_MANAGED_V1)
+    );
+    assert_eq!(managed_same_cmd.run_id.as_deref(), Some("run-isolated-001"));
 }
