@@ -898,3 +898,29 @@ async fn system_metrics_route_requires_auth_and_returns_valid_json() {
 
     handle.shutdown();
 }
+
+#[test]
+fn right_drawer_close_avoids_sidebar_flash() {
+    let (_, panels_bytes) = crate::assets::lookup_asset("/panels.js").expect("panels.js");
+    let panels_js = std::str::from_utf8(panels_bytes).expect("utf8");
+    assert!(
+        !panels_js.contains("classList.remove(\"is-modal-sheet\")"),
+        "closing #right-drawer must keep is-modal-sheet so it never falls back into right-rail flex flow"
+    );
+
+    let (_, css_bytes) = crate::assets::lookup_asset("/styles.css").expect("styles.css");
+    let css = std::str::from_utf8(css_bytes).expect("utf8");
+    let collapsed_rule = css
+        .split("html[data-mode=\"studio\"] .right-drawer.is-collapsed")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .expect("collapsed right-drawer rule");
+    assert!(
+        collapsed_rule.contains("display: none !important;"),
+        "collapsed .right-drawer must immediately leave flex flow: {collapsed_rule}"
+    );
+    assert!(
+        collapsed_rule.contains("transition: none !important;"),
+        "collapsed .right-drawer must disable width-shrink transition: {collapsed_rule}"
+    );
+}

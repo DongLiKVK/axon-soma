@@ -145,7 +145,6 @@
       setDrawerView(target);
     } else {
       drawer.classList.add("is-collapsed");
-      drawer.classList.remove("is-modal-sheet");
       drawer.inert = true;
       setBackdropVisible(false);
       if (wb) wb.setAttribute("data-stage-view", "chat");

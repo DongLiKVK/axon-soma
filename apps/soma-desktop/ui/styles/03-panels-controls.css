@@ -35,11 +35,13 @@
 }
 
 html[data-mode="studio"] .right-drawer.is-collapsed {
+  display: none !important;
   width: 0 !important;
   border-left-width: 0;
   border-left-color: transparent;
   opacity: 0;
   pointer-events: none;
+  transition: none !important;
 }
 
 /* Modalized Control Center Sheet + Backdrop Scrim */
@@ -55,6 +57,17 @@ html[data-mode="studio"] .right-drawer.is-collapsed {
 
 .control-drawer-backdrop.is-hidden {
   display: none;
+}
+
+@keyframes soma-modal-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -49%) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
@@ -75,10 +88,18 @@ html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
   box-shadow: var(--shadow-focus);
   opacity: 1;
   pointer-events: auto;
+  transition: none;
+  animation: soma-modal-in 150ms var(--ease-out-expo);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
+    animation: none;
+  }
 }
 
 html[data-mode="studio"] .right-drawer.is-modal-sheet.is-collapsed {
-  display: none;
+  display: none !important;
 }
 
 html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-resizer,
