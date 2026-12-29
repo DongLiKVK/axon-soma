@@ -715,8 +715,10 @@ fn verify_write_target(
                 )
             } else {
                 (
-                    WriteVerificationOutcome::NotAppliedSafeToRetry,
-                    format!("file '{raw}' sha256 mismatch"),
+                    WriteVerificationOutcome::UnverifiableRequiresManual,
+                    format!(
+                        "file '{raw}' exists with sha256 mismatch (actual {actual} != expected {expected}); refusing blind overwrite"
+                    ),
                 )
             }
         } else {
@@ -925,5 +927,52 @@ mod tests {
         assert_eq!(summary.total_dispatched, 1);
         assert_eq!(summary.orphaned_unknown, 1);
         assert_eq!(summary.in_flight, 0);
+    }
+
+    #[test]
+    fn existing_file_with_sha256_mismatch_requires_manual_recovery() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = TaskRecoveryStore::open(data).unwrap();
+
+        let expected = sha256_hex(b"expected-content");
+        store
+            .begin_step_write(
+                "t_conflict",
+                "s_edit",
+                Some("a1"),
+                "conflict.txt",
+                Some(&expected),
+                10,
+            )
+            .unwrap();
+        fs::write(ws.join("conflict.txt"), b"external-concurrent-edit").unwrap();
+        store
+            .mark_interrupted_on_crash("t_conflict", "crash", 11)
+            .unwrap();
+
+        let rep = store
+            .recover_task("t_conflict", &ws, RecoverTaskRequest::default(), 12)
+            .unwrap();
+        assert!(!rep.ready_to_resume);
+        assert_eq!(rep.remaining_unknown_steps, vec!["s_edit"]);
+        assert!(rep.runnable_steps.is_empty());
+        assert_eq!(rep.verified_steps.len(), 1);
+        assert_eq!(
+            rep.verified_steps[0].outcome,
+            WriteVerificationOutcome::UnverifiableRequiresManual
+        );
+        assert!(rep.verified_steps[0].detail.contains("sha256 mismatch"));
+
+        let cp = store.get_checkpoint("t_conflict").unwrap();
+        assert!(cp.requires_explicit_recovery);
+        assert_eq!(cp.steps[0].state, StepExecutionState::WriteUnknown);
+        assert!(
+            store
+                .prepare_step_execution("t_conflict", "s_edit", Some("a2"), 13)
+                .is_err()
+        );
     }
 }

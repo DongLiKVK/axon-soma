@@ -125,9 +125,12 @@
     }
     const geekSandboxPill = $("geek-sandbox-pill");
     if (geekSandboxPill) {
-      geekSandboxPill.addEventListener("click", () => {
+      geekSandboxPill.addEventListener("click", async () => {
+        if (state.viewMode === "geek_tui" && typeof UI.switchViewModeRemote === "function") {
+          await UI.switchViewModeRemote("studio");
+          if (state.viewMode !== "studio") return;
+        }
         UI.setInspectorOpen(true, "harness");
-        UI.refreshHarnessPanel();
       });
     }
 
@@ -440,7 +443,15 @@
     const closeInspectorBtn = $("btn-close-inspector");
     if (closeInspectorBtn) closeInspectorBtn.addEventListener("click", () => UI.setInspectorOpen(false));
     const engineChip = $("engine-chip");
-    if (engineChip) engineChip.addEventListener("click", () => UI.setInspectorOpen(true, "dispatch"));
+    if (engineChip) {
+      engineChip.addEventListener("click", async () => {
+        if (state.viewMode === "geek_tui" && typeof UI.switchViewModeRemote === "function") {
+          await UI.switchViewModeRemote("studio");
+          if (state.viewMode !== "studio") return;
+        }
+        UI.setInspectorOpen(true, "dispatch");
+      });
+    }
     const drawerGeekBtn = $("btn-drawer-geek-mode");
     if (drawerGeekBtn) {
       drawerGeekBtn.addEventListener("click", () => {
@@ -1453,24 +1464,26 @@
         ) {
           return;
         }
-        if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
-          e.preventDefault();
-          if (typeof UI.isCompanionFullscreen === "function" && UI.isCompanionFullscreen()) {
-            UI.setCompanionFullscreen(false);
-          } else {
-            UI.setCompanionOpen(false);
+        if (state.viewMode === "studio") {
+          if (typeof UI.isCompanionOpen === "function" && UI.isCompanionOpen()) {
+            e.preventDefault();
+            if (typeof UI.isCompanionFullscreen === "function" && UI.isCompanionFullscreen()) {
+              UI.setCompanionFullscreen(false);
+            } else {
+              UI.setCompanionOpen(false);
+              const trigger = $("btn-toggle-inspector") || $("studio-input");
+              if (trigger) trigger.focus();
+            }
+            return;
+          }
+          const drawer = $("right-drawer");
+          if (drawer && !drawer.classList.contains("is-collapsed")) {
+            e.preventDefault();
+            UI.setInspectorOpen(false);
             const trigger = $("btn-toggle-inspector") || $("studio-input");
             if (trigger) trigger.focus();
+            return;
           }
-          return;
-        }
-        const drawer = $("right-drawer");
-        if (drawer && !drawer.classList.contains("is-collapsed")) {
-          e.preventDefault();
-          UI.setInspectorOpen(false);
-          const trigger = $("btn-toggle-inspector") || $("studio-input");
-          if (trigger) trigger.focus();
-          return;
         }
         if (state.turnRunning && state.activeSessionId) {
           e.preventDefault();

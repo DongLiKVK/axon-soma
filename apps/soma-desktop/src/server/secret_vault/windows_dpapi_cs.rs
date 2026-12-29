@@ -112,27 +112,109 @@ pub(super) fn find_csc_exe() -> Option<&'static Path> {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn ensure_dpapi_helper_exe(vault_dir: &Path) -> Option<PathBuf> {
-    let helper_path = vault_dir.join(DPAPI_HELPER_EXE_NAME);
-    if helper_path.is_file() {
-        return Some(helper_path);
+fn default_helper_cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map_or_else(
+            || std::env::temp_dir().join("axon-soma-helpers"),
+            |base| base.join("AxonSoma").join("helpers"),
+        )
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(err) => err.kind() != ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_safe_regular_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_safe_helper_dir_chain(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) {
+        return false;
+    }
+    if dir.file_name().is_some_and(|n| n == "helpers")
+        && let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == "AxonSoma")
+        && is_reparse_or_symlink(parent)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn ensure_dpapi_helper_exe(_vault_dir: &Path) -> Option<PathBuf> {
+    ensure_dpapi_helper_exe_in(&default_helper_cache_dir())
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_dpapi_helper_exe_in(cache_dir: &Path) -> Option<PathBuf> {
+    if !is_safe_helper_dir_chain(cache_dir) {
+        return None;
+    }
+    let helper_path = cache_dir.join(DPAPI_HELPER_EXE_NAME);
+    if is_reparse_or_symlink(&helper_path) {
+        return None;
+    }
+    if helper_path.exists() {
+        return is_safe_regular_file(&helper_path).then_some(helper_path);
     }
     let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if helper_path.is_file() {
-        return Some(helper_path);
+    if !is_safe_helper_dir_chain(cache_dir) || is_reparse_or_symlink(&helper_path) {
+        return None;
+    }
+    if helper_path.exists() {
+        return is_safe_regular_file(&helper_path).then_some(helper_path);
     }
     let csc = find_csc_exe()?;
-    std::fs::create_dir_all(vault_dir).ok()?;
+    std::fs::create_dir_all(cache_dir).ok()?;
+    if !is_safe_helper_dir_chain(cache_dir)
+        || !std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return None;
+    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
-    let cs_path = vault_dir.join(format!("axon-soma-dpapi-helper-{pid}-{stamp}.cs"));
-    let tmp_exe = vault_dir.join(format!("axon-soma-dpapi-helper-{pid}-{stamp}.tmp.exe"));
-    if std::fs::write(&cs_path, WINDOWS_DPAPI_HELPER_CS).is_err() {
+    let cs_path = cache_dir.join(format!("axon-soma-dpapi-helper-{pid}-{stamp}.cs"));
+    let tmp_exe = cache_dir.join(format!("axon-soma-dpapi-helper-{pid}-{stamp}.tmp.exe"));
+    if tmp_exe.exists() || is_reparse_or_symlink(&tmp_exe) {
+        return None;
+    }
+    let mut cs_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&cs_path)
+        .ok()?;
+    if cs_file
+        .write_all(WINDOWS_DPAPI_HELPER_CS.as_bytes())
+        .is_err()
+    {
+        drop(cs_file);
         let _ = std::fs::remove_file(&cs_path);
         return None;
     }
+    drop(cs_file);
     let out_arg = format!("/out:{}", tmp_exe.display());
     let status = Command::new(csc)
         .creation_flags(CREATE_NO_WINDOW)
@@ -150,15 +232,18 @@ pub(super) fn ensure_dpapi_helper_exe(vault_dir: &Path) -> Option<PathBuf> {
         .spawn()
         .and_then(|child| wait_output_with_timeout(child, CSC_TIMEOUT).map(|o| o.status));
     let _ = std::fs::remove_file(&cs_path);
-    if !matches!(status, Ok(s) if s.success()) || !tmp_exe.is_file() {
+    if !matches!(status, Ok(s) if s.success())
+        || !is_safe_regular_file(&tmp_exe)
+        || is_reparse_or_symlink(&helper_path)
+    {
         let _ = std::fs::remove_file(&tmp_exe);
         return None;
     }
     if std::fs::rename(&tmp_exe, &helper_path).is_err() {
         let _ = std::fs::remove_file(&tmp_exe);
-        return helper_path.is_file().then_some(helper_path);
+        return is_safe_regular_file(&helper_path).then_some(helper_path);
     }
-    Some(helper_path)
+    is_safe_regular_file(&helper_path).then_some(helper_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -167,6 +252,11 @@ pub(super) fn run_dpapi_helper(
     op: &str,
     input_b64: &str,
 ) -> Result<String, DesktopError> {
+    if !is_safe_regular_file(helper_exe) {
+        return Err(DesktopError::Io(
+            "refusing to execute unsafe DPAPI helper path".into(),
+        ));
+    }
     let mut child = Command::new(helper_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
@@ -207,12 +297,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dpapi_helper_rejects_unsafe_paths_and_uses_isolated_cache_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing-helper.exe");
+        assert!(!is_safe_regular_file(&missing));
+        assert!(!is_safe_regular_file(dir.path()));
+        assert!(run_dpapi_helper(&missing, "protect", "YQ==").is_err());
+
+        let cache = default_helper_cache_dir();
+        assert!(cache.is_absolute());
+        assert_ne!(cache, dir.path());
+    }
+
+    #[test]
     fn dpapi_csharp_helper_and_powershell_are_byte_compatible() {
         if find_csc_exe().is_none() {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");
-        let helper = ensure_dpapi_helper_exe(dir.path()).expect("compile helper exe");
+        let helper = ensure_dpapi_helper_exe_in(dir.path()).expect("compile helper exe");
+        assert!(is_safe_regular_file(&helper));
         let secret = b"mock-dpapi-cross-compat-secret-0123456789";
         let plain_b64 = axon_protocol::base64_encode(secret);
 

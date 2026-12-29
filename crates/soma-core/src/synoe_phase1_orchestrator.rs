@@ -732,8 +732,11 @@ pub enum Phase1Error {
     Worktree(String),
 }
 
+const DEFAULT_MAX_WRITERS: usize = 2;
+
 struct OrchestratorInner {
     generation: u64,
+    max_writers: usize,
     tasks: BTreeMap<String, DagTaskNode>,
     patches: BTreeMap<String, Phase1PatchRecord>,
     idempotency: CommandIdempotencyGuard,
@@ -788,6 +791,7 @@ impl SynoePhase1Orchestrator {
             data_dir,
             inner: Mutex::new(OrchestratorInner {
                 generation: 1,
+                max_writers: DEFAULT_MAX_WRITERS,
                 tasks,
                 patches: BTreeMap::new(),
                 idempotency: CommandIdempotencyGuard::new(),
@@ -854,15 +858,26 @@ impl SynoePhase1Orchestrator {
     /// Tasks with unsatisfied or blocked dependencies remain `Blocked` with explicit reasons.
     pub fn schedule_ready_tasks(&self, max_writers: usize, now_ms: u64) -> Vec<String> {
         let mut guard = self.inner.lock();
+        guard.max_writers = max_writers;
+        let used_slots: BTreeSet<String> = guard
+            .tasks
+            .values()
+            .filter(|t| t.status == DagTaskStatus::Running)
+            .filter_map(|t| t.writer_slot.clone())
+            .collect();
         let current_running = guard
             .tasks
             .values()
             .filter(|t| t.status == DagTaskStatus::Running)
             .count();
         let mut available = max_writers.saturating_sub(current_running);
+        let mut free_slots: Vec<String> = (1..=max_writers)
+            .map(|idx| format!("writer-{idx}"))
+            .filter(|slot| !used_slots.contains(slot))
+            .collect();
+        free_slots.reverse();
         let snapshot = guard.tasks.clone();
         let mut started = Vec::new();
-        let mut next_slot = current_running + 1;
 
         for task in guard.tasks.values_mut() {
             if !matches!(task.status, DagTaskStatus::Pending | DagTaskStatus::Blocked) {
@@ -876,31 +891,21 @@ impl SynoePhase1Orchestrator {
                 task.status = DagTaskStatus::Blocked;
                 continue;
             }
-            let mut blocking = Vec::new();
-            for dep in &task.depends_on {
-                match snapshot.get(dep) {
-                    Some(d)
-                        if matches!(
-                            d.status,
-                            DagTaskStatus::Completed | DagTaskStatus::PendingDelivery
-                        ) => {}
-                    Some(d) => blocking.push(format!("{dep} ({:?})", d.status)),
-                    None => blocking.push(format!("{dep} (missing)")),
-                }
-            }
+            let blocking = collect_blocking_deps(&snapshot, &task.depends_on);
             if !blocking.is_empty() {
                 task.status = DagTaskStatus::Blocked;
                 task.blocked_reason = Some(format!("等待前置依赖: {}", blocking.join(", ")));
                 task.updated_at_ms = now_ms;
                 continue;
             }
-            if available > 0 {
+            if available > 0
+                && let Some(slot) = free_slots.pop()
+            {
                 task.status = DagTaskStatus::Running;
                 task.blocked_reason = None;
-                task.writer_slot = Some(format!("writer-{next_slot}"));
+                task.writer_slot = Some(slot);
                 task.updated_at_ms = now_ms;
                 started.push(task.task_id.clone());
-                next_slot += 1;
                 available -= 1;
             }
         }
@@ -999,6 +1004,12 @@ impl SynoePhase1Orchestrator {
                         other => Phase1Error::InvalidRequest(other.to_string()),
                     })?;
 
+                // Validate Resume DAG invariants BEFORE recording a brand-new command into the
+                // idempotency guard so rejected resumes do not poison retries or advance generation.
+                if !already_accepted && req.action == TaskControlAction::Resume {
+                    let _ = validate_resume_transition(&guard.tasks, task_id, guard.max_writers)?;
+                }
+
                 let idemp_outcome = guard
                     .idempotency
                     .check_and_record(&env)
@@ -1049,6 +1060,13 @@ impl SynoePhase1Orchestrator {
                         });
                     }
                     None => {
+                        if req.action == TaskControlAction::Resume {
+                            let _ = validate_resume_transition(
+                                &guard.tasks,
+                                task_id,
+                                guard.max_writers,
+                            )?;
+                        }
                         guard.unmanaged_idempotency.insert(key, digest);
                         false
                     }
@@ -1079,6 +1097,15 @@ impl SynoePhase1Orchestrator {
             });
         }
 
+        let assigned_writer_slot = if req.action == TaskControlAction::Resume {
+            Some(validate_resume_transition(
+                &guard.tasks,
+                task_id,
+                guard.max_writers,
+            )?)
+        } else {
+            None
+        };
         let new_generation = guard.generation.max(req.generation).saturating_add(1);
         guard.generation = new_generation;
         let stop_ts = match req.action {
@@ -1106,11 +1133,11 @@ impl SynoePhase1Orchestrator {
                     task.status = DagTaskStatus::Running;
                     task.blocked_reason = None;
                     task.stop_confirmed_at_ms = None;
+                    task.writer_slot = assigned_writer_slot;
                 }
             }
             task.clone()
         };
-        drop(guard);
 
         let mut event_payload = json!({
             "task_id": task_id,
@@ -1125,10 +1152,12 @@ impl SynoePhase1Orchestrator {
         {
             obj.insert("run_id".to_string(), Value::from(run_id.as_str()));
         }
+        // Publish while holding `guard` so `event_seq` strictly matches generation order.
         let ev = self
             .replay
             .publish_event("task_control", event_payload, now_ms)
             .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
+        drop(guard);
 
         Ok(TaskControlResponse {
             ok: true,
@@ -1157,21 +1186,20 @@ impl SynoePhase1Orchestrator {
                 "confirmed_by must not be empty".to_string(),
             ));
         }
-        let state = {
-            let mut guard = self.inner.lock();
-            guard.recovery.needs_confirmation = false;
-            guard.recovery.auto_resumed = false;
-            guard.recovery.confirmed_by = Some(who.to_string());
-            guard.recovery.confirmed_at_ms = Some(now_ms);
-            guard.recovery.note = req
-                .note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("用户已确认恢复状态；未自动重放任何写入或执行。")
-                .to_string();
-            guard.recovery.clone()
-        };
+        let mut guard = self.inner.lock();
+        guard.recovery.needs_confirmation = false;
+        guard.recovery.auto_resumed = false;
+        guard.recovery.confirmed_by = Some(who.to_string());
+        guard.recovery.confirmed_at_ms = Some(now_ms);
+        guard.recovery.note = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("用户已确认恢复状态；未自动重放任何写入或执行。")
+            .to_string();
+        let state = guard.recovery.clone();
+        // Publish while holding `guard` so replay ordering matches state mutation order.
         let ev = self
             .replay
             .publish_event(
@@ -1184,6 +1212,7 @@ impl SynoePhase1Orchestrator {
                 now_ms,
             )
             .map_err(|e| Phase1Error::InvalidRequest(e.to_string()))?;
+        drop(guard);
         Ok((state, ev.seq))
     }
 
@@ -1194,21 +1223,20 @@ impl SynoePhase1Orchestrator {
         let patch_id = patch.patch_id.clone();
         let task_id = patch.task_id.clone();
         let updated_at_ms = patch.updated_at_ms;
-        {
-            let mut guard = self.inner.lock();
-            if let Some(task) = guard.tasks.get_mut(&task_id) {
-                task.patch_id = Some(patch_id.clone());
-                if patch.stage == PatchLifecycleStage::PendingDelivery {
-                    task.status = DagTaskStatus::PendingDelivery;
-                    task.progress_pct = 100;
-                } else if patch.stage == PatchLifecycleStage::FullAcceptancePassed {
-                    task.status = DagTaskStatus::PendingAcceptance;
-                    task.progress_pct = 90;
-                }
-                task.updated_at_ms = updated_at_ms;
+        let mut guard = self.inner.lock();
+        if let Some(task) = guard.tasks.get_mut(&task_id) {
+            task.patch_id = Some(patch_id.clone());
+            if patch.stage == PatchLifecycleStage::PendingDelivery {
+                task.status = DagTaskStatus::PendingDelivery;
+                task.progress_pct = 100;
+            } else if patch.stage == PatchLifecycleStage::FullAcceptancePassed {
+                task.status = DagTaskStatus::PendingAcceptance;
+                task.progress_pct = 90;
             }
-            guard.patches.insert(patch_id.clone(), patch);
+            task.updated_at_ms = updated_at_ms;
         }
+        guard.patches.insert(patch_id.clone(), patch);
+        // Publish while holding `guard` so replay ordering matches state mutation order.
         let _ = self.replay.publish_event(
             "patch_stage",
             json!({
@@ -1226,7 +1254,8 @@ impl SynoePhase1Orchestrator {
         sub: &VerificationSubmission,
         now_ms: u64,
     ) -> Result<VerifiedEvidenceReceipt, Phase1Error> {
-        let res = self.inner.lock().verifier.verify(sub);
+        let mut guard = self.inner.lock();
+        let res = guard.verifier.verify(sub);
         if let Err(ref err) = res {
             let _ = self.replay.publish_event(
                 "verifier_rejected",
@@ -1243,7 +1272,8 @@ impl SynoePhase1Orchestrator {
 
     /// Records a rejected integration conflict count and event.
     pub fn record_integration_conflict(&self, patch_id: &str, diagnostic: &str, now_ms: u64) {
-        self.inner.lock().integration_conflicts += 1;
+        let mut guard = self.inner.lock();
+        guard.integration_conflicts += 1;
         let _ = self.replay.publish_event(
             "integration_conflict",
             json!({ "patch_id": patch_id, "diagnostic": diagnostic }),
@@ -1322,6 +1352,7 @@ impl SynoePhase1Orchestrator {
     /// Returns committed replay events strictly after `since_seq`.
     #[must_use]
     pub fn events_since(&self, since_seq: u64) -> SynoeEventsResponse {
+        let _guard = self.inner.lock();
         let events = self.replay.catch_up_since(since_seq);
         let latest_seq = self.replay.snapshot().last_seq;
         SynoeEventsResponse {
@@ -1471,6 +1502,93 @@ pub fn default_unverified_items() -> Vec<UnverifiedItem> {
             detail: "离线仓库缺少 tauri crate，packaging/tauri 编译保持待验证。".to_string(),
         },
     ]
+}
+
+fn collect_blocking_deps(
+    tasks: &BTreeMap<String, DagTaskNode>,
+    depends_on: &[String],
+) -> Vec<String> {
+    let mut blocking = Vec::new();
+    for dep in depends_on {
+        match tasks.get(dep) {
+            Some(d)
+                if matches!(
+                    d.status,
+                    DagTaskStatus::Completed | DagTaskStatus::PendingDelivery
+                ) => {}
+            Some(d) => blocking.push(format!("{dep} ({:?})", d.status)),
+            None => blocking.push(format!("{dep} (missing)")),
+        }
+    }
+    blocking
+}
+
+fn next_free_writer_slot(
+    tasks: &BTreeMap<String, DagTaskNode>,
+    max_writers: usize,
+) -> Option<String> {
+    let running_count = tasks
+        .values()
+        .filter(|t| t.status == DagTaskStatus::Running)
+        .count();
+    if running_count >= max_writers {
+        return None;
+    }
+    let used: BTreeSet<&str> = tasks
+        .values()
+        .filter(|t| t.status == DagTaskStatus::Running)
+        .filter_map(|t| t.writer_slot.as_deref())
+        .collect();
+    (1..=max_writers)
+        .map(|idx| format!("writer-{idx}"))
+        .find(|slot| !used.contains(slot.as_str()))
+}
+
+fn validate_resume_transition(
+    tasks: &BTreeMap<String, DagTaskNode>,
+    task_id: &str,
+    max_writers: usize,
+) -> Result<String, Phase1Error> {
+    let task = tasks
+        .get(task_id)
+        .ok_or_else(|| Phase1Error::TaskNotFound(task_id.to_string()))?;
+    match task.status {
+        DagTaskStatus::Paused
+        | DagTaskStatus::Stopped
+        | DagTaskStatus::Pending
+        | DagTaskStatus::Blocked => {}
+        status => {
+            return Err(Phase1Error::InvalidRequest(format!(
+                "cannot resume task '{task_id}' from status {status:?}"
+            )));
+        }
+    }
+    if task.status == DagTaskStatus::Blocked
+        && task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("外部分流"))
+    {
+        return Err(Phase1Error::InvalidRequest(format!(
+            "cannot resume externally routed blocked task '{task_id}'"
+        )));
+    }
+    let blocking = collect_blocking_deps(tasks, &task.depends_on);
+    if !blocking.is_empty() {
+        return Err(Phase1Error::InvalidRequest(format!(
+            "cannot resume task '{task_id}' with unsatisfied dependencies: {}",
+            blocking.join(", ")
+        )));
+    }
+    next_free_writer_slot(tasks, max_writers).ok_or_else(|| {
+        let running = tasks
+            .values()
+            .filter(|t| t.status == DagTaskStatus::Running)
+            .count();
+        Phase1Error::InvalidRequest(format!(
+            "cannot resume task '{task_id}': writer slot capacity exhausted ({running}/{max_writers})"
+        ))
+    })
 }
 
 fn unmanaged_control_digest(
@@ -1678,4 +1796,176 @@ pub fn list_modified_files(worktree_path: &Path) -> Result<BTreeSet<String>, Pha
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resume_req(command_id: &str, generation: u64) -> TaskControlRequest {
+        TaskControlRequest {
+            action: TaskControlAction::Resume,
+            command_id: command_id.to_string(),
+            generation,
+            reason: None,
+            run_id: None,
+        }
+    }
+
+    fn make_task(task_id: &str, status: DagTaskStatus, depends_on: Vec<&str>) -> DagTaskNode {
+        DagTaskNode {
+            task_id: task_id.to_string(),
+            title: task_id.to_string(),
+            status,
+            depends_on: depends_on.into_iter().map(str::to_string).collect(),
+            blocked_reason: None,
+            generation: 1,
+            stop_confirmed_at_ms: None,
+            writer_slot: (status == DagTaskStatus::Running).then(|| "writer-x".to_string()),
+            progress_pct: 0,
+            patch_id: None,
+            run_id: None,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn resume_rejects_invalid_statuses_external_blocked_unmet_deps_and_full_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orch = SynoePhase1Orchestrator::open_for_bridge(tmp.path().to_path_buf());
+
+        // 1. Completed task rejected without advancing generation.
+        assert!(matches!(
+            orch.control_task("task-phase1-contract", resume_req("r-completed", 1), 10),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("Completed")
+        ));
+        assert_eq!(orch.overview().generation, 1);
+
+        // Retry same invalid command_id must still fail rather than returning duplicate_noop.
+        assert!(matches!(
+            orch.control_task("task-phase1-contract", resume_req("r-completed", 1), 11),
+            Err(Phase1Error::InvalidRequest(_))
+        ));
+
+        // 2. Externally routed Blocked task rejected.
+        assert!(matches!(
+            orch.control_task(
+                "task-phase1-external-handoff",
+                resume_req("r-external", 1),
+                12
+            ),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("externally routed")
+        ));
+
+        // 3. Blocked task with unsatisfied dependency rejected.
+        assert!(matches!(
+            orch.control_task("task-phase1-acceptance", resume_req("r-deps", 1), 13),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("unsatisfied dependencies")
+        ));
+
+        // 4. PendingDelivery / Failed / Running rejected.
+        orch.upsert_task(make_task(
+            "t-pending-delivery",
+            DagTaskStatus::PendingDelivery,
+            vec![],
+        ));
+        assert!(matches!(
+            orch.control_task("t-pending-delivery", resume_req("r-pd", 1), 14),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("PendingDelivery")
+        ));
+        orch.upsert_task(make_task("t-failed", DagTaskStatus::Failed, vec![]));
+        assert!(matches!(
+            orch.control_task("t-failed", resume_req("r-failed", 1), 15),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("Failed")
+        ));
+        assert!(matches!(
+            orch.control_task("task-phase1-integration", resume_req("r-running", 1), 16),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("Running")
+        ));
+
+        // 5. Capacity enforcement: default max_writers is 2, baseline has 1 Running.
+        let mut second_running = make_task("t-run-2", DagTaskStatus::Running, vec![]);
+        second_running.writer_slot = Some("writer-2".to_string());
+        orch.upsert_task(second_running);
+        orch.upsert_task(make_task(
+            "t-paused-ok",
+            DagTaskStatus::Paused,
+            vec!["task-phase1-contract"],
+        ));
+        assert!(matches!(
+            orch.control_task("t-paused-ok", resume_req("r-full", 1), 17),
+            Err(Phase1Error::InvalidRequest(msg)) if msg.contains("writer slot capacity exhausted")
+        ));
+
+        // Once one running task pauses, resuming t-paused-ok succeeds and assigns the free slot.
+        let pause = orch
+            .control_task(
+                "t-run-2",
+                TaskControlRequest {
+                    action: TaskControlAction::Pause,
+                    command_id: "p-run-2".to_string(),
+                    generation: 1,
+                    reason: None,
+                    run_id: None,
+                },
+                18,
+            )
+            .unwrap();
+        let resumed = orch
+            .control_task("t-paused-ok", resume_req("r-ok", pause.generation), 19)
+            .unwrap();
+        assert_eq!(resumed.task.status, DagTaskStatus::Running);
+        assert_eq!(resumed.task.writer_slot.as_deref(), Some("writer-2"));
+    }
+
+    #[test]
+    fn replay_event_seq_matches_generation_order_under_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orch = std::sync::Arc::new(SynoePhase1Orchestrator::open_for_bridge(
+            tmp.path().to_path_buf(),
+        ));
+        let mut handles = Vec::new();
+        for idx in 0..8u64 {
+            let o = std::sync::Arc::clone(&orch);
+            handles.push(std::thread::spawn(move || {
+                loop {
+                    let current_gen = o.overview().generation;
+                    match o.control_task(
+                        "task-phase1-integration",
+                        TaskControlRequest {
+                            action: TaskControlAction::Pause,
+                            command_id: format!("cmd-race-{idx}"),
+                            generation: current_gen,
+                            reason: None,
+                            run_id: None,
+                        },
+                        100 + idx,
+                    ) {
+                        Ok(resp) => {
+                            assert_eq!(resp.idempotency, "accepted");
+                            break;
+                        }
+                        Err(Phase1Error::StaleGeneration { .. }) => continue,
+                        Err(other) => panic!("unexpected control_task error: {other}"),
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let events = orch.events_since(0).events;
+        let control_gens: Vec<u64> = events
+            .iter()
+            .filter(|e| e.kind == "task_control")
+            .filter_map(|e| e.payload.get("generation").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(control_gens.len(), 8);
+        for pair in control_gens.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "out-of-order generation in replay log: {control_gens:?}"
+            );
+        }
+    }
 }

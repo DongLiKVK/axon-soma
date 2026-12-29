@@ -1100,7 +1100,7 @@ async fn openai_responses_tool_calls_out_of_order_and_malformed_errors() {
 
     // Malformed args + invalid output_index + in-band error.
     for bad_sse in [
-        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{bad\"}}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{bad\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":99999,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{}\"}}\n\n",
         "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"failed\"}}}\n\n",
     ] {
@@ -1164,7 +1164,7 @@ async fn anthropic_tool_use_out_of_order_and_malformed_errors() {
         // Non-object input on tool_use start.
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":[1,2]}}\n\n",
         // Truncated partial_json.
-        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         // In-band error.
         "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n",
     ] {
@@ -1386,7 +1386,7 @@ async fn anthropic_honest_usage_merge_reasoning_missing_and_invalid() {
 
     for bad_sse in [
         "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"bad\"}}}\n\n",
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"bad\"}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
     ] {
         let body = bad_sse.to_string();
         let (bad_url, bad_srv) = spawn_http_mock(move |_| {
@@ -1441,9 +1441,9 @@ async fn gemini_honest_usage_merge_reasoning_missing_and_invalid() {
     srv.abort();
 
     for bad_sse in [
-        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]}}]}\n\n",
-        "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":50}}\n\n",
-        "data: {\"usageMetadata\":{\"thoughtsTokenCount\":\"NaN\"}}\n\n",
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        "data: {\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":50}}\n\ndata: [DONE]\n\n",
+        "data: {\"usageMetadata\":{\"thoughtsTokenCount\":\"NaN\"}}\n\ndata: [DONE]\n\n",
     ] {
         let body = bad_sse.to_string();
         let (bad_url, bad_srv) = spawn_http_mock(move |_| {

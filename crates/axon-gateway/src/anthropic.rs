@@ -206,13 +206,15 @@ impl GatewayClient {
 
         let mut current_max =
             resolve_max_output_tokens(&self.config.endpoint_url, &req.model, req.max_output_tokens);
-        let serialize = |max_tok: u64, clamp: bool| -> Result<Bytes, GatewayError> {
+        let serialize = |max_tok: u64, clamp: bool| -> Result<(Bytes, u64), GatewayError> {
             let p = build_anthropic_messages_payload(req, max_tok, clamp)?;
-            serde_json::to_vec(&p)
+            let effective_max = p.max_tokens;
+            let bytes = serde_json::to_vec(&p)
                 .map(Bytes::from)
-                .map_err(|e| GatewayError::Decode(format!("failed to serialize request: {e}")))
+                .map_err(|e| GatewayError::Decode(format!("failed to serialize request: {e}")))?;
+            Ok((bytes, effective_max))
         };
-        let mut body_bytes = serialize(current_max, false)?;
+        let (mut body_bytes, mut sent_max) = serialize(current_max, false)?;
         let url = self.endpoint_url(anthropic_messages_suffix(self.base_url.path()), None)?;
         let max_attempts = self.retry_policy.max_retries.saturating_add(1);
         let seed = req.request_id.as_u128() as u64;
@@ -224,18 +226,20 @@ impl GatewayClient {
                 return Err(GatewayError::Cancelled);
             }
             let http_req = self.build_anthropic_http_request(&url, body_bytes.clone())?;
-            let (resp, conn_guard) = match self
+            let (resp, _conn_guard) = match self
                 .send_sse_attempt_with_adapt(http_req, cancel, attempt, max_attempts, seed, |b| {
                     if let Some(cap) = adapt_max_tokens_on_400(
                         &self.config.endpoint_url,
                         &req.model,
                         http::StatusCode::BAD_REQUEST,
                         b,
-                        current_max,
+                        sent_max,
                         &mut adapt_retries,
                     ) {
                         current_max = cap;
-                        return serialize(current_max, true).map(Some);
+                        let (new_body, new_sent) = serialize(current_max, true)?;
+                        sent_max = new_sent;
+                        return Ok(Some(new_body));
                     }
                     Ok(None)
                 })
@@ -337,8 +341,9 @@ impl GatewayClient {
                 )?;
             }
             if !acc.message_stopped {
-                drop(body_stream);
-                conn_guard.release_if_reusable();
+                return Err(GatewayError::Transport(
+                    "Anthropic SSE stream ended prematurely without message_stop".into(),
+                ));
             }
 
             let usage = acc.usage.finalize(
@@ -931,4 +936,208 @@ fn finalize_anthropic_tool_calls(
         out.push(call);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axon_protocol::{
+        CanonicalSegment, GatewayRequest, PromptPlan, ProtocolVersion, SegmentKind, SessionMode,
+        TrustTier, UsageProvenance, sha256_hex,
+    };
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use crate::{GatewayClient, GatewayConfig, GatewayError, ProviderAuth, RetryPolicy};
+
+    fn sample_req(model: &str) -> GatewayRequest {
+        let seg = CanonicalSegment::new(
+            "s1",
+            SegmentKind::System,
+            TrustTier::User,
+            true,
+            "sys",
+            vec![],
+        );
+        let digest = sha256_hex(seg.content.as_bytes());
+        GatewayRequest {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: Uuid::new_v4(),
+            model: model.to_string(),
+            plan: PromptPlan {
+                plan_id: Uuid::new_v4(),
+                session_id: "sess-anth-reg".to_string(),
+                session_mode: SessionMode::ColdStart,
+                model_id: model.to_string(),
+                provider_id: "p".to_string(),
+                stable_prefix_segments: vec![seg],
+                dynamic_suffix_segments: vec![],
+                active_tools: vec![],
+                prefix_bytes: 3,
+                prefix_sha256: digest.clone(),
+                plan_fingerprint: digest,
+                compile_duration_us: 0,
+                reused_from_plan_id: None,
+            },
+            stream: true,
+            max_output_tokens: Some(1024),
+            temperature: Some(0.0),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_premature_eof_without_message_stop_fails_without_recycling_conn() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let conn_idx = accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let sse = if conn_idx == 0 {
+                            concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n"
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let client = GatewayClient::new(GatewayConfig {
+            provider_id: "p".to_string(),
+            endpoint_url: format!("http://{addr}"),
+            default_model: "claude-test".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 2_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        })
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+        let err = client
+            .send_anthropic_messages_stream_cancellable(&sample_req("claude-test"), None, |_| {})
+            .await
+            .expect_err("premature EOF without message_stop must fail");
+        assert!(matches!(err, GatewayError::Transport(_)), "got {err:?}");
+
+        let ok = client
+            .send_anthropic_messages_stream_cancellable(&sample_req("claude-test"), None, |_| {})
+            .await
+            .expect("second request with message_stop must succeed");
+        assert_eq!(ok.output_text, "ok");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "truncated keep-alive connection must not be recycled"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_bump_passes_effective_max_tokens_to_400_adapt() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen_conn = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let s = Arc::clone(&seen_conn);
+                        async move {
+                            let bytes = req.into_body().collect().await.expect("body").to_bytes();
+                            let val: Value = serde_json::from_slice(&bytes).expect("json");
+                            let max_tok = val["max_tokens"].as_u64().unwrap_or(0);
+                            let budget = val["thinking"]["budget_tokens"].as_u64().unwrap_or(0);
+                            s.lock().expect("lock").push((max_tok, budget));
+                            let resp = if max_tok > 8_192 {
+                                Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::from(
+                                        r#"{"error":{"message":"Invalid max_tokens value, valid range is [1, 8192]"}}"#,
+                                    )))
+                                    .expect("400")
+                            } else {
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(Bytes::from(
+                                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"adapted\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                    )))
+                                    .expect("ok")
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let client = GatewayClient::new(GatewayConfig {
+            provider_id: "p".to_string(),
+            endpoint_url: format!("http://{addr}"),
+            default_model: "claude-sonnet-4-thinking-adapt-regression".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 2_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        })
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+        let mut req = sample_req("claude-sonnet-4-thinking-adapt-regression");
+        req.max_output_tokens = Some(1024);
+        req.thinking_budget_tokens = Some(16_384);
+
+        let resp = client
+            .send_anthropic_messages_stream_cancellable(&req, None, |_| {})
+            .await
+            .expect("must adapt using bumped max_tokens");
+        assert_eq!(resp.output_text, "adapted");
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec![(17_408, 16_384), (8_192, 7_168)]
+        );
+        server.abort();
+    }
 }

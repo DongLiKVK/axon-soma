@@ -302,6 +302,9 @@ pub struct DesktopSupervisor {
     config: SupervisorConfig,
     /// Atomic stop gate checked before any new admission; always closed BEFORE killing or flushing.
     stop_gate_closed: AtomicBool,
+    /// Monotonic latch set once termination (`Stopped` or `LeaseExpired`) begins so recovery
+    /// cannot re-open the stop gate concurrently with shutdown.
+    shutdown_requested: AtomicBool,
     inner: Mutex<SupervisorInner>,
 }
 
@@ -332,6 +335,7 @@ impl DesktopSupervisor {
         Ok(Self {
             config,
             stop_gate_closed: AtomicBool::new(requires_recovery),
+            shutdown_requested: AtomicBool::new(false),
             inner: Mutex::new(SupervisorInner {
                 mode,
                 requires_recovery_confirmation: requires_recovery,
@@ -409,25 +413,25 @@ impl DesktopSupervisor {
                 "stop gate closed during pid registration".to_string(),
             ));
         }
+        let mut next_persisted = inner.persisted.clone();
         let label = label.into();
-        if let Some(existing) = inner
-            .persisted
+        if let Some(existing) = next_persisted
             .managed_pids
             .iter_mut()
             .find(|p| p.pid == pid)
         {
             existing.label = label;
         } else {
-            inner.persisted.managed_pids.push(ManagedProcess {
+            next_persisted.managed_pids.push(ManagedProcess {
                 pid,
                 label,
                 registered_at_ms: now_epoch_ms(),
             });
         }
-        inner.persisted.clean_shutdown = false;
-        let snapshot = inner.persisted.clone();
-        drop(inner);
-        persist_state_atomic(&self.config.state_path, &snapshot)
+        next_persisted.clean_shutdown = false;
+        persist_state_atomic(&self.config.state_path, &next_persisted)?;
+        inner.persisted = next_persisted;
+        Ok(())
     }
 
     /// Removes a managed PID after clean exit.
@@ -436,10 +440,11 @@ impl DesktopSupervisor {
             .inner
             .lock()
             .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
-        inner.persisted.managed_pids.retain(|p| p.pid != pid);
-        let snapshot = inner.persisted.clone();
-        drop(inner);
-        persist_state_atomic(&self.config.state_path, &snapshot)
+        let mut next_persisted = inner.persisted.clone();
+        next_persisted.managed_pids.retain(|p| p.pid != pid);
+        persist_state_atomic(&self.config.state_path, &next_persisted)?;
+        inner.persisted = next_persisted;
+        Ok(())
     }
 
     /// Returns a snapshot of currently registered managed execution-tree PIDs.
@@ -475,12 +480,13 @@ impl DesktopSupervisor {
         target_mode: SupervisorMode,
         mark_clean_shutdown: bool,
     ) -> KillTreeReport {
-        // Step 1: Close admission gate atomically BEFORE any OS kill or storage I/O.
+        // Step 1: Latch shutdown and close admission gate atomically BEFORE any OS kill or I/O.
+        self.shutdown_requested.store(true, Ordering::SeqCst);
         self.stop_gate_closed.store(true, Ordering::SeqCst);
         let stop_confirmed_at_ms = now_epoch_ms();
 
         // Step 2: Snapshot managed PIDs and update in-memory state.
-        let (targets, snapshot_opt) = match self.inner.lock() {
+        let targets = match self.inner.lock() {
             Ok(mut inner) => {
                 inner.mode = target_mode;
                 inner.stop_confirmed_at_ms = Some(stop_confirmed_at_ms);
@@ -489,15 +495,15 @@ impl DesktopSupervisor {
                 if mark_clean_shutdown {
                     inner.persisted.clean_shutdown = true;
                 }
-                let targets: Vec<ManagedProcess> = inner
+                self.stop_gate_closed.store(true, Ordering::SeqCst);
+                inner
                     .persisted
                     .managed_pids
                     .drain(..)
                     .filter(|p| p.pid != 0 && p.pid != std::process::id())
-                    .collect();
-                (targets, Some(inner.persisted.clone()))
+                    .collect()
             }
-            Err(_) => (Vec::new(), None),
+            Err(_) => Vec::new(),
         };
 
         // Step 3: Force-kill each registered tree (never touches unrelated processes).
@@ -514,9 +520,9 @@ impl DesktopSupervisor {
             })
             .collect();
 
-        // Step 4: Best-effort durable persist AFTER stop gate closure and tree kill.
-        if let Some(snapshot) = snapshot_opt {
-            let _ = persist_state_atomic(&self.config.state_path, &snapshot);
+        // Step 4: Best-effort serialized durable persist of latest state AFTER tree kill.
+        if let Ok(inner) = self.inner.lock() {
+            let _ = persist_state_atomic(&self.config.state_path, &inner.persisted);
         }
 
         KillTreeReport {
@@ -611,6 +617,11 @@ impl DesktopSupervisor {
             .inner
             .lock()
             .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err(DesktopError::InvalidRequest(
+                "cannot resume: supervisor shutdown or lease expiry in progress".to_string(),
+            ));
+        }
         if inner.requires_recovery_confirmation {
             return Err(DesktopError::InvalidRequest(
                 "recovery confirmation required before resuming".to_string(),
@@ -730,14 +741,18 @@ impl DesktopSupervisor {
             .inner
             .lock()
             .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
-        inner
-            .persisted
+        if self.is_stop_gate_closed() {
+            return Err(DesktopError::InvalidRequest(
+                "stop gate closed during write intent registration".to_string(),
+            ));
+        }
+        let mut next_persisted = inner.persisted.clone();
+        next_persisted
             .pending_writes
             .insert(intent.intent_id.clone(), intent.clone());
-        inner.persisted.clean_shutdown = false;
-        let snapshot = inner.persisted.clone();
-        drop(inner);
-        persist_state_atomic(&self.config.state_path, &snapshot)?;
+        next_persisted.clean_shutdown = false;
+        persist_state_atomic(&self.config.state_path, &next_persisted)?;
+        inner.persisted = next_persisted;
         Ok(intent)
     }
 
@@ -766,8 +781,8 @@ impl DesktopSupervisor {
             .inner
             .lock()
             .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
-        let entry = inner
-            .persisted
+        let mut next_persisted = inner.persisted.clone();
+        let entry = next_persisted
             .pending_writes
             .get_mut(intent_id)
             .ok_or_else(|| {
@@ -776,9 +791,8 @@ impl DesktopSupervisor {
         entry.status = next;
         entry.updated_at_ms = now_epoch_ms();
         let updated = entry.clone();
-        let snapshot = inner.persisted.clone();
-        drop(inner);
-        persist_state_atomic(&self.config.state_path, &snapshot)?;
+        persist_state_atomic(&self.config.state_path, &next_persisted)?;
+        inner.persisted = next_persisted;
         Ok(updated)
     }
 
@@ -803,7 +817,13 @@ impl DesktopSupervisor {
 
         if requires_confirmation {
             self.stop_gate_closed.store(true, Ordering::SeqCst);
-            if let Ok(mut inner) = self.inner.lock() {
+            if let Ok(mut inner) = self.inner.lock()
+                && !self.shutdown_requested.load(Ordering::SeqCst)
+                && !matches!(
+                    inner.mode,
+                    SupervisorMode::Stopped | SupervisorMode::LeaseExpired
+                )
+            {
                 inner.requires_recovery_confirmation = true;
                 inner.mode = SupervisorMode::AwaitingRecoveryConfirmation;
                 inner.persisted = persisted.clone();
@@ -834,6 +854,19 @@ impl DesktopSupervisor {
             ));
         }
 
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
+        if self.shutdown_requested.load(Ordering::SeqCst)
+            || inner.mode != SupervisorMode::AwaitingRecoveryConfirmation
+        {
+            return Err(DesktopError::InvalidRequest(format!(
+                "cannot confirm recovery while supervisor is in {:?}",
+                inner.mode
+            )));
+        }
+
         let (persisted, _) = load_persisted_state(&self.config.state_path)?;
         let findings = classify_all_intents(&persisted.pending_writes);
 
@@ -857,23 +890,26 @@ impl DesktopSupervisor {
 
         let confirmed_at_ms = now_epoch_ms();
         let now = Instant::now();
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| DesktopError::InvalidRequest("supervisor lock poisoned".to_string()))?;
-        inner.persisted = persisted;
-        inner.persisted.last_recovery_confirmed_by = Some(who.to_string());
-        inner.persisted.last_recovery_confirmed_at_ms = Some(confirmed_at_ms);
-        inner.persisted.last_stop_reason = None;
-        inner.persisted.clean_shutdown = false;
+        let mut next_persisted = persisted;
+        next_persisted.last_recovery_confirmed_by = Some(who.to_string());
+        next_persisted.last_recovery_confirmed_at_ms = Some(confirmed_at_ms);
+        next_persisted.last_stop_reason = None;
+        next_persisted.clean_shutdown = false;
+
+        persist_state_atomic(&self.config.state_path, &next_persisted)?;
+
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err(DesktopError::InvalidRequest(
+                "cannot re-open stop gate: shutdown or lease expiry occurred during recovery"
+                    .to_string(),
+            ));
+        }
+
+        inner.persisted = next_persisted;
         inner.requires_recovery_confirmation = false;
         inner.last_render_heartbeat = now;
         inner.last_lease_heartbeat = now;
         inner.mode = SupervisorMode::Active;
-        let snapshot = inner.persisted.clone();
-        drop(inner);
-
-        persist_state_atomic(&self.config.state_path, &snapshot)?;
         self.stop_gate_closed.store(false, Ordering::SeqCst);
 
         Ok(RecoveryOutcome {
@@ -1157,4 +1193,189 @@ fn kill_process_tree(pid: u32) -> (bool, String) {
         false,
         format!("tree kill unsupported on this platform for pid {pid}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn write_unclean_state(dir: &Path) -> PathBuf {
+        let state_path = dir.join(SUPERVISOR_STATE_FILE);
+        let state = PersistedSupervisorState {
+            clean_shutdown: false,
+            last_stop_reason: Some("prior crash".to_string()),
+            ..PersistedSupervisorState::default()
+        };
+        persist_state_atomic(&state_path, &state).expect("seed unclean state");
+        state_path
+    }
+
+    #[test]
+    fn confirm_recovery_refuses_to_reopen_after_stop_or_lease_expiry() {
+        let dir_stop = tempfile::tempdir().expect("tempdir");
+        let state_stop = write_unclean_state(dir_stop.path());
+        let sup_stop = DesktopSupervisor::open(dir_stop.path()).expect("open");
+        assert_eq!(
+            sup_stop.mode(),
+            SupervisorMode::AwaitingRecoveryConfirmation
+        );
+        let _ = sup_stop.force_kill_execution_tree("stop during recovery");
+        assert_eq!(sup_stop.mode(), SupervisorMode::Stopped);
+        assert!(sup_stop.confirm_recovery("user").is_err());
+        assert!(sup_stop.is_stop_gate_closed());
+        assert_eq!(sup_stop.mode(), SupervisorMode::Stopped);
+        let (disk, _) = load_persisted_state(&state_stop).expect("load state");
+        assert_eq!(
+            disk.last_stop_reason.as_deref(),
+            Some("stop during recovery")
+        );
+
+        let dir_lease = tempfile::tempdir().expect("tempdir");
+        let state_lease = write_unclean_state(dir_lease.path());
+        let sup_lease = DesktopSupervisor::open(dir_lease.path()).expect("open");
+        let expired_at = Instant::now() + DEFAULT_LEASE_TIMEOUT + Duration::from_secs(1);
+        assert!(matches!(
+            sup_lease.check_lease_at(expired_at),
+            LeaseStatus::Expired { .. }
+        ));
+        assert_eq!(sup_lease.mode(), SupervisorMode::LeaseExpired);
+        assert!(sup_lease.confirm_recovery("user").is_err());
+        assert!(sup_lease.is_stop_gate_closed());
+        assert_eq!(sup_lease.mode(), SupervisorMode::LeaseExpired);
+        let (disk_lease, _) = load_persisted_state(&state_lease).expect("load lease state");
+        assert!(
+            disk_lease
+                .last_stop_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("lease expired"))
+        );
+
+        let dir_active = tempfile::tempdir().expect("tempdir");
+        let sup_active = DesktopSupervisor::open(dir_active.path()).expect("open active");
+        assert_eq!(sup_active.mode(), SupervisorMode::Active);
+        assert!(sup_active.confirm_recovery("user").is_err());
+    }
+
+    #[test]
+    fn confirm_recovery_refuses_when_shutdown_latch_is_already_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = write_unclean_state(dir.path());
+        let sup = DesktopSupervisor::open(dir.path()).expect("open");
+        assert_eq!(sup.mode(), SupervisorMode::AwaitingRecoveryConfirmation);
+        // Simulate Step 1 of terminate_execution_tree before it acquires `inner`.
+        sup.shutdown_requested.store(true, Ordering::SeqCst);
+        sup.stop_gate_closed.store(true, Ordering::SeqCst);
+
+        assert!(sup.confirm_recovery("user").is_err());
+        assert!(sup.is_stop_gate_closed());
+        assert_eq!(sup.mode(), SupervisorMode::AwaitingRecoveryConfirmation);
+        let (disk, _) = load_persisted_state(&state_path).expect("load disk");
+        assert_eq!(disk.last_stop_reason.as_deref(), Some("prior crash"));
+        assert!(disk.last_recovery_confirmed_by.is_none());
+    }
+
+    #[test]
+    fn inspect_reopen_state_does_not_overwrite_terminal_stopped_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _state_path = write_unclean_state(dir.path());
+        let sup = DesktopSupervisor::open(dir.path()).expect("open");
+        let _ = sup.force_kill_execution_tree("hard stop");
+        let _report = sup.inspect_reopen_state().expect("inspect");
+        assert_eq!(sup.mode(), SupervisorMode::Stopped);
+        assert!(sup.is_stop_gate_closed());
+        assert!(sup.confirm_recovery("user").is_err());
+        assert!(sup.is_stop_gate_closed());
+    }
+
+    #[test]
+    fn concurrent_confirm_recovery_and_stop_never_reopens_gate_or_loses_stop_state() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_path = write_unclean_state(dir.path());
+            let sup = Arc::new(DesktopSupervisor::open(dir.path()).expect("open"));
+            let barrier = Arc::new(Barrier::new(2));
+
+            let sup_confirm = Arc::clone(&sup);
+            let bar_confirm = Arc::clone(&barrier);
+            let t_confirm = std::thread::spawn(move || {
+                bar_confirm.wait();
+                let _ = sup_confirm.confirm_recovery("local-user");
+            });
+
+            let sup_stop = Arc::clone(&sup);
+            let bar_stop = Arc::clone(&barrier);
+            let t_stop = std::thread::spawn(move || {
+                bar_stop.wait();
+                let _ = sup_stop.force_kill_execution_tree("concurrent stop");
+            });
+
+            t_confirm.join().expect("confirm thread");
+            t_stop.join().expect("stop thread");
+
+            assert!(sup.is_stop_gate_closed(), "round={round} gate re-opened");
+            assert_eq!(sup.mode(), SupervisorMode::Stopped, "round={round}");
+            assert!(sup.admit_execution().is_err(), "round={round}");
+            let (disk, _) = load_persisted_state(&state_path).expect("load state");
+            assert_eq!(
+                disk.last_stop_reason.as_deref(),
+                Some("concurrent stop"),
+                "round={round} stale snapshot overwrote stop reason"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_intent_transitions_and_shutdown_persist_final_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(SUPERVISOR_STATE_FILE);
+        let sup = Arc::new(DesktopSupervisor::open(dir.path()).expect("open"));
+        let target = dir.path().join("target.txt");
+        fs::write(&target, b"after").expect("write target");
+        let post_sha = Some(compute_bytes_sha256(b"after"));
+        for i in 0..8 {
+            sup.record_pre_write_intent(
+                format!("intent-{i}"),
+                format!("task-{i}"),
+                &target,
+                None,
+                post_sha.clone(),
+            )
+            .expect("record intent");
+        }
+
+        let barrier = Arc::new(Barrier::new(3));
+        let sup_tx = Arc::clone(&sup);
+        let bar_tx = Arc::clone(&barrier);
+        let t_tx = std::thread::spawn(move || {
+            bar_tx.wait();
+            for i in 0..8 {
+                let id = format!("intent-{i}");
+                let _ = sup_tx.mark_write_post_pending_receipt(&id);
+                let _ = sup_tx.mark_write_committed(&id);
+            }
+        });
+
+        let sup_unreg = Arc::clone(&sup);
+        let bar_unreg = Arc::clone(&barrier);
+        let t_unreg = std::thread::spawn(move || {
+            bar_unreg.wait();
+            for pid in 1000..1008 {
+                let _ = sup_unreg.unregister_managed_pid(pid);
+            }
+        });
+
+        barrier.wait();
+        let _ = sup.shutdown_and_reap("final shutdown");
+        t_tx.join().expect("tx thread");
+        t_unreg.join().expect("unreg thread");
+
+        let (disk, _) = load_persisted_state(&state_path).expect("load final state");
+        let mem = sup.inner.lock().expect("lock").persisted.clone();
+        assert_eq!(disk, mem);
+        assert!(disk.clean_shutdown);
+        assert_eq!(disk.last_stop_reason.as_deref(), Some("final shutdown"));
+        assert!(disk.managed_pids.is_empty());
+        assert!(sup.is_stop_gate_closed());
+    }
 }

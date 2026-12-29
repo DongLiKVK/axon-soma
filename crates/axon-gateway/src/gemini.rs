@@ -27,6 +27,7 @@ struct GeminiAccum {
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
+    saw_done: bool,
     usage: UsageAccum,
     tool_calls: Vec<ToolCallRequest>,
 }
@@ -173,7 +174,6 @@ impl GatewayClient {
                 continue;
             }
             drop(body_stream);
-            conn_guard.release_if_reusable();
 
             if let Some(sse) = decoder.finish()? {
                 apply_gemini_sse_data(
@@ -184,6 +184,13 @@ impl GatewayClient {
                     &mut on_event,
                 )?;
             }
+
+            if acc.finish_reason.is_none() && !acc.saw_done {
+                return Err(GatewayError::Transport(
+                    "Gemini SSE stream ended prematurely without finishReason or [DONE]".into(),
+                ));
+            }
+            conn_guard.release_if_reusable();
 
             let usage = acc.usage.finalize(
                 self.config.expected_provenance,
@@ -383,7 +390,11 @@ where
     F: FnMut(OpenAiStreamDelta<'_>),
 {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed == "[DONE]" {
+        acc.saw_done = true;
         return Ok(());
     }
 
@@ -534,4 +545,120 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axon_protocol::{
+        CanonicalSegment, GatewayRequest, PromptPlan, ProtocolVersion, SegmentKind, SessionMode,
+        TrustTier, UsageProvenance, sha256_hex,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use crate::{GatewayClient, GatewayConfig, GatewayError, ProviderAuth, RetryPolicy};
+
+    fn sample_req() -> GatewayRequest {
+        let seg = CanonicalSegment::new(
+            "s1",
+            SegmentKind::System,
+            TrustTier::User,
+            true,
+            "sys",
+            vec![],
+        );
+        let digest = sha256_hex(seg.content.as_bytes());
+        GatewayRequest {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: Uuid::new_v4(),
+            model: "gemini-2.5-pro".to_string(),
+            plan: PromptPlan {
+                plan_id: Uuid::new_v4(),
+                session_id: "sess-gem-eof".to_string(),
+                session_mode: SessionMode::ColdStart,
+                model_id: "gemini-2.5-pro".to_string(),
+                provider_id: "p".to_string(),
+                stable_prefix_segments: vec![seg],
+                dynamic_suffix_segments: vec![],
+                active_tools: vec![],
+                prefix_bytes: 3,
+                prefix_sha256: digest.clone(),
+                plan_fingerprint: digest,
+                compile_duration_us: 0,
+                reused_from_plan_id: None,
+            },
+            stream: true,
+            max_output_tokens: Some(128),
+            temperature: Some(0.0),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_premature_eof_fails_without_recycling_and_done_succeeds() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let conn_idx = accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let sse = if conn_idx == 0 {
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]}}]}\n\n"
+                        } else {
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\ndata: [DONE]\n\n"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let client = GatewayClient::new(GatewayConfig {
+            provider_id: "p".to_string(),
+            endpoint_url: format!("http://{addr}/v1beta"),
+            default_model: "gemini-2.5-pro".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 2_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        })
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+        let err = client
+            .send_gemini_stream_cancellable(&sample_req(), None, |_| {})
+            .await
+            .expect_err("premature EOF without finishReason or [DONE] must fail");
+        assert!(matches!(err, GatewayError::Transport(_)), "got {err:?}");
+
+        let ok = client
+            .send_gemini_stream_cancellable(&sample_req(), None, |_| {})
+            .await
+            .expect("[DONE] terminator must succeed");
+        assert_eq!(ok.output_text, "ok");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "truncated keep-alive connection must not be recycled"
+        );
+        server.abort();
+    }
 }

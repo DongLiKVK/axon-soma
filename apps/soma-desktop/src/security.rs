@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,7 +91,8 @@ impl DesktopSecurity {
         self.validate_host(req.headers())?;
 
         let path = req.uri().path();
-        if !is_protected_api_path(path) {
+        let canonical_path = collapse_leading_slashes(path);
+        if !is_protected_api_path(canonical_path) {
             return Ok(());
         }
 
@@ -105,7 +107,7 @@ impl DesktopSecurity {
             });
         }
 
-        validate_content_length(req.headers(), path)?;
+        validate_content_length(req.headers(), canonical_path)?;
         Ok(())
     }
 
@@ -231,16 +233,52 @@ fn validate_content_length(headers: &HeaderMap, path: &str) -> Result<(), Securi
     Ok(())
 }
 
+/// Collapses consecutive leading `/` bytes to a single leading `/`.
+#[must_use]
+pub fn collapse_leading_slashes(path: &str) -> &str {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.len() == path.len() {
+        path
+    } else {
+        &path[path.len() - trimmed.len() - 1..]
+    }
+}
+
+fn canonicalize_slashes(path: &str) -> Cow<'_, str> {
+    if !path.contains("//") {
+        return Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push(ch);
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Returns `true` for high-privilege API and desktop control endpoints.
 #[must_use]
 pub fn is_protected_api_path(path: &str) -> bool {
-    path == "/v1" || path.starts_with("/v1/") || path == "/desktop" || path.starts_with("/desktop/")
+    let canonical = collapse_leading_slashes(path);
+    canonical == "/v1"
+        || canonical.starts_with("/v1/")
+        || canonical == "/desktop"
+        || canonical.starts_with("/desktop/")
 }
 
 /// Returns the maximum allowed request body size in bytes for `path`.
 #[must_use]
 pub fn max_body_bytes_for_path(path: &str) -> usize {
-    match path {
+    let canonical = canonicalize_slashes(path);
+    match canonical.as_ref() {
         "/desktop/heartbeat"
         | "/desktop/window-closed"
         | "/desktop/pick-folder"
@@ -322,4 +360,158 @@ pub fn generate_session_token() -> String {
     pool.extend_from_slice(&instant_hash.to_le_bytes());
 
     sha256_hex(&pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::Uri;
+
+    fn build_req(path: &str, headers: &[(&str, &str)]) -> Request<()> {
+        let uri = Uri::builder()
+            .path_and_query(path)
+            .build()
+            .expect("valid origin-form uri");
+        let mut builder = Request::builder().method("POST").uri(uri);
+        for &(name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let req = builder.body(()).expect("request");
+        assert_eq!(req.uri().path(), path);
+        req
+    }
+
+    #[test]
+    fn collapse_leading_slashes_normalizes_repeated_prefix() {
+        assert_eq!(collapse_leading_slashes(""), "");
+        assert_eq!(collapse_leading_slashes("/"), "/");
+        assert_eq!(collapse_leading_slashes("///"), "/");
+        assert_eq!(collapse_leading_slashes("/v1/sessions"), "/v1/sessions");
+        assert_eq!(collapse_leading_slashes("//v1/sessions"), "/v1/sessions");
+        assert_eq!(collapse_leading_slashes("///v1/gateway"), "/v1/gateway");
+        assert_eq!(collapse_leading_slashes("//desktop/meta"), "/desktop/meta");
+        assert_eq!(collapse_leading_slashes("v1/sessions"), "v1/sessions");
+    }
+
+    #[test]
+    fn protected_api_path_detects_repeated_leading_slashes() {
+        for path in [
+            "//v1",
+            "//v1/sessions",
+            "///v1/gateway",
+            "//desktop",
+            "//desktop/meta",
+            "///desktop/heartbeat",
+            "/v1//attachments",
+        ] {
+            assert!(is_protected_api_path(path), "expected protected: {path}");
+        }
+        for path in ["/", "///", "/index.html", "//index.html", "//v10/foo"] {
+            assert!(!is_protected_api_path(path), "expected unprotected: {path}");
+        }
+    }
+
+    #[test]
+    fn max_body_bytes_uses_canonical_slash_path() {
+        assert_eq!(
+            max_body_bytes_for_path("//desktop/heartbeat"),
+            WINDOW_EVENT_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            max_body_bytes_for_path("///desktop//heartbeat"),
+            WINDOW_EVENT_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            max_body_bytes_for_path("//v1/attachments"),
+            ATTACHMENT_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            max_body_bytes_for_path("///v1/gateway"),
+            DEFAULT_MAX_BODY_BYTES
+        );
+        assert_eq!(
+            max_body_bytes_for_path("//desktop/meta"),
+            DEFAULT_MAX_BODY_BYTES
+        );
+    }
+
+    #[test]
+    fn repeated_leading_slashes_cannot_bypass_auth_origin_fetch_or_body_limit() {
+        let port = 4781;
+        let host = "127.0.0.1:4781";
+        let origin_ok = "http://127.0.0.1:4781";
+        let sec = DesktopSecurity::new(port, true);
+        let token = sec.auth_token().to_string();
+        let over_default = (DEFAULT_MAX_BODY_BYTES + 1).to_string();
+        let over_window = (WINDOW_EVENT_MAX_BODY_BYTES + 1).to_string();
+
+        for path in ["//v1/sessions", "///v1/gateway", "//desktop/meta"] {
+            let unauth = build_req(path, &[("host", host)]);
+            let rej = sec.validate_request(&unauth).expect_err("must reject 401");
+            assert_eq!(rej.status, StatusCode::UNAUTHORIZED, "path={path}");
+            assert!(rej.www_authenticate, "path={path}");
+
+            let wrong_tok = build_req(path, &[("host", host), (TOKEN_HEADER_NAME, "wrong")]);
+            let rej = sec
+                .validate_request(&wrong_tok)
+                .expect_err("must reject wrong token");
+            assert_eq!(rej.status, StatusCode::UNAUTHORIZED, "path={path}");
+
+            let bad_origin = build_req(
+                path,
+                &[
+                    ("host", host),
+                    (TOKEN_HEADER_NAME, &token),
+                    ("origin", "https://evil.example"),
+                ],
+            );
+            let rej = sec
+                .validate_request(&bad_origin)
+                .expect_err("must reject cross-site origin");
+            assert_eq!(rej.status, StatusCode::FORBIDDEN, "path={path}");
+
+            let bad_fetch = build_req(
+                path,
+                &[
+                    ("host", host),
+                    (TOKEN_HEADER_NAME, &token),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+            );
+            let rej = sec
+                .validate_request(&bad_fetch)
+                .expect_err("must reject cross-site fetch");
+            assert_eq!(rej.status, StatusCode::FORBIDDEN, "path={path}");
+
+            let too_big = build_req(
+                path,
+                &[
+                    ("host", host),
+                    (TOKEN_HEADER_NAME, &token),
+                    ("origin", origin_ok),
+                    ("sec-fetch-site", "same-origin"),
+                    ("content-length", &over_default),
+                ],
+            );
+            let rej = sec
+                .validate_request(&too_big)
+                .expect_err("must reject oversized body");
+            assert_eq!(rej.status, StatusCode::PAYLOAD_TOO_LARGE, "path={path}");
+        }
+
+        for hb_path in ["//desktop/heartbeat", "/desktop//heartbeat"] {
+            let hb_too_big = build_req(
+                hb_path,
+                &[
+                    ("host", host),
+                    (TOKEN_HEADER_NAME, &token),
+                    ("content-length", &over_window),
+                ],
+            );
+            let rej = sec
+                .validate_request(&hb_too_big)
+                .expect_err("must enforce window event limit");
+            assert_eq!(rej.status, StatusCode::PAYLOAD_TOO_LARGE, "path={hb_path}");
+        }
+    }
 }

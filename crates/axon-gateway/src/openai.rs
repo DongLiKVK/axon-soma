@@ -171,6 +171,7 @@ struct ResponsesAccum {
     output_text: String,
     reasoning_content: String,
     finish_reason: Option<String>,
+    saw_terminal: bool,
     usage: UsageAccum,
     tool_calls: BTreeMap<usize, PendingOpenAiToolCall>,
     item_id_to_index: HashMap<String, usize>,
@@ -184,6 +185,7 @@ impl Default for ResponsesAccum {
             output_text: String::new(),
             reasoning_content: String::new(),
             finish_reason: None,
+            saw_terminal: false,
             usage: UsageAccum::default(),
             tool_calls: BTreeMap::new(),
             item_id_to_index: HashMap::new(),
@@ -374,12 +376,12 @@ impl GatewayClient {
                 apply_openai_sse_data(&sse.data, &mut acc, &mut emitted_any_delta, &mut on_event)?;
             }
             drop(body_stream);
-            conn_guard.release_if_reusable();
             if !acc.saw_done && acc.finish_reason.is_none() {
                 return Err(GatewayError::Transport(
                     "OpenAI SSE stream ended prematurely without [DONE] or finish_reason".into(),
                 ));
             }
+            conn_guard.release_if_reusable();
 
             let usage = acc.usage.finalize(
                 self.config.expected_provenance,
@@ -548,6 +550,11 @@ impl GatewayClient {
                 )?;
             }
             drop(body_stream);
+            if !acc.saw_terminal && acc.finish_reason.is_none() {
+                return Err(GatewayError::Transport(
+                    "OpenAI Responses SSE stream ended prematurely without terminal event".into(),
+                ));
+            }
             conn_guard.release_if_reusable();
 
             let usage = acc.usage.finalize(
@@ -1220,16 +1227,24 @@ fn migrate_responses_tool_slot(
     Ok(final_idx)
 }
 
+fn is_terminal_responses_status(status: &str) -> bool {
+    matches!(status, "completed" | "incomplete" | "failed" | "cancelled")
+}
+
 fn apply_responses_metadata_and_usage(resp_obj: &Value, acc: &mut ResponsesAccum) {
     if let Some(model) = resp_obj.get("model").and_then(Value::as_str)
         && !model.trim().is_empty()
     {
         acc.model = Some(model.to_string());
     }
-    if let Some(status) = resp_obj.get("status").and_then(Value::as_str)
-        && !status.trim().is_empty()
+    if let Some(status) = resp_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        && is_terminal_responses_status(status)
     {
         acc.finish_reason = Some(status.to_string());
+        acc.saw_terminal = true;
     }
     if let Some(usage_val) = resp_obj.get("usage").filter(|v| !v.is_null()) {
         match usage_val.as_object() {
@@ -1382,10 +1397,12 @@ where
             }
         }
         "response.output_item.done" => apply_responses_fc_item(acc, &chunk, true)?,
-        "response.created"
-        | "response.in_progress"
-        | "response.completed"
-        | "response.incomplete" => {
+        "response.created" | "response.in_progress" => {
+            let resp_obj = chunk.get("response").unwrap_or(&chunk);
+            apply_responses_metadata_and_usage(resp_obj, acc);
+        }
+        "response.completed" | "response.incomplete" => {
+            acc.saw_terminal = true;
             let resp_obj = chunk.get("response").unwrap_or(&chunk);
             apply_responses_metadata_and_usage(resp_obj, acc);
         }
@@ -1410,4 +1427,169 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axon_protocol::{
+        CanonicalSegment, GatewayRequest, PromptPlan, ProtocolVersion, SegmentKind, SessionMode,
+        TrustTier, UsageProvenance, sha256_hex,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use super::{ResponsesAccum, apply_openai_responses_sse_event};
+    use crate::{GatewayClient, GatewayConfig, GatewayError, ProviderAuth, RetryPolicy};
+
+    fn sample_req() -> GatewayRequest {
+        let seg = CanonicalSegment::new(
+            "s1",
+            SegmentKind::System,
+            TrustTier::User,
+            true,
+            "sys",
+            vec![],
+        );
+        let digest = sha256_hex(seg.content.as_bytes());
+        GatewayRequest {
+            protocol_version: ProtocolVersion::CURRENT,
+            request_id: Uuid::new_v4(),
+            model: "gpt-5".to_string(),
+            plan: PromptPlan {
+                plan_id: Uuid::new_v4(),
+                session_id: "sess-eof".to_string(),
+                session_mode: SessionMode::ColdStart,
+                model_id: "gpt-5".to_string(),
+                provider_id: "p".to_string(),
+                stable_prefix_segments: vec![seg],
+                dynamic_suffix_segments: vec![],
+                active_tools: vec![],
+                prefix_bytes: 3,
+                prefix_sha256: digest.clone(),
+                plan_fingerprint: digest,
+                compile_duration_us: 0,
+                reused_from_plan_id: None,
+            },
+            stream: true,
+            max_output_tokens: Some(128),
+            temperature: Some(0.0),
+            reasoning_effort: None,
+            thinking_budget_tokens: None,
+        }
+    }
+
+    #[test]
+    fn responses_ignores_non_terminal_statuses_in_finish_reason() {
+        let mut acc = ResponsesAccum::default();
+        let mut emitted = false;
+        apply_openai_responses_sse_event(
+            Some("response.created"),
+            r#"{"type":"response.created","response":{"model":"gpt-5","status":"created"}}"#,
+            &mut acc,
+            &mut emitted,
+            &mut |_| {},
+        )
+        .expect("created ok");
+        apply_openai_responses_sse_event(
+            Some("response.in_progress"),
+            r#"{"type":"response.in_progress","response":{"status":"in_progress"}}"#,
+            &mut acc,
+            &mut emitted,
+            &mut |_| {},
+        )
+        .expect("in_progress ok");
+        assert_eq!(acc.model.as_deref(), Some("gpt-5"));
+        assert_eq!(acc.finish_reason, None);
+        assert!(!acc.saw_terminal);
+
+        apply_openai_responses_sse_event(
+            Some("response.incomplete"),
+            r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+            &mut acc,
+            &mut emitted,
+            &mut |_| {},
+        )
+        .expect("incomplete ok");
+        assert_eq!(acc.finish_reason.as_deref(), Some("incomplete"));
+        assert!(acc.saw_terminal);
+    }
+
+    #[tokio::test]
+    async fn responses_premature_eof_errors_without_recycling_keepalive_conn() {
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let conn_idx = accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let sse = if conn_idx == 0 {
+                            concat!(
+                                "event: response.created\n",
+                                "data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-5\",\"status\":\"created\"}}\n\n",
+                                "event: response.in_progress\n",
+                                "data: {\"type\":\"response.in_progress\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+                                "event: response.output_text.delta\n",
+                                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "event: response.output_text.delta\n",
+                                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                                "event: response.completed\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+
+        let client = GatewayClient::new(GatewayConfig {
+            provider_id: "p".to_string(),
+            endpoint_url: format!("http://{addr}/v1"),
+            default_model: "gpt-5".to_string(),
+            auth: ProviderAuth::None,
+            timeout_ms: 2_000,
+            expected_provenance: UsageProvenance::SimulatedMockServer,
+        })
+        .expect("client")
+        .with_retry_policy(RetryPolicy::disabled());
+
+        let err = client
+            .send_openai_responses_stream_cancellable(&sample_req(), None, |_| {})
+            .await
+            .expect_err("premature EOF must fail");
+        assert!(matches!(err, GatewayError::Transport(_)), "got {err:?}");
+
+        let ok = client
+            .send_openai_responses_stream_cancellable(&sample_req(), None, |_| {})
+            .await
+            .expect("second request with terminal event must succeed");
+        assert_eq!(ok.output_text, "ok");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "truncated keep-alive connection must not be recycled"
+        );
+        server.abort();
+    }
 }

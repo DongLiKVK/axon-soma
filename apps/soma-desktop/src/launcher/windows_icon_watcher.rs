@@ -100,13 +100,82 @@ pub(super) fn write_blank_titlebar_icon_file(profile_dir: &Path) -> Result<PathB
 }
 
 #[cfg(windows)]
-fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
+static COMPILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn default_helper_cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map_or_else(
+            || std::env::temp_dir().join("axon-soma-helpers"),
+            |base| base.join("AxonSoma").join("helpers"),
+        )
+}
+
+#[cfg(windows)]
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(windows)]
+fn is_safe_regular_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    })
+}
+
+#[cfg(windows)]
+fn is_safe_helper_dir_chain(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) {
+        return false;
+    }
+    if dir.file_name().is_some_and(|n| n == "helpers")
+        && let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == "AxonSoma")
+        && is_reparse_or_symlink(parent)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+fn ensure_windows_icon_watcher_exe(cache_dir: &Path) -> Option<PathBuf> {
+    use std::io::Write;
     use std::os::windows::process::CommandExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let final_path = windows_icon_watcher_path(profile_dir);
-    if final_path.is_file() {
-        return Some(final_path);
+    if !is_safe_helper_dir_chain(cache_dir) {
+        return None;
+    }
+    let final_path = cache_dir.join(WINDOWS_ICON_WATCHER_EXE_NAME);
+    if is_reparse_or_symlink(&final_path) {
+        return None;
+    }
+    if final_path.exists() {
+        return is_safe_regular_file(&final_path).then_some(final_path);
+    }
+
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_safe_helper_dir_chain(cache_dir) || is_reparse_or_symlink(&final_path) {
+        return None;
+    }
+    if final_path.exists() {
+        return is_safe_regular_file(&final_path).then_some(final_path);
     }
 
     let csc_candidates = [
@@ -114,13 +183,36 @@ fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
         r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe",
     ];
     let csc = csc_candidates.iter().map(Path::new).find(|p| p.is_file())?;
-
-    let nonce = std::process::id();
-    let cs_path = profile_dir.join(format!("axon-soma-icon-watcher-{nonce}.cs"));
-    let tmp_exe = profile_dir.join(format!("axon-soma-icon-watcher-{nonce}.tmp.exe"));
-    if std::fs::write(&cs_path, WINDOWS_ICON_WATCHER_CS).is_err() {
+    std::fs::create_dir_all(cache_dir).ok()?;
+    if !is_safe_helper_dir_chain(cache_dir)
+        || !std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
         return None;
     }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let nonce = format!("{}-{stamp}", std::process::id());
+    let cs_path = cache_dir.join(format!("axon-soma-icon-watcher-{nonce}.cs"));
+    let tmp_exe = cache_dir.join(format!("axon-soma-icon-watcher-{nonce}.tmp.exe"));
+    if tmp_exe.exists() || is_reparse_or_symlink(&tmp_exe) {
+        return None;
+    }
+    let mut cs_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&cs_path)
+        .ok()?;
+    if cs_file
+        .write_all(WINDOWS_ICON_WATCHER_CS.as_bytes())
+        .is_err()
+    {
+        drop(cs_file);
+        let _ = std::fs::remove_file(&cs_path);
+        return None;
+    }
+    drop(cs_file);
 
     const CSC_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
     const CSC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -163,17 +255,17 @@ fn ensure_windows_icon_watcher_exe(profile_dir: &Path) -> Option<PathBuf> {
         });
     let _ = std::fs::remove_file(&cs_path);
 
-    if matches!(status, Some(s) if s.success()) && tmp_exe.is_file() {
+    if matches!(status, Some(s) if s.success())
+        && is_safe_regular_file(&tmp_exe)
+        && !is_reparse_or_symlink(&final_path)
+    {
         if std::fs::rename(&tmp_exe, &final_path).is_ok() {
-            return Some(final_path);
+            return is_safe_regular_file(&final_path).then_some(final_path);
         }
         let _ = std::fs::remove_file(&tmp_exe);
-        if final_path.is_file() {
-            return Some(final_path);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp_exe);
+        return is_safe_regular_file(&final_path).then_some(final_path);
     }
+    let _ = std::fs::remove_file(&tmp_exe);
     None
 }
 
@@ -197,7 +289,11 @@ pub(super) fn prewarm_windows_icon_watcher(ico_path: &Path, profile_dir: &Path) 
     use std::time::Duration;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let exe = ensure_windows_icon_watcher_exe(profile_dir)?;
+    let cache_dir = default_helper_cache_dir();
+    let exe = ensure_windows_icon_watcher_exe(&cache_dir)?;
+    if !is_safe_regular_file(&exe) {
+        return None;
+    }
     let small_ico_path =
         write_blank_titlebar_icon_file(profile_dir).unwrap_or_else(|_| ico_path.to_path_buf());
     let mut watcher = Command::new(&exe)
@@ -284,6 +380,9 @@ mod tests {
         assert!(WINDOWS_ICON_WATCHER_SCRIPT.contains("SHGetPropertyStoreForWindow"));
         assert!(WINDOWS_ICON_WATCHER_SCRIPT.contains("SetCurrentProcessExplicitAppUserModelID"));
 
+        let cache = default_helper_cache_dir();
+        assert!(cache.is_absolute());
+
         let csc_exists = [
             r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
             r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe",
@@ -294,7 +393,7 @@ mod tests {
             let tmp = tempfile::TempDir::new().expect("tempdir");
             let exe = ensure_windows_icon_watcher_exe(tmp.path())
                 .expect("WINDOWS_ICON_WATCHER_CS must compile with csc.exe");
-            assert!(exe.is_file());
+            assert!(is_safe_regular_file(&exe));
         }
     }
 }

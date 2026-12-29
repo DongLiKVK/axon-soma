@@ -22,11 +22,157 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(target_os = "windows")]
 const SYSMETRICS_HELPER_EXE_NAME: &str = "axon-soma-sysmetrics-v1.exe";
 #[cfg(target_os = "windows")]
+const CSC_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "windows")]
+const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "windows")]
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(target_os = "windows")]
 const GPU_POLL_MIN_INTERVAL_MS: u64 = 4_000;
 #[cfg(target_os = "windows")]
 const DEMAND_ACTIVE_WINDOW_MS: u64 = 12_000;
 #[cfg(target_os = "windows")]
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Default)]
+struct SamplerLifecycle {
+    running: bool,
+    consecutive_failures: u32,
+    next_retry_ms: u64,
+}
+
+#[cfg(target_os = "windows")]
+fn sampler_lifecycle() -> &'static Mutex<SamplerLifecycle> {
+    static STATE: OnceLock<Mutex<SamplerLifecycle>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SamplerLifecycle::default()))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn sampler_retry_backoff_ms(consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    5_000u64.saturating_mul(1u64 << shift).min(60_000)
+}
+
+#[cfg(target_os = "windows")]
+struct SamplerGuard {
+    started_at: std::time::Instant,
+    produced_sample: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SamplerGuard {
+    fn drop(&mut self) {
+        let healthy_run =
+            self.produced_sample && self.started_at.elapsed() >= Duration::from_secs(30);
+        if let Ok(mut state) = sampler_lifecycle().lock() {
+            state.running = false;
+            state.consecutive_failures = if healthy_run {
+                1
+            } else {
+                state.consecutive_failures.saturating_add(1)
+            };
+            let delay = sampler_retry_backoff_ms(state.consecutive_failures);
+            state.next_retry_ms = now_epoch_ms().saturating_add(delay);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_safe_regular_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file()
+            && !meta.file_type().is_symlink()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_safe_helper_dir_chain(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) {
+        return false;
+    }
+    if dir.file_name().is_some_and(|n| n == "helpers")
+        && let Some(parent) = dir.parent()
+        && parent.file_name().is_some_and(|n| n == "AxonSoma")
+        && is_reparse_or_symlink(parent)
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn helper_cache_dir() -> Option<PathBuf> {
+    let dir = super::win_capture_cs::default_helper_cache_dir();
+    dir.is_absolute().then_some(dir)
+}
+
+#[cfg(target_os = "windows")]
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "subprocess timed out",
+                    ));
+                }
+                std::thread::sleep(CHILD_POLL_INTERVAL);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_output_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    let stdout = child.stdout.take().map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = wait_child_with_timeout(child, timeout)?;
+    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout: out,
+        stderr: Vec::new(),
+    })
+}
 
 /// NVIDIA GPU metrics returned inside [`SystemMetricsSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,23 +498,52 @@ internal static class SomaSysMetrics {
 "#;
 
 #[cfg(target_os = "windows")]
-fn ensure_windows_sysmetrics_exe(data_dir: &Path) -> Option<PathBuf> {
-    let _guard = COMPILE_LOCK.lock().ok()?;
-    let final_path = data_dir.join(SYSMETRICS_HELPER_EXE_NAME);
-    if final_path.is_file() {
-        return Some(final_path);
+fn ensure_windows_sysmetrics_exe(cache_dir: &Path) -> Option<PathBuf> {
+    use std::io::Write;
+
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_safe_helper_dir_chain(cache_dir) {
+        return None;
+    }
+    let final_path = cache_dir.join(SYSMETRICS_HELPER_EXE_NAME);
+    if is_reparse_or_symlink(&final_path) {
+        return None;
+    }
+    if final_path.exists() {
+        return is_safe_regular_file(&final_path).then_some(final_path);
     }
     let csc_candidates = [
         r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
         r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe",
     ];
     let csc = csc_candidates.iter().map(Path::new).find(|p| p.is_file())?;
-    let _ = std::fs::create_dir_all(data_dir);
+    std::fs::create_dir_all(cache_dir).ok()?;
+    if !is_safe_helper_dir_chain(cache_dir)
+        || !std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.file_type().is_dir())
+    {
+        return None;
+    }
 
-    let nonce = std::process::id();
-    let cs_path = data_dir.join(format!("axon-soma-sysmetrics-{nonce}.cs"));
-    let tmp_exe = data_dir.join(format!("axon-soma-sysmetrics-{nonce}.tmp.exe"));
-    std::fs::write(&cs_path, WINDOWS_SYSMETRICS_CS).ok()?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let nonce = format!("{}-{stamp}", std::process::id());
+    let cs_path = cache_dir.join(format!("axon-soma-sysmetrics-{nonce}.cs"));
+    let tmp_exe = cache_dir.join(format!("axon-soma-sysmetrics-{nonce}.tmp.exe"));
+    if tmp_exe.exists() || is_reparse_or_symlink(&tmp_exe) {
+        return None;
+    }
+    let mut cs_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&cs_path)
+        .ok()?;
+    if cs_file.write_all(WINDOWS_SYSMETRICS_CS.as_bytes()).is_err() {
+        drop(cs_file);
+        let _ = std::fs::remove_file(&cs_path);
+        return None;
+    }
+    drop(cs_file);
 
     let status = Command::new(csc)
         .args(["/nologo", "/optimize+", "/target:exe"])
@@ -378,20 +553,21 @@ fn ensure_windows_sysmetrics_exe(data_dir: &Path) -> Option<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+        .and_then(|child| wait_child_with_timeout(child, CSC_TIMEOUT));
     let _ = std::fs::remove_file(&cs_path);
 
-    if matches!(status, Ok(s) if s.success()) && tmp_exe.is_file() {
+    if matches!(status, Ok(s) if s.success())
+        && is_safe_regular_file(&tmp_exe)
+        && !is_reparse_or_symlink(&final_path)
+    {
         if std::fs::rename(&tmp_exe, &final_path).is_ok() {
-            return Some(final_path);
+            return is_safe_regular_file(&final_path).then_some(final_path);
         }
         let _ = std::fs::remove_file(&tmp_exe);
-        if final_path.is_file() {
-            return Some(final_path);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp_exe);
+        return is_safe_regular_file(&final_path).then_some(final_path);
     }
+    let _ = std::fs::remove_file(&tmp_exe);
     None
 }
 
@@ -415,7 +591,7 @@ fn find_nvidia_smi() -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 fn probe_nvidia_gpu() -> Option<GpuMetrics> {
     let exe = find_nvidia_smi()?;
-    let output = Command::new(exe)
+    let child = Command::new(exe)
         .args([
             "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
             "--format=csv,noheader,nounits",
@@ -424,8 +600,9 @@ fn probe_nvidia_gpu() -> Option<GpuMetrics> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
+    let output = wait_output_with_timeout(child, NVIDIA_SMI_TIMEOUT).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -452,7 +629,6 @@ fn drive_root_for(data_dir: &Path) -> String {
 
 #[cfg(target_os = "windows")]
 fn ensure_windows_sampler_started(data_dir: PathBuf) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
     static GPU_STARTED: AtomicBool = AtomicBool::new(false);
 
     if !GPU_STARTED.swap(true, Ordering::SeqCst) {
@@ -479,37 +655,67 @@ fn ensure_windows_sampler_started(data_dir: PathBuf) {
         });
     }
 
-    if STARTED.swap(true, Ordering::SeqCst) {
-        return;
+    let now = now_epoch_ms();
+    {
+        let mut state = sampler_lifecycle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.running || now < state.next_retry_ms {
+            return;
+        }
+        state.running = true;
     }
+
     let disk_root = drive_root_for(&data_dir);
-    std::thread::spawn(move || {
-        let Some(exe) = ensure_windows_sysmetrics_exe(&data_dir) else {
-            return;
-        };
-        let parent_pid = std::process::id().to_string();
-        let Ok(mut child) = Command::new(exe)
-            .args([parent_pid.as_str(), disk_root.as_str()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(sample) = parse_win_sampler_line(&line, now_epoch_ms())
-                    && let Ok(mut cache) = telemetry_cache().lock()
-                {
-                    cache.host = Some(sample);
+    let spawned = std::thread::Builder::new()
+        .name("soma-sysmetrics".to_string())
+        .spawn(move || {
+            let mut guard = SamplerGuard {
+                started_at: std::time::Instant::now(),
+                produced_sample: false,
+            };
+            let Some(cache_dir) = helper_cache_dir() else {
+                return;
+            };
+            let Some(exe) = ensure_windows_sysmetrics_exe(&cache_dir) else {
+                return;
+            };
+            if !is_safe_regular_file(&exe) {
+                return;
+            }
+            let parent_pid = std::process::id().to_string();
+            let Ok(mut child) = Command::new(&exe)
+                .args([parent_pid.as_str(), disk_root.as_str()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(stdout) = child.stdout.take() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(sample) = parse_win_sampler_line(&line, now_epoch_ms())
+                        && let Ok(mut cache) = telemetry_cache().lock()
+                    {
+                        guard.produced_sample = true;
+                        cache.host = Some(sample);
+                    }
                 }
             }
-        }
-        let _ = child.wait();
-    });
+            let _ = child.wait();
+        });
+    if spawned.is_err() {
+        let mut state = sampler_lifecycle()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        state.next_retry_ms =
+            now_epoch_ms().saturating_add(sampler_retry_backoff_ms(state.consecutive_failures));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -700,6 +906,44 @@ mod tests {
         assert!(compute_cpu_delta_percent((100, 200), (100, 200)).is_none());
     }
 
+    #[test]
+    fn sampler_retry_backoff_grows_and_caps() {
+        assert_eq!(sampler_retry_backoff_ms(0), 5_000);
+        assert_eq!(sampler_retry_backoff_ms(1), 5_000);
+        assert_eq!(sampler_retry_backoff_ms(2), 10_000);
+        assert_eq!(sampler_retry_backoff_ms(3), 20_000);
+        assert_eq!(sampler_retry_backoff_ms(4), 40_000);
+        assert_eq!(sampler_retry_backoff_ms(5), 60_000);
+        assert_eq!(sampler_retry_backoff_ms(20), 60_000);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_helper_safety_and_timeout_helpers() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let file = tmp.path().join("helper.exe");
+        std::fs::write(&file, b"stub").expect("write stub");
+        assert!(is_safe_regular_file(&file));
+        assert!(!is_reparse_or_symlink(&file));
+        assert!(!is_safe_regular_file(tmp.path()));
+        assert!(!is_safe_regular_file(&tmp.path().join("missing.exe")));
+        assert!(is_safe_helper_dir_chain(tmp.path()));
+
+        let cache = helper_cache_dir().expect("cache dir must be absolute");
+        assert!(cache.is_absolute());
+
+        let child = Command::new("ping.exe")
+            .args(["-n", "10", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        let err = wait_child_with_timeout(child, Duration::from_millis(120)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_sysmetrics_helper_compiles_with_csc() {
@@ -713,7 +957,7 @@ mod tests {
             let tmp = tempfile::TempDir::new().expect("tempdir");
             let exe = ensure_windows_sysmetrics_exe(tmp.path())
                 .expect("WINDOWS_SYSMETRICS_CS must compile with csc.exe");
-            assert!(exe.is_file());
+            assert!(is_safe_regular_file(&exe));
         }
     }
 }

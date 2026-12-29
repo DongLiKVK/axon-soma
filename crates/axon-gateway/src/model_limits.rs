@@ -354,7 +354,22 @@ fn parse_first_u64(s: &str) -> Option<u64> {
         .flatten()
 }
 
-fn extract_upper_bound(lower: &str, requested: u64) -> Option<u64> {
+fn parse_trailing_u64(s: &str) -> Option<u64> {
+    let trimmed = s.trim_end();
+    let start = trimmed
+        .bytes()
+        .rposition(|b| !(b.is_ascii_digit() || b == b',' || b == b'_'))
+        .map_or(0, |i| i + 1);
+    let digits: String = trimmed[start..]
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    (!digits.is_empty())
+        .then(|| digits.parse::<u64>().ok())
+        .flatten()
+}
+
+fn extract_bracket_upper_bound(lower: &str, requested: u64) -> Option<u64> {
     let valid = |n: u64| n >= MIN_LEARNED_OUTPUT_TOKENS && n < requested;
     let mut rest = lower;
     while let Some(open) = rest.find('[') {
@@ -368,9 +383,76 @@ fn extract_upper_bound(lower: &str, requested: u64) -> Option<u64> {
         }
         rest = &after[close + 1..];
     }
+    None
+}
+
+fn extract_requested_gt_cap(lower: &str, requested: u64) -> Option<u64> {
+    let valid = |n: u64| n >= MIN_LEARNED_OUTPUT_TOKENS && n < requested;
+    let mut search = lower;
+    while let Some(pos) = search.find('>') {
+        let before = &search[..pos];
+        let after = &search[pos + 1..];
+        if !after.starts_with('=')
+            && let Some(lhs) = parse_trailing_u64(before)
+            && lhs >= requested
+            && let Some(hi) = parse_first_u64(after)
+            && valid(hi)
+        {
+            return Some(hi);
+        }
+        search = after;
+    }
+    None
+}
+
+fn is_lower_bound_error(lower: &str) -> bool {
+    let has_lower_phrase = [
+        "greater than",
+        "at least",
+        "minimum",
+        "too small",
+        "too low",
+        "below minimum",
+        "must be >",
+        "should be >",
+        "needs to be >",
+        "has to be >",
+        "must be >=",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if has_lower_phrase {
+        return true;
+    }
+    let mut search = lower;
+    while let Some(pos) = search.find('>') {
+        let before = search[..pos].trim_end();
+        let after = &search[pos + 1..];
+        let has_lhs_num = before
+            .bytes()
+            .next_back()
+            .is_some_and(|b| b.is_ascii_digit());
+        if !has_lhs_num || after.starts_with('=') {
+            return true;
+        }
+        search = after;
+    }
+    false
+}
+
+fn extract_upper_bound(lower: &str, requested: u64) -> Option<u64> {
+    if let Some(hi) = extract_bracket_upper_bound(lower, requested) {
+        return Some(hi);
+    }
+    if is_lower_bound_error(lower) {
+        return None;
+    }
+    if let Some(hi) = extract_requested_gt_cap(lower, requested) {
+        return Some(hi);
+    }
+    let valid = |n: u64| n >= MIN_LEARNED_OUTPUT_TOKENS && n < requested;
     const MARKERS: &[&str] = &[
         "<=",
-        ">",
         "at most ",
         "maximum of ",
         "maximum: ",
@@ -417,13 +499,18 @@ pub fn parse_max_tokens_rejection(error_body: &[u8], requested: u64) -> Option<u
         "at most",
         "must be <=",
         "<=",
-        "> ",
         "limit",
         "invalid",
     ]
     .iter()
     .any(|k| lower.contains(k));
     if !mentions_field || !mentions_violation {
+        return None;
+    }
+    if let Some(hi) = extract_bracket_upper_bound(&lower, requested) {
+        return Some(hi);
+    }
+    if is_lower_bound_error(&lower) {
         return None;
     }
     if let Some(cap) = extract_upper_bound(&lower, requested) {
@@ -513,5 +600,88 @@ impl GatewayClient {
             return Ok(SseAttempt::RetryNextAttempt);
         }
         Err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+
+    use super::{
+        adapt_max_tokens_on_400, default_max_output_tokens_for_model, parse_max_tokens_rejection,
+        resolve_max_output_tokens,
+    };
+
+    #[test]
+    fn parse_max_tokens_rejection_never_treats_lower_bounds_as_upper_caps() {
+        let lower_bound_errors: &[&[u8]] = &[
+            br#"max_tokens must be > 1024"#,
+            br#"max_tokens must be > 256"#,
+            br#"invalid max_tokens: must be > 1024"#,
+            br#"max_tokens must be >= 1024"#,
+            br#"invalid max_tokens: must be greater than 1024"#,
+            br#"max_tokens must be greater than thinking.budget_tokens (2048)"#,
+            br#"invalid max_tokens: must be at least 1024"#,
+            br#"max_tokens: invalid limit of at least 1024"#,
+            br#"invalid max_tokens: minimum is 1024"#,
+            br#"max_tokens minimum of 1024"#,
+            br#"max_tokens must be greater than limit of 1024"#,
+            br#"max_tokens is too small; minimum 2048"#,
+        ];
+        for body in lower_bound_errors {
+            assert_eq!(
+                parse_max_tokens_rejection(body, 65_536),
+                None,
+                "body={}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_max_tokens_rejection_preserves_valid_upper_bounds() {
+        assert_eq!(
+            parse_max_tokens_rejection(
+                br#"max_tokens: 65536 > 8192, which is the maximum allowed"#,
+                65_536
+            ),
+            Some(8_192)
+        );
+        assert_eq!(
+            parse_max_tokens_rejection(
+                br#"valid range of max_tokens is [1, 8192] (minimum 1, maximum 8192)"#,
+                65_536
+            ),
+            Some(8_192)
+        );
+        assert_eq!(
+            parse_max_tokens_rejection(br#"max_tokens must be <= 4096"#, 16_384),
+            Some(4_096)
+        );
+        assert_eq!(
+            parse_max_tokens_rejection(br#"maxOutputTokens exceeds limit of 8192"#, 65_536),
+            Some(8_192)
+        );
+    }
+
+    #[test]
+    fn adapt_max_tokens_on_400_does_not_poison_learned_limits_on_lower_bound_error() {
+        let endpoint = "https://lower-bound-poison-regression.invalid/v1";
+        let model = "lower-bound-model";
+        let mut retries = 0usize;
+        let res = adapt_max_tokens_on_400(
+            endpoint,
+            model,
+            StatusCode::BAD_REQUEST,
+            br#"{"error":{"message":"invalid max_tokens: must be > 1024"}}"#,
+            8_192,
+            &mut retries,
+        );
+        assert_eq!(res, None);
+        assert_eq!(retries, 0);
+        assert_eq!(
+            resolve_max_output_tokens(endpoint, model, None),
+            default_max_output_tokens_for_model(model)
+        );
     }
 }

@@ -592,7 +592,9 @@
       if (normalized === "geek_tui") {
         closeSettingsPopover();
         if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+        if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(false);
       }
+      if (typeof UI.syncTerminalPolling === "function") UI.syncTerminalPolling();
       syncWelcomeVisibility();
     };
     const routeFocus = () => {

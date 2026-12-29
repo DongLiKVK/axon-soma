@@ -1401,7 +1401,7 @@ html[data-native-window="true"][data-mode="studio"] .workbench:not(:has(> .compa
   padding-right: calc(var(--win-controls-w) + 12px);
 }
 
-html[data-native-window="true"][data-mode="studio"] .workbench:not(:has(> .companion-sidebar:not(.is-collapsed))) > .right-drawer:not(.is-collapsed):not(.is-modal-sheet) > .drawer-header {
+html[data-native-window="true"][data-mode="studio"] #workbench:not(:has(> .companion-sidebar:not(.is-collapsed))) > .right-drawer:not(.is-collapsed):not(.is-modal-sheet) > .drawer-header {
   padding-right: calc(var(--win-controls-w) + 10px);
 }
 

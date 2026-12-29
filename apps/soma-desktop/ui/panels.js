@@ -20,10 +20,13 @@
 
   function ensureControlBackdrop() {
     let backdrop = $("control-drawer-backdrop");
-    if (backdrop) return backdrop;
+    if (backdrop) {
+      backdrop.classList.add("studio-only");
+      return backdrop;
+    }
     backdrop = el("div", {
       id: "control-drawer-backdrop",
-      className: "control-drawer-backdrop is-hidden",
+      className: "control-drawer-backdrop studio-only is-hidden",
       "aria-hidden": "true",
     });
     backdrop.addEventListener("click", () => {
@@ -35,13 +38,16 @@
   }
 
   function setBackdropVisible(visible) {
-    const backdrop = visible ? ensureControlBackdrop() : $("control-drawer-backdrop");
+    const show = Boolean(visible && state.viewMode !== "geek_tui");
+    const backdrop = show ? ensureControlBackdrop() : $("control-drawer-backdrop");
     if (!backdrop) return;
-    backdrop.classList.toggle("is-hidden", !visible);
-    backdrop.setAttribute("aria-hidden", String(!visible));
+    backdrop.classList.add("studio-only");
+    backdrop.classList.toggle("is-hidden", !show);
+    backdrop.setAttribute("aria-hidden", String(!show));
   }
 
   function isControlModalOpen() {
+    if (state.viewMode === "geek_tui") return false;
     const drawer = $("right-drawer");
     return Boolean(
       drawer &&
@@ -92,7 +98,14 @@
     if (wb) {
       wb.setAttribute("data-stage-view", isControl ? "chat" : "panel");
     }
-    setBackdropVisible(Boolean(drawer && !drawer.classList.contains("is-collapsed") && isControl));
+    setBackdropVisible(
+      Boolean(
+        state.viewMode !== "geek_tui" &&
+          drawer &&
+          !drawer.classList.contains("is-collapsed") &&
+          isControl
+      )
+    );
 
     document.querySelectorAll("[data-drawer-tab]").forEach((b) =>
       b.classList.toggle("is-active", b.dataset.drawerTab === paneView)
@@ -129,6 +142,14 @@
       return;
     }
     if (open) {
+      if (state.viewMode === "geek_tui") {
+        if (typeof UI.switchViewModeRemote === "function") {
+          Promise.resolve(UI.switchViewModeRemote("studio")).then(() => {
+            if (state.viewMode === "studio") setInspectorOpen(true, tabName);
+          });
+        }
+        return;
+      }
       const target =
         tabName ||
         (state.lastDrawerView && (PANEL_LABELS[state.lastDrawerView] || CONTROL_TABS.has(state.lastDrawerView))

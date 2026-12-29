@@ -513,7 +513,12 @@ pub async fn route_bridge_request(
             json_response(StatusCode::OK, &bridge.list_attachments())
         }
         (Method::POST, ["v1", "attachments"]) => {
-            match read_json::<crate::UploadAttachmentRequest>(req).await {
+            match read_json_with_limit::<crate::UploadAttachmentRequest>(
+                req,
+                MAX_ATTACHMENT_BODY_BYTES,
+            )
+            .await
+            {
                 Ok(body) => match bridge.upload_attachment(body) {
                     Ok(meta) => json_response(StatusCode::CREATED, &meta),
                     Err(err) => error_response(err),
@@ -930,15 +935,77 @@ pub(super) fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-pub(super) async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {
-    let bytes = req
-        .into_body()
-        .collect()
+/// Default maximum JSON request body size for bridge routes (16 MiB),
+/// matching `apps/soma-desktop/src/security.rs::DEFAULT_MAX_BODY_BYTES`.
+pub(super) const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum request body size for `POST /v1/attachments` (32 MiB),
+/// matching `apps/soma-desktop/src/security.rs::ATTACHMENT_MAX_BODY_BYTES`.
+const MAX_ATTACHMENT_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+const BODY_TOO_LARGE_PREFIX: &str = "request body exceeds limit of ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReadBodyError {
+    TooLarge(usize),
+    Read(String),
+}
+
+impl ReadBodyError {
+    pub(super) const fn status_code(&self) -> StatusCode {
+        match self {
+            Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Read(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    pub(super) fn into_soma_error(self) -> SomaError {
+        match self {
+            Self::TooLarge(max_bytes) => {
+                SomaError::InvalidRequest(format!("{BODY_TOO_LARGE_PREFIX}{max_bytes} bytes"))
+            }
+            Self::Read(msg) => SomaError::InvalidRequest(format!("failed reading body: {msg}")),
+        }
+    }
+}
+
+pub(super) async fn read_body_with_limit<B>(
+    mut body: B,
+    max_bytes: usize,
+) -> Result<Bytes, ReadBodyError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    if body.size_hint().lower() > max_bytes as u64 {
+        return Err(ReadBodyError::TooLarge(max_bytes));
+    }
+    let mut buf = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|err| ReadBodyError::Read(err.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if data.len() > max_bytes.saturating_sub(buf.len()) {
+                return Err(ReadBodyError::TooLarge(max_bytes));
+            }
+            buf.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(buf))
+}
+
+async fn read_json_with_limit<T: DeserializeOwned>(
+    req: Request<Incoming>,
+    max_bytes: usize,
+) -> Result<T, SomaError> {
+    let bytes = read_body_with_limit(req.into_body(), max_bytes)
         .await
-        .map_err(|err| SomaError::InvalidRequest(format!("failed reading body: {err}")))?
-        .to_bytes();
+        .map_err(ReadBodyError::into_soma_error)?;
     serde_json::from_slice(&bytes)
         .map_err(|err| SomaError::InvalidRequest(format!("invalid JSON body: {err}")))
+}
+
+pub(super) async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {
+    read_json_with_limit(req, MAX_JSON_BODY_BYTES).await
 }
 
 pub(super) fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response<BridgeBody> {
@@ -955,6 +1022,9 @@ pub(super) fn error_response(err: SomaError) -> Response<BridgeBody> {
         SomaError::SessionNotFound(_) => StatusCode::NOT_FOUND,
         SomaError::SessionAlreadyExists(_) => StatusCode::CONFLICT,
         SomaError::NonLoopbackBindForbidden(_) => StatusCode::FORBIDDEN,
+        SomaError::InvalidRequest(msg) if msg.starts_with(BODY_TOO_LARGE_PREFIX) => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
         SomaError::InvalidRequest(_)
         | SomaError::Protocol(_)
         | SomaError::Memory(_)
@@ -969,4 +1039,72 @@ pub(super) fn error_response(err: SomaError) -> Response<BridgeBody> {
             "error": err.to_string(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use hyper::body::SizeHint;
+
+    use super::*;
+
+    struct ChunkedTestBody {
+        chunks: VecDeque<Bytes>,
+        declared_lower: u64,
+    }
+
+    impl Body for ChunkedTestBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(
+                self.get_mut()
+                    .chunks
+                    .pop_front()
+                    .map(|b| Ok(Frame::data(b))),
+            )
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let mut hint = SizeHint::new();
+            hint.set_lower(self.declared_lower);
+            hint
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_with_limit_enforces_streaming_cap_and_returns_413() {
+        let exact = ChunkedTestBody {
+            chunks: VecDeque::from([Bytes::from_static(b"abcd"), Bytes::from_static(b"ef")]),
+            declared_lower: 0,
+        };
+        assert_eq!(
+            read_body_with_limit(exact, 6).await.unwrap(),
+            Bytes::from_static(b"abcdef")
+        );
+
+        let chunked_over = ChunkedTestBody {
+            chunks: VecDeque::from([Bytes::from_static(b"abcd"), Bytes::from_static(b"efg")]),
+            declared_lower: 0,
+        };
+        let err = read_body_with_limit(chunked_over, 6).await.unwrap_err();
+        assert_eq!(err, ReadBodyError::TooLarge(6));
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        let resp = error_response(err.into_soma_error());
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let hint_over = ChunkedTestBody {
+            chunks: VecDeque::new(),
+            declared_lower: 10,
+        };
+        assert_eq!(
+            read_body_with_limit(hint_over, 6).await.unwrap_err(),
+            ReadBodyError::TooLarge(6)
+        );
+    }
 }

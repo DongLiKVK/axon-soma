@@ -297,6 +297,10 @@ pub async fn start_desktop_server(
     Ok(DesktopServerHandle::new(addr, auth_token, lifecycle, task))
 }
 
+fn is_canonical_request_path(path: &str) -> bool {
+    path.starts_with('/') && !path.contains("//")
+}
+
 async fn route_desktop_request(
     state: Arc<DesktopState>,
     req: Request<Incoming>,
@@ -307,6 +311,11 @@ async fn route_desktop_request(
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if !is_canonical_request_path(&path) {
+        return error_response(DesktopError::InvalidRequest(
+            "non-canonical request path".to_string(),
+        ));
+    }
     let max_body = max_body_bytes_for_path(&path);
     if req.body().size_hint().lower() > max_body as u64 {
         return error_response(DesktopError::PayloadTooLarge(format!(
@@ -468,4 +477,176 @@ fn security_error_response(rej: SecurityRejection) -> Response<DesktopBody> {
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::security::TOKEN_HEADER_NAME;
+    use crate::{DEFAULT_MAX_BODY_BYTES, OpenTuiResponse, WINDOW_EVENT_MAX_BODY_BYTES};
+
+    #[derive(Debug)]
+    struct NoopSpawner;
+
+    impl TuiSpawner for NoopSpawner {
+        fn spawn_tui(
+            &self,
+            _bridge_url: &str,
+            _session_id: &str,
+        ) -> Result<OpenTuiResponse, DesktopError> {
+            Err(DesktopError::Launcher("noop".to_string()))
+        }
+
+        fn tui_binary_detected(&self) -> bool {
+            false
+        }
+    }
+
+    async fn send_raw_http(addr: SocketAddr, raw: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect server");
+        stream.write_all(raw.as_bytes()).await.expect("write req");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read resp");
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status_line = text.lines().next().unwrap_or("");
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, text)
+    }
+
+    #[tokio::test]
+    async fn non_canonical_slash_paths_cannot_bypass_security_or_reach_backend() {
+        let backend_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dummy backend");
+        let backend_addr = backend_listener.local_addr().expect("backend addr");
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&backend_hits);
+        let backend_task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = backend_listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind desktop server");
+        let addr = listener.local_addr().expect("desktop addr");
+        let security = DesktopSecurity::new(addr.port(), true);
+        let token = security.auth_token().to_string();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = Arc::new(DesktopState {
+            backend: DesktopBackend::Attached {
+                bridge_url: url::Url::parse(&format!("http://{backend_addr}"))
+                    .expect("backend url"),
+            },
+            spawner: Arc::new(NoopSpawner),
+            self_url: format!("http://{addr}"),
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+            vault_path: tmp.path().join("vault.json"),
+            lifecycle: Arc::new(WindowLifecycle::default()),
+            security,
+        });
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let req_state = Arc::clone(&conn_state);
+                        async move { Ok::<_, Infallible>(route_desktop_request(req_state, req).await) }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let over_default = DEFAULT_MAX_BODY_BYTES + 1;
+        let over_window = WINDOW_EVENT_MAX_BODY_BYTES + 1;
+        for path in ["//v1/sessions", "///v1/gateway", "//desktop/meta"] {
+            let (code, body) = send_raw_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                ),
+            )
+            .await;
+            assert_eq!(code, 401, "expected 401 for unauth {path}: {body}");
+
+            let (code, body) = send_raw_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                ),
+            )
+            .await;
+            assert_eq!(code, 403, "expected 403 for bad origin {path}: {body}");
+
+            let (code, body) = send_raw_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                ),
+            )
+            .await;
+            assert_eq!(code, 403, "expected 403 for bad fetch-site {path}: {body}");
+
+            let (code, body) = send_raw_http(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nContent-Length: {over_default}\r\nConnection: close\r\n\r\n",
+                    addr.port()
+                ),
+            )
+            .await;
+            assert_eq!(code, 413, "expected 413 for oversized {path}: {body}");
+
+            let (code, body) = send_raw_http(
+                addr,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n",
+                    addr.port(),
+                    addr.port()
+                ),
+            )
+            .await;
+            assert_eq!(code, 400, "expected 400 for non-canonical {path}: {body}");
+        }
+
+        let (code, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST //desktop/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nContent-Length: {over_window}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert_eq!(code, 413, "expected 413 for //desktop/heartbeat: {body}");
+
+        let (code, body) = send_raw_http(
+            addr,
+            &format!(
+                "GET /v1//sessions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER_NAME}: {token}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400, "expected 400 for /v1//sessions: {body}");
+
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+        server_task.abort();
+        backend_task.abort();
+    }
 }

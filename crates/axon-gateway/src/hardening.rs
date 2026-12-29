@@ -23,12 +23,17 @@ pub(crate) fn validate_inline_image_attachments(plan: &PromptPlan) -> Result<(),
         .chain(plan.dynamic_suffix_segments.iter())
     {
         for att in &seg.attachments {
-            let is_data_uri = att.uri.len() >= 5 && att.uri[..5].eq_ignore_ascii_case("data:");
+            let is_data_uri = att
+                .uri
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"));
             if !is_data_uri {
                 continue;
             }
-            let is_data_image =
-                att.uri.len() >= 11 && att.uri[..11].eq_ignore_ascii_case("data:image/");
+            let is_data_image = att
+                .uri
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:image/"));
             if !att.is_image() && !is_data_image {
                 continue;
             }
@@ -53,7 +58,9 @@ fn is_oversized_inline_image(uri: &str) -> bool {
     let Some(comma_idx) = uri.find(',') else {
         return false;
     };
-    let meta = &uri[5..comma_idx];
+    let Some(meta) = uri.get(5..comma_idx) else {
+        return false;
+    };
     let Some(mime) = meta.strip_suffix(";base64") else {
         return false;
     };
@@ -395,5 +402,74 @@ pub(crate) fn merge_stream_tool_name(current: &mut String, incoming: &str) {
         *current = incoming.to_string();
     } else if cur != inc && !cur.starts_with(&inc) {
         current.push_str(incoming);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axon_protocol::{
+        AttachmentRef, CanonicalSegment, PromptPlan, SegmentKind, SessionMode, TrustTier,
+    };
+    use uuid::Uuid;
+
+    use super::validate_inline_image_attachments;
+
+    fn plan_with_uri(media_type: &str, uri: &str) -> PromptPlan {
+        PromptPlan {
+            plan_id: Uuid::new_v4(),
+            session_id: "sess-utf8".to_string(),
+            session_mode: SessionMode::ColdStart,
+            model_id: "m".to_string(),
+            provider_id: "p".to_string(),
+            stable_prefix_segments: vec![CanonicalSegment::new(
+                "s1",
+                SegmentKind::UserMessage,
+                TrustTier::User,
+                false,
+                "hi",
+                vec![AttachmentRef {
+                    id: "att-1".to_string(),
+                    media_type: media_type.to_string(),
+                    sha256: "0".repeat(64),
+                    byte_len: 1,
+                    uri: uri.to_string(),
+                    trust_tier: TrustTier::User,
+                    label: None,
+                }],
+            )],
+            dynamic_suffix_segments: vec![],
+            active_tools: vec![],
+            prefix_bytes: 2,
+            prefix_sha256: "0".repeat(64),
+            plan_fingerprint: "0".repeat(64),
+            compile_duration_us: 0,
+            reused_from_plan_id: None,
+        }
+    }
+
+    #[test]
+    fn validate_inline_image_handles_multibyte_utf8_uris_without_panic() {
+        for uri in [
+            "abc\u{4E2D}",
+            "ab\u{4E2D}c",
+            "data:abc\u{4E2D}",
+            "data:abcd\u{4E2D}",
+            "DATA:abcd\u{4E2D}",
+            "\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}",
+        ] {
+            let plan = plan_with_uri("text/plain", uri);
+            assert!(
+                validate_inline_image_attachments(&plan).is_ok(),
+                "uri={uri:?}"
+            );
+        }
+
+        // Non-ASCII data: URI marked as image/* must fail cleanly without panicking.
+        let img_plan = plan_with_uri("image/png", "data:abcd\u{4E2D}");
+        assert!(validate_inline_image_attachments(&img_plan).is_err());
+
+        // Uppercase DATA: prefix with comma must not panic in oversize check either.
+        let upper_img = plan_with_uri("image/png", "DATA:image/png;base64,!!!");
+        assert!(validate_inline_image_attachments(&upper_img).is_err());
     }
 }

@@ -512,6 +512,25 @@
     }
   }
 
+  function isTerminalVisibleForPolling() {
+    if (document.hidden) return false;
+    if (state.viewMode !== "studio") return false;
+    if (typeof UI.isCompanionOpen === "function") {
+      if (!UI.isCompanionOpen()) return false;
+    } else {
+      const side = $("companion-sidebar");
+      if (!side || side.classList.contains("is-collapsed")) return false;
+    }
+    if (typeof UI.isCompanionTabVisible === "function") {
+      return Boolean(UI.isCompanionTabVisible("terminal"));
+    }
+    const pane = $("companion-pane-terminal");
+    return Boolean(
+      pane &&
+        (pane.classList.contains("is-active") || pane.classList.contains("is-secondary-active"))
+    );
+  }
+
   function mountInteractiveTerminal(opts) {
     const options = opts || {};
     const outputEl = options.outputEl || $("companion-terminal-output");
@@ -526,6 +545,7 @@
 
     let interactiveAvailable = hasInteractiveApi();
     let terminalStarted = false;
+    let terminalExited = false;
     let pollTimer = null;
     let pollInFlight = false;
     let pollOffset = 0;
@@ -545,6 +565,13 @@
       }
     }
 
+    function shouldPoll() {
+      if (destroyed) return false;
+      if (!interactiveAvailable || !terminalStarted || terminalExited) return false;
+      if (!state.activeSessionId) return false;
+      return isTerminalVisibleForPolling();
+    }
+
     function syncSessionState() {
       const curSid = state.activeSessionId || null;
       if (curSid !== polledSessionId) {
@@ -553,6 +580,7 @@
         pollAnsiState = createAnsiStreamState();
         interactiveAvailable = hasInteractiveApi();
         terminalStarted = false;
+        terminalExited = false;
         lastCols = 0;
         lastRows = 0;
         stopPolling();
@@ -574,7 +602,11 @@
     async function pollOnce() {
       if (destroyed) return;
       syncSessionState();
-      if (!interactiveAvailable || pollInFlight || !state.activeSessionId) return;
+      if (!shouldPoll()) {
+        stopPolling();
+        return;
+      }
+      if (pollInFlight) return;
       const reqSid = state.activeSessionId;
       pollInFlight = true;
       try {
@@ -591,6 +623,7 @@
           appendEntry("", chunk.data, null, outputEl, pollAnsiState);
         }
         if (chunk.exited) {
+          terminalExited = true;
           stopPolling();
           const codeLabel =
             chunk.exit_code !== null && chunk.exit_code !== undefined
@@ -610,10 +643,26 @@
     }
 
     function ensurePolling() {
-      if (!interactiveAvailable || pollTimer !== null || destroyed) return;
+      if (!shouldPoll() || pollTimer !== null) return;
       pollTimer = setInterval(() => {
         void pollOnce();
       }, pollIntervalMs);
+    }
+
+    function syncPolling() {
+      if (destroyed) {
+        stopPolling();
+        return;
+      }
+      syncSessionState();
+      if (!shouldPoll()) {
+        stopPolling();
+        return;
+      }
+      if (pollTimer === null) {
+        ensurePolling();
+        void pollOnce();
+      }
     }
 
     async function resize(cols, rows) {
@@ -670,6 +719,7 @@
             await API.terminalWrite(reqSid, { data: `${command}\n` });
             if (destroyed || state.activeSessionId !== reqSid) return;
             terminalStarted = true;
+            terminalExited = false;
             ensurePolling();
             await pollOnce();
             return;
@@ -747,9 +797,16 @@
       sendCommand,
       clear,
       resize,
+      syncPolling,
       destroy,
       isInteractive: () => interactiveAvailable,
     };
+  }
+
+  function syncTerminalPolling() {
+    if (activeInteractiveController && typeof activeInteractiveController.syncPolling === "function") {
+      activeInteractiveController.syncPolling();
+    }
   }
 
   async function runTerminalCommand(rawCmd) {
@@ -772,6 +829,14 @@
       activeInteractiveController.destroy();
     }
     activeInteractiveController = mountInteractiveTerminal();
+
+    document.addEventListener(
+      "visibilitychange",
+      () => {
+        syncTerminalPolling();
+      },
+      { signal }
+    );
 
     const form = $("companion-terminal-form");
     const input = $("companion-terminal-input");
@@ -841,6 +906,7 @@
   Object.assign(UI, {
     renderAnsiRuns,
     mountInteractiveTerminal,
+    syncTerminalPolling,
     refreshCompanionTerminal,
     appendTerminalStreamChunk,
     appendTerminalResult,

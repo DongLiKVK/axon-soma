@@ -1,6 +1,7 @@
 //! Native Rust WebView2 / WKWebView desktop shell built on `tao` + `wry`.
 
 use std::path::Path;
+#[cfg(any(windows, target_os = "macos"))]
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -224,38 +225,59 @@ fn should_open_externally(base_url: &Url, target: &str) -> bool {
     parsed.origin() != base_url.origin()
 }
 
-fn open_external_url(raw_url: &str) {
-    let Ok(parsed) = Url::parse(raw_url.trim()) else {
-        return;
-    };
+fn validate_external_url(raw_url: &str) -> Option<String> {
+    if raw_url.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return;
+        return None;
     }
     let normalized = parsed.as_str();
-    const FORBIDDEN: &[char] = &['&', '|', '<', '>', '^', '%', '"', ';', '`', '\r', '\n'];
-    if normalized.chars().any(|ch| FORBIDDEN.contains(&ch)) {
-        return;
+    if normalized.chars().any(char::is_control) {
+        return None;
     }
+    Some(normalized.to_string())
+}
+
+fn open_external_url(raw_url: &str) {
+    let Some(normalized) = validate_external_url(raw_url) else {
+        return;
+    };
     #[cfg(windows)]
-    let mut cmd = {
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = Command::new("rundll32.exe");
-        c.args(["url.dll,FileProtocolHandler", normalized])
-            .creation_flags(CREATE_NO_WINDOW);
-        c
-    };
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", normalized.as_str()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(normalized);
-        c
-    };
-    let _ = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    {
+        if let Ok(mut child) = Command::new("open")
+            .arg(normalized.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = normalized;
+    }
 }
 
 /// Runs the native `tao` + `wry` desktop window on the calling (main) thread until closed.
@@ -507,6 +529,30 @@ mod tests {
         assert_eq!(def_bg, DARK_BG);
         assert_eq!(def_tao, TaoTheme::Dark);
         assert!(matches!(def_wry, WryTheme::Dark));
+    }
+
+    #[test]
+    fn external_url_validation_allows_query_and_percent_encoding() {
+        assert_eq!(
+            validate_external_url("https://example.com/search?a=1&b=2&lang=zh").as_deref(),
+            Some("https://example.com/search?a=1&b=2&lang=zh")
+        );
+        assert_eq!(
+            validate_external_url("https://example.com/docs/%E4%B8%AD%E6%96%87?q=hello%20world")
+                .as_deref(),
+            Some("https://example.com/docs/%E4%B8%AD%E6%96%87?q=hello%20world")
+        );
+        assert_eq!(
+            validate_external_url("http://127.0.0.1:9999/a;b=1?x=1&y=2%203").as_deref(),
+            Some("http://127.0.0.1:9999/a;b=1?x=1&y=2%203")
+        );
+        assert_eq!(validate_external_url("https://example.com/\r\nbad"), None);
+        assert_eq!(validate_external_url("https://example.com/\0bad"), None);
+        assert_eq!(validate_external_url("https://example.com/ok\n"), None);
+        assert_eq!(validate_external_url("https://example.com/a\tb"), None);
+        assert_eq!(validate_external_url("javascript:alert(1)"), None);
+        assert_eq!(validate_external_url("file:///C:/Windows/win.ini"), None);
+        assert_eq!(validate_external_url("   "), None);
     }
 
     #[test]

@@ -92,6 +92,13 @@ html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
   animation: soma-modal-in 150ms var(--ease-out-expo);
 }
 
+html[data-native-window="true"][data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
+  --modal-sheet-h: min(84vh, 780px, calc(100dvh - 76px));
+  top: max(50%, calc(64px + var(--modal-sheet-h) / 2));
+  height: var(--modal-sheet-h);
+  max-height: calc(100dvh - 76px);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
     animation: none;
@@ -135,6 +142,12 @@ html[data-mode="studio"] .right-drawer.is-modal-sheet :is(
   html[data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
     width: calc(100vw - 20px);
     height: calc(100dvh - 24px);
+  }
+  html[data-native-window="true"][data-mode="studio"] .right-drawer.is-modal-sheet:not(.is-collapsed) {
+    --modal-sheet-h: calc(100dvh - 76px);
+    top: calc(64px + var(--modal-sheet-h) / 2);
+    height: var(--modal-sheet-h);
+    max-height: calc(100dvh - 76px);
   }
   html[data-mode="studio"] .right-drawer.is-modal-sheet .drawer-pane.is-active {
     grid-template-columns: minmax(0, 1fr);

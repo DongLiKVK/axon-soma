@@ -21,7 +21,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::header::CONTENT_TYPE;
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -32,6 +31,8 @@ use crate::synoe_phase1_orchestrator::{
     ConfirmRecoveryRequest, Phase1Error, SynoePhase1Orchestrator, TaskControlRequest,
 };
 use crate::{BridgeBody, SessionBridge, SomaError};
+
+const MAX_PHASE1_BODY_BYTES: usize = 1024 * 1024;
 
 static ORCHESTRATORS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<SynoePhase1Orchestrator>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -72,7 +73,7 @@ pub(crate) async fn try_route(
         (&Method::POST, ["v1", "synoe", "tasks", task_id, "control"]) => {
             let body = match read_json::<TaskControlRequest>(req).await {
                 Ok(v) => v,
-                Err(err) => return Some(error_response(StatusCode::BAD_REQUEST, &err.to_string())),
+                Err((status, msg)) => return Some(error_response(status, &msg)),
             };
             let orch = orchestrator_for(bridge);
             match orch.control_task(task_id, body, now_ms()) {
@@ -83,7 +84,7 @@ pub(crate) async fn try_route(
         (&Method::POST, ["v1", "synoe", "recovery", "confirm"]) => {
             let body = match read_json::<ConfirmRecoveryRequest>(req).await {
                 Ok(v) => v,
-                Err(err) => return Some(error_response(StatusCode::BAD_REQUEST, &err.to_string())),
+                Err((status, msg)) => return Some(error_response(status, &msg)),
             };
             let orch = orchestrator_for(bridge);
             match orch.confirm_recovery(body, now_ms()) {
@@ -142,18 +143,37 @@ fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<BridgeB
         .expect("static response builder")
 }
 
-async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, SomaError> {
-    let bytes = req
-        .into_body()
-        .collect()
+async fn read_json<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, (StatusCode, String)> {
+    let bytes = crate::server::read_body_with_limit(req.into_body(), MAX_PHASE1_BODY_BYTES)
         .await
-        .map_err(|e| SomaError::Io(e.to_string()))?
-        .to_bytes();
-    serde_json::from_slice(&bytes).map_err(|e| SomaError::InvalidRequest(e.to_string()))
+        .map_err(|err| (err.status_code(), err.into_soma_error().to_string()))?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            SomaError::InvalidRequest(e.to_string()).to_string(),
+        )
+    })
 }
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn phase1_body_cap_rejects_oversized_payload_with_413() {
+        let oversized =
+            http_body_util::Full::new(Bytes::from(vec![b'x'; MAX_PHASE1_BODY_BYTES + 1]));
+        let err = crate::server::read_body_with_limit(oversized, MAX_PHASE1_BODY_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::PAYLOAD_TOO_LARGE);
+        let resp = error_response(err.status_code(), &err.into_soma_error().to_string());
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

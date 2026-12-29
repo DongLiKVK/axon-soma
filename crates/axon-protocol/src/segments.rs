@@ -117,7 +117,10 @@ impl fmt::Debug for AttachmentRef {
 }
 
 fn redact_data_uri(uri: &str) -> std::borrow::Cow<'_, str> {
-    if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:") {
+    if uri
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         if let Some(comma_idx) = uri.find(',') {
             std::borrow::Cow::Owned(format!("{},[REDACTED]", &uri[..comma_idx]))
         } else {
@@ -240,5 +243,39 @@ impl CanonicalSegment {
         self.tool_call_id = Some(call_id.into());
         self.tool_name = Some(tool_name.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AttachmentRef, TrustTier, redact_data_uri};
+
+    #[test]
+    fn redact_data_uri_handles_multibyte_utf8_without_panic() {
+        for (uri, expected) in [
+            ("abc\u{4E2D}", "abc\u{4E2D}"),
+            ("ab\u{4E2D}c", "ab\u{4E2D}c"),
+            ("data:abc\u{4E2D}", "data:[REDACTED]"),
+            ("data:abcd\u{4E2D}", "data:[REDACTED]"),
+            ("DATA:abcd\u{4E2D}", "data:[REDACTED]"),
+            ("data:abc\u{4E2D},secret", "data:abc\u{4E2D},[REDACTED]"),
+            (
+                "\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}",
+                "\u{4E2D}\u{4E2D}\u{4E2D}\u{4E2D}",
+            ),
+        ] {
+            assert_eq!(redact_data_uri(uri).as_ref(), expected, "uri={uri:?}");
+            let att = AttachmentRef {
+                id: "att-utf8".to_string(),
+                media_type: "text/plain".to_string(),
+                sha256: "0".repeat(64),
+                byte_len: 1,
+                uri: uri.to_string(),
+                trust_tier: TrustTier::User,
+                label: None,
+            };
+            let dbg = format!("{att:?}");
+            assert!(dbg.contains(expected), "dbg={dbg}");
+        }
     }
 }

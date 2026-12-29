@@ -194,6 +194,7 @@
   }
 
   function isCompanionOpen() {
+    if (state.viewMode === "geek_tui") return false;
     const elSide = $("companion-sidebar");
     return Boolean(elSide && !elSide.classList.contains("is-collapsed"));
   }
@@ -953,15 +954,16 @@
         }
 
         if (typeof saved.open === "boolean" && side) {
-          side.classList.toggle("is-collapsed", !saved.open);
-          side.inert = !saved.open;
-          syncToggleButtons(saved.open);
+          const nextOpen = state.viewMode !== "geek_tui" && saved.open;
+          side.classList.toggle("is-collapsed", !nextOpen);
+          side.inert = !nextOpen;
+          syncToggleButtons(nextOpen);
         }
         if (typeof saved.fullscreen === "boolean" && side) {
-          const nextFs = saved.open === false ? false : saved.fullscreen;
+          const nextFs = saved.open === false || state.viewMode === "geek_tui" ? false : saved.fullscreen;
           side.classList.toggle("is-fullscreen", nextFs);
           syncFullscreenButton(nextFs);
-        } else if (saved.open === false && side) {
+        } else if ((saved.open === false || state.viewMode === "geek_tui") && side) {
           side.classList.remove("is-fullscreen");
           syncFullscreenButton(false);
         }
