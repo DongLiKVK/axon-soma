@@ -1,4 +1,5 @@
 mod os_dialogs;
+mod system_metrics;
 mod unix_dialogs;
 #[cfg(target_os = "windows")]
 mod win_capture_cs;
@@ -8,6 +9,7 @@ mod workspace_git;
 mod workspace_tree;
 
 pub(super) use os_dialogs::{handle_capture_screenshot, handle_notify, handle_pick_folder};
+pub(super) use system_metrics::handle_system_metrics;
 pub(super) use workspace_git::handle_workspace_git_info;
 pub(super) use workspace_tree::{handle_reveal_path, handle_workspace_tree};
 

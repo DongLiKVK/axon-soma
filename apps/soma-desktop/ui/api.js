@@ -46,6 +46,7 @@
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
+    getSystemMetrics: () => requestJson("GET", "/desktop/system-metrics"),
     getUiPrefs: () => requestJson("GET", "/desktop/ui-prefs"),
     saveUiPrefs: (payload) => requestJson("POST", "/desktop/ui-prefs", payload),
     listWorkspaceFiles: (query, limit) => {

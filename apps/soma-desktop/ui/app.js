@@ -1664,6 +1664,7 @@
     if (typeof UI.initExtensionSlots === "function") UI.initExtensionSlots();
     if (typeof UI.initAutomationPanel === "function") UI.initAutomationPanel();
     if (typeof UI.initOnboarding === "function") UI.initOnboarding();
+    if (typeof UI.initSystemMetricsCard === "function") UI.initSystemMetricsCard();
     state.engineTimer = setInterval(UI.refreshEngine, 10000);
   }
 

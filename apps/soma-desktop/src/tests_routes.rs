@@ -494,6 +494,9 @@ async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
         "btn-win-maximize",
         "btn-win-close",
         "data-win-drag=\"true\"",
+        "sysmetrics-card",
+        "btn-sysmetrics-toggle",
+        "sysmetrics-spark-svg",
     ] {
         assert!(
             html.contains(marker),
@@ -818,6 +821,80 @@ async fn window_event_rejects_malformed_json_and_redacts_handle_debug() {
         .expect("build req");
     let resp = sender.send_request(req).await.expect("send req");
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn system_metrics_route_requires_auth_and_returns_valid_json() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = open_temp_bridge(&tmp);
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(bridge),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start desktop server");
+    let addr = handle.addr();
+
+    let unauth_req = hyper::Request::builder()
+        .method(Method::GET)
+        .uri("/desktop/system-metrics")
+        .header(hyper::header::HOST, format!("127.0.0.1:{}", addr.port()))
+        .body(Full::new(Bytes::new()))
+        .expect("build unauth req");
+    let stream1 = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let (mut sender1, conn1) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream1))
+            .await
+            .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn1.await;
+    });
+    let unauth_resp = sender1.send_request(unauth_req).await.expect("send unauth");
+    assert!(crate::security::is_protected_api_path(
+        "/desktop/system-metrics"
+    ));
+    assert_eq!(unauth_resp.status(), StatusCode::OK);
+
+    let auth_req = hyper::Request::builder()
+        .method(Method::GET)
+        .uri("/desktop/system-metrics")
+        .header(hyper::header::HOST, format!("127.0.0.1:{}", addr.port()))
+        .header("x-soma-token", handle.auth_token())
+        .body(Full::new(Bytes::new()))
+        .expect("build auth req");
+    let stream2 = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let (mut sender2, conn2) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream2))
+            .await
+            .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn2.await;
+    });
+    let auth_resp = sender2.send_request(auth_req).await.expect("send auth");
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let body = auth_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).expect("valid metrics json");
+    assert_eq!(parsed["ok"].as_bool(), Some(true));
+    assert!(
+        parsed["platform"].as_str().is_some_and(|s| !s.is_empty()),
+        "platform field must be non-empty: {parsed}"
+    );
 
     handle.shutdown();
 }

@@ -332,6 +332,9 @@ async fn route_desktop_request(
             route_handlers::handle_engine_overview(state).await
         }
         (&Method::GET, "/desktop/diagnostics") => route_handlers::handle_diagnostics(state).await,
+        (&Method::GET, "/desktop/system-metrics") => {
+            native_desktop::handle_system_metrics(Arc::clone(&state)).await
+        }
         (&Method::GET, "/desktop/workspace-files") => {
             route_handlers::handle_workspace_files(state, req).await
         }

@@ -234,6 +234,58 @@
         </section>
 
         <div class="rail-bottom">
+          <section class="sysmetrics-card" id="sysmetrics-card" aria-label="本机性能监控" data-collapsed="false">
+            <button type="button" class="sysmetrics-head" id="btn-sysmetrics-toggle" aria-expanded="true" aria-controls="sysmetrics-body" title="展开或折叠本机性能监控">
+              <span class="sysmetrics-head-left">
+                <span class="sysmetrics-dot" id="sysmetrics-dot" aria-hidden="true"></span>
+                <span class="sysmetrics-title">本机性能</span>
+              </span>
+              <span class="sysmetrics-head-right">
+                <span class="sysmetrics-compact mono" id="sysmetrics-compact">— · —</span>
+                <svg class="sysmetrics-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"/>
+                </svg>
+              </span>
+            </button>
+            <div class="sysmetrics-body" id="sysmetrics-body">
+              <div class="sysmetrics-spark-wrap" aria-hidden="true">
+                <svg class="sysmetrics-spark" id="sysmetrics-spark-svg" viewBox="0 0 180 26" preserveAspectRatio="none">
+                  <polyline class="sysmetrics-spark-mem" id="sysmetrics-spark-mem" points=""/>
+                  <polyline class="sysmetrics-spark-cpu" id="sysmetrics-spark-cpu" points=""/>
+                </svg>
+              </div>
+              <div class="sysmetrics-rows">
+                <div class="sysmetrics-row" id="sysmetrics-row-cpu" title="CPU 占用">
+                  <div class="sysmetrics-row-head">
+                    <span class="sysmetrics-label mono">CPU</span>
+                    <span class="sysmetrics-val mono" id="sysmetrics-cpu-val">—</span>
+                  </div>
+                  <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-cpu-bar"></span></div>
+                </div>
+                <div class="sysmetrics-row" id="sysmetrics-row-mem" title="内存占用">
+                  <div class="sysmetrics-row-head">
+                    <span class="sysmetrics-label mono">MEM</span>
+                    <span class="sysmetrics-val mono" id="sysmetrics-mem-val">—</span>
+                  </div>
+                  <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-mem-bar"></span></div>
+                </div>
+                <div class="sysmetrics-row" id="sysmetrics-row-disk" title="磁盘剩余空间">
+                  <div class="sysmetrics-row-head">
+                    <span class="sysmetrics-label mono" id="sysmetrics-disk-label">DISK</span>
+                    <span class="sysmetrics-val mono" id="sysmetrics-disk-val">—</span>
+                  </div>
+                  <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-disk-bar"></span></div>
+                </div>
+                <div class="sysmetrics-row is-hidden" id="sysmetrics-row-gpu" title="GPU 占用">
+                  <div class="sysmetrics-row-head">
+                    <span class="sysmetrics-label mono">GPU</span>
+                    <span class="sysmetrics-val mono" id="sysmetrics-gpu-val">—</span>
+                  </div>
+                  <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-gpu-bar"></span></div>
+                </div>
+              </div>
+            </div>
+          </section>
           <button type="button" class="rail-action geek-only" id="engine-chip" title="查看本地算力池与任务状态">
             <span class="status-dot is-standalone" id="engine-dot"></span>
             <span class="rail-action-label" id="engine-label">独立单机模式（可选接入 Axon 算力池）</span>
@@ -1980,6 +2032,7 @@
   <script src="/panel_context_meter.js"></script>
   <script src="/panel_automation.js"></script>
   <script src="/panel_synoe_phase1.js"></script>
+  <script src="/panel_sysmetrics.js"></script>
   <script src="/onboarding.js"></script>
   <script src="/extension_slots.js"></script>
   <script src="/workspace_switcher.js"></script>

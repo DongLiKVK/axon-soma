@@ -1408,3 +1408,208 @@ html[data-native-window="true"][data-mode="studio"] .workbench:not(:has(> .compa
 html[data-native-window="true"][data-mode="studio"] .companion-sidebar:not(.is-collapsed) > .companion-header {
   padding-right: calc(var(--win-controls-w) + 10px);
 }
+
+/* Host Machine Performance Monitor Card */
+.sysmetrics-card {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.sysmetrics-head {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.sysmetrics-head:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.sysmetrics-head-left,
+.sysmetrics-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sysmetrics-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-dim);
+  flex-shrink: 0;
+}
+
+.sysmetrics-dot.is-ok {
+  background: var(--ok);
+}
+
+.sysmetrics-dot.is-warm {
+  background: var(--warn);
+}
+
+.sysmetrics-dot.is-hot {
+  background: var(--accent);
+}
+
+.sysmetrics-title {
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+
+.sysmetrics-compact {
+  display: none;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.sysmetrics-card[data-collapsed="true"] .sysmetrics-compact {
+  display: inline;
+}
+
+.sysmetrics-chevron {
+  color: var(--ink-dim);
+  transition: transform 160ms var(--ease-out-expo);
+  flex-shrink: 0;
+}
+
+.sysmetrics-card[data-collapsed="true"] .sysmetrics-chevron {
+  transform: rotate(-90deg);
+}
+
+.sysmetrics-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 0 9px 9px;
+}
+
+.sysmetrics-card[data-collapsed="true"] .sysmetrics-body {
+  display: none;
+}
+
+.sysmetrics-spark-wrap {
+  height: 26px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-code);
+  padding: 2px 3px;
+  overflow: hidden;
+}
+
+.sysmetrics-spark {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.sysmetrics-spark-cpu {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.88;
+}
+
+.sysmetrics-spark-mem {
+  fill: none;
+  stroke: var(--ink-dim);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  opacity: 0.7;
+}
+
+.sysmetrics-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sysmetrics-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sysmetrics-row-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.sysmetrics-label {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sysmetrics-val {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sysmetrics-bar {
+  height: 2px;
+  width: 100%;
+  border-radius: 1px;
+  background: light-dark(rgba(27, 27, 31, 0.10), rgba(255, 255, 255, 0.08));
+  overflow: hidden;
+}
+
+.sysmetrics-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--ink-muted);
+  transition: width 240ms var(--ease-out-expo), background 180ms ease;
+}
+
+.sysmetrics-bar-fill.is-warm {
+  background: var(--warn);
+}
+
+.sysmetrics-bar-fill.is-hot {
+  background: var(--accent);
+}
+
+html[data-mode="geek_tui"] .sysmetrics-card {
+  background: #121216;
+  border-color: var(--border);
+}
+
+html[data-mode="geek_tui"] .sysmetrics-bar-fill:not(.is-warm):not(.is-hot) {
+  background: #c8c8d2;
+}
