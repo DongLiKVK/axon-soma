@@ -1,0 +1,23 @@
+{
+  "expected_outcome": "invalid_receipt_payload",
+  "current_generation": 7,
+  "now_ms": 1700000010000,
+  "envelope": {
+    "protocol_version": 1,
+    "project_id": "p1",
+    "session_id": "s1",
+    "goal_id": "g1",
+    "run_id": "r1",
+    "task_id": "t1",
+    "attempt_id": "a1",
+    "command_id": "c-rcpt-missing",
+    "generation": 7,
+    "kind": "stop_receipt",
+    "payload": {
+      "original_command_id": "c1",
+      "generation": 7,
+      "status": "egress_closed_confirmed",
+      "egress_closed": true
+    }
+  }
+}

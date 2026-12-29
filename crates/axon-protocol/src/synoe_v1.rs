@@ -1,18 +1,28 @@
-//! Synoe v1 cross-repo envelope contract, guardrails, and schema digest helpers.
+//! Synoe v1 cross-repo envelope contract, guardrails, managed dispatcher, and schema digest helpers.
 //!
 //! # Module Governance (§20.3)
-//! - **Responsibility**: Defines [`SynoeEnvelopeV1`], [`ControlledContentRef`], deterministic
-//!   payload/depth/version/generation/high-risk-field/content-ref validation,
-//!   [`CommandIdempotencyGuard`], [`GenerationGuard`], control-state transition validation,
-//!   and the canonical v1 schema SHA-256 digest.
+//! - **Responsibility**: Defines [`SynoeEnvelopeV1`], [`ControlledContentRef`],
+//!   [`SynoeMessageCategory`], [`StopReceiptPayload`], [`SynoeAuthorizationGrant`],
+//!   [`SynoeManagedDispatcher`], deterministic wire validation (version, generation, full
+//!   6,144 UTF-8 byte envelope limit at §14.6 stage entry, depth, unknown/high-risk fields,
+//!   managed `kind` classification, `schema_digest`, `contract_version`, and `content_ref`
+//!   checks), protected non-truncation preparation, [`CommandIdempotencyGuard`],
+//!   [`GenerationGuard`], control-state transition validation, and the standalone Draft 2020-12
+//!   `schema-v1.json` LF-normalized SHA-256 digest.
+//! - **Authorization boundary**: [`SynoeEnvelopeV1::from_json_checked`] and
+//!   [`SynoeEnvelopeV1::validate`] check wire legality ONLY and **NEVER** grant execution
+//!   authorization. Fixtures never grant permissions. Callers must pass an explicit
+//!   [`SynoeAuthorizationGrant`] to [`SynoeManagedDispatcher::dispatch_json`].
 //! - **Single owner**: `crates/axon-protocol` (`synoe_v1`).
 //! - **Allowed callers**: `axon-session`, `axon-gateway`, `soma-core`, `soma-desktop`, and
 //!   cross-repo contract test harnesses.
-//! - **Failure modes**: Version mismatch, non-positive or stale generation, payload exceeding
-//!   6,144 UTF-8 bytes (§14.6), JSON depth exceeding 16, non-object payload, unknown top-level
-//!   fields, forbidden high-risk fields anywhere in envelope or payload, expired/cross-project/
-//!   arbitrary-path content references (U03), illegal control-state transitions, and duplicate or
-//!   conflicting commands.
+//! - **Failure modes**: Version mismatch, incompatible semver contract version, non-positive or
+//!   stale generation, full serialized UTF-8 envelope exceeding 6,144 bytes (§14.6), JSON depth
+//!   exceeding 16, non-object payload, unknown top-level fields, unsupported message kinds,
+//!   forbidden high-risk fields anywhere in envelope or payload, schema digest mismatch,
+//!   missing/unauthorized grant or identity mismatch, expired/cross-project/arbitrary-path content
+//!   references (U03), illegal control-state transitions, protected-field truncation attempts,
+//!   and duplicate or conflicting replays.
 //! - **Recovery command**: `cargo test -p axon-protocol --locked --offline --test synoe_v1_contract`
 //! - **Tests**: `crates/axon-protocol/tests/synoe_v1_contract.rs` and
 //!   `crates/axon-protocol/fixtures/synoe_v1/*.json`.
@@ -24,12 +34,19 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::encoding::sha256_hex;
+use crate::version::ProtocolVersion;
 
 /// Integer wire protocol version required for all Synoe v1 envelopes.
 pub const SYNOE_PROTOCOL_VERSION_V1: u32 = 1;
 
-/// Maximum UTF-8 serialized payload size in bytes for v1 stage entry points (§14.6).
-pub const SYNOE_MAX_PAYLOAD_BYTES: usize = 6_144;
+/// Maximum serialized UTF-8 byte length for a full Synoe v1 wire envelope at stage entry (§14.6).
+pub const SYNOE_MAX_ENVELOPE_BYTES: usize = 6_144;
+
+/// Maximum UTF-8 serialized byte limit for Synoe v1 stage entry points (§14.6).
+///
+/// The metered object is the **full serialized UTF-8 wire envelope JSON bytes** at stage entry,
+/// aligned with §14.6 (not only the inner `payload` object).
+pub const SYNOE_MAX_PAYLOAD_BYTES: usize = SYNOE_MAX_ENVELOPE_BYTES;
 
 /// Maximum allowed JSON nesting depth for a v1 envelope (root object = depth 1).
 pub const SYNOE_MAX_JSON_DEPTH: usize = 16;
@@ -37,19 +54,19 @@ pub const SYNOE_MAX_JSON_DEPTH: usize = 16;
 /// Canonical schema identifier string for Synoe v1 envelopes.
 pub const SYNOE_V1_SCHEMA_ID: &str = "synoe.envelope.v1";
 
-/// Canonical schema descriptor hashed by [`synoe_v1_schema_digest`].
-pub const SYNOE_V1_SCHEMA_DESCRIPTOR: &str = concat!(
-    "{",
-    "\"schema_id\":\"synoe.envelope.v1\",",
-    "\"protocol_version\":1,",
-    "\"max_payload_bytes\":6144,",
-    "\"max_json_depth\":16,",
-    "\"required_fields\":[\"protocol_version\",\"project_id\",\"session_id\",\"goal_id\",\"task_id\",\"attempt_id\",\"command_id\",\"generation\",\"kind\",\"payload\"],",
-    "\"optional_fields\":[\"schema_digest\",\"contract_version\",\"policy_version\",\"emitted_at_ms\",\"content_ref\"],",
-    "\"content_ref_fields\":[\"ref_id\",\"project_id\",\"purpose\",\"sha256\",\"byte_len\",\"expires_at_ms\"],",
-    "\"high_risk_fields\":[\"bypass_budget\",\"force_paid\",\"skip_verify\",\"override_policy\",\"raw_credentials\",\"allow_untrusted_merge\",\"unsafe_exec\",\"arbitrary_file_path\"]",
-    "}"
-);
+/// Standalone JSON Schema Draft 2020-12 definition for Synoe v1 managed wire envelopes.
+pub const SYNOE_V1_SCHEMA_JSON: &str = include_str!("../fixtures/synoe_v1/schema-v1.json");
+
+/// Payload keys that MUST NEVER be trimmed or dropped to fit within [`SYNOE_MAX_ENVELOPE_BYTES`].
+pub const PROTECTED_PAYLOAD_KEYS: &[&str] = &[
+    "permissions",
+    "write_boundaries",
+    "acceptance_constraints",
+    "authorization",
+    "policy_version",
+    "required_checks",
+    "owned_files",
+];
 
 /// High-risk field names forbidden anywhere in a Synoe v1 envelope or payload.
 pub const HIGH_RISK_FIELDS: &[&str] = &[
@@ -68,6 +85,7 @@ const ALLOWED_TOP_LEVEL_FIELDS: &[&str] = &[
     "project_id",
     "session_id",
     "goal_id",
+    "run_id",
     "task_id",
     "attempt_id",
     "command_id",
@@ -81,10 +99,279 @@ const ALLOWED_TOP_LEVEL_FIELDS: &[&str] = &[
     "content_ref",
 ];
 
-/// Returns the lowercase 64-character SHA-256 hex digest of the canonical v1 schema descriptor.
+/// Returns the lowercase 64-character SHA-256 hex digest of the LF-normalized
+/// [`SYNOE_V1_SCHEMA_JSON`] bytes (invariant under Windows CRLF checkouts).
 #[must_use]
 pub fn synoe_v1_schema_digest() -> String {
-    sha256_hex(SYNOE_V1_SCHEMA_DESCRIPTOR.as_bytes())
+    let normalized = SYNOE_V1_SCHEMA_JSON.replace("\r\n", "\n");
+    sha256_hex(normalized.as_bytes())
+}
+
+/// Top-level message categories recognized in the Synoe v1 managed vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SynoeMessageCategory {
+    Stop,
+    Control,
+    Receipt,
+    Event,
+    Evidence,
+    Routing,
+    Edit,
+}
+
+/// Classifies a managed message `kind` against the governed Synoe v1 vocabulary.
+///
+/// Supported forms: `stop`, `stop_receipt`, `task_control`, `control.*`, `receipt.*`,
+/// `event.*`, `evidence.*`, `routing.*`, and `edit.*`.
+pub fn classify_managed_kind(kind: &str) -> Result<SynoeMessageCategory, SynoeV1Error> {
+    match kind {
+        "stop" => Ok(SynoeMessageCategory::Stop),
+        "stop_receipt" => Ok(SynoeMessageCategory::Receipt),
+        "task_control" => Ok(SynoeMessageCategory::Control),
+        _ => {
+            if let Some((prefix, suffix)) = kind.split_once('.')
+                && is_valid_kind_suffix(suffix)
+            {
+                return match prefix {
+                    "control" => Ok(SynoeMessageCategory::Control),
+                    "receipt" => Ok(SynoeMessageCategory::Receipt),
+                    "event" => Ok(SynoeMessageCategory::Event),
+                    "evidence" => Ok(SynoeMessageCategory::Evidence),
+                    "routing" => Ok(SynoeMessageCategory::Routing),
+                    "edit" => Ok(SynoeMessageCategory::Edit),
+                    _ => Err(SynoeV1Error::UnsupportedKind {
+                        kind: kind.to_string(),
+                    }),
+                };
+            }
+            Err(SynoeV1Error::UnsupportedKind {
+                kind: kind.to_string(),
+            })
+        }
+    }
+}
+
+/// Negotiates managed wire version (`1` exact integer equality) and semver `contract_version`.
+///
+/// Delegates semver negotiation to [`ProtocolVersion::negotiate`].
+pub fn negotiate_managed_version(
+    client_wire: u32,
+    server_wire: u32,
+    client_contract: &str,
+    server_contract: &str,
+) -> Result<ProtocolVersion, SynoeV1Error> {
+    if client_wire != SYNOE_PROTOCOL_VERSION_V1 {
+        return Err(SynoeV1Error::VersionMismatch {
+            expected: SYNOE_PROTOCOL_VERSION_V1,
+            actual: client_wire.to_string(),
+        });
+    }
+    if server_wire != SYNOE_PROTOCOL_VERSION_V1 {
+        return Err(SynoeV1Error::VersionMismatch {
+            expected: SYNOE_PROTOCOL_VERSION_V1,
+            actual: server_wire.to_string(),
+        });
+    }
+
+    let client = ProtocolVersion::parse(client_contract).map_err(|err| {
+        SynoeV1Error::ContractVersionIncompatible {
+            reason: err.to_string(),
+        }
+    })?;
+    let server = ProtocolVersion::parse(server_contract).map_err(|err| {
+        SynoeV1Error::ContractVersionIncompatible {
+            reason: err.to_string(),
+        }
+    })?;
+
+    ProtocolVersion::negotiate(client, server).map_err(|err| {
+        SynoeV1Error::ContractVersionIncompatible {
+            reason: err.to_string(),
+        }
+    })
+}
+
+/// Verification status of a stop receipt, distinguishing local acceptance from trusted
+/// executor observation of egress closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReceiptStatus {
+    /// Stop command was accepted locally without trusted executor observation of egress closure.
+    AcceptedPendingVerification,
+    /// Trusted observer confirmed egress closed with one or more in-flight requests still draining.
+    EgressClosedPendingInFlight,
+    /// Trusted observer confirmed egress closed and zero remaining in-flight requests.
+    EgressClosedConfirmed,
+}
+
+/// Structured receipt payload for managed `stop` acceptance and observed egress closure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct StopReceiptPayload {
+    pub original_command_id: String,
+    pub generation: u64,
+    pub status: StopReceiptStatus,
+    pub egress_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_requests: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer_id: Option<String>,
+}
+
+impl StopReceiptPayload {
+    /// Builds an unconfirmed receipt emitted when a `stop` command is accepted without trusted
+    /// executor observation of egress closure.
+    #[must_use]
+    pub fn accepted_pending_verification(original_command_id: String, generation: u64) -> Self {
+        Self {
+            original_command_id,
+            generation,
+            status: StopReceiptStatus::AcceptedPendingVerification,
+            egress_closed: false,
+            stop_confirmed_at_ms: None,
+            in_flight_requests: None,
+            observer_id: None,
+        }
+    }
+
+    /// Validates all stop-receipt invariants against the enclosing `envelope_generation`.
+    pub fn validate(&self, envelope_generation: u64) -> Result<(), SynoeV1Error> {
+        if self.original_command_id.trim().is_empty() {
+            return Err(SynoeV1Error::InvalidReceiptPayload {
+                reason: "original_command_id must be non-empty".to_string(),
+            });
+        }
+        if self.generation == 0 {
+            return Err(SynoeV1Error::InvalidReceiptPayload {
+                reason: "generation must be >= 1".to_string(),
+            });
+        }
+        if self.generation != envelope_generation {
+            return Err(SynoeV1Error::InvalidReceiptPayload {
+                reason: format!(
+                    "receipt generation {} does not match envelope generation {}",
+                    self.generation, envelope_generation
+                ),
+            });
+        }
+
+        match self.status {
+            StopReceiptStatus::AcceptedPendingVerification => {
+                if self.egress_closed {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "accepted_pending_verification requires egress_closed=false"
+                            .to_string(),
+                    });
+                }
+                if self.stop_confirmed_at_ms.is_some() {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "accepted_pending_verification forbids stop_confirmed_at_ms"
+                            .to_string(),
+                    });
+                }
+                if self.in_flight_requests.is_some() {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "accepted_pending_verification forbids in_flight_requests"
+                            .to_string(),
+                    });
+                }
+                if self.observer_id.is_some() {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "accepted_pending_verification forbids observer_id".to_string(),
+                    });
+                }
+            }
+            StopReceiptStatus::EgressClosedPendingInFlight => {
+                if !self.egress_closed {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "egress_closed_pending_in_flight requires egress_closed=true"
+                            .to_string(),
+                    });
+                }
+                if self.stop_confirmed_at_ms.is_none() {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "egress_closed_pending_in_flight requires stop_confirmed_at_ms"
+                            .to_string(),
+                    });
+                }
+                match self.observer_id.as_deref() {
+                    Some(obs) if !obs.trim().is_empty() => {}
+                    _ => {
+                        return Err(SynoeV1Error::InvalidReceiptPayload {
+                            reason:
+                                "egress_closed_pending_in_flight requires non-empty observer_id"
+                                    .to_string(),
+                        });
+                    }
+                }
+                match self.in_flight_requests.as_deref() {
+                    Some(reqs) if !reqs.is_empty() => {
+                        if reqs.iter().any(|r| r.trim().is_empty()) {
+                            return Err(SynoeV1Error::InvalidReceiptPayload {
+                                reason: "in_flight_requests entries must be non-empty".to_string(),
+                            });
+                        }
+                    }
+                    _ => {
+                        return Err(SynoeV1Error::InvalidReceiptPayload {
+                            reason: "egress_closed_pending_in_flight requires non-empty in_flight_requests"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            StopReceiptStatus::EgressClosedConfirmed => {
+                if !self.egress_closed {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "egress_closed_confirmed requires egress_closed=true".to_string(),
+                    });
+                }
+                if self.stop_confirmed_at_ms.is_none() {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: "egress_closed_confirmed requires stop_confirmed_at_ms".to_string(),
+                    });
+                }
+                match self.observer_id.as_deref() {
+                    Some(obs) if !obs.trim().is_empty() => {}
+                    _ => {
+                        return Err(SynoeV1Error::InvalidReceiptPayload {
+                            reason: "egress_closed_confirmed requires non-empty observer_id"
+                                .to_string(),
+                        });
+                    }
+                }
+                match self.in_flight_requests.as_deref() {
+                    Some([]) => {}
+                    _ => {
+                        return Err(SynoeV1Error::InvalidReceiptPayload {
+                            reason: "egress_closed_confirmed requires in_flight_requests=[]"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Recorded stop command tracked by [`SynoeManagedDispatcher`] for receipt correlation and
+/// monotonic lifecycle progression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStopRecord {
+    pub project_id: String,
+    pub session_id: String,
+    pub goal_id: String,
+    pub run_id: Option<String>,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub command_id: String,
+    pub generation: u64,
+    pub status: StopReceiptStatus,
 }
 
 /// Validation context supplied when checking generation monotonicity and content-ref expiry.
@@ -102,6 +389,242 @@ impl SynoeValidationContext {
             current_generation,
             now_ms,
         }
+    }
+}
+
+/// Explicit runtime authorization grant required by [`SynoeManagedDispatcher::dispatch_json`].
+///
+/// Wire fixtures and schema validation never synthesize or imply a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct SynoeAuthorizationGrant {
+    pub authorized: bool,
+    pub project_id: String,
+    pub session_id: String,
+    pub goal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub allowed_kinds: Vec<String>,
+}
+
+/// Outcome returned by [`SynoeManagedDispatcher::dispatch_json`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManagedDispatchOutcome {
+    Accepted {
+        envelope: Box<SynoeEnvelopeV1>,
+        receipt: Option<StopReceiptPayload>,
+    },
+    DuplicateNoop {
+        command_id: String,
+        generation: u64,
+    },
+}
+
+/// Controlled dispatch gate enforcing wire validation, authorization, identity/scope matching,
+/// idempotency, conflicting-replay rejection, stop-receipt correlation, and monotonic generation guards.
+#[derive(Debug)]
+pub struct SynoeManagedDispatcher {
+    generation_guard: GenerationGuard,
+    idempotency_guard: CommandIdempotencyGuard,
+    pending_stops: BTreeMap<String, PendingStopRecord>,
+    side_effect_count: u64,
+}
+
+impl SynoeManagedDispatcher {
+    /// Creates a new dispatcher starting at `initial_generation` (must be `>= 1`).
+    pub fn new(initial_generation: u64) -> Result<Self, SynoeV1Error> {
+        Ok(Self {
+            generation_guard: GenerationGuard::new(initial_generation)?,
+            idempotency_guard: CommandIdempotencyGuard::new(),
+            pending_stops: BTreeMap::new(),
+            side_effect_count: 0,
+        })
+    }
+
+    /// Number of accepted commands that produced a logical side effect.
+    #[must_use]
+    pub const fn side_effect_count(&self) -> u64 {
+        self.side_effect_count
+    }
+
+    /// Active monotonic generation tracked by this dispatcher.
+    #[must_use]
+    pub const fn current_generation(&self) -> u64 {
+        self.generation_guard.current()
+    }
+
+    /// Number of distinct accepted command keys recorded for idempotency.
+    #[must_use]
+    pub fn accepted_command_count(&self) -> usize {
+        self.idempotency_guard.len()
+    }
+
+    /// Looks up a previously accepted `stop` command record by its `command_id`.
+    #[must_use]
+    pub fn pending_stop(&self, command_id: &str) -> Option<&PendingStopRecord> {
+        self.pending_stops.get(command_id)
+    }
+
+    /// Validates, authorizes, deduplicates, and dispatches a raw JSON envelope.
+    ///
+    /// Order of checks ensures unauthorized requests, invalid/unmatched/late receipts, and stale
+    /// brand-new commands never pollute the idempotency guard or advance the generation counter.
+    pub fn dispatch_json(
+        &mut self,
+        raw_json: &str,
+        ctx: SynoeValidationContext,
+        grant: Option<&SynoeAuthorizationGrant>,
+    ) -> Result<ManagedDispatchOutcome, SynoeV1Error> {
+        let env = SynoeEnvelopeV1::from_json_checked(raw_json, ctx)?;
+
+        let Some(grant) = grant else {
+            return Err(SynoeV1Error::MissingAuthorization);
+        };
+        if !grant.authorized {
+            return Err(SynoeV1Error::MissingAuthorization);
+        }
+
+        verify_identity_field("project_id", &grant.project_id, &env.project_id)?;
+        verify_identity_field("session_id", &grant.session_id, &env.session_id)?;
+        verify_identity_field("goal_id", &grant.goal_id, &env.goal_id)?;
+        if env.run_id != grant.run_id {
+            return Err(SynoeV1Error::UnauthorizedIdentity {
+                field: "run_id".to_string(),
+                expected: grant.run_id.clone().unwrap_or_default(),
+                actual: env.run_id.clone().unwrap_or_default(),
+            });
+        }
+        verify_identity_field("task_id", &grant.task_id, &env.task_id)?;
+        verify_identity_field("attempt_id", &grant.attempt_id, &env.attempt_id)?;
+        if !grant.allowed_kinds.iter().any(|k| k == &env.kind) {
+            return Err(SynoeV1Error::UnauthorizedIdentity {
+                field: "kind".to_string(),
+                expected: grant.allowed_kinds.join(","),
+                actual: env.kind.clone(),
+            });
+        }
+
+        let incoming_digest = env.canonical_digest()?;
+        if let Some(existing_digest) = self.idempotency_guard.lookup(&env) {
+            if existing_digest == incoming_digest {
+                return Ok(ManagedDispatchOutcome::DuplicateNoop {
+                    command_id: env.command_id,
+                    generation: env.generation,
+                });
+            }
+            return Err(SynoeV1Error::ConflictingReplay {
+                command_id: env.command_id,
+                existing_digest: existing_digest.to_string(),
+                incoming_digest,
+            });
+        }
+
+        let validated_receipt = if env.kind == "stop_receipt" {
+            let receipt = env.parse_stop_receipt_payload()?;
+            let Some(stop) = self.pending_stops.get(&receipt.original_command_id) else {
+                return Err(SynoeV1Error::UnmatchedStopReceipt {
+                    original_command_id: receipt.original_command_id,
+                });
+            };
+            verify_stop_correlation(
+                &receipt.original_command_id,
+                "project_id",
+                &stop.project_id,
+                &env.project_id,
+            )?;
+            verify_stop_correlation(
+                &receipt.original_command_id,
+                "session_id",
+                &stop.session_id,
+                &env.session_id,
+            )?;
+            verify_stop_correlation(
+                &receipt.original_command_id,
+                "goal_id",
+                &stop.goal_id,
+                &env.goal_id,
+            )?;
+            if env.run_id != stop.run_id {
+                return Err(SynoeV1Error::StopReceiptCorrelationMismatch {
+                    original_command_id: receipt.original_command_id,
+                    field: "run_id".to_string(),
+                    expected: stop.run_id.clone().unwrap_or_default(),
+                    actual: env.run_id.clone().unwrap_or_default(),
+                });
+            }
+            verify_stop_correlation(
+                &receipt.original_command_id,
+                "task_id",
+                &stop.task_id,
+                &env.task_id,
+            )?;
+            verify_stop_correlation(
+                &receipt.original_command_id,
+                "attempt_id",
+                &stop.attempt_id,
+                &env.attempt_id,
+            )?;
+            if receipt.generation != stop.generation {
+                return Err(SynoeV1Error::StopReceiptCorrelationMismatch {
+                    original_command_id: receipt.original_command_id,
+                    field: "generation".to_string(),
+                    expected: stop.generation.to_string(),
+                    actual: receipt.generation.to_string(),
+                });
+            }
+            if !is_allowed_stop_receipt_progression(stop.status, receipt.status) {
+                return Err(SynoeV1Error::LateStopReceipt {
+                    original_command_id: receipt.original_command_id,
+                    current_status: stop.status,
+                    incoming_status: receipt.status,
+                });
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+
+        // Check and advance generation BEFORE recording a brand-new command so stale commands
+        // never pollute the idempotency guard.
+        self.generation_guard.check_and_advance(env.generation)?;
+        self.idempotency_guard.check_and_record(&env)?;
+        self.side_effect_count += 1;
+
+        let receipt = if env.kind == "stop" {
+            let unconfirmed = StopReceiptPayload::accepted_pending_verification(
+                env.command_id.clone(),
+                env.generation,
+            );
+            self.pending_stops.insert(
+                env.command_id.clone(),
+                PendingStopRecord {
+                    project_id: env.project_id.clone(),
+                    session_id: env.session_id.clone(),
+                    goal_id: env.goal_id.clone(),
+                    run_id: env.run_id.clone(),
+                    task_id: env.task_id.clone(),
+                    attempt_id: env.attempt_id.clone(),
+                    command_id: env.command_id.clone(),
+                    generation: env.generation,
+                    status: unconfirmed.status,
+                },
+            );
+            Some(unconfirmed)
+        } else if let Some(receipt) = validated_receipt {
+            if let Some(stop) = self.pending_stops.get_mut(&receipt.original_command_id) {
+                stop.status = receipt.status;
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+
+        Ok(ManagedDispatchOutcome::Accepted {
+            envelope: Box::new(env),
+            receipt,
+        })
     }
 }
 
@@ -162,6 +685,8 @@ pub struct SynoeEnvelopeV1 {
     pub project_id: String,
     pub session_id: String,
     pub goal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub task_id: String,
     pub attempt_id: String,
     pub command_id: String,
@@ -182,10 +707,20 @@ pub struct SynoeEnvelopeV1 {
 
 impl SynoeEnvelopeV1 {
     /// Parses a raw JSON string and enforces every Synoe v1 structural and semantic guard.
+    ///
+    /// **Important**: This method validates **wire legality ONLY** and **NEVER grants execution
+    /// authorization**. To enforce authorization grants, identity/scope matching, idempotency,
+    /// and replay guards, use [`SynoeManagedDispatcher::dispatch_json`].
     pub fn from_json_checked(
         raw_json: &str,
         ctx: SynoeValidationContext,
     ) -> Result<Self, SynoeV1Error> {
+        if raw_json.len() > SYNOE_MAX_ENVELOPE_BYTES {
+            return Err(SynoeV1Error::PayloadTooLarge {
+                max_bytes: SYNOE_MAX_ENVELOPE_BYTES,
+                actual_bytes: raw_json.len(),
+            });
+        }
         let value: Value =
             serde_json::from_str(raw_json).map_err(|err| SynoeV1Error::InvalidJson {
                 reason: err.to_string(),
@@ -194,6 +729,8 @@ impl SynoeEnvelopeV1 {
     }
 
     /// Validates a parsed [`serde_json::Value`] and converts it into [`SynoeEnvelopeV1`].
+    ///
+    /// Wire legality check only; never grants execution authorization.
     pub fn from_value_checked(
         value: Value,
         ctx: SynoeValidationContext,
@@ -291,6 +828,9 @@ impl SynoeEnvelopeV1 {
     }
 
     /// Validates an already-constructed [`SynoeEnvelopeV1`] against all v1 invariants.
+    ///
+    /// Checks full serialized UTF-8 envelope bytes (`<= SYNOE_MAX_ENVELOPE_BYTES`),
+    /// depth, managed `kind`, `schema_digest`, `contract_version`, high-risk keys, and `content_ref`.
     pub fn validate(&self, ctx: SynoeValidationContext) -> Result<(), SynoeV1Error> {
         if self.protocol_version != SYNOE_PROTOCOL_VERSION_V1 {
             return Err(SynoeV1Error::VersionMismatch {
@@ -302,10 +842,14 @@ impl SynoeEnvelopeV1 {
         require_non_empty("project_id", &self.project_id)?;
         require_non_empty("session_id", &self.session_id)?;
         require_non_empty("goal_id", &self.goal_id)?;
+        if let Some(ref run_id) = self.run_id {
+            require_non_empty("run_id", run_id)?;
+        }
         require_non_empty("task_id", &self.task_id)?;
         require_non_empty("attempt_id", &self.attempt_id)?;
         require_non_empty("command_id", &self.command_id)?;
         require_non_empty("kind", &self.kind)?;
+        classify_managed_kind(&self.kind)?;
 
         if self.generation == 0 {
             return Err(SynoeV1Error::InvalidGeneration { generation: 0 });
@@ -324,9 +868,21 @@ impl SynoeEnvelopeV1 {
                     digest: digest.clone(),
                 });
             }
+            let expected = synoe_v1_schema_digest();
+            if digest != &expected {
+                return Err(SynoeV1Error::SchemaDigestMismatch {
+                    expected,
+                    actual: digest.clone(),
+                });
+            }
         }
         if let Some(ref version) = self.contract_version {
             require_non_empty("contract_version", version)?;
+            ProtocolVersion::parse(version).map_err(|err| {
+                SynoeV1Error::ContractVersionIncompatible {
+                    reason: err.to_string(),
+                }
+            })?;
         }
         if let Some(ref version) = self.policy_version {
             require_non_empty("policy_version", version)?;
@@ -345,14 +901,13 @@ impl SynoeEnvelopeV1 {
             return Err(SynoeV1Error::ForbiddenHighRiskField { field });
         }
 
-        let payload_bytes =
-            serde_json::to_vec(&self.payload).map_err(|err| SynoeV1Error::InvalidJson {
-                reason: err.to_string(),
-            })?;
-        if payload_bytes.len() > SYNOE_MAX_PAYLOAD_BYTES {
+        let envelope_bytes = serde_json::to_vec(self).map_err(|err| SynoeV1Error::InvalidJson {
+            reason: err.to_string(),
+        })?;
+        if envelope_bytes.len() > SYNOE_MAX_ENVELOPE_BYTES {
             return Err(SynoeV1Error::PayloadTooLarge {
-                max_bytes: SYNOE_MAX_PAYLOAD_BYTES,
-                actual_bytes: payload_bytes.len(),
+                max_bytes: SYNOE_MAX_ENVELOPE_BYTES,
+                actual_bytes: envelope_bytes.len(),
             });
         }
 
@@ -360,21 +915,119 @@ impl SynoeEnvelopeV1 {
             content_ref.validate(&self.project_id, ctx.now_ms)?;
         }
 
+        if self.kind == "stop_receipt" {
+            let _ = self.parse_stop_receipt_payload()?;
+        }
+
         Ok(())
     }
 
-    /// Serializes this envelope to JSON after checking payload size and depth limits.
-    pub fn to_json_checked(&self) -> Result<String, SynoeV1Error> {
-        let payload_bytes =
-            serde_json::to_vec(&self.payload).map_err(|err| SynoeV1Error::InvalidJson {
-                reason: err.to_string(),
+    /// Parses and validates `payload` as a [`StopReceiptPayload`] for `stop_receipt` envelopes.
+    pub fn parse_stop_receipt_payload(&self) -> Result<StopReceiptPayload, SynoeV1Error> {
+        let receipt: StopReceiptPayload =
+            serde_json::from_value(Value::Object(self.payload.clone())).map_err(|err| {
+                SynoeV1Error::InvalidReceiptPayload {
+                    reason: err.to_string(),
+                }
             })?;
-        if payload_bytes.len() > SYNOE_MAX_PAYLOAD_BYTES {
-            return Err(SynoeV1Error::PayloadTooLarge {
-                max_bytes: SYNOE_MAX_PAYLOAD_BYTES,
-                actual_bytes: payload_bytes.len(),
-            });
+        receipt.validate(self.generation)?;
+        if receipt.status == StopReceiptStatus::AcceptedPendingVerification {
+            for forbidden_key in ["stop_confirmed_at_ms", "in_flight_requests", "observer_id"] {
+                if self.payload.contains_key(forbidden_key) {
+                    return Err(SynoeV1Error::InvalidReceiptPayload {
+                        reason: format!("accepted_pending_verification forbids '{forbidden_key}'"),
+                    });
+                }
+            }
         }
+        Ok(receipt)
+    }
+
+    /// Prepares an envelope for §14.6 stage entry so its full serialized UTF-8 wire length
+    /// fits within [`SYNOE_MAX_ENVELOPE_BYTES`].
+    ///
+    /// Rejects immediately if `trimmable_excerpt_keys` includes any key from
+    /// [`PROTECTED_PAYLOAD_KEYS`]. Only explicitly listed non-essential excerpt keys are trimmed,
+    /// along valid UTF-8 char boundaries. Returns [`SynoeV1Error::PayloadTooLarge`] if the envelope
+    /// still exceeds 6,144 UTF-8 bytes after exhausting trimmable excerpts.
+    pub fn prepare_for_stage_entry(
+        &self,
+        trimmable_excerpt_keys: &[&str],
+    ) -> Result<Self, SynoeV1Error> {
+        for &key in trimmable_excerpt_keys {
+            if PROTECTED_PAYLOAD_KEYS.contains(&key) {
+                return Err(SynoeV1Error::ProtectedFieldTruncationForbidden {
+                    field: key.to_string(),
+                });
+            }
+        }
+
+        let mut candidate = self.clone();
+        let mut encoded_len = serialized_len(&candidate)?;
+        if encoded_len <= SYNOE_MAX_ENVELOPE_BYTES {
+            return Ok(candidate);
+        }
+
+        for &key in trimmable_excerpt_keys {
+            let Some(existing) = candidate.payload.get(key).cloned() else {
+                continue;
+            };
+
+            if let Value::String(text) = existing {
+                let char_boundaries: Vec<usize> = text
+                    .char_indices()
+                    .map(|(idx, _)| idx)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+
+                // Check if even an empty string fits.
+                candidate
+                    .payload
+                    .insert(key.to_string(), Value::String(String::new()));
+                if serialized_len(&candidate)? > SYNOE_MAX_ENVELOPE_BYTES {
+                    candidate.payload.remove(key);
+                } else {
+                    // Binary search for the longest UTF-8 prefix that fits within the limit.
+                    let mut low = 0usize;
+                    let mut high = char_boundaries.len() - 1;
+                    let mut best = 0usize;
+                    while low <= high {
+                        let mid = (low + high) / 2;
+                        let cut = char_boundaries[mid];
+                        candidate
+                            .payload
+                            .insert(key.to_string(), Value::String(text[..cut].to_string()));
+                        if serialized_len(&candidate)? <= SYNOE_MAX_ENVELOPE_BYTES {
+                            best = cut;
+                            low = mid + 1;
+                        } else if mid == 0 {
+                            break;
+                        } else {
+                            high = mid - 1;
+                        }
+                    }
+                    candidate
+                        .payload
+                        .insert(key.to_string(), Value::String(text[..best].to_string()));
+                }
+            } else {
+                candidate.payload.remove(key);
+            }
+
+            encoded_len = serialized_len(&candidate)?;
+            if encoded_len <= SYNOE_MAX_ENVELOPE_BYTES {
+                return Ok(candidate);
+            }
+        }
+
+        Err(SynoeV1Error::PayloadTooLarge {
+            max_bytes: SYNOE_MAX_ENVELOPE_BYTES,
+            actual_bytes: encoded_len,
+        })
+    }
+
+    /// Serializes this envelope to JSON after checking depth and full serialized UTF-8 byte limits.
+    pub fn to_json_checked(&self) -> Result<String, SynoeV1Error> {
         let depth = json_depth(&Value::Object(self.payload.clone())) + 1;
         if depth > SYNOE_MAX_JSON_DEPTH {
             return Err(SynoeV1Error::JsonDepthExceeded {
@@ -382,9 +1035,16 @@ impl SynoeEnvelopeV1 {
                 actual_depth: depth,
             });
         }
-        serde_json::to_string(self).map_err(|err| SynoeV1Error::InvalidJson {
+        let encoded = serde_json::to_string(self).map_err(|err| SynoeV1Error::InvalidJson {
             reason: err.to_string(),
-        })
+        })?;
+        if encoded.len() > SYNOE_MAX_ENVELOPE_BYTES {
+            return Err(SynoeV1Error::PayloadTooLarge {
+                max_bytes: SYNOE_MAX_ENVELOPE_BYTES,
+                actual_bytes: encoded.len(),
+            });
+        }
+        Ok(encoded)
     }
 
     /// Computes a canonical SHA-256 digest of the envelope's idempotency-relevant content.
@@ -394,6 +1054,9 @@ impl SynoeEnvelopeV1 {
         root.insert("project_id", Value::from(self.project_id.as_str()));
         root.insert("session_id", Value::from(self.session_id.as_str()));
         root.insert("goal_id", Value::from(self.goal_id.as_str()));
+        if let Some(ref run_id) = self.run_id {
+            root.insert("run_id", Value::from(run_id.as_str()));
+        }
         root.insert("task_id", Value::from(self.task_id.as_str()));
         root.insert("attempt_id", Value::from(self.attempt_id.as_str()));
         root.insert("command_id", Value::from(self.command_id.as_str()));
@@ -423,7 +1086,7 @@ impl SynoeEnvelopeV1 {
     }
 }
 
-/// Deterministic error variants emitted by Synoe v1 validation and state guards.
+/// Deterministic error variants emitted by Synoe v1 validation, dispatch, and state guards.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SynoeV1Error {
     #[error("invalid JSON envelope: {reason}")]
@@ -447,16 +1110,22 @@ pub enum SynoeV1Error {
     #[error("protocol version mismatch: expected {expected}, got {actual}")]
     VersionMismatch { expected: u32, actual: String },
 
+    #[error("incompatible contract_version: {reason}")]
+    ContractVersionIncompatible { reason: String },
+
     #[error("invalid generation {generation}: must be >= 1")]
     InvalidGeneration { generation: u64 },
 
     #[error("stale generation {actual}: current generation is {current}")]
     StaleGeneration { current: u64, actual: u64 },
 
+    #[error("unsupported managed message kind '{kind}'")]
+    UnsupportedKind { kind: String },
+
     #[error("payload must be a JSON object")]
     NonObjectPayload,
 
-    #[error("serialized payload exceeds limit: {actual_bytes} > {max_bytes} bytes")]
+    #[error("serialized envelope exceeds limit: {actual_bytes} > {max_bytes} bytes")]
     PayloadTooLarge {
         max_bytes: usize,
         actual_bytes: usize,
@@ -470,6 +1139,9 @@ pub enum SynoeV1Error {
 
     #[error("invalid schema_digest '{digest}': expected 64 lowercase hex characters")]
     InvalidSchemaDigest { digest: String },
+
+    #[error("schema_digest mismatch: expected '{expected}', got '{actual}'")]
+    SchemaDigestMismatch { expected: String, actual: String },
 
     #[error("invalid content_ref sha256 digest '{digest}': expected 64 lowercase hex characters")]
     InvalidContentRefDigest { digest: String },
@@ -492,10 +1164,57 @@ pub enum SynoeV1Error {
         now_ms: u64,
     },
 
+    #[error("missing or denied authorization grant")]
+    MissingAuthorization,
+
+    #[error("unauthorized identity for '{field}': expected '{expected}', got '{actual}'")]
+    UnauthorizedIdentity {
+        field: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error(
+        "conflicting replay for command '{command_id}': existing digest '{existing_digest}', incoming '{incoming_digest}'"
+    )]
+    ConflictingReplay {
+        command_id: String,
+        existing_digest: String,
+        incoming_digest: String,
+    },
+
+    #[error("refusing to truncate protected payload field '{field}'")]
+    ProtectedFieldTruncationForbidden { field: String },
+
     #[error("illegal state transition from {from:?} to {to:?}")]
     IllegalStateTransition {
         from: SynoeControlState,
         to: SynoeControlState,
+    },
+
+    #[error("invalid stop_receipt payload: {reason}")]
+    InvalidReceiptPayload { reason: String },
+
+    #[error("unmatched stop_receipt for unknown original_command_id '{original_command_id}'")]
+    UnmatchedStopReceipt { original_command_id: String },
+
+    #[error(
+        "stop_receipt correlation mismatch for '{original_command_id}' field '{field}': expected '{expected}', got '{actual}'"
+    )]
+    StopReceiptCorrelationMismatch {
+        original_command_id: String,
+        field: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error(
+        "late or regressive stop_receipt for '{original_command_id}': current status {current_status:?}, incoming {incoming_status:?}"
+    )]
+    LateStopReceipt {
+        original_command_id: String,
+        current_status: StopReceiptStatus,
+        incoming_status: StopReceiptStatus,
     },
 }
 
@@ -522,6 +1241,17 @@ impl CommandIdempotencyGuard {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the previously recorded canonical digest for `envelope`, if any.
+    #[must_use]
+    pub fn lookup(&self, envelope: &SynoeEnvelopeV1) -> Option<&str> {
+        let key = (
+            envelope.project_id.clone(),
+            envelope.session_id.clone(),
+            envelope.command_id.clone(),
+        );
+        self.seen.get(&key).map(String::as_str)
     }
 
     /// Checks and records `envelope`.
@@ -661,6 +1391,71 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), SynoeV1Error> {
         });
     }
     Ok(())
+}
+
+fn verify_identity_field(field: &str, expected: &str, actual: &str) -> Result<(), SynoeV1Error> {
+    if expected != actual {
+        return Err(SynoeV1Error::UnauthorizedIdentity {
+            field: field.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_stop_correlation(
+    original_command_id: &str,
+    field: &str,
+    expected: &str,
+    actual: &str,
+) -> Result<(), SynoeV1Error> {
+    if expected != actual {
+        return Err(SynoeV1Error::StopReceiptCorrelationMismatch {
+            original_command_id: original_command_id.to_string(),
+            field: field.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn is_allowed_stop_receipt_progression(
+    current: StopReceiptStatus,
+    incoming: StopReceiptStatus,
+) -> bool {
+    matches!(
+        (current, incoming),
+        (
+            StopReceiptStatus::AcceptedPendingVerification,
+            StopReceiptStatus::EgressClosedPendingInFlight
+                | StopReceiptStatus::EgressClosedConfirmed
+        ) | (
+            StopReceiptStatus::EgressClosedPendingInFlight,
+            StopReceiptStatus::EgressClosedPendingInFlight
+                | StopReceiptStatus::EgressClosedConfirmed
+        )
+    )
+}
+
+fn is_valid_kind_suffix(suffix: &str) -> bool {
+    let mut bytes = suffix.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !matches!(first, b'a'..=b'z' | b'0'..=b'9') {
+        return false;
+    }
+    bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+fn serialized_len(envelope: &SynoeEnvelopeV1) -> Result<usize, SynoeV1Error> {
+    serde_json::to_string(envelope)
+        .map(|s| s.len())
+        .map_err(|err| SynoeV1Error::InvalidJson {
+            reason: err.to_string(),
+        })
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {

@@ -1,0 +1,368 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://synoe.local/schemas/synoe-envelope-v1.schema.json",
+  "title": "Synoe Managed Wire Envelope v1",
+  "description": "Standalone cross-repo wire envelope contract for Synoe v1. Wire schema validation checks structural legality only and NEVER grants execution authorization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "project_id",
+    "session_id",
+    "goal_id",
+    "task_id",
+    "attempt_id",
+    "command_id",
+    "generation",
+    "kind",
+    "payload"
+  ],
+  "properties": {
+    "protocol_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Exact integer wire protocol version required for all Synoe v1 envelopes."
+    },
+    "project_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "session_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "goal_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/non_empty_string",
+      "description": "Optional managed run identifier; must be non-empty when present."
+    },
+    "task_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "attempt_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "command_id": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive monotonic generation counter; stale or zero generations are rejected."
+    },
+    "kind": {
+      "type": "string",
+      "pattern": "^(stop|stop_receipt|task_control|(control|receipt|event|evidence|routing|edit)\\.[a-z0-9][a-z0-9_.-]*)$",
+      "description": "Managed message kind within the governed Synoe v1 vocabulary."
+    },
+    "payload": {
+      "type": "object",
+      "description": "Structured JSON object payload. Forbidden high-risk keys are rejected anywhere in the envelope or payload."
+    },
+    "schema_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Optional lowercase 64-hex SHA-256 digest of the LF-normalized schema-v1.json artifact."
+    },
+    "contract_version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Optional strict MAJOR.MINOR.PATCH semver acceptance contract version."
+    },
+    "policy_version": {
+      "$ref": "#/$defs/non_empty_string"
+    },
+    "emitted_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "content_ref": {
+      "$ref": "#/$defs/controlled_content_ref"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "stop_receipt"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "#/$defs/stop_receipt_payload"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "non_empty_string": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "controlled_content_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref_id",
+        "project_id",
+        "purpose",
+        "sha256",
+        "byte_len",
+        "expires_at_ms"
+      ],
+      "properties": {
+        "ref_id": {
+          "$ref": "#/$defs/non_empty_string",
+          "description": "Opaque reference identifier; arbitrary filesystem paths and URLs are rejected."
+        },
+        "project_id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "stop_receipt_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "original_command_id",
+        "generation",
+        "status",
+        "egress_closed"
+      ],
+      "properties": {
+        "original_command_id": {
+          "$ref": "#/$defs/non_empty_string"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "accepted_pending_verification",
+            "egress_closed_pending_in_flight",
+            "egress_closed_confirmed"
+          ]
+        },
+        "egress_closed": {
+          "type": "boolean"
+        },
+        "stop_confirmed_at_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "in_flight_requests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/non_empty_string"
+          }
+        },
+        "observer_id": {
+          "$ref": "#/$defs/non_empty_string"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "accepted_pending_verification"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "egress_closed": {
+                "const": false
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "stop_confirmed_at_ms"
+                  ]
+                },
+                {
+                  "required": [
+                    "in_flight_requests"
+                  ]
+                },
+                {
+                  "required": [
+                    "observer_id"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "egress_closed_pending_in_flight"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "stop_confirmed_at_ms",
+              "observer_id",
+              "in_flight_requests"
+            ],
+            "properties": {
+              "egress_closed": {
+                "const": true
+              },
+              "in_flight_requests": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/non_empty_string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "egress_closed_confirmed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "stop_confirmed_at_ms",
+              "observer_id",
+              "in_flight_requests"
+            ],
+            "properties": {
+              "egress_closed": {
+                "const": true
+              },
+              "in_flight_requests": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "x-synoe-schema-id": "synoe.envelope.v1",
+  "x-synoe-managed-kinds": {
+    "stop": ["stop"],
+    "control": ["task_control", "control.*"],
+    "receipt": ["stop_receipt", "receipt.*"],
+    "event": ["event.*"],
+    "evidence": ["evidence.*"],
+    "routing": ["routing.*"],
+    "edit": ["edit.*"]
+  },
+  "x-synoe-version-negotiation": {
+    "wire_protocol_version": 1,
+    "wire_match_rule": "exact_integer_equality",
+    "contract_version_rule": "semver_exact_major_min_minor_patch",
+    "document_version_independent": true
+  },
+  "x-synoe-high-risk-fields": [
+    "bypass_budget",
+    "force_paid",
+    "skip_verify",
+    "override_policy",
+    "raw_credentials",
+    "allow_untrusted_merge",
+    "unsafe_exec",
+    "arbitrary_file_path"
+  ],
+  "x-synoe-deterministic-rejections": [
+    "invalid_json",
+    "invalid_envelope_type",
+    "missing_field",
+    "empty_field",
+    "unknown_field",
+    "forbidden_high_risk_field",
+    "version_mismatch",
+    "contract_version_incompatible",
+    "invalid_generation",
+    "stale_generation",
+    "unsupported_kind",
+    "non_object_payload",
+    "payload_too_large",
+    "json_depth_exceeded",
+    "invalid_schema_digest",
+    "schema_digest_mismatch",
+    "invalid_content_ref_digest",
+    "arbitrary_content_ref_path",
+    "cross_project_content_ref",
+    "expired_content_ref",
+    "missing_authorization",
+    "unauthorized_identity",
+    "conflicting_replay",
+    "protected_field_truncation_forbidden",
+    "illegal_state_transition",
+    "invalid_receipt_payload",
+    "unmatched_stop_receipt",
+    "stop_receipt_correlation_mismatch",
+    "late_stop_receipt"
+  ],
+  "x-synoe-wire-metering": {
+    "max_envelope_bytes": 6144,
+    "unit": "utf8_bytes",
+    "metered_object": "full_serialized_wire_envelope_json",
+    "stage_entry_alignment": "14.6",
+    "max_json_depth": 16,
+    "protected_payload_keys": [
+      "permissions",
+      "write_boundaries",
+      "acceptance_constraints",
+      "authorization",
+      "policy_version",
+      "required_checks",
+      "owned_files"
+    ],
+    "non_truncatable_rule": "Trim only explicitly allowlisted non-essential excerpt keys before dispatch; reject with payload_too_large if still over 6144 UTF-8 bytes; never trim protected keys."
+  },
+  "x-synoe-authorization-boundary": {
+    "wire_validation_grants_authority": false,
+    "fixtures_grant_permissions": false,
+    "dispatch_requires_explicit_grant": true
+  }
+}

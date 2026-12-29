@@ -14,7 +14,7 @@
     "summary": "Running contract checks",
     "elapsed_ms": 145
   },
-  "schema_digest": "51a235668e85504df3df03a2c319af487f013726c478fed2049a9fe38f92820e",
+  "schema_digest": "a62ea1d666221f4cfa1b5ba19adc6bd5dfa586d27bb161e30c764bd52c7422eb",
   "contract_version": "1.1.2",
   "policy_version": "pol-v1",
   "emitted_at_ms": 1700000002000

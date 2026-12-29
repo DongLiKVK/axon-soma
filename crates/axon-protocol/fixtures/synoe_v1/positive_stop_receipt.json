@@ -1,0 +1,25 @@
+{
+  "protocol_version": 1,
+  "project_id": "proj-synoe-alpha",
+  "session_id": "sess-001",
+  "goal_id": "goal-phase1",
+  "run_id": "r1",
+  "task_id": "task-ctrl-1",
+  "attempt_id": "att-1",
+  "command_id": "cmd-rcpt-001",
+  "generation": 1,
+  "kind": "stop_receipt",
+  "payload": {
+    "original_command_id": "cmd-stop-001",
+    "generation": 1,
+    "status": "egress_closed_confirmed",
+    "egress_closed": true,
+    "stop_confirmed_at_ms": 1700000009000,
+    "in_flight_requests": [],
+    "observer_id": "exec-obs-1"
+  },
+  "schema_digest": "a62ea1d666221f4cfa1b5ba19adc6bd5dfa586d27bb161e30c764bd52c7422eb",
+  "contract_version": "1.1.2",
+  "policy_version": "pol-v1",
+  "emitted_at_ms": 1700000009000
+}
