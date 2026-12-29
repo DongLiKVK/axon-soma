@@ -669,6 +669,43 @@ async fn openai_chat_stream_assembles_fragmented_tool_calls_and_preserves_access
 }
 
 #[tokio::test]
+async fn openai_chat_stream_dedupes_repeated_and_cumulative_tool_names() {
+    let (base_url, server) = spawn_mock_server(move |_req| {
+        let sse = concat!(
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_dup\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"run_command\",\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_split\",\"function\":{\"name\":\"read\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"_file\",\"arguments\":\"\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_cum\",\"function\":{\"name\":\"list\",\"arguments\":\"{\"}}]}}]}\n\n",
+            "data: {\"model\":\"gpt-tc\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"name\":\"list_files\",\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Full::new(Bytes::from(sse)))
+            .expect("response")
+    })
+    .await;
+
+    let client = GatewayClient::new(sample_config(
+        base_url,
+        UsageProvenance::SimulatedMockServer,
+    ))
+    .expect("client");
+    let req = sample_request(&[]);
+    let resp = client
+        .send_openai_chat_stream(&req, |_| {})
+        .await
+        .expect("stream ok");
+    assert_eq!(resp.tool_calls.len(), 3);
+    assert_eq!(resp.tool_calls[0].tool_name, "run_command");
+    assert_eq!(resp.tool_calls[1].tool_name, "read_file");
+    assert_eq!(resp.tool_calls[2].tool_name, "list_files");
+    server.abort();
+}
+
+#[tokio::test]
 async fn openai_messages_preserve_native_tool_calls_and_tool_role_pairing() {
     let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
     let captured_srv = Arc::clone(&captured);

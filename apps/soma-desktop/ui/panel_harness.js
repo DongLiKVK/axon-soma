@@ -46,7 +46,7 @@
         if (overrides.length) {
           srcBox.appendChild(
             el("div", { className: "audit-row" }, [
-              el("span", { text: "Env Overrides" }),
+              el("span", { text: "环境变量覆盖" }),
               el("span", { className: "mono truncate", text: overrides.join(", ") }),
             ])
           );
@@ -54,8 +54,8 @@
         if (!files.length && !overrides.length) {
           srcBox.appendChild(
             el("div", { className: "audit-row" }, [
-              el("span", { text: "Source Report" }),
-              el("span", { className: "mono truncate", text: rep.auto_detected_provider || "defaults" }),
+              el("span", { text: "配置来源" }),
+              el("span", { className: "mono truncate", text: rep.auto_detected_provider || "默认配置" }),
             ])
           );
         }
@@ -69,20 +69,20 @@
       } else {
         sbBox.appendChild(
           el("div", { className: "audit-row" }, [
-            el("span", { text: "Profile (requested / active)" }),
+            el("span", { text: "沙箱策略（请求 / 生效）" }),
             el("span", { className: "mono", text: `${sb.requested || "off"} / ${sb.active || "off"}` }),
           ])
         );
         sbBox.appendChild(
           el("div", { className: "audit-row" }, [
-            el("span", { text: "Backend" }),
+            el("span", { text: "隔离后端" }),
             el("span", { className: "mono", text: String(sb.backend || "none") }),
           ])
         );
         sbBox.appendChild(
           el("div", { className: "audit-row" }, [
-            el("span", { text: "Fail-Closed Gate" }),
-            el("span", { className: "mono", text: failClosed ? "enabled (strict)" : "disabled (allow degrade)" }),
+            el("span", { text: "严格阻断门禁" }),
+            el("span", { text: failClosed ? "已开启" : "允许降级" }),
           ])
         );
         if (sb.degraded_reason) {
@@ -137,17 +137,37 @@
     }
   }
 
-  function populatePermissionRulesForm(rules) {
+  const PERMISSION_RULE_FIELDS = [
+    ["rule-allow-tools", "allow_tools"],
+    ["rule-deny-tools", "deny_tools"],
+    ["rule-allow-cmd", "allow_command_prefixes"],
+    ["rule-deny-cmd", "deny_command_prefixes"],
+    ["rule-allow-globs", "allow_write_globs"],
+    ["rule-deny-globs", "deny_write_globs"],
+  ];
+
+  function populatePermissionRulesForm(rules, opts) {
     if (!rules) return;
-    if ($("rule-allow-tools")) $("rule-allow-tools").value = (rules.allow_tools || []).join(", ");
-    if ($("rule-deny-tools")) $("rule-deny-tools").value = (rules.deny_tools || []).join(", ");
-    if ($("rule-allow-cmd")) $("rule-allow-cmd").value = (rules.allow_command_prefixes || []).join(", ");
-    if ($("rule-deny-cmd")) $("rule-deny-cmd").value = (rules.deny_command_prefixes || []).join(", ");
-    if ($("rule-allow-globs")) $("rule-allow-globs").value = (rules.allow_write_globs || []).join(", ");
-    if ($("rule-deny-globs")) $("rule-deny-globs").value = (rules.deny_write_globs || []).join(", ");
+    const preserveDirty = Boolean(opts && opts.preserveDirty);
+    for (const [id, key] of PERMISSION_RULE_FIELDS) {
+      const node = $(id);
+      if (!node) continue;
+      if (node.dataset.dirtyBound !== "1") {
+        node.dataset.dirtyBound = "1";
+        node.addEventListener("input", () => {
+          node.dataset.dirty = "1";
+        });
+      }
+      if (preserveDirty && (node.dataset.dirty === "1" || document.activeElement === node)) {
+        continue;
+      }
+      node.value = (rules[key] || []).join(", ");
+      delete node.dataset.dirty;
+    }
   }
 
-  function renderBgProcesses(procs) {
+  function renderBgProcesses(procs, ownerSessionId) {
+    const sessionId = ownerSessionId || state.activeSessionId;
     const box = $("bg-processes-list");
     if (!box) return;
     box.replaceChildren();
@@ -170,14 +190,17 @@
           text: "Stop",
         });
         stopBtn.addEventListener("click", async () => {
+          if (!sessionId) return;
           stopBtn.disabled = true;
           try {
-            await API.stopBgProcess(state.activeSessionId, p.proc_id);
+            await API.stopBgProcess(sessionId, p.proc_id);
             showToast(`已停止后台进程 ${p.proc_id}`);
-            await refreshHarnessPanel();
+            if (state.activeSessionId === sessionId) {
+              await refreshHarnessPanel();
+            }
           } catch (err) {
             showToast(`停止失败: ${err.message}`, true);
-            stopBtn.disabled = false;
+            if (stopBtn.isConnected) stopBtn.disabled = false;
           }
         });
         actions.push(stopBtn);
@@ -202,20 +225,25 @@
   }
 
   async function refreshHarnessPanel() {
+    const sessionId = state.activeSessionId;
     const [cfgRes, skillsRes, cmdsRes, rulesRes, procsRes] = await Promise.allSettled([
       API.getConfig(),
       API.listSkills(),
       API.listCommands(),
       API.getPermissionRules(),
-      state.activeSessionId ? API.listBgProcesses(state.activeSessionId) : Promise.resolve([]),
+      sessionId ? API.listBgProcesses(sessionId) : Promise.resolve([]),
     ]);
     if (cfgRes.status === "fulfilled") renderConfigAndSandbox(cfgRes.value);
     renderSkillsAndCommands(
       skillsRes.status === "fulfilled" ? skillsRes.value : [],
       cmdsRes.status === "fulfilled" ? cmdsRes.value : []
     );
-    if (rulesRes.status === "fulfilled") populatePermissionRulesForm(rulesRes.value);
-    renderBgProcesses(procsRes.status === "fulfilled" ? procsRes.value : []);
+    if (rulesRes.status === "fulfilled") {
+      populatePermissionRulesForm(rulesRes.value, { preserveDirty: true });
+    }
+    if (state.activeSessionId === sessionId) {
+      renderBgProcesses(procsRes.status === "fulfilled" ? procsRes.value : [], sessionId);
+    }
   }
 
   function renderRecallHits(hits) {
@@ -245,19 +273,19 @@
     const summary = $("audit-summary");
     summary.replaceChildren(
       el("div", { className: "audit-row" }, [
-        el("span", { text: "Records" }),
+        el("span", { text: "记录总数" }),
         el("span", { className: "mono", text: String(audit.record_count) }),
       ]),
       el("div", { className: "audit-row" }, [
-        el("span", { text: "Real Provider Receipts" }),
+        el("span", { text: "真实计费回执" }),
         el("span", { className: "mono accent-emerald", text: String((p.real_provider && p.real_provider.receipt_count) || 0) }),
       ]),
       el("div", { className: "audit-row" }, [
-        el("span", { text: "Simulated Mock Receipts" }),
+        el("span", { text: "离线模拟回执" }),
         el("span", { className: "mono accent-amber", text: String((p.simulated_mock && p.simulated_mock.receipt_count) || 0) }),
       ]),
       el("div", { className: "audit-row" }, [
-        el("span", { text: "Estimated Unavailable" }),
+        el("span", { text: "估算记录" }),
         el("span", { className: "mono", text: String((p.estimated_unavailable && p.estimated_unavailable.receipt_count) || 0) }),
       ]),
       el("div", { className: "audit-row" }, [

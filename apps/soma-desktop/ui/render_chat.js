@@ -9,8 +9,18 @@
     const isUser = item.kind === "user";
     if (!isAssistant && !isUser) return null;
 
-    const getRaw = () =>
-      card.dataset.rawText !== undefined ? card.dataset.rawText : String(item.body || "");
+    const getRaw = () => {
+      if (card.dataset.rawText !== undefined) return card.dataset.rawText;
+      const fallbackBody = String(item.body || "");
+      const isRich =
+        item.rich !== false &&
+        state.viewMode !== "geek_tui" &&
+        (item.kind === "turn" || item.kind === "plan");
+      if (isRich && typeof UI.stripThinkBlocks === "function" && /<think(?:ing)?>/i.test(fallbackBody)) {
+        return UI.stripThinkBlocks(fallbackBody);
+      }
+      return fallbackBody;
+    };
 
     const copyBtn = el("button", {
       type: "button",
@@ -97,7 +107,7 @@
     const existingFolds = bodyNode.querySelectorAll("details.reasoning-fold[data-think-idx]");
     for (let i = 0; i < existingFolds.length; i += 1) {
       const node = existingFolds[i];
-      if (node.dataset.userToggled === "true") {
+      if (node.dataset.userToggled === "true" || node.open) {
         preservedState.set(node.dataset.thinkIdx, Boolean(node.open));
       }
     }
@@ -140,9 +150,19 @@
       ]);
       details.appendChild(summary);
       details.appendChild(body);
-      details.addEventListener("toggle", () => {
+      summary.addEventListener("click", () => {
         details.dataset.userToggled = "true";
       });
+      details.addEventListener("toggle", () => {
+        if (details.dataset.skipInitialToggle === "true") {
+          delete details.dataset.skipInitialToggle;
+          return;
+        }
+        details.dataset.userToggled = "true";
+      });
+      if (preservedState.has(idxKey) && details.open) {
+        details.dataset.skipInitialToggle = "true";
+      }
       frag.appendChild(details);
     }
 
@@ -237,7 +257,12 @@
       bodyNode,
       techNode,
     ]);
-    card.dataset.rawText = isRichAssistant ? UI.stripThinkBlocks(rawBody) || rawBody : rawBody;
+    const hasThinkMarkup = /<think(?:ing)?>/i.test(rawBody);
+    card.dataset.rawText = isRichAssistant
+      ? hasThinkMarkup
+        ? UI.stripThinkBlocks(rawBody)
+        : UI.stripThinkBlocks(rawBody) || rawBody
+      : rawBody;
     card._feedItem = {
       kind: item.kind,
       title: item.title,
@@ -299,24 +324,34 @@
       const segs = Array.isArray(ev.segments) ? ev.segments : [];
       const isUserKind = (k) => k === "user_message" || k === "user";
       const isAssistantKind = (k) => k === "assistant_message" || k === "assistant";
+      const visibleSegs = segs.filter(
+        (s) => s && (isUserKind(s.kind) || isAssistantKind(s.kind))
+      );
+      if (visibleSegs.length === 0) {
+        return null;
+      }
       const metaItems = [
         `seq=${rec.seq}`,
         `turn=#${ev.turn_index}`,
         `sha256=${shortHash(rec.record_sha256)}`,
       ];
-      if (segs.length > 0 && segs.every((s) => isUserKind(s.kind))) {
+      if (visibleSegs.every((s) => isUserKind(s.kind))) {
+        const body = visibleSegs.map((s) => String(s.content || "")).join("\n");
+        if (!body.trim()) {
+          return null;
+        }
         return {
           kind: "user",
           title: "你",
-          body: segs.map((s) => s.content).join("\n"),
+          body,
           metaItems,
           time: nowTime(),
           rich: false,
           isTechLog: false,
         };
       }
-      if (segs.length > 0 && segs.every((s) => isAssistantKind(s.kind))) {
-        const text = segs.map((s) => s.content || "").join("\n");
+      if (visibleSegs.every((s) => isAssistantKind(s.kind))) {
+        const text = visibleSegs.map((s) => String(s.content || "")).join("\n");
         if (!text.trim() && state.viewMode !== "geek_tui") {
           return null;
         }
@@ -330,13 +365,13 @@
           isTechLog: false,
         };
       }
-      const segText = segs
-        .map((s) =>
-          isUserKind(s.kind) || isAssistantKind(s.kind)
-            ? String(s.content || "")
-            : `[${s.kind}] ${s.content}`
-        )
+      const segText = visibleSegs
+        .map((s) => String(s.content || ""))
+        .filter((part) => part.trim().length > 0)
         .join("\n");
+      if (!segText.trim()) {
+        return null;
+      }
       return {
         kind: "turn",
         title:
@@ -372,6 +407,20 @@
     if (state.subagentFeedCards && typeof state.subagentFeedCards.clear === "function") {
       state.subagentFeedCards.clear();
     }
+    if (state.approvalCards && typeof state.approvalCards.clear === "function") {
+      state.approvalCards.clear();
+    }
+    if (state.pendingApprovals && typeof state.pendingApprovals.clear === "function") {
+      state.pendingApprovals.clear();
+    }
+    if (state.planReviewCards && typeof state.planReviewCards.clear === "function") {
+      state.planReviewCards.clear();
+    }
+    if (typeof UI.updateApprovalsBadge === "function") UI.updateApprovalsBadge();
+    state.hasMore = false;
+    state.oldestSeq = null;
+    state.totalRecords = 0;
+    updatePagingBar();
     if (typeof UI.resetTimelineState === "function") UI.resetTimelineState();
     state.hasConversation = false;
     const stream = $("event-stream");
@@ -432,20 +481,41 @@
     UI.syncWelcomeVisibility(animate);
   }
 
+  let olderLoadInFlight = false;
+
   async function loadOlderRecords() {
-    if (!state.activeSessionId || !state.hasMore || state.oldestSeq === null) return;
+    if (olderLoadInFlight || !state.activeSessionId || !state.hasMore || state.oldestSeq === null) {
+      return;
+    }
+    const reqSessionId = state.activeSessionId;
+    const reqSelSeq = state.selectionSeq;
+    olderLoadInFlight = true;
     try {
-      const page = await API.listSessionRecords(state.activeSessionId, {
+      const page = await API.listSessionRecords(reqSessionId, {
         beforeSeq: state.oldestSeq,
         limit: 50,
       });
+      if (reqSelSeq !== state.selectionSeq || reqSessionId !== state.activeSessionId) return;
       state.hasMore = Boolean(page.has_more);
       state.oldestSeq = page.oldest_seq;
       state.totalRecords = page.total_records;
       updatePagingBar();
+      const existingSeqs = new Set();
+      for (const existing of state.feedItems) {
+        if (!existing || !Array.isArray(existing.metaItems)) continue;
+        for (const m of existing.metaItems) {
+          const match = /^seq=(\d+)$/.exec(String(m));
+          if (match) existingSeqs.add(Number(match[1]));
+        }
+      }
       const stream = $("event-stream");
       const olderItems = [];
       for (const rec of page.records || []) {
+        const recSeq = Number(rec && rec.seq);
+        if (Number.isFinite(recSeq)) {
+          if (existingSeqs.has(recSeq)) continue;
+          existingSeqs.add(recSeq);
+        }
         const item = recordToFeedItem(rec);
         if (!item) continue;
         olderItems.push(item);
@@ -465,7 +535,10 @@
       }
       UI.updateDomCap();
     } catch (err) {
+      if (reqSelSeq !== state.selectionSeq || reqSessionId !== state.activeSessionId) return;
       showToast(`加载历史失败: ${err.message}`, true);
+    } finally {
+      olderLoadInFlight = false;
     }
   }
 
@@ -639,9 +712,14 @@
     renderSessions();
   }
 
+  function isSessionArchived(sessionId) {
+    return Boolean(sessionId && loadStringSet(ARCHIVED_SESSIONS_KEY).has(sessionId));
+  }
+
   function toggleArchiveSession(sessionId) {
     const set = loadStringSet(ARCHIVED_SESSIONS_KEY);
-    if (set.has(sessionId)) {
+    const archiving = !set.has(sessionId);
+    if (!archiving) {
       set.delete(sessionId);
       showToast("已恢复会话");
     } else {
@@ -650,6 +728,9 @@
     }
     saveStringSet(ARCHIVED_SESSIONS_KEY, set);
     renderSessions();
+    if (archiving && sessionId === state.activeSessionId && typeof UI.createQuickSession === "function") {
+      void UI.createQuickSession();
+    }
   }
 
   function openSessionMorePopover(sessionId, currentTitle, anchorBtn) {
@@ -748,6 +829,7 @@
     setSessionAlias,
     togglePinSession,
     toggleArchiveSession,
+    isSessionArchived,
   });
 
   function renderSessions() {

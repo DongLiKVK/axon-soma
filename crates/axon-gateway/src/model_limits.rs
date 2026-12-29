@@ -16,13 +16,19 @@ use crate::{
 };
 
 const MIN_LEARNED_OUTPUT_TOKENS: u64 = 256;
+const MIN_PROBED_CONTEXT_WINDOW_TOKENS: u64 = 1_024;
 const FALLBACK_DEFAULT_OUTPUT_TOKENS: u64 = 8_192;
 const MAX_ADAPT_RETRIES: usize = 2;
 
 static LEARNED_LIMITS: OnceLock<RwLock<HashMap<(String, String), u64>>> = OnceLock::new();
+static PROBED_CONTEXT_WINDOWS: OnceLock<RwLock<HashMap<(String, String), u64>>> = OnceLock::new();
 
 fn learned_limits() -> &'static RwLock<HashMap<(String, String), u64>> {
     LEARNED_LIMITS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn probed_context_windows() -> &'static RwLock<HashMap<(String, String), u64>> {
+    PROBED_CONTEXT_WINDOWS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn endpoint_origin(endpoint_url: &str) -> String {
@@ -185,6 +191,148 @@ pub fn record_learned_max_output_tokens(endpoint_url: &str, model_id: &str, cap:
         let entry = map.entry(key).or_insert(clamped);
         *entry = (*entry).min(clamped);
     }
+}
+
+/// Records a provider-reported context window size for `(endpoint_url, model_id)` (ignoring `< 1024`).
+pub fn record_probed_context_window(endpoint_url: &str, model_id: &str, tokens: u64) {
+    if tokens < MIN_PROBED_CONTEXT_WINDOW_TOKENS {
+        return;
+    }
+    let norm_model = normalize_model_id(model_id);
+    if norm_model.is_empty() {
+        return;
+    }
+    let key = (endpoint_origin(endpoint_url), norm_model);
+    if let Ok(mut map) = probed_context_windows().write() {
+        map.insert(key, tokens);
+    }
+}
+
+/// Looks up a previously probed context window size for `(endpoint_url, model_id)`.
+#[must_use]
+pub fn lookup_probed_context_window(endpoint_url: &str, model_id: &str) -> Option<u64> {
+    let norm_model = normalize_model_id(model_id);
+    if norm_model.is_empty() {
+        return None;
+    }
+    let key = (endpoint_origin(endpoint_url), norm_model);
+    probed_context_windows()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+}
+
+/// Returns the built-in default context window tokens for known model families.
+#[must_use]
+pub fn default_context_window_tokens_for_model(model_id: &str) -> Option<u64> {
+    let id = normalize_model_id(model_id);
+    if id.is_empty()
+        || matches!(
+            id.as_str(),
+            "default" | "axon-default" | "unconfigured" | "local-model"
+        )
+    {
+        return None;
+    }
+    // Ordered most-specific -> broadest prefix.
+    const PREFIXES: &[(&str, u64)] = &[
+        // Gemini
+        ("gemini-1.5-pro", 2_097_152),
+        ("gemini-4", 1_048_576),
+        ("gemini-3", 1_048_576),
+        ("gemini-2.5", 1_048_576),
+        ("gemini-2.0", 1_048_576),
+        ("gemini-1.5", 1_048_576),
+        // Claude
+        ("claude-opus-4", 200_000),
+        ("claude-sonnet-4", 200_000),
+        ("claude-haiku-4", 200_000),
+        ("claude-3-7", 200_000),
+        ("claude-3.7", 200_000),
+        ("claude-3-5", 200_000),
+        ("claude-3.5", 200_000),
+        ("claude-3-", 200_000),
+        ("claude-", 200_000),
+        // OpenAI
+        ("gpt-5", 400_000),
+        ("gpt-4.1", 1_047_576),
+        ("o4", 200_000),
+        ("o3", 200_000),
+        ("o1", 200_000),
+        ("codex-mini", 200_000),
+        ("gpt-4o", 128_000),
+        ("gpt-4-turbo", 128_000),
+        ("gpt-4-32k", 32_768),
+        ("gpt-4", 8_192),
+        ("gpt-3.5", 16_385),
+        // DeepSeek
+        ("deepseek-reasoner", 128_000),
+        ("deepseek-r1", 128_000),
+        ("deepseek-chat", 128_000),
+        ("deepseek-v3", 128_000),
+        ("deepseek-coder", 128_000),
+        // Qwen / QwQ
+        ("qwen3", 131_072),
+        ("qwq", 131_072),
+        ("qwen2.5", 131_072),
+        ("qwen-plus", 131_072),
+        ("qwen-turbo", 131_072),
+        ("qwen-long", 131_072),
+        ("qwen-max", 32_768),
+        // GLM
+        ("glm-5", 200_000),
+        ("glm-4.7", 200_000),
+        ("glm-4.6", 200_000),
+        ("glm-4.5", 128_000),
+        ("glm-4", 128_000),
+        // Kimi / Moonshot
+        ("kimi-k2.5", 262_144),
+        ("kimi-k2-0905", 262_144),
+        ("kimi-k2", 131_072),
+        ("moonshot-v1-128k", 128_000),
+        ("moonshot-v1-32k", 32_768),
+        ("moonshot-v1-8k", 8_192),
+        // Grok
+        ("grok-4", 256_000),
+        ("grok-3", 131_072),
+        // MiniMax
+        ("minimax-m2", 204_800),
+        ("minimax-m1", 1_000_000),
+        // Llama / Mistral
+        ("llama-4", 1_048_576),
+        ("llama-3.3", 131_072),
+        ("llama-3.2", 131_072),
+        ("llama-3.1", 131_072),
+        ("mistral", 128_000),
+        ("codestral", 128_000),
+    ];
+    PREFIXES
+        .iter()
+        .find_map(|&(p, win)| id.starts_with(p).then_some(win))
+}
+
+/// Resolves the effective context window size in tokens.
+///
+/// Priority: explicit user override > probed `/models` metadata > built-in family default > fallback.
+#[must_use]
+pub fn resolve_context_window_tokens(
+    endpoint_url: Option<&str>,
+    model_id: &str,
+    explicit: Option<u64>,
+    fallback: u64,
+) -> u64 {
+    if let Some(v) = explicit.filter(|&n| n > 0) {
+        return v;
+    }
+    if let Some(url) = endpoint_url
+        && let Some(probed) = lookup_probed_context_window(url, model_id)
+    {
+        return probed;
+    }
+    if let Some(family) = default_context_window_tokens_for_model(model_id) {
+        return family;
+    }
+    fallback.max(1)
 }
 
 /// Returns `true` when an HTTP 400 body signals `max_completion_tokens` must be used.

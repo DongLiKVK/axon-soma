@@ -6,6 +6,7 @@
   const PINNED_WS_KEY = "soma.pinnedWorkspaces.v1";
   const MAX_RECENT_WS = 10;
   const MAX_PINNED_WS = 30;
+  let wsSwitchSeq = 0;
 
   function normalizeWsPathKey(raw) {
     let s = String(raw || "").trim();
@@ -65,10 +66,13 @@
     const showToast = UI.showToast;
     const target = String(targetWorkspacePath || "").trim();
     if (target && normalizeWsPathKey(target) !== normalizeWsPathKey(state.workspaceRoot || "")) {
+      const mySeq = ++wsSwitchSeq;
       try {
         const switched = await API.setWorkspace(target);
+        if (mySeq !== wsSwitchSeq) return;
         onWorkspaceChanged(switched.workspace_root, { skipSessionRefresh: true });
       } catch (err) {
+        if (mySeq !== wsSwitchSeq) return;
         showToast(`切换工作区失败: ${err.message}`, true);
         return;
       }
@@ -143,8 +147,10 @@
     const showToast = UI.showToast;
     const clean = String(targetPath || "").trim();
     if (!clean) return;
+    const mySeq = ++wsSwitchSeq;
     try {
       const res = await API.setWorkspace(clean);
+      if (mySeq !== wsSwitchSeq) return;
       onWorkspaceChanged(res.workspace_root);
       if (closeQuickPopover) {
         const pop = $("workspace-quick-popover");
@@ -154,6 +160,7 @@
       }
       showToast(`已切换工作区：${UI.workspaceBasename(res.workspace_root)}`);
     } catch (err) {
+      if (mySeq !== wsSwitchSeq) return;
       showToast(`切换工作区失败: ${err.message}`, true);
     }
   }
@@ -202,27 +209,35 @@
     renderRecentWorkspacesInto("ws-recent-list", false);
   }
 
+  function cleanWsDisplayPath(raw) {
+    let s = String(raw || "").trim();
+    if (/^[\\/]{2}\?[\\/]UNC[\\/]/i.test(s)) s = `\\\\${s.slice(8)}`;
+    else if (/^[\\/]{2}\?[\\/]/.test(s)) s = s.slice(4);
+    return s;
+  }
+
   function applyWorkspaceUiSync(rootPath) {
     const $ = UI.$;
     const state = UI.state;
+    const displayPath = cleanWsDisplayPath(rootPath);
     state.workspaceRoot = rootPath || "";
-    const base = UI.workspaceBasename(rootPath);
-    if ($("ws-root-input") && rootPath) $("ws-root-input").value = rootPath;
+    const base = UI.workspaceBasename(displayPath || rootPath);
+    if ($("ws-root-input") && displayPath) $("ws-root-input").value = displayPath;
     const wsLabel = $("composer-workspace-label");
     if (wsLabel) wsLabel.textContent = base;
     const emptyWsLabel = $("empty-workspace-path");
     if (emptyWsLabel) {
       emptyWsLabel.textContent = base;
-      if (rootPath) emptyWsLabel.title = rootPath;
+      if (displayPath) emptyWsLabel.title = displayPath;
     }
     const quickCur = $("quick-ws-current-path");
-    if (quickCur) quickCur.textContent = rootPath || "—";
+    if (quickCur) quickCur.textContent = displayPath || "—";
     const quickInput = $("quick-ws-root-input");
-    if (quickInput && rootPath) quickInput.value = rootPath;
+    if (quickInput && displayPath) quickInput.value = displayPath;
     const ovName = $("ws-overview-name");
     if (ovName) ovName.textContent = base || "当前工作区";
     const ovPath = $("ws-overview-path");
-    if (ovPath) ovPath.textContent = rootPath || "—";
+    if (ovPath) ovPath.textContent = displayPath || "—";
   }
 
   function onWorkspaceChanged(rootPath, opts) {

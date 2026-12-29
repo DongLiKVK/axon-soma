@@ -21,7 +21,7 @@
   gap: 10px;
 }
 
-@container companion-pane (max-width: 340px) {
+@container companion-pane (max-width: 320px) {
   .companion-launcher-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -86,23 +86,29 @@
 }
 
 .companion-capsule-icon {
-  width: 24px;
-  height: 24px;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
 
-.companion-capsule-icon.is-tone-amber { color: light-dark(#d97706, #fbbf24); }
-.companion-capsule-icon.is-tone-emerald { color: light-dark(#15803d, #34d399); }
-.companion-capsule-icon.is-tone-violet { color: light-dark(#7c3aed, #a78bfa); }
-.companion-capsule-icon.is-tone-orange { color: light-dark(#ea580c, #fb923c); }
-.companion-capsule-icon.is-tone-blue { color: light-dark(#2563eb, #60a5fa); }
-.companion-capsule-icon.is-tone-sky { color: light-dark(#0284c7, #38bdf8); }
-.companion-capsule-icon.is-tone-teal { color: light-dark(#0d9488, #2dd4bf); }
-.companion-capsule-icon.is-tone-rose { color: light-dark(#db2777, #f472b6); }
-.companion-capsule-icon.is-tone-muted { color: var(--ink-muted); }
+.companion-capsule-icon.is-tone-amber,
+.companion-capsule-icon.is-tone-emerald,
+.companion-capsule-icon.is-tone-violet,
+.companion-capsule-icon.is-tone-orange,
+.companion-capsule-icon.is-tone-blue,
+.companion-capsule-icon.is-tone-sky,
+.companion-capsule-icon.is-tone-teal,
+.companion-capsule-icon.is-tone-rose,
+.companion-capsule-icon.is-tone-muted {
+  color: var(--ink-muted);
+}
 
 .companion-capsule-body {
   flex: 1 1 auto;
@@ -132,10 +138,11 @@
 .companion-capsule-desc {
   font-size: 12px;
   color: var(--ink-muted);
-  line-height: 1.35;
-  white-space: nowrap;
+  line-height: 1.38;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .companion-browser-bar {
@@ -223,7 +230,7 @@
 
 .companion-card {
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: var(--bg-surface);
   display: flex;
@@ -338,6 +345,16 @@
 .companion-file-row:hover {
   background: var(--bg-hover);
   border-color: var(--border-strong);
+}
+
+.tree-node-row > .companion-file-row {
+  border-color: transparent;
+  background: transparent;
+}
+
+.tree-node-row > .companion-file-row:hover {
+  border-color: transparent;
+  background: var(--bg-hover);
 }
 
 .companion-file-path {

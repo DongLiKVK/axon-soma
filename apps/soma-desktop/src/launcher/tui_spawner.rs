@@ -6,7 +6,9 @@ use crate::{
     DesktopError, OpenTuiResponse, TuiSpawner, parse_loopback_http_url, validate_desktop_session_id,
 };
 
-use super::{LaunchCommandSpec, find_in_path};
+#[cfg(unix)]
+use super::reap_child_detached;
+use super::{LaunchCommandSpec, find_in_path, is_executable_file};
 
 /// Ordered list of Linux terminal emulators probed when opening `soma-tui`.
 pub const LINUX_TERMINAL_CANDIDATES: &[&str] = &[
@@ -175,7 +177,7 @@ pub fn detect_tui_binary() -> Option<PathBuf> {
         && let Some(dir) = current.parent()
     {
         let sibling = dir.join(exe_name);
-        if sibling.is_file() {
+        if is_executable_file(&sibling) {
             return Some(sibling);
         }
     }
@@ -216,7 +218,7 @@ impl TuiSpawner for NativeTuiSpawner {
         });
         let preview = format_tui_command_preview(&bin, &normalized_url, session_id);
 
-        if !bin.is_file() && find_in_path(&bin.to_string_lossy()).is_none() {
+        if !is_executable_file(&bin) && find_in_path(&bin.to_string_lossy()).is_none() {
             return Err(DesktopError::Launcher(format!(
                 "native soma-tui binary not found (build it with `cargo build -p soma-tui`): {preview}"
             )));
@@ -267,13 +269,14 @@ fn spawn_terminal_for_tui(
     session_id: &str,
 ) -> Result<(), DesktopError> {
     let cmd = build_macos_terminal_command(bin, bridge_url, session_id);
-    Command::new(&cmd.program)
+    let child = Command::new(&cmd.program)
         .args(&cmd.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|err| DesktopError::Launcher(format!("failed to spawn Terminal.app: {err}")))?;
+    reap_child_detached(child);
     Ok(())
 }
 
@@ -284,7 +287,7 @@ fn spawn_terminal_for_tui(
     session_id: &str,
 ) -> Result<(), DesktopError> {
     if let Some(cmd) = resolve_linux_terminal_command(bin, bridge_url, session_id, find_in_path) {
-        Command::new(&cmd.program)
+        let child = Command::new(&cmd.program)
             .args(&cmd.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -296,17 +299,19 @@ fn spawn_terminal_for_tui(
                     cmd.program.display()
                 ))
             })?;
+        reap_child_detached(child);
         return Ok(());
     }
 
     // Fallback for headless environments without a graphical terminal emulator.
-    Command::new(bin)
+    let child = Command::new(bin)
         .args(["--bridge-url", bridge_url, "--session", session_id])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|err| DesktopError::Launcher(format!("failed to spawn soma-tui: {err}")))?;
+    reap_child_detached(child);
     Ok(())
 }
 

@@ -1,5 +1,10 @@
 //! Feature-gated native desktop app-window launcher, Windows icon watcher, and `soma-tui` spawner.
 
+#[cfg(all(
+    feature = "native-webview",
+    any(target_os = "windows", target_os = "macos")
+))]
+mod native_webview;
 #[cfg(feature = "tui-launcher")]
 mod tui_spawner;
 #[cfg(all(windows, feature = "chrome-shell"))]
@@ -8,6 +13,14 @@ mod windows_icon_cs;
 mod windows_icon_script;
 #[cfg(feature = "chrome-shell")]
 mod windows_icon_watcher;
+
+#[cfg(all(
+    feature = "native-webview",
+    any(target_os = "windows", target_os = "macos")
+))]
+pub use native_webview::{
+    NATIVE_WEBVIEW_SHELL_KIND, WindowState, is_native_webview_available, run_native_webview_window,
+};
 
 #[cfg(feature = "tui-launcher")]
 pub use tui_spawner::{
@@ -28,7 +41,7 @@ use windows_icon_watcher::{prewarm_windows_icon_watcher, spawn_windows_icon_watc
 
 #[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
 use std::env;
-#[cfg(feature = "chrome-shell")]
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
 use std::path::Path;
 #[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
 use std::path::PathBuf;
@@ -49,6 +62,13 @@ pub struct LaunchCommandSpec {
 /// Reports the detected shell label without pulling in `chrome-shell` code when disabled.
 #[must_use]
 pub fn detect_shell_metadata() -> (String, bool) {
+    #[cfg(all(
+        feature = "native-webview",
+        any(target_os = "windows", target_os = "macos")
+    ))]
+    if is_native_webview_available() {
+        return (NATIVE_WEBVIEW_SHELL_KIND.to_string(), true);
+    }
     #[cfg(feature = "chrome-shell")]
     {
         match detect_app_shell() {
@@ -185,11 +205,13 @@ impl AppWindowSpec {
             "--disable-component-extensions-with-background-pages".to_string(),
             "--disable-default-apps".to_string(),
             "--disable-sync".to_string(),
-            "--disable-features=Translate,msEdgeSidebarV2".to_string(),
+            "--disable-features=Translate,msEdgeSidebarV2,PasswordManagerOnboarding,PasswordLeakDetection,AutofillServerCommunication,msEdgePasswordManager,msEdgeWallet".to_string(),
             "--disable-background-mode".to_string(),
             "--disable-background-timer-throttling".to_string(),
             "--disable-backgrounding-occluded-windows".to_string(),
             "--disable-renderer-backgrounding".to_string(),
+            "--disable-session-crashed-bubble".to_string(),
+            "--hide-crash-restore-bubble".to_string(),
         ]
     }
 }
@@ -206,7 +228,17 @@ fn normalize_profile_dir(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = abs.to_string_lossy();
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let norm = if raw.starts_with("//?/") {
+            raw.replace('/', r"\")
+        } else {
+            raw.into_owned()
+        };
+        if let Some((prefix, rest)) = norm.split_at_checked(8)
+            && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+        {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(stripped) = norm.strip_prefix(r"\\?\") {
             return PathBuf::from(stripped);
         }
     }
@@ -253,7 +285,7 @@ pub fn detect_app_shell() -> Option<(String, PathBuf)> {
 
     for (kind, path) in candidates {
         let p = PathBuf::from(path);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(((*kind).to_string(), p));
         }
     }
@@ -284,22 +316,29 @@ pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), 
     parse_loopback_http_url(&spec.url)?;
     let Some((kind, exe)) = detect_app_shell() else {
         let fallback = build_system_browser_command(&spec.url)?;
-        let child = Command::new(&fallback.program)
-            .args(&fallback.args)
+        let mut cmd = Command::new(&fallback.program);
+        cmd.args(&fallback.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| {
-                DesktopError::Launcher(format!(
-                    "failed to launch system browser ({}): {err}",
-                    fallback.program.display()
-                ))
-            })?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().map_err(|err| {
+            DesktopError::Launcher(format!(
+                "failed to launch system browser ({}): {err}",
+                fallback.program.display()
+            ))
+        })?;
         return Ok((SYSTEM_BROWSER_SHELL_KIND.to_string(), child));
     };
     let profile_dir = normalize_profile_dir(&spec.profile_dir);
     std::fs::create_dir_all(&profile_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
+    purge_stale_browser_session_restore(&profile_dir);
+    let _ = seed_browser_privacy_prefs(&profile_dir);
     let ico_path = write_app_icon_file(&profile_dir).ok();
     #[cfg(windows)]
     let prewarmed_watcher = ico_path
@@ -342,10 +381,116 @@ pub fn launch_app_window_child(spec: &AppWindowSpec) -> Result<(String, Child), 
     Ok((kind, child))
 }
 
+#[cfg(feature = "chrome-shell")]
+fn purge_stale_browser_session_restore(profile_dir: &Path) {
+    let default_dir = profile_dir.join("Default");
+    for rel in ["Sessions", "Sessions_Encrypted", "EdgeSessions", "Cache"] {
+        let _ = std::fs::remove_dir_all(default_dir.join(rel));
+    }
+}
+
+/// Seeds Edge/Chrome `Default/Preferences` to disable password manager and autofill prompts
+/// without clobbering existing profile settings.
+#[cfg(feature = "chrome-shell")]
+pub(crate) fn seed_browser_privacy_prefs(profile_dir: &Path) -> std::io::Result<()> {
+    let default_dir = profile_dir.join("Default");
+    std::fs::create_dir_all(&default_dir)?;
+    let prefs_path = default_dir.join("Preferences");
+
+    let mut root = match std::fs::read_to_string(&prefs_path) {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+        Err(_) => serde_json::Value::Object(serde_json::Map::new()),
+    };
+
+    if let Some(map) = root.as_object_mut() {
+        map.insert(
+            "credentials_enable_service".to_string(),
+            serde_json::Value::Bool(false),
+        );
+        map.insert(
+            "credentials_enable_autosignin".to_string(),
+            serde_json::Value::Bool(false),
+        );
+
+        let profile = map
+            .entry("profile".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !profile.is_object() {
+            *profile = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(profile_map) = profile.as_object_mut() {
+            profile_map.insert(
+                "password_manager_enabled".to_string(),
+                serde_json::Value::Bool(false),
+            );
+            profile_map.insert(
+                "password_manager_leak_detection".to_string(),
+                serde_json::Value::Bool(false),
+            );
+        }
+
+        let autofill = map
+            .entry("autofill".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !autofill.is_object() {
+            *autofill = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(autofill_map) = autofill.as_object_mut() {
+            autofill_map.insert(
+                "profile_enabled".to_string(),
+                serde_json::Value::Bool(false),
+            );
+            autofill_map.insert(
+                "credit_card_enabled".to_string(),
+                serde_json::Value::Bool(false),
+            );
+        }
+    }
+
+    let bytes = serde_json::to_vec(&root).map_err(std::io::Error::other)?;
+    let tmp_path = default_dir.join(format!("Preferences.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, &bytes)?;
+    if std::fs::rename(&tmp_path, &prefs_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        std::fs::write(&prefs_path, &bytes)?;
+    }
+    Ok(())
+}
+
 /// Launches the detected desktop app-window shell for `spec`.
 #[cfg(feature = "chrome-shell")]
 pub fn launch_app_window(spec: &AppWindowSpec) -> Result<String, DesktopError> {
-    launch_app_window_child(spec).map(|(kind, _)| kind)
+    launch_app_window_child(spec).map(|(kind, child)| {
+        #[cfg(unix)]
+        reap_child_detached(child);
+        #[cfg(not(unix))]
+        drop(child);
+        kind
+    })
+}
+
+#[cfg(all(unix, any(feature = "chrome-shell", feature = "tui-launcher")))]
+pub(super) fn reap_child_detached(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+#[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
+pub(super) fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 #[cfg(any(feature = "chrome-shell", feature = "tui-launcher"))]
@@ -353,7 +498,7 @@ pub(super) fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(binary_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }

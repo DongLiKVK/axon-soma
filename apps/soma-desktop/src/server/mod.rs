@@ -123,6 +123,108 @@ impl DesktopState {
     }
 }
 
+async fn restore_embedded_gateway_from_vault(
+    backend: &DesktopBackend,
+    vault_path: &std::path::Path,
+) {
+    #[cfg(feature = "embedded-bridge")]
+    {
+        let DesktopBackend::Embedded(bridge) = backend else {
+            return;
+        };
+        let status = bridge.gateway_status();
+        if status.has_auth {
+            return;
+        }
+        let cfg_gw = bridge.config_view().config.gateway;
+        let (
+            provider_id,
+            endpoint_url,
+            default_model,
+            api_format,
+            api_key_env,
+            timeout_ms,
+            reasoning_effort,
+            thinking_budget_tokens,
+        ) = if let Some(gw) = cfg_gw {
+            (
+                gw.provider_id,
+                gw.endpoint_url,
+                gw.default_model,
+                gw.api_format,
+                gw.api_key_env,
+                gw.timeout_ms,
+                gw.reasoning_effort,
+                gw.thinking_budget_tokens,
+            )
+        } else if status.configured {
+            let (Some(p), Some(e), Some(m)) = (
+                status.provider_id,
+                status.endpoint_url,
+                status.default_model,
+            ) else {
+                return;
+            };
+            (
+                p,
+                e,
+                m,
+                status.api_format.unwrap_or_default(),
+                None,
+                None,
+                status.reasoning_effort,
+                status.thinking_budget_tokens,
+            )
+        } else {
+            return;
+        };
+        let pid = provider_id.trim().to_string();
+        let ep = endpoint_url.trim().to_string();
+        let model = default_model.trim().to_string();
+        if pid.is_empty() || ep.is_empty() || model.is_empty() {
+            return;
+        }
+        let norm_id = pid.split_whitespace().collect::<Vec<_>>().join("-");
+        let mut candidates = vec![pid.clone()];
+        if !norm_id.is_empty() && norm_id != pid {
+            candidates.push(norm_id);
+        }
+        let vp = vault_path.to_path_buf();
+        let secret = tokio::task::spawn_blocking(move || {
+            for cid in candidates {
+                if let Ok(Some(val)) = secret_vault::load_secret(&vp, &cid)
+                    && !val.trim().is_empty()
+                {
+                    return Some(val);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(api_key) = secret {
+            let _ = bridge.configure_gateway(axon_protocol::ConfigureGatewayRequest {
+                clear: false,
+                provider_id: Some(pid),
+                endpoint_url: Some(ep),
+                default_model: Some(model),
+                api_format,
+                api_key: Some(api_key),
+                api_key_env,
+                timeout_ms,
+                reasoning_effort,
+                thinking_budget_tokens,
+                ..Default::default()
+            });
+        }
+    }
+    #[cfg(not(feature = "embedded-bridge"))]
+    {
+        let _ = (backend, vault_path);
+    }
+}
+
 fn validate_loopback_host(host: &str) -> Result<(), DesktopError> {
     let trimmed = host.trim();
     match trimmed {
@@ -158,6 +260,7 @@ pub async fn start_desktop_server(
     let security = DesktopSecurity::new(addr.port(), !cfg!(test));
     let auth_token = security.auth_token().to_string();
     let vault_path = secret_vault::resolve_vault_path(&config.data_dir);
+    restore_embedded_gateway_from_vault(&backend, &vault_path).await;
     let lifecycle = Arc::new(WindowLifecycle::default());
     let state = Arc::new(DesktopState {
         backend,
@@ -171,7 +274,14 @@ pub async fn start_desktop_server(
     });
 
     let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
             let conn_state = Arc::clone(&state);
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
@@ -328,6 +438,10 @@ async fn forward_to_backend(
             let mut resp = route_bridge_request(Arc::clone(bridge), req)
                 .await
                 .map(DesktopBody::Bridge);
+            if !resp.headers().contains_key(CACHE_CONTROL) {
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
             apply_security_headers(resp.headers_mut(), None);
             resp
         }

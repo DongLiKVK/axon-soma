@@ -6,8 +6,19 @@
 
   let confirmKind = null;
   let confirmFiles = [];
+  let reviewReqSeq = 0;
+  let deliveryOpSeq = 0;
+  const expandedDiffFiles = new Map();
 
-  function adaptCoreParsedFiles(coreFiles, changedFiles) {
+  function adaptCoreParsedFiles(coreFiles, changedFiles, rawDiff) {
+    const statusByPath = new Map();
+    if (typeof rawDiff === "string" && rawDiff) {
+      for (const pf of parseUnifiedDiff(rawDiff, [])) {
+        if (pf && pf.path && pf.status) {
+          statusByPath.set(pf.path, pf.status);
+        }
+      }
+    }
     const byPath = new Map();
     const out = [];
     for (const f of coreFiles) {
@@ -35,7 +46,7 @@
         : [];
       const adapted = {
         path: String(f.path),
-        status: "M",
+        status: f.status || statusByPath.get(String(f.path)) || "M",
         additions: Number(f.additions) || 0,
         deletions: Number(f.deletions) || 0,
         hunks,
@@ -45,9 +56,15 @@
     }
     if (Array.isArray(changedFiles)) {
       for (const rel of changedFiles) {
-        const clean = String(rel || "").replace(/^[ab]\//, "").trim();
+        const clean = String(rel || "").trim();
         if (!clean || byPath.has(clean)) continue;
-        const stub = { path: clean, status: "M", additions: 0, deletions: 0, hunks: [] };
+        const stub = {
+          path: clean,
+          status: statusByPath.get(clean) || "M",
+          additions: 0,
+          deletions: 0,
+          hunks: [],
+        };
         byPath.set(clean, stub);
         out.push(stub);
       }
@@ -63,14 +80,24 @@
     const files = [];
     const byPath = new Map();
     const rawLines = String(diffText || "").split(/\r?\n/);
+    if (rawLines.length && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
 
     let current = null;
     let currentHunk = null;
+    let inHunk = false;
+    let sawDiffGit = false;
+    let pendingOldPath = "";
+    let pendingAdded = false;
     let oldLine = 0;
     let newLine = 0;
+    let oldRem = 0;
+    let newRem = 0;
 
-    const ensureFile = (path, status) => {
-      const cleanPath = String(path || "").replace(/^[ab]\//, "").trim();
+    const ensureFile = (path, status, stripPrefix = true) => {
+      const raw = String(path || "");
+      const cleanPath = (stripPrefix ? raw.replace(/^[ab]\//, "") : raw).trim();
       if (!cleanPath || cleanPath === "/dev/null") return null;
       if (byPath.has(cleanPath)) return byPath.get(cleanPath);
       const f = {
@@ -86,57 +113,88 @@
     };
 
     for (const line of rawLines) {
-      if (line.startsWith("diff --git ")) {
-        const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-        const path = m ? m[2] : line.slice(11).trim();
-        current = ensureFile(path, "M");
-        currentHunk = null;
+      if (line.startsWith("\\ No newline")) {
         continue;
       }
-      if (line.startsWith("new file mode ")) {
-        if (current) current.status = "A";
-        continue;
-      }
-      if (line.startsWith("deleted file mode ")) {
-        if (current) current.status = "D";
-        continue;
-      }
-      if (line.startsWith("--- ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null" && current) current.status = "A";
-        continue;
-      }
-      if (line.startsWith("+++ ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null") {
-          if (current) current.status = "D";
-        } else if (!current) {
-          current = ensureFile(p, "M");
+      if (!inHunk) {
+        if (line.startsWith("diff --git ")) {
+          const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+          const path = m ? m[2] : line.slice(11).trim();
+          current = ensureFile(path, "M", !m);
+          currentHunk = null;
+          sawDiffGit = true;
+          pendingOldPath = "";
+          pendingAdded = false;
+          continue;
         }
-        continue;
-      }
-      if (line.startsWith("@@ ")) {
-        if (!current) current = ensureFile("diff", "M");
-        const hm = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)/.exec(line);
-        oldLine = hm ? Number(hm[1]) : 1;
-        newLine = hm ? Number(hm[2]) : 1;
-        currentHunk = { header: line, lines: [] };
-        current.hunks.push(currentHunk);
-        continue;
-      }
-      if (!currentHunk) {
-        if (!current && (line.startsWith("+") || line.startsWith("-"))) {
-          current = ensureFile("patch", "M");
-          currentHunk = { header: "@@ patch @@", lines: [] };
+        if (line.startsWith("new file mode ")) {
+          if (current) current.status = "A";
+          else pendingAdded = true;
+          continue;
+        }
+        if (line.startsWith("deleted file mode ")) {
+          if (current) current.status = "D";
+          continue;
+        }
+        if (line.startsWith("--- ")) {
+          const p = line.slice(4).trim();
+          if (!sawDiffGit) {
+            current = null;
+            currentHunk = null;
+            pendingOldPath = "";
+            pendingAdded = false;
+          }
+          if (p === "/dev/null") {
+            if (current) current.status = "A";
+            else pendingAdded = true;
+          } else {
+            pendingOldPath = p;
+          }
+          sawDiffGit = false;
+          continue;
+        }
+        if (line.startsWith("+++ ")) {
+          const p = line.slice(4).trim();
+          if (p === "/dev/null") {
+            if (current) current.status = "D";
+            else if (pendingOldPath) current = ensureFile(pendingOldPath, "D", true);
+          } else if (!current) {
+            current = ensureFile(p, pendingAdded ? "A" : "M", true);
+          }
+          pendingOldPath = "";
+          pendingAdded = false;
+          sawDiffGit = false;
+          continue;
+        }
+        if (line.startsWith("@@ ")) {
+          if (!current) current = ensureFile("diff", "M", false);
+          const hm = /@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)/.exec(line);
+          oldLine = hm ? Number(hm[1]) : 1;
+          newLine = hm ? Number(hm[3]) : 1;
+          oldRem = hm ? (hm[2] !== undefined ? Number(hm[2]) : 1) : Infinity;
+          newRem = hm ? (hm[4] !== undefined ? Number(hm[4]) : 1) : Infinity;
+          currentHunk = { header: line, lines: [] };
           current.hunks.push(currentHunk);
-          oldLine = 1;
-          newLine = 1;
+          inHunk = oldRem > 0 || newRem > 0;
+          sawDiffGit = false;
+          continue;
+        }
+        if (!currentHunk) {
+          if (!current && (line.startsWith("+") || line.startsWith("-"))) {
+            current = ensureFile("patch", "M", false);
+            currentHunk = { header: "@@ patch @@", lines: [] };
+            current.hunks.push(currentHunk);
+            oldLine = 1;
+            newLine = 1;
+            oldRem = Infinity;
+            newRem = Infinity;
+            inHunk = true;
+          } else {
+            continue;
+          }
         } else {
           continue;
         }
-      }
-      if (line.startsWith("\\ No newline")) {
-        continue;
       }
       if (line.startsWith("+")) {
         currentHunk.lines.push({
@@ -147,6 +205,7 @@
           raw: line,
         });
         newLine += 1;
+        if (newRem > 0) newRem -= 1;
         current.additions += 1;
       } else if (line.startsWith("-")) {
         currentHunk.lines.push({
@@ -157,6 +216,7 @@
           raw: line,
         });
         oldLine += 1;
+        if (oldRem > 0) oldRem -= 1;
         current.deletions += 1;
       } else {
         const text = line.startsWith(" ") ? line.slice(1) : line;
@@ -169,12 +229,17 @@
         });
         oldLine += 1;
         newLine += 1;
+        if (oldRem > 0) oldRem -= 1;
+        if (newRem > 0) newRem -= 1;
+      }
+      if (oldRem === 0 && newRem === 0) {
+        inHunk = false;
       }
     }
 
     if (Array.isArray(changedFiles)) {
       for (const rel of changedFiles) {
-        ensureFile(rel, "M");
+        ensureFile(rel, "M", false);
       }
     }
     return files;
@@ -255,10 +320,16 @@
       rows: 2,
       placeholder: `为 ${editorState.filePath}:${editorState.line} 添加评审批注…`,
     });
+    if (typeof editorState.draftText === "string") {
+      textarea.value = editorState.draftText;
+    }
+    textarea.addEventListener("input", () => {
+      editorState.draftText = textarea.value;
+    });
     const saveBtn = el("button", { type: "submit", className: "btn btn-primary btn-xs", text: "保存批注" });
     const cancelBtn = el("button", { type: "button", className: "btn btn-ghost btn-xs", text: "取消" });
     cancelBtn.addEventListener("click", () => {
-      if (onCancel) onCancel();
+      if (onCancel) onCancel(editorState);
     });
     const form = el("form", { className: "rw-inline-editor" }, [
       el("div", { className: "rw-inline-editor-meta mono", text: `${editorState.filePath} · L${editorState.line} (${editorState.side})` }),
@@ -274,14 +345,17 @@
       }
       saveBtn.disabled = true;
       try {
-        await onSave({
-          file_path: editorState.filePath,
-          start_line: editorState.line,
-          end_line: editorState.line,
-          side: editorState.side,
-          comment,
-          timestamp_ms: Date.now(),
-        });
+        await onSave(
+          {
+            file_path: editorState.filePath,
+            start_line: editorState.line,
+            end_line: editorState.line,
+            side: editorState.side,
+            comment,
+            timestamp_ms: Date.now(),
+          },
+          editorState
+        );
       } finally {
         saveBtn.disabled = false;
       }
@@ -330,13 +404,21 @@
         const btn = el("button", {
           type: "button",
           className: "diff-num diff-num-btn mono",
+          "data-line": String(num),
+          "data-side": side,
           title: `点击为 L${num} 添加批注`,
           text: String(num),
         });
         btn.addEventListener("click", () => onLineClick({ filePath, line: num, side }));
         return btn;
       }
-      return el("span", { className: "diff-num mono", text: String(num) });
+      return el("span", {
+        className: "diff-num mono",
+        "data-line": String(num),
+        "data-side": side,
+        tabindex: "-1",
+        text: String(num),
+      });
     };
 
     const appendLineExtras = (targetLine, targetSide) => {
@@ -451,9 +533,13 @@
         text: `展开剩余 ${remaining} 行`,
       });
       expandBtn.addEventListener("click", () => {
+        const nextMax = totalLines + 50;
+        if (typeof options.onExpand === "function") {
+          options.onExpand(filePath, nextMax);
+        }
         const expanded = buildSplitDiffView(unifiedDiff, {
           ...options,
-          maxLines: totalLines + 50,
+          maxLines: nextMax,
         });
         container.replaceWith(expanded);
       });
@@ -523,8 +609,38 @@
       });
       jumpBtn.addEventListener("click", () => {
         state.reviewSelectedFile = ann.file_path;
+        const targetLine = Number(ann.start_line || 0);
+        const targetSide = ann.side || "";
         renderReviewFileTree();
         renderReviewDiffViewport();
+        if (targetLine > 0) {
+          const findTarget = () => {
+            const viewport = $("rw-diff-viewer");
+            if (!viewport) return null;
+            const selector = targetSide
+              ? `.diff-num[data-line="${targetLine}"][data-side="${targetSide}"]`
+              : `.diff-num[data-line="${targetLine}"]`;
+            return (
+              viewport.querySelector(selector) ||
+              viewport.querySelector(`.diff-num[data-line="${targetLine}"]`)
+            );
+          };
+          let target = findTarget();
+          const viewport = $("rw-diff-viewer");
+          if (!target && viewport && viewport.querySelector(".diff-expand-btn")) {
+            expandedDiffFiles.set(ann.file_path, Number.MAX_SAFE_INTEGER);
+            renderReviewDiffViewport();
+            target = findTarget();
+          }
+          if (target) {
+            if (typeof target.scrollIntoView === "function") {
+              target.scrollIntoView({ block: "center" });
+            }
+            if (typeof target.focus === "function") {
+              target.focus({ preventScroll: true });
+            }
+          }
+        }
       });
       const delBtn = el("button", {
         type: "button",
@@ -626,26 +742,33 @@
       parsedFile: selected,
       filePath: selected.path,
       annotations: state.annotations || [],
-      maxLines: 600,
+      maxLines: expandedDiffFiles.get(selected.path) || 600,
       inlineEditor: state.reviewInlineEditor,
+      onExpand: (fp, nextMax) => {
+        if (fp) expandedDiffFiles.set(fp, nextMax);
+      },
       onLineClick: ({ filePath, line, side }) => {
-        state.reviewInlineEditor = { filePath, line, side };
+        state.reviewInlineEditor = { filePath, line, side, draftText: "" };
         renderReviewDiffViewport();
       },
-      onSaveAnnotation: async (payload) => {
+      onSaveAnnotation: async (payload, editorRef) => {
         if (!state.activeSessionId) return;
         try {
           await API.addAnnotation(state.activeSessionId, payload);
-          state.reviewInlineEditor = null;
+          if (state.reviewInlineEditor === editorRef) {
+            state.reviewInlineEditor = null;
+          }
           await UI.refreshAnnotations();
           showToast(`已暂存批注：${payload.file_path}:${payload.start_line}`);
         } catch (err) {
           showToast(`批注保存失败: ${err.message}`, true);
         }
       },
-      onCancelAnnotation: () => {
-        state.reviewInlineEditor = null;
-        renderReviewDiffViewport();
+      onCancelAnnotation: (editorRef) => {
+        if (!editorRef || state.reviewInlineEditor === editorRef) {
+          state.reviewInlineEditor = null;
+          renderReviewDiffViewport();
+        }
       },
     });
     viewport.appendChild(view);
@@ -659,15 +782,21 @@
   }
 
   async function refreshReviewWorkbench() {
+    const reqSeq = ++reviewReqSeq;
     const metaNode = $("rw-meta-summary");
+    const commitBtn = $("btn-rw-open-commit");
     if (metaNode) metaNode.textContent = "正在读取工作区 Diff…";
     try {
       const res = await API.getWorkspaceDiff();
+      if (reqSeq !== reviewReqSeq) return;
       const rawDiff = (res && (res.diff_text || res.unified_diff || res.diff)) || "";
       const changedFiles = (res && Array.isArray(res.changed_files) && res.changed_files) || [];
-      const coreFiles = res && Array.isArray(res.parsed_files) ? res.parsed_files : null;
+      const coreFiles =
+        res && Array.isArray(res.parsed_files) && res.parsed_files.length > 0
+          ? res.parsed_files
+          : null;
       const files = coreFiles
-        ? adaptCoreParsedFiles(coreFiles, changedFiles)
+        ? adaptCoreParsedFiles(coreFiles, changedFiles, rawDiff)
         : parseUnifiedDiff(rawDiff, changedFiles);
       const totalAdd =
         res && res.summary && Number.isFinite(res.summary.additions)
@@ -687,6 +816,7 @@
       if (!state.reviewSelectedFile || !files.some((f) => f.path === state.reviewSelectedFile)) {
         state.reviewSelectedFile = files.length ? files[0].path : null;
       }
+      if (commitBtn) commitBtn.disabled = false;
       if (metaNode) {
         metaNode.textContent = `${state.reviewDiffData.branch}${state.reviewDiffData.headSha ? ` @ ${state.reviewDiffData.headSha}` : ""} · ${files.length} 文件 · +${totalAdd} / -${totalDel}`;
       }
@@ -694,6 +824,13 @@
       renderReviewFileTree();
       renderReviewDiffViewport();
     } catch (err) {
+      if (reqSeq !== reviewReqSeq) return;
+      state.reviewDiffData = null;
+      state.reviewSelectedFile = null;
+      state.reviewInlineEditor = null;
+      if (commitBtn) commitBtn.disabled = true;
+      renderReviewFileTree();
+      renderReviewDiffViewport();
       if (metaNode) metaNode.textContent = `读取失败: ${err.message}`;
       showToast(`读取工作区 Diff 失败: ${err.message}`, true);
     }
@@ -709,6 +846,11 @@
   function openDeliveryConfirmDialog(kind) {
     const dlg = $("review-confirm-dialog");
     if (!dlg || typeof dlg.showModal !== "function") return;
+    if (kind !== "pr_draft" && !state.reviewDiffData) {
+      showToast("工作区 Diff 尚未加载或读取失败，无法提交", true);
+      return;
+    }
+    deliveryOpSeq += 1;
     confirmKind = kind === "pr_draft" ? "pr_draft" : "commit";
     const files =
       state.reviewDiffData && Array.isArray(state.reviewDiffData.files)
@@ -786,7 +928,7 @@
         feedBtn.disabled = true;
         try {
           const dryRun = !(state.gateway && state.gateway.configured);
-          await API.feedAnnotations(state.activeSessionId, {
+          const res = await API.feedAnnotations(state.activeSessionId, {
             dry_run: dryRun,
             stream: !dryRun,
             clear_after_feed: true,
@@ -794,7 +936,12 @@
           });
           await UI.refreshAnnotations();
           if (rwDlg && rwDlg.open) rwDlg.close();
-          showToast("已将评审意见回喂 Agent 修复");
+          const isDryRun = res && typeof res.dry_run === "boolean" ? res.dry_run : dryRun;
+          if (isDryRun) {
+            showToast("未配置网关：已完成评审意见回喂预演（dry-run）");
+          } else {
+            showToast("已将评审意见回喂 Agent 修复");
+          }
         } catch (err) {
           showToast(`回喂失败: ${err.message}`, true);
         } finally {
@@ -831,6 +978,7 @@
     if (confirmForm) {
       confirmForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        const opId = ++deliveryOpSeq;
         const outBox = $("rw-delivery-output");
         const submitBtn = $("btn-rw-confirm-submit");
         if (submitBtn) submitBtn.disabled = true;
@@ -851,8 +999,8 @@
               outBox.textContent = JSON.stringify(res, null, 2);
               outBox.classList.remove("is-hidden");
             }
-            if ($("rw-commit-message")) $("rw-commit-message").value = "";
-            if (confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
+            if (opId === deliveryOpSeq && $("rw-commit-message")) $("rw-commit-message").value = "";
+            if (opId === deliveryOpSeq && confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
             showToast("已完成本地提交（未 push）");
             await refreshReviewWorkbench();
           } else {
@@ -867,13 +1015,13 @@
               outBox.textContent = (res && res.body_markdown) || JSON.stringify(res, null, 2);
               outBox.classList.remove("is-hidden");
             }
-            if (confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
+            if (opId === deliveryOpSeq && confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
             showToast("已生成 PR 草稿");
           }
         } catch (err) {
           showToast(`操作失败: ${err.message}`, true);
         } finally {
-          if (submitBtn) submitBtn.disabled = false;
+          if (opId === deliveryOpSeq && submitBtn) submitBtn.disabled = false;
         }
       });
     }

@@ -10,12 +10,22 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 /// Running handle to the loopback desktop workbench HTTP/1.1 + SSE server.
-#[derive(Debug)]
 pub struct DesktopServerHandle {
     addr: SocketAddr,
     auth_token: String,
     lifecycle: Arc<WindowLifecycle>,
     task: JoinHandle<()>,
+}
+
+impl std::fmt::Debug for DesktopServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopServerHandle")
+            .field("addr", &self.addr)
+            .field("auth_token", &"<redacted>")
+            .field("lifecycle", &self.lifecycle)
+            .field("task", &self.task)
+            .finish()
+    }
 }
 
 impl DesktopServerHandle {
@@ -168,10 +178,23 @@ impl WindowLifecycle {
                 let _ = timeout(Duration::from_secs(1), notified).await;
             }
 
-            let notified = self.changed.notified();
-            let _ = timeout(grace_period, notified).await;
-            if self.ever_connected.load(Ordering::Acquire) && self.active_count(stale_after) == 0 {
-                return;
+            let deadline = Instant::now() + grace_period;
+            loop {
+                if self.active_count(stale_after) > 0 {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    if self.ever_connected.load(Ordering::Acquire)
+                        && self.active_count(stale_after) == 0
+                    {
+                        return;
+                    }
+                    break;
+                }
+                let remaining = deadline - now;
+                let notified = self.changed.notified();
+                let _ = timeout(remaining, notified).await;
             }
         }
     }
@@ -181,4 +204,36 @@ impl WindowLifecycle {
 pub(super) struct WindowLifecyclePayload {
     #[serde(default)]
     pub(super) window_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn duplicate_close_does_not_bypass_grace_period() {
+        let lc = Arc::new(WindowLifecycle::default());
+        lc.record_heartbeat("w1");
+        lc.record_closed("w1");
+        let lc_dup = Arc::clone(&lc);
+        let notifier = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            lc_dup.record_closed("w1");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            lc_dup.record_closed("w2");
+        });
+        let start = Instant::now();
+        lc.wait_for_all_windows_closed_with_startup_timeout(
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        let _ = notifier.await;
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "grace period bypassed: elapsed={elapsed:?}"
+        );
+    }
 }

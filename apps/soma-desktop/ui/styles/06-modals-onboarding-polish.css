@@ -64,7 +64,7 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
 .ws-recent-pill {
   display: inline-flex;
   align-items: center;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   overflow: hidden;
@@ -272,22 +272,29 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
   color: var(--err);
 }
 
+.session-group-items {
+  margin-left: 15px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
 .session-item-row {
   position: relative;
   display: flex;
   align-items: center;
   border-radius: var(--radius-sm);
+  overflow: hidden;
 }
 
 .session-item-row > .session-item {
-  padding: 6px 10px 6px 26px;
+  padding: 6px 8px;
   border-color: transparent;
   background: transparent;
 }
 
 .session-item-row:hover > .session-item {
   background: var(--bg-hover);
-  padding-right: 76px;
+  color: var(--ink);
 }
 
 .session-item-row.is-active-row > .session-item {
@@ -297,7 +304,7 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
 }
 
 .session-item-row:focus-within > .session-item {
-  padding-right: 76px;
+  background: var(--bg-hover);
 }
 
 .session-rel-time {
@@ -310,15 +317,21 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
 
 .session-hover-actions {
   position: absolute;
-  right: 4px;
+  right: 0;
   top: 50%;
   transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   gap: 1px;
+  padding: 2px 4px 2px 24px;
+  background: linear-gradient(to right, transparent, var(--bg-rail) 44%);
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
+}
+
+.session-item-row.is-active-row .session-hover-actions {
+  background: linear-gradient(to right, transparent, var(--bg-active) 48%);
 }
 
 .session-item-row:hover .session-hover-actions,
@@ -329,7 +342,7 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
 
 .session-item-row:hover .session-rel-time,
 .session-item-row:focus-within .session-rel-time {
-  opacity: 0;
+  opacity: 0.25;
 }
 
 .session-act-btn {
@@ -445,4 +458,61 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] #workspace-overview
     flex-direction: column;
     gap: 4px;
   }
+}
+
+/* Command & Tool Approval Argument Preview */
+.approval-args-cwd {
+  margin: 6px 0 4px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.approval-args-pre,
+.approval-tech-json {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-args-pre {
+  max-height: 220px;
+}
+
+.approval-tech-json {
+  max-height: 200px;
+}
+
+/* Zero-flash initial paint for empty Studio conversation */
+html[data-mode="studio"][data-empty="true"] #event-stream {
+  display: none;
+}
+
+/* Masked API key inputs (avoids Edge/Chrome native "Save password" prompts) */
+.gw-secret-input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.gw-secret-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.is-secret-masked {
+  -webkit-text-security: disc;
 }

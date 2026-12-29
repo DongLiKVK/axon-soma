@@ -2123,3 +2123,82 @@ async fn gemini_dynamic_max_output_tokens_and_400_clamp() {
     assert_eq!(*seen.lock().expect("lock"), vec![65_536, 8_192]);
     server.abort();
 }
+
+#[test]
+fn context_window_limits_resolve_priority_and_families() {
+    use crate::model_limits::{
+        default_context_window_tokens_for_model, lookup_probed_context_window,
+        record_probed_context_window, resolve_context_window_tokens,
+    };
+
+    let cases = [
+        ("models/gemini-2.5-pro", Some(1_048_576)),
+        ("gemini-1.5-pro-002", Some(2_097_152)),
+        ("us.anthropic.claude-sonnet-4-5", Some(200_000)),
+        ("claude-3-7-sonnet-20250219", Some(200_000)),
+        ("openai/gpt-5.4", Some(400_000)),
+        ("gpt-4.1-mini", Some(1_047_576)),
+        ("o3-mini", Some(200_000)),
+        ("gpt-4o", Some(128_000)),
+        ("gpt-4-32k", Some(32_768)),
+        ("gpt-4", Some(8_192)),
+        ("gpt-3.5-turbo", Some(16_385)),
+        ("deepseek/deepseek-reasoner", Some(128_000)),
+        ("qwen3-coder", Some(131_072)),
+        ("qwen-max", Some(32_768)),
+        ("glm-4.7", Some(200_000)),
+        ("glm-4.5", Some(128_000)),
+        ("kimi-k2.5", Some(262_144)),
+        ("kimi-k2", Some(131_072)),
+        ("moonshot-v1-32k", Some(32_768)),
+        ("grok-4", Some(256_000)),
+        ("minimax-m2", Some(204_800)),
+        ("minimax-m1", Some(1_000_000)),
+        ("llama-4-scout", Some(1_048_576)),
+        ("llama-3.3-70b", Some(131_072)),
+        ("codestral-latest", Some(128_000)),
+        ("custom-unknown-model", None),
+        ("axon-default", None),
+        ("default", None),
+        ("unconfigured", None),
+        ("local-model", None),
+        ("", None),
+    ];
+    for (model, expected) in cases {
+        assert_eq!(
+            default_context_window_tokens_for_model(model),
+            expected,
+            "model={model}"
+        );
+    }
+
+    let endpoint = "https://ctx-probe-test.invalid/v1";
+    record_probed_context_window(endpoint, "custom-ctx-model", 512);
+    assert_eq!(
+        lookup_probed_context_window(endpoint, "custom-ctx-model"),
+        None
+    );
+
+    record_probed_context_window(endpoint, "custom-ctx-model", 262_144);
+    assert_eq!(
+        lookup_probed_context_window(endpoint, "custom-ctx-model"),
+        Some(262_144)
+    );
+    // Priority: explicit > probed > family default > fallback
+    assert_eq!(
+        resolve_context_window_tokens(Some(endpoint), "custom-ctx-model", Some(271_360), 128_000),
+        271_360
+    );
+    assert_eq!(
+        resolve_context_window_tokens(Some(endpoint), "custom-ctx-model", None, 128_000),
+        262_144
+    );
+    assert_eq!(
+        resolve_context_window_tokens(Some(endpoint), "o3-mini", None, 128_000),
+        200_000
+    );
+    assert_eq!(
+        resolve_context_window_tokens(Some(endpoint), "totally-unknown-x", None, 128_000),
+        128_000
+    );
+}

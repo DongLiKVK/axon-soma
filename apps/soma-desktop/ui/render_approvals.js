@@ -35,11 +35,31 @@
     return true;
   }
 
+  function truncateApprovalText(text, maxLen = 72) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, maxLen)}…`;
+  }
+
+  function safeFormatApprovalJson(value) {
+    if (value === undefined) return "";
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+
   function friendlyApprovalTitle(approval) {
     const tool = approval.call.tool_name;
     const args = approval.call.arguments || {};
     if (tool === "write_file" && args.path) return `需要你确认：准备修改 ${args.path}`;
-    if (tool === "run_command") return "需要你确认：准备运行命令";
+    if (tool === "run_command") {
+      const cmd = String(args.command || args.cmd || "").trim();
+      return cmd
+        ? `需要你确认：准备运行命令 ${truncateApprovalText(cmd, 60)}`
+        : "需要你确认：准备运行命令";
+    }
     if (typeof tool === "string" && tool.startsWith("ext.")) {
       return `需要你确认：外部工具 ${tool}`;
     }
@@ -75,6 +95,9 @@
 
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
+    const approvalSessionId = approval.session_id || state.activeSessionId;
+    const callArgs = (approval.call && approval.call.arguments) || {};
+    const formattedArgs = safeFormatApprovalJson(approval.call && approval.call.arguments);
     state.hasConversation = true;
     UI.syncWelcomeVisibility();
     state.pendingApprovals.set(approval.approval_id, approval);
@@ -130,6 +153,27 @@
       );
       body.appendChild(diffHost);
       renderPreview();
+    } else if (approval.call && approval.call.tool_name === "run_command") {
+      const cmdText = String(callArgs.command || callArgs.cmd || "");
+      const cwdText = callArgs.cwd ? String(callArgs.cwd).trim() : "";
+      if (cwdText) {
+        body.appendChild(el("div", { className: "mono approval-args-cwd", text: `工作目录：${cwdText}` }));
+      }
+      body.appendChild(
+        el("pre", { className: "mono approval-args-pre" }, [
+          el("code", { text: cmdText || "(empty command)" }),
+        ])
+      );
+    } else if (formattedArgs && formattedArgs !== "{}") {
+      const summaryArgs =
+        formattedArgs.length > 400
+          ? `${formattedArgs.slice(0, 400)}\n…（完整参数见下方技术详情）`
+          : formattedArgs;
+      body.appendChild(
+        el("pre", { className: "mono approval-args-pre" }, [
+          el("code", { text: summaryArgs }),
+        ])
+      );
     }
 
     const approveOnceBtn = el("button", {
@@ -160,7 +204,7 @@
       const chosenScope = scope === "session" || scope === "always" ? scope : "once";
       for (const b of allButtons) b.disabled = true;
       try {
-        const res = await API.resolveApproval(state.activeSessionId, approval.approval_id, {
+        const res = await API.resolveApproval(approvalSessionId, approval.approval_id, {
           approve: Boolean(approved),
           scope: chosenScope,
           reason: approved ? undefined : "已拒绝",
@@ -193,6 +237,11 @@
           el("span", { text: `id=${approval.approval_id}` }),
           el("span", { text: `tool=${approval.call.tool_name}` }),
           el("span", { text: sbInfo.text }),
+          formattedArgs
+            ? el("pre", { className: "mono approval-tech-json" }, [
+                el("code", { text: formattedArgs }),
+              ])
+            : null,
         ]),
       ]),
     ]);
@@ -219,7 +268,11 @@
       ? `已允许${scopeLabel}`
       : `已拒绝${reason ? `（${reason}）` : ""}`;
     rec.statusBadge.className = approved ? "badge badge-emerald" : "badge badge-subtle";
-    rec.actions.remove();
+    if (rec.actions) {
+      rec.actions.remove();
+      rec.actions = null;
+    }
+    rec.resolve = null;
     syncApprovalHotkeyTarget();
   }
 

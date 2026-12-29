@@ -13,7 +13,7 @@ use tokio::time::timeout;
 
 use crate::hardening::{
     MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value, parse_optional_u64,
-    parse_tool_arguments_object, validate_inline_image_attachments,
+    parse_tool_arguments_object, sanitize_tool_name, validate_inline_image_attachments,
 };
 use crate::model_limits::{SseAttempt, adapt_max_tokens_on_400, resolve_max_output_tokens};
 use crate::{
@@ -441,15 +441,17 @@ where
                                     .to_string(),
                             ));
                         };
-                        let Some(name) = fc
+                        let name = fc
                             .get("name")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                        else {
-                            return Err(GatewayError::Decode(
-                                "invalid Gemini functionCall: missing non-empty name".to_string(),
-                            ));
-                        };
+                            .map(sanitize_tool_name)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                GatewayError::Decode(
+                                    "invalid Gemini functionCall: missing non-empty name"
+                                        .to_string(),
+                                )
+                            })?;
                         if acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE {
                             return Err(GatewayError::Decode(format!(
                                 "tool call count exceeds maximum allowed {MAX_TOOL_CALLS_PER_RESPONSE}"
@@ -461,7 +463,7 @@ where
                                 fc.get("args").cloned().unwrap_or_else(|| json!({}))
                             }
                             Some(Value::String(raw_args)) => {
-                                parse_tool_arguments_object(raw_args, name)?
+                                parse_tool_arguments_object(raw_args, &name)?
                             }
                             Some(_) => {
                                 return Err(GatewayError::Decode(format!(
@@ -469,7 +471,6 @@ where
                                 )));
                             }
                         };
-                        *emitted_any_delta = true;
                         let access_mode = active_tools
                             .iter()
                             .find(|s| s.name == name)
@@ -482,7 +483,7 @@ where
                             .unwrap_or_else(|| format!("gemini_call_{}", acc.tool_calls.len()));
                         let call = ToolCallRequest {
                             call_id,
-                            tool_name: name.to_string(),
+                            tool_name: name,
                             arguments: args,
                             access_mode,
                             timeout_ms: None,

@@ -1,11 +1,12 @@
 #[cfg(target_os = "windows")]
 use std::{
-    io::Write,
+    io::{Error, ErrorKind, Read, Result as IoResult, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
@@ -16,7 +17,48 @@ use crate::DesktopError;
 #[cfg(target_os = "windows")]
 const DPAPI_HELPER_EXE_NAME: &str = "axon-soma-dpapi-helper-v1.exe";
 #[cfg(target_os = "windows")]
+const CSC_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "windows")]
+pub(super) const DPAPI_RUN_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "windows")]
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "windows")]
+fn read_pipe<R: Read + Send + 'static>(mut reader: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn wait_output_with_timeout(mut child: Child, timeout: Duration) -> IoResult<Output> {
+    let stdout = child.stdout.take().map(read_pipe);
+    let stderr = child.stderr.take().map(read_pipe);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::new(
+                ErrorKind::TimedOut,
+                "DPAPI subprocess timed out",
+            ));
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: out,
+        stderr: err,
+    })
+}
 
 #[cfg(target_os = "windows")]
 const WINDOWS_DPAPI_HELPER_CS: &str = r#"using System;
@@ -105,7 +147,8 @@ pub(super) fn ensure_dpapi_helper_exe(vault_dir: &Path) -> Option<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+        .and_then(|child| wait_output_with_timeout(child, CSC_TIMEOUT).map(|o| o.status));
     let _ = std::fs::remove_file(&cs_path);
     if !matches!(status, Ok(s) if s.success()) || !tmp_exe.is_file() {
         let _ = std::fs::remove_file(&tmp_exe);
@@ -137,8 +180,7 @@ pub(super) fn run_dpapi_helper(
             .write_all(payload.as_bytes())
             .map_err(|e| DesktopError::Io(format!("failed to write DPAPI helper stdin: {e}")))?;
     }
-    let out = child
-        .wait_with_output()
+    let out = wait_output_with_timeout(child, DPAPI_RUN_TIMEOUT)
         .map_err(|e| DesktopError::Io(format!("failed to wait for DPAPI helper: {e}")))?;
     if !out.status.success() {
         return Err(DesktopError::Io(format!(

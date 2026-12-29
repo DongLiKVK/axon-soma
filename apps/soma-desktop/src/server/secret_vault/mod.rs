@@ -89,40 +89,30 @@ pub(super) fn resolve_vault_path(data_dir: &Path) -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        if let Ok(explicit) = std::env::var("SOMA_VAULT_PATH")
-            && !explicit.trim().is_empty()
-        {
-            return PathBuf::from(explicit.trim());
+        let env_path = |k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        if let Some(explicit) = env_path("SOMA_VAULT_PATH") {
+            return explicit;
         }
-        let is_default_rel = matches!(data_dir.to_str(), Some(".soma" | "./.soma" | ".\\.soma"));
-        if !is_default_rel {
+        if !matches!(data_dir.to_str(), Some(".soma" | "./.soma" | ".\\.soma")) {
             return data_dir.join(VAULT_FILE_NAME);
         }
         #[cfg(target_os = "windows")]
-        if let Ok(appdata) = std::env::var("APPDATA")
-            && !appdata.trim().is_empty()
+        if let Some(base) = env_path("APPDATA")
+            .or_else(|| env_path("USERPROFILE").map(|p| p.join("AppData").join("Roaming")))
         {
-            return PathBuf::from(appdata.trim())
-                .join("axon-soma")
-                .join(VAULT_FILE_NAME);
+            return base.join("axon-soma").join(VAULT_FILE_NAME);
         }
         #[cfg(not(target_os = "windows"))]
+        if let Some(base) =
+            env_path("XDG_CONFIG_HOME").or_else(|| env_path("HOME").map(|h| h.join(".config")))
         {
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-                && !xdg.trim().is_empty()
-            {
-                return PathBuf::from(xdg.trim())
-                    .join("axon-soma")
-                    .join(VAULT_FILE_NAME);
-            }
-            if let Ok(home) = std::env::var("HOME")
-                && !home.trim().is_empty()
-            {
-                return PathBuf::from(home.trim())
-                    .join(".config")
-                    .join("axon-soma")
-                    .join(VAULT_FILE_NAME);
-            }
+            return base.join("axon-soma").join(VAULT_FILE_NAME);
         }
         data_dir.join(VAULT_FILE_NAME)
     }

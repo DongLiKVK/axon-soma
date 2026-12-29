@@ -12,6 +12,7 @@ use crate::security::WINDOW_EVENT_MAX_BODY_BYTES;
 use super::super::{DesktopBody, error_response, json_response, read_body_with_limit};
 
 const MAX_PICK_INITIAL_DIR_LEN: usize = 4096;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) const MAX_CAPTURE_PNG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTIFY_TITLE_CHARS: usize = 120;
 const MAX_NOTIFY_BODY_CHARS: usize = 400;
@@ -114,6 +115,15 @@ fn parse_dims(raw: &str) -> (Option<u32>, Option<u32>) {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn detect_capture_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("image/jpeg", "jpg")
+    } else {
+        ("image/png", "png")
+    }
+}
+
 pub(in crate::server) async fn handle_pick_folder(req: Request<Incoming>) -> Response<DesktopBody> {
     let parsed: PickFolderRequest = match read_json_or_default(req).await {
         Ok(val) => val,
@@ -136,9 +146,65 @@ pub(in crate::server) async fn handle_pick_folder(req: Request<Incoming>) -> Res
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_dialog_dir(raw: &str) -> String {
+    let replaced = raw.trim().replace('/', r"\");
+    if let Some((prefix, rest)) = replaced.split_at_checked(8)
+        && prefix.eq_ignore_ascii_case(r"\\?\UNC\")
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        replaced
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_ansi_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for seq_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(seq_ch) = chars.next() {
+                        if seq_ch == '\x07' {
+                            break;
+                        }
+                        if seq_ch == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
 #[cfg(target_os = "windows")]
 fn pick_folder_blocking(initial_dir: Option<String>) -> PickFolderResponse {
+    use super::win_capture_cs::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    let normalized_dir = initial_dir
+        .as_deref()
+        .map(normalize_windows_dialog_dir)
+        .filter(|s| !s.is_empty());
     let run_shell = |exe: &str| {
         let mut cmd = Command::new(exe);
         cmd.args([
@@ -147,8 +213,10 @@ fn pick_folder_blocking(initial_dir: Option<String>) -> PickFolderResponse {
             "-STA",
             "-Command",
             super::win_scripts::WIN_PICK_FOLDER_SCRIPT,
-        ]);
-        if let Some(dir) = initial_dir.as_deref() {
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("NO_COLOR", "1");
+        if let Some(dir) = normalized_dir.as_deref() {
             cmd.env("SOMA_PICK_INITIAL_DIR", dir);
         } else {
             cmd.env_remove("SOMA_PICK_INITIAL_DIR");
@@ -168,7 +236,7 @@ fn pick_folder_blocking(initial_dir: Option<String>) -> PickFolderResponse {
         }
         Ok(out) => PickFolderResponse {
             supported: true,
-            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            error: Some(strip_ansi_escapes(&String::from_utf8_lossy(&out.stderr))),
             ..Default::default()
         },
         Err(err) => PickFolderResponse {
@@ -217,62 +285,138 @@ pub(in crate::server) async fn handle_capture_screenshot(
 
 #[cfg(target_os = "windows")]
 fn capture_screenshot_blocking(mode: &str) -> CaptureScreenshotResponse {
+    use super::win_capture_cs::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    static CAPTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let ts = now_unix_ms();
-    let filename = format!("screenshot-{ts}.png");
-    let out_path =
-        std::env::temp_dir().join(format!("soma-capture-{}-{ts}.png", std::process::id()));
-    let script = if mode == "fullscreen" {
-        super::win_scripts::WIN_CAPTURE_FULLSCREEN_SCRIPT
+    let seq = CAPTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_path = std::env::temp_dir().join(format!(
+        "soma-capture-{}-{ts}-{seq}.img",
+        std::process::id()
+    ));
+    let clean_out_path = super::clean_display_path(&out_path);
+    let output = if let Some(helper) = super::win_capture_cs::ensure_default_capture_helper_exe() {
+        Command::new(helper)
+            .args([mode, &clean_out_path])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("NO_COLOR", "1")
+            .output()
     } else {
-        super::win_scripts::WIN_CAPTURE_REGION_SCRIPT
+        let script = if mode == "fullscreen" {
+            super::win_scripts::WIN_CAPTURE_FULLSCREEN_SCRIPT
+        } else {
+            super::win_scripts::WIN_CAPTURE_REGION_SCRIPT
+        };
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("NO_COLOR", "1")
+            .env("SOMA_CAPTURE_OUT", &clean_out_path)
+            .output()
     };
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
-        .env("SOMA_CAPTURE_OUT", &out_path)
-        .output();
-    let raw_bytes = std::fs::read(&out_path);
-    let _ = std::fs::remove_file(&out_path);
     let out = match output {
         Ok(o) if o.status.success() => o,
         Ok(o) => {
+            let _ = std::fs::remove_file(&out_path);
             return CaptureScreenshotResponse {
                 supported: true,
-                error: Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                error: Some(strip_ansi_escapes(&String::from_utf8_lossy(&o.stderr))),
                 ..Default::default()
             };
         }
         Err(err) => {
+            let _ = std::fs::remove_file(&out_path);
             return CaptureScreenshotResponse {
                 error: Some(err.to_string()),
                 ..Default::default()
             };
         }
     };
-    let Some(png_bytes) = raw_bytes.ok().filter(|b| !b.is_empty()) else {
-        return CaptureScreenshotResponse {
-            ok: true,
-            supported: true,
-            cancelled: true,
-            ..Default::default()
-        };
+    let img_bytes = match std::fs::metadata(&out_path) {
+        Ok(meta) => {
+            if meta.len() == 0 {
+                let _ = std::fs::remove_file(&out_path);
+                return CaptureScreenshotResponse {
+                    ok: true,
+                    supported: true,
+                    cancelled: true,
+                    ..Default::default()
+                };
+            }
+            if meta.len() > axon_protocol::MAX_INLINE_IMAGE_BYTES as u64 {
+                let _ = std::fs::remove_file(&out_path);
+                return CaptureScreenshotResponse {
+                    supported: true,
+                    error: Some("captured screenshot exceeds 8 MiB inline image limit".into()),
+                    ..Default::default()
+                };
+            }
+            let res = std::fs::read(&out_path);
+            let _ = std::fs::remove_file(&out_path);
+            match res {
+                Ok(bytes) if bytes.is_empty() => {
+                    return CaptureScreenshotResponse {
+                        ok: true,
+                        supported: true,
+                        cancelled: true,
+                        ..Default::default()
+                    };
+                }
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return CaptureScreenshotResponse {
+                        ok: true,
+                        supported: true,
+                        cancelled: true,
+                        ..Default::default()
+                    };
+                }
+                Err(err) => {
+                    return CaptureScreenshotResponse {
+                        supported: true,
+                        error: Some(format!("failed to read captured screenshot: {err}")),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(&out_path);
+            return CaptureScreenshotResponse {
+                ok: true,
+                supported: true,
+                cancelled: true,
+                ..Default::default()
+            };
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&out_path);
+            return CaptureScreenshotResponse {
+                supported: true,
+                error: Some(format!("failed to inspect captured screenshot: {err}")),
+                ..Default::default()
+            };
+        }
     };
-    if png_bytes.len() > MAX_CAPTURE_PNG_BYTES {
+    if img_bytes.len() > axon_protocol::MAX_INLINE_IMAGE_BYTES {
         return CaptureScreenshotResponse {
             supported: true,
-            error: Some("captured screenshot exceeds 16 MiB limit".into()),
+            error: Some("captured screenshot exceeds 8 MiB inline image limit".into()),
             ..Default::default()
         };
     }
+    let (media_type, ext) = detect_capture_image_format(&img_bytes);
+    let filename = format!("screenshot-{ts}.{ext}");
     let (width, height) = parse_dims(&String::from_utf8_lossy(&out.stdout));
     CaptureScreenshotResponse {
         ok: true,
         supported: true,
-        media_type: Some("image/png".into()),
+        media_type: Some(media_type.into()),
         filename: Some(filename),
         width,
         height,
-        data_base64: Some(axon_protocol::base64_encode(&png_bytes)),
+        data_base64: Some(axon_protocol::base64_encode(&img_bytes)),
         ..Default::default()
     }
 }
@@ -337,6 +481,8 @@ pub(in crate::server) async fn handle_notify(req: Request<Incoming>) -> Response
 
 #[cfg(target_os = "windows")]
 fn notify_blocking(title: String, body: String, tag: Option<String>) -> NotifyResponse {
+    use super::win_capture_cs::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
     match Command::new("powershell.exe")
         .args([
@@ -345,6 +491,8 @@ fn notify_blocking(title: String, body: String, tag: Option<String>) -> NotifyRe
             "-Command",
             super::win_scripts::WIN_NOTIFY_SCRIPT,
         ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("NO_COLOR", "1")
         .env("SOMA_TOAST_TITLE", title)
         .env("SOMA_TOAST_BODY", body)
         .output()
@@ -359,7 +507,7 @@ fn notify_blocking(title: String, body: String, tag: Option<String>) -> NotifyRe
         Ok(out) => NotifyResponse {
             supported: true,
             tag,
-            error: Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+            error: Some(strip_ansi_escapes(&String::from_utf8_lossy(&out.stderr))),
             ..Default::default()
         },
         Err(err) => NotifyResponse {
@@ -381,5 +529,89 @@ fn notify_blocking(_title: String, _body: String, tag: Option<String>) -> Notify
         tag,
         error: Some("native desktop notification unavailable on this platform".into()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_capture_image_format_handles_png_and_jpeg() {
+        assert_eq!(
+            detect_capture_image_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            ("image/png", "png")
+        );
+        assert_eq!(
+            detect_capture_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            ("image/jpeg", "jpg")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_capture_fallback_scripts_avoid_format_bug() {
+        for (name, script) in [
+            (
+                "fullscreen",
+                super::super::win_scripts::WIN_CAPTURE_FULLSCREEN_SCRIPT,
+            ),
+            (
+                "region",
+                super::super::win_scripts::WIN_CAPTURE_REGION_SCRIPT,
+            ),
+        ] {
+            assert!(
+                !script.contains("Out.Write(\"{0}x{1}\" -f"),
+                "{name} script must not trigger PowerShell Out.Write -f precedence bug"
+            );
+            if name == "region" {
+                assert!(script.contains("GraphicsUnit]::Pixel"));
+                assert!(script.contains("AutoScaleMode]::None"));
+                assert!(!script.contains("$form.BackgroundImage"));
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_windows_dialog_dir_strips_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_dialog_dir(r"\\?\D:\DSH program\axon-soma"),
+            r"D:\DSH program\axon-soma"
+        );
+        assert_eq!(
+            normalize_windows_dialog_dir(r"\\?\UNC\server\share\proj"),
+            r"\\server\share\proj"
+        );
+        assert_eq!(
+            normalize_windows_dialog_dir("D:/projects/demo"),
+            r"D:\projects\demo"
+        );
+        assert_eq!(
+            normalize_windows_dialog_dir(r"\\?\unc\server\share\测试 空格"),
+            r"\\server\share\测试 空格"
+        );
+        assert_eq!(
+            normalize_windows_dialog_dir("//?/C:/with spaces/测试"),
+            r"C:\with spaces\测试"
+        );
+        assert_eq!(
+            normalize_windows_dialog_dir("//?/UNC/server/share/dir"),
+            r"\\server\share\dir"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_escapes_removes_csi_color_sequences() {
+        let raw = "\x1b[31;1mException calling \"ShowDialog\":\x1b[0m \x1b[36;1m参数错误。\x1b[0m";
+        assert_eq!(
+            strip_ansi_escapes(raw),
+            "Exception calling \"ShowDialog\": 参数错误。"
+        );
+        assert_eq!(strip_ansi_escapes("\x1b]0;title\x07boom"), "boom");
+        assert_eq!(
+            strip_ansi_escapes("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"),
+            "link"
+        );
     }
 }

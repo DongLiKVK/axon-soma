@@ -12,12 +12,28 @@
   }
 
   function fmtTime(ms) {
-    if (!ms) return "—";
+    if (!ms) return "暂无";
     try {
       return new Date(Number(ms)).toLocaleString();
     } catch {
       return String(ms);
     }
+  }
+
+  function fmtPermLabel(mode) {
+    const map = {
+      plan_only: "只读",
+      safe_auto: "智能护栏",
+      auto_edit: "自动放行",
+      ask_all: "每次确认",
+      bypass: "免确认",
+    };
+    return map[String(mode || "")] || String(mode || "默认");
+  }
+
+  function fmtCostTier(tier) {
+    const map = { free_pool: "免费池", paid_low: "低价档", paid_mid: "标准档", paid_high: "旗舰档" };
+    return map[String(tier || "")] || String(tier || "免费池");
   }
 
   function goalBadgeInfo(status) {
@@ -103,7 +119,7 @@
           el("span", { className: "auto-item-title truncate", text: s.name }),
           el("span", { className: `badge ${badgeCls}`, text: badgeText }),
         ]),
-        el("div", { className: "auto-item-meta mono", text: `${exprText} · 次数 ${capText} · ${s.permission_mode}` }),
+        el("div", { className: "auto-item-meta", text: `${exprText} · 次数 ${capText} · ${fmtPermLabel(s.permission_mode)}` }),
         el("div", { className: "auto-item-prompt", text: s.prompt }),
         el("div", { className: "auto-item-meta", text: `下次触发: ${fmtTime(s.next_run_ms)} · 上次: ${fmtTime(s.last_run_ms)}` }),
         el("div", { className: "auto-item-actions" }, [toggleBtn, runBtn, delBtn]),
@@ -168,8 +184,8 @@
         ]),
         el("div", { className: "auto-item-prompt", text: g.objective }),
         el("div", {
-          className: "auto-item-meta mono",
-          text: `迭代 ${g.iteration}/${g.max_iterations} · 连续失败 ${g.consecutive_failures}/${g.max_consecutive_failures} · Tokens ${budgetText} · ${g.cost_tier}`,
+          className: "auto-item-meta",
+          text: `迭代 ${g.iteration}/${g.max_iterations} · 失败 ${g.consecutive_failures}/${g.max_consecutive_failures} · 用量 ${budgetText} · ${fmtCostTier(g.cost_tier)}`,
         }),
       ];
       if (g.verify_command) {
@@ -225,6 +241,8 @@
         max_runs: Number.isFinite(maxRunsVal) && maxRunsVal > 0 ? maxRunsVal : null,
         permission_mode: modeSel.value,
       };
+      if (submitBtn.disabled) return;
+      submitBtn.disabled = true;
       try {
         await window.SomaAPI.createSchedule(payload);
         form.reset();
@@ -232,6 +250,8 @@
         await refreshAutomationPanel();
       } catch (err) {
         toast(`创建失败: ${err.message}`, true);
+      } finally {
+        submitBtn.disabled = false;
       }
     });
 
@@ -279,6 +299,8 @@
         max_consecutive_failures: Number.isFinite(maxFail) && maxFail > 0 ? maxFail : 3,
         budget_cap_tokens: Number.isFinite(budget) && budget > 0 ? budget : null,
       };
+      if (submitBtn.disabled) return;
+      submitBtn.disabled = true;
       try {
         await window.SomaAPI.createGoal(payload);
         form.reset();
@@ -288,6 +310,8 @@
         await refreshAutomationPanel();
       } catch (err) {
         toast(`创建失败: ${err.message}`, true);
+      } finally {
+        submitBtn.disabled = false;
       }
     });
 
@@ -313,15 +337,23 @@
   async function refreshAutomationPanel() {
     if (!initialized) initAutomationPanel();
     if (!schedListEl || !goalListEl || !window.SomaAPI) return;
-    try {
-      const [schedRes, goalRes] = await Promise.all([
-        window.SomaAPI.listSchedules(),
-        window.SomaAPI.listGoals(),
-      ]);
-      renderSchedules((schedRes && schedRes.schedules) || []);
-      renderGoals((goalRes && goalRes.goals) || []);
-    } catch (err) {
-      toast(`加载自动化列表失败: ${err.message}`, true);
+    const [schedRes, goalRes] = await Promise.allSettled([
+      window.SomaAPI.listSchedules(),
+      window.SomaAPI.listGoals(),
+    ]);
+    const errors = [];
+    if (schedRes.status === "fulfilled") {
+      renderSchedules((schedRes.value && schedRes.value.schedules) || []);
+    } else {
+      errors.push(`定时任务: ${schedRes.reason ? schedRes.reason.message : "unknown"}`);
+    }
+    if (goalRes.status === "fulfilled") {
+      renderGoals((goalRes.value && goalRes.value.goals) || []);
+    } else {
+      errors.push(`目标循环: ${goalRes.reason ? goalRes.reason.message : "unknown"}`);
+    }
+    if (errors.length) {
+      toast(`加载自动化列表部分失败: ${errors.join("；")}`, true);
     }
   }
 

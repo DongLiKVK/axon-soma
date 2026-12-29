@@ -87,10 +87,10 @@
   --err-soft: light-dark(#fce8e6, rgba(242, 139, 130, 0.13));
 
   --radius-xs: 6px;
-  --radius-sm: 10px;
+  --radius-sm: 8px;
   --radius-md: 14px;
-  --radius-lg: 18px;
-  --radius-pill: 14px;
+  --radius-lg: 16px;
+  --radius-pill: 8px;
 
   --shadow-soft: light-dark(
     0 8px 28px rgba(20, 20, 24, 0.06),
@@ -342,10 +342,9 @@ html[data-mode="geek_tui"] .topbar {
 }
 
 .brand-name {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+  letter-spacing: -0.01em;
   color: var(--ink);
   white-space: nowrap;
 }
@@ -427,9 +426,9 @@ html[data-mode="geek_tui"] .mode-btn.is-active {
 }
 
 .pill-btn:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent-text);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
 }
 
 .pill-btn-xs {
@@ -497,13 +496,13 @@ html[data-mode="geek_tui"] .left-rail {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 52px;
+  height: 56px;
   padding: 0 4px 0 8px;
   flex-shrink: 0;
 }
 
 .rail-top {
-  padding: 4px 2px 8px;
+  padding: 6px 4px;
 }
 
 .btn-new-chat {
@@ -531,16 +530,16 @@ html[data-mode="geek_tui"] .btn-new-chat {
 }
 
 .btn-new-chat:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent-text);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
 }
 
 .rail-nav {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 4px 2px 10px;
+  padding: 6px 4px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -563,9 +562,8 @@ html[data-mode="geek_tui"] .btn-new-chat {
 }
 
 .rail-nav-item:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-text);
+  background: var(--bg-hover);
+  color: var(--ink);
 }
 
 .rail-nav-item svg {
@@ -578,7 +576,7 @@ html[data-mode="geek_tui"] .btn-new-chat {
 }
 
 .rail-section {
-  padding: 6px 2px;
+  padding: 6px 4px;
 }
 
 .rail-sessions {
@@ -854,7 +852,7 @@ html[data-mode="geek_tui"] .session-item {
   justify-content: center;
   gap: 5px;
   padding: 6px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   border: 0;
   background: transparent;
   color: var(--ink-dim);
@@ -1000,7 +998,7 @@ html[data-mode="studio"] .center-stage > .studio-toast {
     outline-offset: 2px;
   }
   &.is-enforced {
-    border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+    border-color: color-mix(in srgb, var(--ok) 28%, var(--border));
     background: var(--ok-soft);
     color: var(--ok);
   }
@@ -1008,7 +1006,7 @@ html[data-mode="studio"] .center-stage > .studio-toast {
     background: var(--ok);
   }
   &.is-degraded {
-    border-color: color-mix(in srgb, var(--warn) 60%, var(--border));
+    border-color: color-mix(in srgb, var(--warn) 28%, var(--border));
     background: var(--warn-soft);
     color: var(--warn);
   }
@@ -1016,8 +1014,8 @@ html[data-mode="studio"] .center-stage > .studio-toast {
     background: var(--warn);
   }
   &.is-fail-closed {
-    border-color: color-mix(in srgb, var(--err, #ef4444) 65%, var(--border));
-    background: color-mix(in srgb, var(--err, #ef4444) 14%, transparent);
+    border-color: color-mix(in srgb, var(--err, #ef4444) 28%, var(--border));
+    background: color-mix(in srgb, var(--err, #ef4444) 10%, transparent);
     color: var(--err, #ef4444);
   }
   &.is-fail-closed .sandbox-dot {

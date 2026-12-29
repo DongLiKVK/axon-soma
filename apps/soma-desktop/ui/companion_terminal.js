@@ -50,6 +50,8 @@
   let historyIdx = -1;
   let draftStash = "";
   let activeInteractiveController = null;
+  let terminalEventsController = null;
+  const streamNodeStates = new WeakMap();
 
   function loadHistory() {
     try {
@@ -227,14 +229,28 @@
     container.appendChild(span);
   }
 
+  function createAnsiStreamState() {
+    return {
+      style: createAnsiState(),
+      tail: "",
+    };
+  }
+
   /**
    * Pure safe-DOM ANSI SGR parser. Renders styled spans into `container`
    * while stripping unknown CSI/OSC escape sequences.
+   * When `streamState` is provided, retains SGR attributes and incomplete
+   * escape sequence tails across chunks.
    */
-  function renderAnsiRuns(container, text) {
+  function renderAnsiRuns(container, text, streamState) {
     if (!container) return;
-    const input = String(text || "");
-    const st = createAnsiState();
+    const st = streamState
+      ? streamState.style || (streamState.style = createAnsiState())
+      : createAnsiState();
+    const input = (streamState && streamState.tail ? streamState.tail : "") + String(text || "");
+    if (streamState) {
+      streamState.tail = "";
+    }
     let i = 0;
     let plainStart = 0;
 
@@ -247,7 +263,17 @@
         appendStyledRun(container, input.slice(plainStart, i), st);
       }
 
-      const next = i + 1 < input.length ? input[i + 1] : "";
+      if (i + 1 >= input.length) {
+        if (streamState) {
+          streamState.tail = input.slice(i);
+          plainStart = input.length;
+        } else {
+          plainStart = input.length;
+        }
+        break;
+      }
+
+      const next = input[i + 1];
       if (next === "[") {
         // CSI sequence: ESC [ params final-byte (0x40..0x7E)
         let j = i + 2;
@@ -264,24 +290,44 @@
           }
           i = j + 1;
         } else {
-          i = input.length;
+          if (streamState && input.length - i <= 1024) {
+            streamState.tail = input.slice(i);
+          }
+          plainStart = input.length;
+          break;
         }
       } else if (next === "]") {
         // OSC sequence: ESC ] ... (BEL or ESC \)
         let j = i + 2;
+        let terminated = false;
         while (j < input.length) {
           const chCode = input.charCodeAt(j);
           if (chCode === 0x07) {
             j += 1;
+            terminated = true;
             break;
           }
-          if (chCode === 0x1b && j + 1 < input.length && input[j + 1] === "\\") {
-            j += 2;
-            break;
+          if (chCode === 0x1b) {
+            if (j + 1 >= input.length) {
+              break;
+            }
+            if (input[j + 1] === "\\") {
+              j += 2;
+              terminated = true;
+              break;
+            }
           }
           j += 1;
         }
-        i = j;
+        if (terminated) {
+          i = j;
+        } else {
+          if (streamState && input.length - i <= 1024) {
+            streamState.tail = input.slice(i);
+          }
+          plainStart = input.length;
+          break;
+        }
       } else {
         // Other 2-byte ESC sequence: strip cleanly.
         i = Math.min(i + 2, input.length);
@@ -300,7 +346,7 @@
       .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
   }
 
-  function appendEntry(cls, text, actionBtn, outputOverride) {
+  function appendEntry(cls, text, actionBtn, outputOverride, ansiStreamState) {
     const output = outputOverride || $("companion-terminal-output");
     if (!output) return null;
     clearPlaceholder(output);
@@ -313,7 +359,10 @@
       }
     }
     const contentSpan = document.createElement("span");
-    renderAnsiRuns(contentSpan, rawText);
+    renderAnsiRuns(contentSpan, rawText, ansiStreamState);
+    if (ansiStreamState && contentSpan.childNodes.length === 0 && !effectiveAction) {
+      return null;
+    }
     const children = [contentSpan];
     if (effectiveAction) children.push(effectiveAction);
     const node = el("div", { className: `terminal-entry${cls ? ` ${cls}` : ""}` }, children);
@@ -331,17 +380,45 @@
     const rawChunk = String(chunk);
     const last = output.lastElementChild;
     if (last && last.dataset && last.dataset.streaming === "true") {
-      renderAnsiRuns(last, rawChunk);
+      let nodeState = streamNodeStates.get(last);
+      if (!nodeState) {
+        nodeState = {
+          ansi: createAnsiStreamState(),
+          scanTail: "",
+          hasPreviewUrl: false,
+          contentSpan: last,
+        };
+        streamNodeStates.set(last, nodeState);
+      }
+      renderAnsiRuns(nodeState.contentSpan, rawChunk, nodeState.ansi);
+      const scanTarget = stripAnsiForScan(nodeState.scanTail + rawChunk);
+      nodeState.scanTail = (nodeState.scanTail + rawChunk).slice(-512);
+      if (!nodeState.hasPreviewUrl) {
+        const url = findLoopbackUrl(scanTarget);
+        if (url) {
+          nodeState.hasPreviewUrl = true;
+          last.appendChild(createPreviewButton(url));
+        }
+      }
       output.scrollTop = output.scrollHeight;
       return;
     }
-    const node = el("div", { className: "terminal-entry" });
+    const contentSpan = document.createElement("span");
+    const nodeState = {
+      ansi: createAnsiStreamState(),
+      scanTail: rawChunk.slice(-512),
+      hasPreviewUrl: false,
+      contentSpan,
+    };
+    renderAnsiRuns(contentSpan, rawChunk, nodeState.ansi);
+    const node = el("div", { className: "terminal-entry" }, [contentSpan]);
     node.dataset.streaming = "true";
-    renderAnsiRuns(node, rawChunk);
     const url = findLoopbackUrl(stripAnsiForScan(rawChunk));
     if (url) {
+      nodeState.hasPreviewUrl = true;
       node.appendChild(createPreviewButton(url));
     }
+    streamNodeStates.set(node, nodeState);
     output.appendChild(node);
     trimOutputCap(output);
     output.scrollTop = output.scrollHeight;
@@ -353,6 +430,7 @@
     const last = output.lastElementChild;
     if (last && last.dataset && last.dataset.streaming === "true") {
       delete last.dataset.streaming;
+      streamNodeStates.delete(last);
     }
     if (ev && ev.is_error) {
       appendEntry("is-err", `[exit error] ${ev.summary || ev.output || "command failed"}`);
@@ -376,14 +454,29 @@
     return /404|not found|not implemented/i.test(msg);
   }
 
-  async function runViaInvokeTool(command, outputEl, runBtnEl) {
-    if (runBtnEl) runBtnEl.disabled = true;
+  function estimateTerminalGrid(targetEl) {
+    if (!targetEl) return null;
+    const w = targetEl.clientWidth || 0;
+    const h = targetEl.clientHeight || 0;
+    if (w < 40 || h < 40) return null;
+    const cols = Math.max(40, Math.min(300, Math.floor(w / 8)));
+    const rows = Math.max(10, Math.min(120, Math.floor(h / 18)));
+    return { cols, rows };
+  }
+
+  async function runViaInvokeTool(command, outputEl, runBtnEl, sessionId, opts) {
+    const reqSid = sessionId !== undefined ? sessionId : state.activeSessionId;
+    const isDestroyed =
+      opts && typeof opts.isDestroyed === "function" ? opts.isDestroyed : () => false;
+    const managedPending = Boolean(opts && opts.managedPending);
+    if (!managedPending && runBtnEl) runBtnEl.disabled = true;
     try {
-      const res = await API.invokeTool(state.activeSessionId, {
+      const res = await API.invokeTool(reqSid, {
         tool_name: "run_command",
         arguments: { command },
         timestamp_ms: Date.now(),
       });
+      if (isDestroyed() || state.activeSessionId !== reqSid) return;
       if (res && res.status === "approval_required") {
         const locateBtn = el("button", {
           type: "button",
@@ -412,9 +505,10 @@
         appendEntry("", "（命令已执行，无文本输出）", null, outputEl);
       }
     } catch (err) {
+      if (isDestroyed() || state.activeSessionId !== reqSid) return;
       appendEntry("is-err", `执行失败: ${err.message}`, null, outputEl);
     } finally {
-      if (runBtnEl) runBtnEl.disabled = false;
+      if (!managedPending && runBtnEl && !isDestroyed()) runBtnEl.disabled = false;
     }
   }
 
@@ -425,15 +519,24 @@
     const runBtnEl = options.runBtnEl || $("btn-terminal-run");
     const pollIntervalMs = Number(options.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : 350;
 
-    let interactiveAvailable =
+    const hasInteractiveApi = () =>
       Boolean(API) &&
       typeof API.terminalWrite === "function" &&
       typeof API.terminalPoll === "function";
+
+    let interactiveAvailable = hasInteractiveApi();
+    let terminalStarted = false;
     let pollTimer = null;
     let pollInFlight = false;
     let pollOffset = 0;
-    let polledSessionId = null;
+    let polledSessionId = state.activeSessionId || null;
+    let pollAnsiState = createAnsiStreamState();
+    let pendingCmdCount = 0;
     let destroyed = false;
+    let resizeObserver = null;
+    let resizeTimer = null;
+    let lastCols = 0;
+    let lastRows = 0;
 
     function stopPolling() {
       if (pollTimer !== null) {
@@ -442,26 +545,53 @@
       }
     }
 
-    async function pollOnce() {
-      if (destroyed || !interactiveAvailable || pollInFlight || !state.activeSessionId) return;
-      if (polledSessionId !== state.activeSessionId) {
-        polledSessionId = state.activeSessionId;
+    function syncSessionState() {
+      const curSid = state.activeSessionId || null;
+      if (curSid !== polledSessionId) {
+        polledSessionId = curSid;
         pollOffset = 0;
+        pollAnsiState = createAnsiStreamState();
+        interactiveAvailable = hasInteractiveApi();
+        terminalStarted = false;
+        lastCols = 0;
+        lastRows = 0;
+        stopPolling();
       }
+    }
+
+    function beginPendingCmd() {
+      pendingCmdCount += 1;
+      if (runBtnEl) runBtnEl.disabled = true;
+    }
+
+    function endPendingCmd() {
+      pendingCmdCount = Math.max(0, pendingCmdCount - 1);
+      if (runBtnEl && !destroyed) {
+        runBtnEl.disabled = pendingCmdCount > 0;
+      }
+    }
+
+    async function pollOnce() {
+      if (destroyed) return;
+      syncSessionState();
+      if (!interactiveAvailable || pollInFlight || !state.activeSessionId) return;
+      const reqSid = state.activeSessionId;
       pollInFlight = true;
       try {
-        const chunk = await API.terminalPoll(state.activeSessionId, { offset: pollOffset });
-        if (!chunk || destroyed) return;
+        const chunk = await API.terminalPoll(reqSid, { offset: pollOffset });
+        if (!chunk || destroyed || state.activeSessionId !== reqSid) return;
         if (typeof chunk.next_offset === "number") {
           pollOffset = chunk.next_offset;
         }
         if (chunk.truncated) {
+          pollAnsiState = createAnsiStreamState();
           appendEntry("is-warn", "[输出超出 64 KiB 缓冲区，较早内容已截断]", null, outputEl);
         }
         if (chunk.data) {
-          appendEntry("", chunk.data, null, outputEl);
+          appendEntry("", chunk.data, null, outputEl, pollAnsiState);
         }
         if (chunk.exited) {
+          stopPolling();
           const codeLabel =
             chunk.exit_code !== null && chunk.exit_code !== undefined
               ? ` (code ${chunk.exit_code})`
@@ -469,6 +599,7 @@
           appendEntry("is-warn", `[终端进程已退出${codeLabel}]`, null, outputEl);
         }
       } catch (err) {
+        if (destroyed || state.activeSessionId !== reqSid) return;
         if (isNotFoundOrUnmountedError(err)) {
           interactiveAvailable = false;
           stopPolling();
@@ -486,20 +617,30 @@
     }
 
     async function resize(cols, rows) {
+      if (destroyed) return;
+      syncSessionState();
       if (
         !interactiveAvailable ||
+        !terminalStarted ||
         !state.activeSessionId ||
         !API ||
         typeof API.terminalResize !== "function"
       ) {
         return;
       }
+      const nextCols = Number(cols) || 120;
+      const nextRows = Number(rows) || 36;
+      const reqSid = state.activeSessionId;
       try {
-        await API.terminalResize(state.activeSessionId, {
-          cols: Number(cols) || 120,
-          rows: Number(rows) || 36,
+        await API.terminalResize(reqSid, {
+          cols: nextCols,
+          rows: nextRows,
         });
+        if (destroyed || state.activeSessionId !== reqSid) return;
+        lastCols = nextCols;
+        lastRows = nextRows;
       } catch (err) {
+        if (destroyed || state.activeSessionId !== reqSid) return;
         if (isNotFoundOrUnmountedError(err)) {
           interactiveAvailable = false;
           stopPolling();
@@ -508,9 +649,12 @@
     }
 
     async function sendCommand(rawCmd) {
+      if (destroyed) return;
+      syncSessionState();
       const command = String(rawCmd || "").trim();
       if (!command) return;
-      if (!state.activeSessionId) {
+      const reqSid = state.activeSessionId;
+      if (!reqSid) {
         showToast("当前无活跃会话，无法执行命令", true);
         return;
       }
@@ -518,31 +662,45 @@
       appendEntry("is-cmd", `$ ${command}`, null, outputEl);
       refreshCompanionTerminal(cwdEl);
 
-      if (interactiveAvailable) {
-        if (runBtnEl) runBtnEl.disabled = true;
-        try {
-          await API.terminalWrite(state.activeSessionId, { data: `${command}\n` });
-          ensurePolling();
-          await pollOnce();
-          return;
-        } catch (err) {
-          if (isNotFoundOrUnmountedError(err)) {
-            interactiveAvailable = false;
-            stopPolling();
-            // Seamless fallback to existing run_command channel.
-          } else {
-            appendEntry("is-err", `执行失败: ${err.message}`, null, outputEl);
+      beginPendingCmd();
+      try {
+        if (interactiveAvailable) {
+          let fallback = false;
+          try {
+            await API.terminalWrite(reqSid, { data: `${command}\n` });
+            if (destroyed || state.activeSessionId !== reqSid) return;
+            terminalStarted = true;
+            ensurePolling();
+            await pollOnce();
             return;
+          } catch (err) {
+            if (destroyed || state.activeSessionId !== reqSid) return;
+            if (isNotFoundOrUnmountedError(err)) {
+              interactiveAvailable = false;
+              terminalStarted = false;
+              stopPolling();
+              // Seamless fallback to existing run_command channel.
+              fallback = true;
+            } else {
+              appendEntry("is-err", `执行失败: ${err.message}`, null, outputEl);
+              return;
+            }
           }
-        } finally {
-          if (runBtnEl) runBtnEl.disabled = false;
+          if (!fallback || destroyed || state.activeSessionId !== reqSid) return;
         }
-      }
 
-      await runViaInvokeTool(command, outputEl, runBtnEl);
+        if (destroyed || state.activeSessionId !== reqSid) return;
+        await runViaInvokeTool(command, outputEl, runBtnEl, reqSid, {
+          managedPending: true,
+          isDestroyed: () => destroyed,
+        });
+      } finally {
+        endPendingCmd();
+      }
     }
 
     function clear() {
+      pollAnsiState = createAnsiStreamState();
       if (!outputEl) return;
       outputEl.replaceChildren(
         el("div", {
@@ -555,6 +713,30 @@
     function destroy() {
       destroyed = true;
       stopPolling();
+      if (resizeTimer !== null) {
+        clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+    }
+
+    if (options.observeResize !== false && outputEl && typeof ResizeObserver === "function") {
+      resizeObserver = new ResizeObserver(() => {
+        if (destroyed) return;
+        if (resizeTimer !== null) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = null;
+          if (destroyed) return;
+          const grid = estimateTerminalGrid(outputEl);
+          if (!grid) return;
+          if (grid.cols === lastCols && grid.rows === lastRows) return;
+          void resize(grid.cols, grid.rows);
+        }, 120);
+      });
+      resizeObserver.observe(outputEl);
     }
 
     if (interactiveAvailable && options.cols && options.rows) {
@@ -580,6 +762,12 @@
   function bindCompanionTerminalEvents() {
     loadHistory();
     refreshCompanionTerminal();
+    if (terminalEventsController) {
+      terminalEventsController.abort();
+    }
+    terminalEventsController = new AbortController();
+    const { signal } = terminalEventsController;
+
     if (activeInteractiveController) {
       activeInteractiveController.destroy();
     }
@@ -588,49 +776,65 @@
     const form = $("companion-terminal-form");
     const input = $("companion-terminal-input");
     if (form && input) {
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const cmd = input.value;
-        input.value = "";
-        await runTerminalCommand(cmd);
-      });
-      input.addEventListener("keydown", (e) => {
-        if (e.key === "ArrowUp" && history.length) {
+      form.addEventListener(
+        "submit",
+        async (e) => {
           e.preventDefault();
-          if (historyIdx === -1) {
-            draftStash = input.value;
-            historyIdx = history.length - 1;
-          } else if (historyIdx > 0) {
-            historyIdx -= 1;
-          }
-          input.value = history[historyIdx] || "";
-        } else if (e.key === "ArrowDown" && historyIdx !== -1) {
-          e.preventDefault();
-          if (historyIdx < history.length - 1) {
-            historyIdx += 1;
+          const cmd = input.value;
+          input.value = "";
+          await runTerminalCommand(cmd);
+        },
+        { signal }
+      );
+      input.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key === "ArrowUp" && history.length) {
+            e.preventDefault();
+            if (historyIdx === -1) {
+              draftStash = input.value;
+              historyIdx = history.length - 1;
+            } else if (historyIdx > 0) {
+              historyIdx -= 1;
+            }
             input.value = history[historyIdx] || "";
-          } else {
-            historyIdx = -1;
-            input.value = draftStash;
+          } else if (e.key === "ArrowDown" && historyIdx !== -1) {
+            e.preventDefault();
+            if (historyIdx < history.length - 1) {
+              historyIdx += 1;
+              input.value = history[historyIdx] || "";
+            } else {
+              historyIdx = -1;
+              input.value = draftStash;
+            }
           }
-        }
-      });
+        },
+        { signal }
+      );
     }
 
     const clearBtn = $("btn-terminal-clear");
     if (clearBtn) {
-      clearBtn.addEventListener("click", () => {
-        if (activeInteractiveController) {
-          activeInteractiveController.clear();
-        }
-      });
+      clearBtn.addEventListener(
+        "click",
+        () => {
+          if (activeInteractiveController) {
+            activeInteractiveController.clear();
+          }
+        },
+        { signal }
+      );
     }
 
     document.querySelectorAll("#companion-terminal-quick [data-term-cmd]").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        const cmd = chip.dataset.termCmd;
-        if (cmd) runTerminalCommand(cmd);
-      });
+      chip.addEventListener(
+        "click",
+        () => {
+          const cmd = chip.dataset.termCmd;
+          if (cmd) runTerminalCommand(cmd);
+        },
+        { signal }
+      );
     });
   }
 

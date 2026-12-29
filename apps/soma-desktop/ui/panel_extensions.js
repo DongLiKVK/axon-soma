@@ -4,24 +4,26 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
+  let extReqSeq = 0;
+
   async function refreshToolsOverview() {
     try {
       const ov = await API.getTools();
       state.workspaceRoot = ov.workspace_root || "";
       const input = $("ws-root-input");
-      if (input && ov.workspace_root) input.value = ov.workspace_root;
+      if (input) input.value = ov.workspace_root || "";
       const base = UI.workspaceBasename(ov.workspace_root);
       const wsLabel = $("composer-workspace-label");
       if (wsLabel) wsLabel.textContent = base;
       const emptyWsLabel = $("empty-workspace-path");
       if (emptyWsLabel) {
         emptyWsLabel.textContent = base;
-        if (ov.workspace_root) emptyWsLabel.title = ov.workspace_root;
+        emptyWsLabel.title = ov.workspace_root || "";
       }
       const quickCur = $("quick-ws-current-path");
       if (quickCur) quickCur.textContent = ov.workspace_root || "—";
       const quickInput = $("quick-ws-root-input");
-      if (quickInput && ov.workspace_root) quickInput.value = ov.workspace_root;
+      if (quickInput) quickInput.value = ov.workspace_root || "";
       const ovName = $("ws-overview-name");
       if (ovName) ovName.textContent = base || "当前工作区";
       const ovPath = $("ws-overview-path");
@@ -56,8 +58,10 @@
   async function refreshExtensions() {
     const list = $("extensions-list");
     if (!list) return;
+    const seq = ++extReqSeq;
     try {
       const ov = await API.listExtensions();
+      if (seq !== extReqSeq) return;
       const badge = $("ext-contract-badge");
       if (badge) badge.textContent = `Contract v${ov.contract_version || 1}`;
       state.activeThemeTokens =
@@ -185,6 +189,8 @@
             text: ext.enabled ? "停用" : "启用",
           });
           toggleBtn.addEventListener("click", async () => {
+            if (toggleBtn.disabled) return;
+            toggleBtn.disabled = true;
             try {
               const updated = await API.toggleExtension(ext.id, {
                 enabled: !ext.enabled,
@@ -195,6 +201,8 @@
               showToast(`${ext.id} 已${updated.enabled ? "启用" : "停用"}`);
             } catch (err) {
               showToast(err.message, true);
+            } finally {
+              if (toggleBtn.isConnected) toggleBtn.disabled = false;
             }
           });
           actions.appendChild(toggleBtn);
@@ -226,6 +234,7 @@
         );
       }
     } catch (err) {
+      if (seq !== extReqSeq) return;
       list.replaceChildren(
         el("div", { className: "empty-hint", text: `加载扩展失败: ${err.message}` })
       );

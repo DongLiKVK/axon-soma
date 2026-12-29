@@ -121,37 +121,22 @@ pub(super) async fn handle_desktop_gateway_activate(
         non_empty_trimmed(payload.vault_key_id.as_deref()).or_else(|| provider_id.clone());
     let provided_key = non_empty_trimmed(payload.api_key.as_deref());
 
-    let mut vault_saved = false;
-    let mut saved_providers = None;
-    if payload.save_to_vault
-        && let Some(ref key) = provided_key
-    {
-        let Some(vid) = vault_key_id.clone() else {
+    let key_to_save = if payload.save_to_vault {
+        if provided_key.is_some() && vault_key_id.is_none() {
             return error_response(DesktopError::InvalidRequest(
                 "provider_id is required to save key to vault".to_string(),
             ));
-        };
-        let vp = state.vault_path.clone();
-        let key_clone = key.clone();
-        match tokio::task::spawn_blocking(move || secret_vault::save_secret(&vp, &vid, &key_clone))
-            .await
-        {
-            Ok(Ok(list)) => {
-                vault_saved = true;
-                saved_providers = Some(list);
-            }
-            Ok(Err(err)) => return error_response(err),
-            Err(_) => {
-                return error_response(DesktopError::Io("vault save task failed".to_string()));
-            }
         }
-    }
+        provided_key.clone()
+    } else {
+        None
+    };
 
     let effective_key = match resolve_effective_api_key(
         &state,
         provided_key,
         payload.use_vault,
-        vault_key_id,
+        vault_key_id.clone(),
     )
     .await
     {
@@ -184,7 +169,14 @@ pub(super) async fn handle_desktop_gateway_activate(
             };
             match post_upstream_json(bridge_url, "/v1/gateway", &upstream_payload, 10_000).await {
                 Ok((status, bytes)) if status.is_success() => {
-                    serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({}))
+                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(val) => val,
+                        Err(_) => {
+                            return error_response(DesktopError::Upstream(
+                                "invalid JSON response from gateway".to_string(),
+                            ));
+                        }
+                    }
                 }
                 Ok((status, bytes)) => {
                     let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -195,12 +187,36 @@ pub(super) async fn handle_desktop_gateway_activate(
                                 .map(str::to_string)
                         })
                         .unwrap_or_else(|| format!("upstream returned HTTP {}", status.as_u16()));
+                    if status.is_client_error() {
+                        return json_response(
+                            status,
+                            &serde_json::json!({ "ok": false, "error": msg }),
+                        );
+                    }
                     return error_response(DesktopError::Upstream(msg));
                 }
                 Err(err) => return error_response(err),
             }
         }
     };
+
+    let mut vault_saved = false;
+    let mut saved_providers = None;
+    if let (Some(vid), Some(key_clone)) = (vault_key_id, key_to_save) {
+        let vp = state.vault_path.clone();
+        match tokio::task::spawn_blocking(move || secret_vault::save_secret(&vp, &vid, &key_clone))
+            .await
+        {
+            Ok(Ok(list)) => {
+                vault_saved = true;
+                saved_providers = Some(list);
+            }
+            Ok(Err(err)) => return error_response(err),
+            Err(_) => {
+                return error_response(DesktopError::Io("vault save task failed".to_string()));
+            }
+        }
+    }
 
     let final_saved_providers = match saved_providers {
         Some(list) => list,

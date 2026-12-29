@@ -1,5 +1,6 @@
 //! Connectivity probe helpers extracted from `transport.rs` (W4-B2).
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use http::header::{ACCEPT, AUTHORIZATION, HOST, HeaderName, HeaderValue};
@@ -23,6 +24,8 @@ pub struct ConnectivityProbeResult {
     pub model_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_context_windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_endpoint: Option<String>,
     pub message: String,
@@ -30,6 +33,7 @@ pub struct ConnectivityProbeResult {
 
 const MAX_PROBE_BODY_BYTES: usize = 512 * 1024;
 const MAX_PROBE_MODELS: usize = 300;
+const MIN_PROBED_CONTEXT_WINDOW_TOKENS: u64 = 1_024;
 
 fn probe_error(started: Instant, message: String) -> ConnectivityProbeResult {
     ConnectivityProbeResult {
@@ -39,6 +43,7 @@ fn probe_error(started: Instant, message: String) -> ConnectivityProbeResult {
         latency_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
         model_count: None,
         models: Vec::new(),
+        model_context_windows: BTreeMap::new(),
         suggested_endpoint: None,
         message,
     }
@@ -158,6 +163,17 @@ pub(crate) async fn probe_connectivity_impl(
     if status.is_success() {
         let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
         let models = parsed.as_ref().map(extract_model_ids).unwrap_or_default();
+        let model_context_windows = parsed
+            .as_ref()
+            .map(extract_model_context_windows)
+            .unwrap_or_default();
+        for (model_id, tokens) in &model_context_windows {
+            crate::model_limits::record_probed_context_window(
+                &client.config.endpoint_url,
+                model_id,
+                *tokens,
+            );
+        }
         let raw_array_len = parsed.as_ref().and_then(|val| {
             val.get("data")
                 .or_else(|| val.get("models"))
@@ -180,6 +196,7 @@ pub(crate) async fn probe_connectivity_impl(
             latency_ms,
             model_count,
             models,
+            model_context_windows,
             suggested_endpoint: None,
             message,
         }
@@ -191,6 +208,7 @@ pub(crate) async fn probe_connectivity_impl(
             latency_ms,
             model_count: None,
             models: Vec::new(),
+            model_context_windows: BTreeMap::new(),
             suggested_endpoint: None,
             message: format!("端点可达，但鉴权失败（HTTP {code}），请检查 API Key"),
         }
@@ -212,6 +230,7 @@ pub(crate) async fn probe_connectivity_impl(
             latency_ms,
             model_count: None,
             models: Vec::new(),
+            model_context_windows: BTreeMap::new(),
             suggested_endpoint,
             message,
         }
@@ -223,10 +242,23 @@ pub(crate) async fn probe_connectivity_impl(
             latency_ms,
             model_count: None,
             models: Vec::new(),
+            model_context_windows: BTreeMap::new(),
             suggested_endpoint: None,
             message: format!("端点返回 HTTP {code}"),
         }
     }
+}
+
+fn clean_probe_model_id(item: &serde_json::Value) -> Option<String> {
+    let raw = item
+        .get("id")
+        .or_else(|| item.get("name"))
+        .and_then(serde_json::Value::as_str)?;
+    let cleaned = raw
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or_else(|| raw.trim());
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
 }
 
 fn extract_model_ids(val: &serde_json::Value) -> Vec<String> {
@@ -240,25 +272,65 @@ fn extract_model_ids(val: &serde_json::Value) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for item in arr {
-        let raw = item
-            .get("id")
-            .or_else(|| item.get("name"))
-            .and_then(serde_json::Value::as_str);
-        let Some(raw) = raw else {
+        let Some(cleaned) = clean_probe_model_id(item) else {
             continue;
         };
-        let cleaned = raw
-            .trim()
-            .strip_prefix("models/")
-            .unwrap_or_else(|| raw.trim());
-        if cleaned.is_empty() {
-            continue;
-        }
-        if seen.insert(cleaned.to_string()) {
-            out.push(cleaned.to_string());
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
             if out.len() >= MAX_PROBE_MODELS {
                 break;
             }
+        }
+    }
+    out
+}
+
+fn parse_positive_context_window(value: &serde_json::Value) -> Option<u64> {
+    let n = value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))?;
+    (n >= MIN_PROBED_CONTEXT_WINDOW_TOKENS).then_some(n)
+}
+
+fn extract_item_context_window(item: &serde_json::Value) -> Option<u64> {
+    const FIELDS: &[&str] = &[
+        "context_window",
+        "context_length",
+        "inputTokenLimit",
+        "input_token_limit",
+        "max_context_length",
+        "max_model_len",
+        "max_input_tokens",
+        "num_ctx",
+    ];
+    for field in FIELDS {
+        if let Some(n) = item.get(*field).and_then(parse_positive_context_window) {
+            return Some(n);
+        }
+    }
+    item.get("top_provider")
+        .and_then(|tp| tp.get("context_length"))
+        .and_then(parse_positive_context_window)
+}
+
+fn extract_model_context_windows(val: &serde_json::Value) -> BTreeMap<String, u64> {
+    let Some(arr) = val
+        .get("data")
+        .or_else(|| val.get("models"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for item in arr {
+        let Some(cleaned) = clean_probe_model_id(item) else {
+            continue;
+        };
+        if out.len() >= MAX_PROBE_MODELS && !out.contains_key(&cleaned) {
+            break;
+        }
+        if let Some(tokens) = extract_item_context_window(item) {
+            out.entry(cleaned).or_insert(tokens);
         }
     }
     out
@@ -276,4 +348,60 @@ fn suggest_v1_endpoint(base_url: &Url, format_norm: &str) -> Option<String> {
     suggested.set_path(&format!("{path}/v1"));
     suggested.set_query(None);
     Some(suggested.as_str().trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_model_context_windows_supports_common_provider_formats() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "openrouter/model-a",
+                    "context_length": 262_144
+                },
+                {
+                    "id": "openrouter/model-b",
+                    "top_provider": { "context_length": 131_072 }
+                },
+                {
+                    "id": "vllm-qwen",
+                    "max_model_len": 65_536
+                },
+                {
+                    "id": "tiny-invalid",
+                    "context_length": 512
+                },
+                {
+                    "id": "gpt-4o"
+                }
+            ]
+        });
+        let map = extract_model_context_windows(&payload);
+        assert_eq!(map.get("openrouter/model-a").copied(), Some(262_144));
+        assert_eq!(map.get("openrouter/model-b").copied(), Some(131_072));
+        assert_eq!(map.get("vllm-qwen").copied(), Some(65_536));
+        assert!(!map.contains_key("tiny-invalid"));
+        assert!(!map.contains_key("gpt-4o"));
+
+        let gemini_payload = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "inputTokenLimit": 1_048_576
+                }
+            ]
+        });
+        let gmap = extract_model_context_windows(&gemini_payload);
+        assert_eq!(gmap.get("gemini-2.5-pro").copied(), Some(1_048_576));
+
+        let openai_minimal = serde_json::json!({
+            "data": [
+                { "id": "gpt-4o", "object": "model" }
+            ]
+        });
+        assert!(extract_model_context_windows(&openai_minimal).is_empty());
+    }
 }

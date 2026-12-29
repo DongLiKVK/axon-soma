@@ -60,7 +60,7 @@
   }
 
   function makeChatLink(label, href) {
-    const isHttp = href.startsWith("http");
+    const isHttp = /^https?:/i.test(String(href || ""));
     const isLoopback =
       isHttp &&
       typeof UI.isLoopbackPreviewUrl === "function" &&
@@ -343,9 +343,15 @@
       if (trimmed.startsWith("$$")) {
         flushQuote();
         flushLists(undefined);
-        if (trimmed.endsWith("$$") && trimmed.length > 4) {
-          container.appendChild(UI.buildMathNode(trimmed.slice(2, -2), true));
-          i += 1;
+        const sameLineClose = trimmed.indexOf("$$", 2);
+        if (sameLineClose !== -1) {
+          container.appendChild(UI.buildMathNode(trimmed.slice(2, sameLineClose), true));
+          const trailing = trimmed.slice(sameLineClose + 2).trim();
+          if (trailing) {
+            lines[i] = trailing;
+          } else {
+            i += 1;
+          }
           continue;
         }
         const buf = [trimmed.slice(2)];
@@ -355,7 +361,12 @@
           const closeIdx = cur.indexOf("$$");
           if (closeIdx !== -1) {
             buf.push(cur.slice(0, closeIdx));
-            i += 1;
+            const trailing = cur.slice(closeIdx + 2).trim();
+            if (trailing) {
+              lines[i] = trailing;
+            } else {
+              i += 1;
+            }
             break;
           }
           buf.push(cur);
@@ -552,33 +563,57 @@
       // Display math block: $$ ... $$
       if (trimmed.startsWith("$$")) {
         const startIdx = i;
-        if (trimmed.endsWith("$$") && trimmed.length > 4) {
+        const sameLineClose = trimmed.indexOf("$$", 2);
+        if (sameLineClose !== -1) {
+          const expr = trimmed.slice(2, sameLineClose).trim();
+          const trailing = trimmed.slice(sameLineClose + 2).trim();
           blocks.push({
             type: "math",
-            expr: trimmed.slice(2, -2).trim(),
-            raw: lines[i],
+            expr,
+            raw: trailing ? trimmed.slice(0, sameLineClose + 2) : lines[i],
           });
-          i += 1;
+          if (trailing) {
+            lines[i] = trailing;
+          } else {
+            i += 1;
+          }
           continue;
         }
         const buf = [trimmed.slice(2)];
         i += 1;
+        let closedTrailing = "";
+        let rawCloseLine = "";
+        let rawSliceEnd = i;
         while (i < lines.length) {
           const cur = lines[i].trimEnd();
           const closeIdx = cur.indexOf("$$");
           if (closeIdx !== -1) {
             buf.push(cur.slice(0, closeIdx));
-            i += 1;
+            closedTrailing = cur.slice(closeIdx + 2).trim();
+            if (closedTrailing) {
+              rawCloseLine = cur.slice(0, closeIdx + 2);
+              rawSliceEnd = i;
+            } else {
+              i += 1;
+              rawSliceEnd = i;
+            }
             break;
           }
           buf.push(cur);
           i += 1;
+          rawSliceEnd = i;
         }
+        const rawText = closedTrailing
+          ? [...lines.slice(startIdx, rawSliceEnd), rawCloseLine].join("\n")
+          : lines.slice(startIdx, rawSliceEnd).join("\n");
         blocks.push({
           type: "math",
           expr: buf.join("\n").trim(),
-          raw: lines.slice(startIdx, i).join("\n"),
+          raw: rawText,
         });
+        if (closedTrailing) {
+          lines[i] = closedTrailing;
+        }
         continue;
       }
 

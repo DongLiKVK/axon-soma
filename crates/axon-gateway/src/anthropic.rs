@@ -19,9 +19,9 @@ use tokio::time::timeout;
 use url::Url;
 
 use crate::hardening::{
-    MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value, parse_nested_u64,
-    parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
-    validate_inline_image_attachments,
+    MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value, merge_stream_tool_name,
+    parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
+    sanitize_tool_name, validate_inline_image_attachments,
 };
 use crate::model_limits::{SseAttempt, adapt_max_tokens_on_400, resolve_max_output_tokens};
 use crate::{
@@ -761,10 +761,8 @@ where
                 {
                     entry.id = id.to_string();
                 }
-                if let Some(name) = block.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    entry.name = name.to_string();
+                if let Some(name) = block.get("name").and_then(Value::as_str) {
+                    merge_stream_tool_name(&mut entry.name, name);
                 }
                 if let Some(input_val) = block.get("input").filter(|v| !v.is_null()) {
                     let Some(input_obj) = input_val.as_object() else {
@@ -823,6 +821,7 @@ where
                 .get("delta")
                 .and_then(|d| d.get("stop_reason"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
             {
                 acc.stop_reason = Some(stop_reason.to_string());
             }
@@ -894,13 +893,15 @@ fn finalize_anthropic_tool_calls(
 ) -> Result<Vec<ToolCallRequest>, GatewayError> {
     let mut out = Vec::with_capacity(pending.len());
     for (idx, tc) in pending {
-        if tc.name.trim().is_empty() {
+        let name = sanitize_tool_name(&tc.name);
+        if name.is_empty() {
             if !tc.id.trim().is_empty()
                 || !tc.input_buf.trim().is_empty()
                 || tc.initial_input.is_some()
+                || !tc.name.is_empty()
             {
                 return Err(GatewayError::Decode(format!(
-                    "incomplete Anthropic tool_use block at index {idx}: missing tool name"
+                    "incomplete Anthropic tool_use block at index {idx}: missing or invalid tool name"
                 )));
             }
             continue;
@@ -908,11 +909,11 @@ fn finalize_anthropic_tool_calls(
         let arguments = if tc.input_buf.trim().is_empty() {
             tc.initial_input.unwrap_or_else(|| json!({}))
         } else {
-            parse_tool_arguments_object(&tc.input_buf, &tc.name)?
+            parse_tool_arguments_object(&tc.input_buf, &name)?
         };
         let access_mode = active_tools
             .iter()
-            .find(|s| s.name == tc.name)
+            .find(|s| s.name == name)
             .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
         let call_id = if tc.id.trim().is_empty() {
             format!("toolu_{idx}")
@@ -921,7 +922,7 @@ fn finalize_anthropic_tool_calls(
         };
         let call = ToolCallRequest {
             call_id,
-            tool_name: tc.name,
+            tool_name: name,
             arguments,
             access_mode,
             timeout_ms: None,

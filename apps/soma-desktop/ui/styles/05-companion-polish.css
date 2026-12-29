@@ -1074,9 +1074,6 @@ html[data-mode="geek_tui"] .brand-mode-toggle:hover {
   .topbar-lsp-pill {
     max-width: 145px;
   }
-}
-
-@container stage (max-width: 600px) {
   .composer-bar {
     flex-wrap: wrap;
     row-gap: 6px;
@@ -1093,6 +1090,9 @@ html[data-mode="geek_tui"] .brand-mode-toggle:hover {
   .composer-bar-right {
     justify-content: flex-end;
   }
+}
+
+@container stage (max-width: 600px) {
   .sandbox-pill {
     max-width: 130px;
   }
@@ -1227,6 +1227,7 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] > .center-stage {
 html[data-mode="studio"] #workbench[data-stage-view="panel"] > .right-drawer {
   position: static;
   flex: 1 1 auto;
+  min-width: 0;
   width: auto;
   max-width: none;
   border-left: 0;
@@ -1327,8 +1328,9 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] :is(
 }
 
 .companion-sidebar {
+  --companion-open-w: var(--companion-w, clamp(380px, 34vw, 520px));
   position: relative;
-  width: var(--companion-w, clamp(380px, 34vw, 520px));
+  width: var(--companion-open-w);
   flex-shrink: 0;
   height: 100%;
   background: var(--bg-rail);
@@ -1345,7 +1347,7 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] :is(
 }
 
 .companion-sidebar > :not(.companion-resizer) {
-  min-width: min(300px, 100vw);
+  min-width: min(var(--companion-open-w), 100vw);
 }
 
 .companion-sidebar.is-collapsed {
@@ -1370,6 +1372,10 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] :is(
   z-index: 60;
   border-left: none;
   box-shadow: none;
+}
+
+.companion-sidebar.is-fullscreen > :not(.companion-resizer) {
+  min-width: 0;
 }
 
 .companion-sidebar.is-fullscreen .companion-resizer {
@@ -1625,4 +1631,84 @@ html[data-mode="studio"] #workbench[data-stage-view="panel"] :is(
 
 .companion-pane.is-active {
   display: flex;
+}
+
+/* Always-accessible compact live task capsule in right companion sidebar */
+.companion-live-wrap {
+  padding: 10px 12px 0;
+  flex-shrink: 0;
+}
+
+.companion-live-capsule {
+  appearance: none;
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.companion-live-capsule:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.companion-live-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.companion-live-title {
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.companion-live-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.companion-live-track {
+  width: 48px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.companion-live-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 240ms var(--ease-out-expo), background 220ms ease;
+}
+
+.companion-live-capsule.is-warn .companion-live-fill { background: var(--warn); }
+.companion-live-capsule.is-ok .companion-live-fill { background: var(--ok); }
+
+.companion-live-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
 }

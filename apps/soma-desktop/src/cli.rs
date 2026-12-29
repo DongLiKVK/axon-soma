@@ -2,7 +2,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(feature = "embedded-bridge")]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "embedded-bridge")]
 use axon_budget::BudgetLimits;
@@ -61,6 +61,8 @@ pub(crate) struct Cli {
     pub(crate) auto_exit: bool,
     #[arg(long)]
     pub(crate) check: bool,
+    #[arg(long, default_value = "auto", value_parser = ["auto", "native", "edge"])]
+    pub(crate) shell: String,
 }
 
 #[cfg(feature = "embedded-bridge")]
@@ -112,6 +114,9 @@ fn build_embedded_backend(_cli: &Cli) -> Result<(DesktopBackend, u16), Box<dyn s
 }
 
 #[cfg(feature = "embedded-bridge")]
+const HTTP_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "embedded-bridge")]
 pub(crate) async fn http_call(
     addr: SocketAddr,
     method: Method,
@@ -119,12 +124,6 @@ pub(crate) async fn http_call(
     body: Option<Vec<u8>>,
     auth_token: Option<&str>,
 ) -> Result<(u16, Bytes), Box<dyn std::error::Error>> {
-    let stream = TcpStream::connect(addr).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = http1::handshake(io).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -139,10 +138,29 @@ pub(crate) async fn http_call(
         Bytes::new()
     };
     let req = builder.body(Full::new(payload))?;
-    let resp = sender.send_request(req).await?;
-    let status = resp.status().as_u16();
-    let bytes = resp.into_body().collect().await?.to_bytes();
-    Ok((status, bytes))
+
+    tokio::time::timeout(HTTP_CALL_TIMEOUT, async move {
+        let stream = TcpStream::connect(addr).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = http1::handshake(io).await?;
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let resp = sender.send_request(req).await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        drop(sender);
+        conn_task.abort();
+        Ok::<_, Box<dyn std::error::Error>>((status, bytes))
+    })
+    .await
+    .map_err(|_| -> Box<dyn std::error::Error> {
+        format!(
+            "HTTP request to {addr} timed out after {}s",
+            HTTP_CALL_TIMEOUT.as_secs()
+        )
+        .into()
+    })?
 }
 
 #[cfg(all(test, feature = "embedded-bridge"))]
@@ -242,6 +260,7 @@ mod tests {
                 no_launch: true,
                 auto_exit: true,
                 check: false,
+                shell: "auto".to_string(),
             };
             let (backend, _) = build_backend(&cli).expect("build_backend");
             match backend {

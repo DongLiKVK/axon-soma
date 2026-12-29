@@ -37,6 +37,8 @@ mod tests_attached_proxy;
 mod tests_routes;
 #[path = "tests_vault_gateway.rs"]
 mod tests_vault_gateway;
+#[path = "tests_win_guards.rs"]
+mod tests_win_guards;
 #[path = "tests_workspace_native.rs"]
 mod tests_workspace_native;
 
@@ -342,6 +344,24 @@ fn app_window_spec_builds_expected_args() {
     assert!(args.contains(&"--disable-component-extensions-with-background-pages".to_string()));
     assert!(args.contains(&"--disable-default-apps".to_string()));
     assert!(args.contains(&"--disable-sync".to_string()));
+    let disabled_features = args
+        .iter()
+        .find(|a| a.starts_with("--disable-features="))
+        .expect("missing --disable-features");
+    for feat in [
+        "Translate",
+        "msEdgeSidebarV2",
+        "PasswordManagerOnboarding",
+        "PasswordLeakDetection",
+        "AutofillServerCommunication",
+        "msEdgePasswordManager",
+        "msEdgeWallet",
+    ] {
+        assert!(
+            disabled_features.contains(feat),
+            "expected disabled feature {feat} in {disabled_features}"
+        );
+    }
     assert!(
         args.iter()
             .any(|a| a.starts_with("--user-data-dir=") && a.contains("axon-profile"))
@@ -365,6 +385,46 @@ fn app_window_spec_builds_expected_args() {
         std::path::Path::new(dir_part).is_absolute(),
         "expected absolute --user-data-dir, got: {dir_part}"
     );
+}
+
+#[cfg(feature = "chrome-shell")]
+#[test]
+fn seed_browser_privacy_prefs_disables_password_manager_and_preserves_keys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let default_dir = tmp.path().join("Default");
+    std::fs::create_dir_all(&default_dir).expect("create Default dir");
+    let prefs_path = default_dir.join("Preferences");
+
+    // Existing valid JSON with nested keys must be preserved.
+    let existing = serde_json::json!({
+        "browser": { "theme": "dark" },
+        "profile": { "name": "Axon Soma", "password_manager_enabled": true },
+        "autofill": { "last_version_deduped": 159 }
+    });
+    std::fs::write(&prefs_path, serde_json::to_vec(&existing).unwrap()).expect("write prefs");
+
+    crate::launcher::seed_browser_privacy_prefs(tmp.path()).expect("seed prefs");
+    let updated: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prefs_path).expect("read prefs")).expect("json");
+    assert_eq!(updated["browser"]["theme"], "dark");
+    assert_eq!(updated["profile"]["name"], "Axon Soma");
+    assert_eq!(updated["autofill"]["last_version_deduped"], 159);
+    assert_eq!(updated["credentials_enable_service"], false);
+    assert_eq!(updated["credentials_enable_autosignin"], false);
+    assert_eq!(updated["profile"]["password_manager_enabled"], false);
+    assert_eq!(updated["profile"]["password_manager_leak_detection"], false);
+    assert_eq!(updated["autofill"]["profile_enabled"], false);
+    assert_eq!(updated["autofill"]["credit_card_enabled"], false);
+
+    // Corrupt existing file must recover cleanly.
+    std::fs::write(&prefs_path, b"{not json").expect("write corrupt prefs");
+    crate::launcher::seed_browser_privacy_prefs(tmp.path()).expect("seed corrupt prefs");
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&prefs_path).expect("read recovered"))
+            .expect("recovered json");
+    assert_eq!(recovered["credentials_enable_service"], false);
+    assert_eq!(recovered["profile"]["password_manager_enabled"], false);
+    assert_eq!(recovered["autofill"]["credit_card_enabled"], false);
 }
 
 #[test]

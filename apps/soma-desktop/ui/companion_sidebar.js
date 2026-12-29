@@ -37,6 +37,9 @@
   let browserLoadTimer = null;
   let lastNormalizeError = null;
   let browserBannerDismissed = false;
+  let restoringSession = false;
+  let pluginsLoadSeq = 0;
+  let waitingLoadSeq = 0;
   let sessionStates = loadSessionStates();
 
   function defaultSecondaryTab(primary) {
@@ -173,6 +176,7 @@
   }
 
   function saveCurrentSessionState() {
+    if (restoringSession) return;
     const sid = String(currentSessionId || state.activeSessionId || "").trim();
     if (!sid) return;
     const primary = VALID_TABS.has(activeTab) ? activeTab : "start";
@@ -290,8 +294,9 @@
       lastNormalizeError = "empty";
       return null;
     }
+    const isBareHostPort = /^[a-zA-Z0-9.-]+:\d+(?:\/|\?|#|$)/.test(text);
     const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(text);
-    if (hasScheme && !/^https?:\/\//i.test(text)) {
+    if (!isBareHostPort && hasScheme && !/^https?:\/\//i.test(text)) {
       lastNormalizeError = "scheme";
       return null;
     }
@@ -376,6 +381,7 @@
     });
     dismissBtn.addEventListener("click", () => {
       browserBannerDismissed = true;
+      clearBrowserLoadTimer();
       banner.classList.add("is-hidden");
     });
 
@@ -450,7 +456,7 @@
     if (empty) empty.classList.add("is-hidden");
     browserLoadTimer = setTimeout(() => {
       browserLoadTimer = null;
-      if (myLoadSeq !== browserLoadSeq) return;
+      if (myLoadSeq !== browserLoadSeq || browserBannerDismissed) return;
       showBrowserBanner(
         "warn",
         "页面加载超时或外站禁止内嵌（X-Frame-Options / CSP），请确认服务已启动或直接外部打开。"
@@ -899,57 +905,108 @@
     }
     currentSessionId = nextSid;
     const saved = nextSid ? sessionStates[nextSid] : null;
-    if (saved) {
-      const savedUrl = saved.browserUrl ? normalizePreviewUrl(saved.browserUrl, { silent: true }) : "";
-      const urlInput = $("companion-browser-url");
-      if (savedUrl && savedUrl !== currentBrowserUrl) {
-        currentBrowserUrl = savedUrl;
-        if (urlInput) urlInput.value = savedUrl;
-        if (isCompanionOpen() && activeTab === "browser") {
-          loadBrowserUrl(savedUrl);
+    const side = $("companion-sidebar");
+    const urlInput = $("companion-browser-url");
+    const frame = $("companion-browser-frame");
+    const empty = $("companion-browser-empty");
+    const currentIframeSrc = frame ? String(frame.getAttribute("src") || "") : "";
+
+    const resetBrowserIframe = () => {
+      clearBrowserLoadTimer();
+      browserLoadSeq += 1;
+      browserBannerDismissed = false;
+      currentBrowserUrl = "";
+      if (urlInput) urlInput.value = "";
+      if (frame) {
+        frame.removeAttribute("src");
+        frame.classList.add("is-hidden");
+      }
+      if (empty) empty.classList.remove("is-hidden");
+      const banner = $("companion-browser-status");
+      if (banner) banner.classList.add("is-hidden");
+    };
+
+    restoringSession = true;
+    try {
+      if (saved) {
+        if (saved.tab && VALID_TABS.has(saved.tab)) {
+          activeTab = saved.tab;
+        } else {
+          activeTab = "start";
         }
-      } else if (!savedUrl && urlInput && saved.browserUrl === "") {
-        currentBrowserUrl = "";
-        urlInput.value = "";
-      }
-      if (saved.tab && VALID_TABS.has(saved.tab)) {
-        activeTab = saved.tab;
-      } else {
+        openedTabs = normalizeOpenedTabs(saved.openedTabs);
+        if (SUBPAGE_TABS.has(activeTab) && !hasOpenedTab(activeTab)) {
+          openedTabs.push({ tab: activeTab, source: "user" });
+        }
+        if (typeof saved.split === "boolean") {
+          splitMode = saved.split;
+        } else {
+          splitMode = false;
+        }
+        if (saved.secondaryTab && VALID_TABS.has(saved.secondaryTab)) {
+          secondaryTab = normalizeSecondaryTab(activeTab, saved.secondaryTab);
+        } else {
+          secondaryTab = defaultSecondaryTab(activeTab);
+        }
+        if (splitMode && SUBPAGE_TABS.has(secondaryTab) && !hasOpenedTab(secondaryTab)) {
+          openedTabs.push({ tab: secondaryTab, source: "user" });
+        }
+
+        if (typeof saved.open === "boolean" && side) {
+          side.classList.toggle("is-collapsed", !saved.open);
+          side.inert = !saved.open;
+          syncToggleButtons(saved.open);
+        }
+        if (typeof saved.fullscreen === "boolean" && side) {
+          const nextFs = saved.open === false ? false : saved.fullscreen;
+          side.classList.toggle("is-fullscreen", nextFs);
+          syncFullscreenButton(nextFs);
+        } else if (saved.open === false && side) {
+          side.classList.remove("is-fullscreen");
+          syncFullscreenButton(false);
+        }
+
+        syncSplitUi();
+
+        const savedUrl = saved.browserUrl ? normalizePreviewUrl(saved.browserUrl, { silent: true }) : "";
+        if (savedUrl) {
+          currentBrowserUrl = savedUrl;
+          if (urlInput) urlInput.value = savedUrl;
+          if (isCompanionTabVisible("browser") && savedUrl !== currentIframeSrc) {
+            loadBrowserUrl(savedUrl);
+          } else if (savedUrl !== currentIframeSrc && frame) {
+            clearBrowserLoadTimer();
+            browserLoadSeq += 1;
+            browserBannerDismissed = false;
+            frame.removeAttribute("src");
+            frame.classList.add("is-hidden");
+            if (empty) empty.classList.remove("is-hidden");
+            const banner = $("companion-browser-status");
+            if (banner) banner.classList.add("is-hidden");
+          }
+        } else {
+          resetBrowserIframe();
+        }
+
+        if (isCompanionOpen()) {
+          refreshCompanionTabIfVisible(activeTab);
+          if (splitMode) refreshCompanionTabIfVisible(secondaryTab);
+        }
+        notifyTerminalVisibility();
+      } else if (nextSid) {
+        openedTabs = [];
         activeTab = "start";
-      }
-      openedTabs = normalizeOpenedTabs(saved.openedTabs);
-      if (SUBPAGE_TABS.has(activeTab) && !hasOpenedTab(activeTab)) {
-        openedTabs.push({ tab: activeTab, source: "user" });
-      }
-      if (typeof saved.split === "boolean") {
-        splitMode = saved.split;
-      } else {
         splitMode = false;
+        secondaryTab = "files";
+        resetBrowserIframe();
+        syncSplitUi();
+        if (isCompanionOpen()) {
+          refreshCompanionTabIfVisible(activeTab);
+        }
+        notifyTerminalVisibility();
       }
-      if (saved.secondaryTab && VALID_TABS.has(saved.secondaryTab)) {
-        secondaryTab = normalizeSecondaryTab(activeTab, saved.secondaryTab);
-      } else {
-        secondaryTab = defaultSecondaryTab(activeTab);
-      }
-      if (splitMode && SUBPAGE_TABS.has(secondaryTab) && !hasOpenedTab(secondaryTab)) {
-        openedTabs.push({ tab: secondaryTab, source: "user" });
-      }
-      syncSplitUi();
-      if (isCompanionOpen()) {
-        refreshCompanionTabIfVisible(activeTab);
-        if (splitMode) refreshCompanionTabIfVisible(secondaryTab);
-      }
-      notifyTerminalVisibility();
-    } else if (nextSid) {
-      openedTabs = [];
-      activeTab = "start";
-      splitMode = false;
-      secondaryTab = "files";
-      syncSplitUi();
-      if (isCompanionOpen()) {
-        refreshCompanionTabIfVisible(activeTab);
-      }
-      notifyTerminalVisibility();
+    } finally {
+      restoringSession = false;
     }
     if (typeof UI.restoreCompanionWorkspaceForSession === "function") {
       UI.restoreCompanionWorkspaceForSession(nextSid);
@@ -999,8 +1056,10 @@
   async function refreshCompanionPlugins() {
     const list = $("companion-plugins-list");
     if (!list) return;
+    const mySeq = ++pluginsLoadSeq;
     try {
       const ov = await API.listExtensions();
+      if (mySeq !== pluginsLoadSeq) return;
       const exts = Array.isArray(ov && ov.extensions) ? ov.extensions : [];
       list.replaceChildren();
       if (!exts.length) {
@@ -1104,6 +1163,7 @@
         );
       }
     } catch (err) {
+      if (mySeq !== pluginsLoadSeq) return;
       list.replaceChildren(
         el("div", { className: "empty-hint", text: `读取插件失败: ${err.message}` })
       );
@@ -1164,14 +1224,17 @@
     return entries.length;
   }
 
-  async function renderWaitingBgProcesses(container) {
+  async function renderWaitingBgProcesses(container, isStale) {
     if (!container) return 0;
-    if (!state.activeSessionId) {
+    const reqSid = state.activeSessionId;
+    if (!reqSid) {
       container.replaceChildren(el("div", { className: "empty-hint", text: "当前无活跃会话。" }));
       return 0;
     }
     try {
-      const procs = await API.listBgProcesses(state.activeSessionId);
+      const procs = await API.listBgProcesses(reqSid);
+      if (typeof isStale === "function" && isStale()) return 0;
+      if (state.activeSessionId !== reqSid) return 0;
       const list = Array.isArray(procs) ? procs : Array.isArray(procs && procs.processes) ? procs.processes : [];
       container.replaceChildren();
       if (!list.length) {
@@ -1191,7 +1254,7 @@
           stopBtn.addEventListener("click", async () => {
             stopBtn.disabled = true;
             try {
-              await API.stopBgProcess(state.activeSessionId, id);
+              await API.stopBgProcess(reqSid, id);
               showToast(`已停止后台进程 ${id}`);
               await refreshCompanionWaiting();
             } catch (err) {
@@ -1215,15 +1278,18 @@
       }
       return activeCount;
     } catch {
+      if (typeof isStale === "function" && isStale()) return 0;
+      if (state.activeSessionId !== reqSid) return 0;
       container.replaceChildren(el("div", { className: "empty-hint", text: "当前会话无运行中的后台进程。" }));
       return 0;
     }
   }
 
-  async function renderWaitingEngineJobs(container) {
+  async function renderWaitingEngineJobs(container, isStale) {
     if (!container) return 0;
     try {
       const ov = await API.getEngineOverview();
+      if (typeof isStale === "function" && isStale()) return 0;
       container.replaceChildren();
       if (!ov || !ov.available) {
         container.appendChild(
@@ -1302,6 +1368,7 @@
       }
       return activeJobs.length + needsHumanWorkers.length + activeMissions.length;
     } catch {
+      if (typeof isStale === "function" && isStale()) return 0;
       container.replaceChildren(
         el("div", { className: "empty-hint", text: "独立单机模式（未连接 :4771 算力池）。" })
       );
@@ -1310,11 +1377,14 @@
   }
 
   async function refreshCompanionWaiting() {
+    const mySeq = ++waitingLoadSeq;
+    const isStale = () => mySeq !== waitingLoadSeq;
     const apprCount = renderWaitingApprovals($("companion-waiting-approvals"));
     const [bgCount, jobCount] = await Promise.all([
-      renderWaitingBgProcesses($("companion-waiting-bg")),
-      renderWaitingEngineJobs($("companion-waiting-jobs")),
+      renderWaitingBgProcesses($("companion-waiting-bg"), isStale),
+      renderWaitingEngineJobs($("companion-waiting-jobs"), isStale),
     ]);
+    if (isStale()) return;
     updateWaitingBadge(apprCount + bgCount + jobCount);
   }
 
@@ -1332,7 +1402,7 @@
       if (savedSplit === "1") splitMode = true;
       const savedSec = localStorage.getItem(SECONDARY_TAB_STORAGE_KEY);
       secondaryTab = normalizeSecondaryTab(activeTab, savedSec);
-      if (splitMode && !hasOpenedTab(secondaryTab)) {
+      if (splitMode && secondaryTab !== "start" && !hasOpenedTab(secondaryTab)) {
         splitMode = false;
       }
     } catch {
@@ -1578,6 +1648,15 @@
     const refreshWaitBtn = $("btn-companion-refresh-waiting");
     if (refreshWaitBtn) refreshWaitBtn.addEventListener("click", () => refreshCompanionWaiting());
 
+    const liveCapsuleBtn = $("companion-live-capsule");
+    if (liveCapsuleBtn) {
+      liveCapsuleBtn.addEventListener("click", () => {
+        const target = liveCapsuleBtn.dataset.targetTab || "subagents";
+        setCompanionOpen(true);
+        setCompanionTab(target, { source: "user" });
+      });
+    }
+
     if (typeof UI.bindCompanionWorkspaceEvents === "function") {
       UI.bindCompanionWorkspaceEvents();
     }
@@ -1587,6 +1666,64 @@
 
     // Keep sidebar closed initially without stealing focus.
     setCompanionOpen(false);
+  }
+
+  function syncCompanionLiveCapsule(snapshot) {
+    const wrap = $("companion-live-wrap");
+    const btn = $("companion-live-capsule");
+    const titleEl = $("companion-live-title");
+    const fillEl = $("companion-live-fill");
+    const badgeEl = $("companion-live-badge");
+    const roleEl = $("companion-live-role");
+    if (!wrap || !btn) return;
+
+    const pendingCount = state.pendingApprovals ? state.pendingApprovals.size : 0;
+    const workers = snapshot && Array.isArray(snapshot.workers) ? snapshot.workers : [];
+    const runningCount =
+      snapshot && typeof snapshot.runningCount === "number"
+        ? snapshot.runningCount
+        : workers.filter((w) => w.state === "running").length;
+    const completedCount =
+      snapshot && typeof snapshot.completedCount === "number"
+        ? snapshot.completedCount
+        : workers.filter((w) => w.state === "completed").length;
+    const needsHuman =
+      snapshot && typeof snapshot.needsHumanCount === "number"
+        ? snapshot.needsHumanCount
+        : workers.filter((w) => w.state === "needs_human").length;
+
+    const totalActive = runningCount + pendingCount + needsHuman;
+    if (totalActive <= 0 && !state.turnRunning) {
+      wrap.classList.add("is-hidden");
+      return;
+    }
+
+    wrap.classList.remove("is-hidden");
+    btn.classList.toggle("is-warn", pendingCount > 0 || needsHuman > 0);
+    btn.classList.toggle("is-ok", totalActive === 0 && !state.turnRunning);
+
+    if (pendingCount > 0 || needsHuman > 0) {
+      const waitTotal = pendingCount + needsHuman;
+      btn.dataset.targetTab = "waiting";
+      if (titleEl) titleEl.textContent = "等待你确认";
+      if (badgeEl) badgeEl.textContent = String(waitTotal);
+      if (roleEl) roleEl.textContent = `${waitTotal} 项待处理`;
+      if (fillEl) fillEl.style.width = "100%";
+    } else if (runningCount > 0) {
+      const denom = Math.max(1, workers.length || runningCount);
+      const pct = Math.max(12, Math.round((completedCount / denom) * 100));
+      btn.dataset.targetTab = "subagents";
+      if (titleEl) titleEl.textContent = "并行协作中";
+      if (badgeEl) badgeEl.textContent = `${pct}%`;
+      if (roleEl) roleEl.textContent = `${runningCount} 个运行中`;
+      if (fillEl) fillEl.style.width = `${pct}%`;
+    } else {
+      btn.dataset.targetTab = "waiting";
+      if (titleEl) titleEl.textContent = "主对话执行中";
+      if (badgeEl) badgeEl.textContent = "…";
+      if (roleEl) roleEl.textContent = "正在生成回复";
+      if (fillEl) fillEl.style.width = "65%";
+    }
   }
 
   Object.assign(UI, {
@@ -1610,6 +1747,7 @@
     openFilesInCompanion,
     openUrlInCompanion,
     syncCompanionForSession,
+    syncCompanionLiveCapsule,
     refreshCompanionPlugins,
     refreshCompanionWaiting,
     bindCompanionSidebarEvents,

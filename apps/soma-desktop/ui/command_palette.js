@@ -8,19 +8,23 @@
   let paletteActiveIdx = 0;
 
   async function switchPermissionModeRemote(mode) {
-    if (!state.activeSessionId) return;
+    const targetSid = state.activeSessionId;
+    if (!targetSid) return;
     try {
-      await API.setPermissionMode(state.activeSessionId, mode);
-      UI.getSessionMeta(state.activeSessionId).permissionMode = mode;
+      await API.setPermissionMode(targetSid, mode);
+      if (state.activeSessionId !== targetSid) return;
+      UI.getSessionMeta(targetSid).permissionMode = mode;
       if (typeof UI.syncPermissionUi === "function") {
         UI.syncPermissionUi(mode);
       }
       UI.renderSessions();
       await UI.refreshActiveDetail();
+      if (state.activeSessionId !== targetSid) return;
       const label =
         typeof UI.formatPermissionLabel === "function" ? UI.formatPermissionLabel(mode) : mode;
       showToast(`权限模式已切换：${label}`);
     } catch (err) {
+      if (state.activeSessionId !== targetSid) return;
       showToast(`切换权限模式失败: ${err.message}`, true);
     }
   }

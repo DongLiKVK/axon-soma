@@ -14,8 +14,9 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use soma_core::model_profile::ModelProfileV1;
 use soma_core::{
-    BridgeConfig, BridgeServerConfig, BridgeServerHandle, CreateSessionRequest,
-    DEFAULT_CONTEXT_WINDOW_TOKENS, PermissionMode, SessionBridge, start_bridge_server,
+    BridgeConfig, BridgeServerConfig, BridgeServerHandle, ConfigureGatewayRequest,
+    CreateSessionRequest, DEFAULT_CONTEXT_WINDOW_TOKENS, GatewayApiFormat, PermissionMode,
+    SessionBridge, start_bridge_server,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -139,6 +140,32 @@ async fn poll_until_contains(
 #[tokio::test]
 async fn context_meter_returns_valid_breakdown_and_respects_model_profile() {
     let (_tmp, bridge, server) = spawn_test_server().await;
+
+    // Unknown model falls back to DEFAULT_CONTEXT_WINDOW_TOKENS (128_000).
+    let unknown_sid = "w2c-ctx-unknown";
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: unknown_sid.to_string(),
+            model_id: "custom-unknown-model".to_string(),
+            provider_id: "custom".to_string(),
+            timestamp_ms: 1_699_999_999_999,
+        })
+        .expect("create unknown session");
+    let unknown_path = format!("/v1/sessions/{unknown_sid}/context-meter");
+    let (u_status, u_val) = http_json(&server.base_url(), Method::GET, &unknown_path, None).await;
+    assert_eq!(
+        u_status,
+        StatusCode::OK,
+        "unknown context-meter response: {u_val}"
+    );
+    let u_breakdown: ContextOccupancyBreakdown =
+        serde_json::from_value(u_val).expect("deserialize unknown breakdown");
+    assert_eq!(
+        u_breakdown.context_window_tokens,
+        DEFAULT_CONTEXT_WINDOW_TOKENS
+    );
+
+    // Known model (o3-mini) auto-detects 200_000 without a manual profile.
     let sid = "w2c-ctx-session";
     bridge
         .create_session(CreateSessionRequest {
@@ -155,11 +182,7 @@ async fn context_meter_returns_valid_breakdown_and_respects_model_profile() {
 
     let breakdown: ContextOccupancyBreakdown =
         serde_json::from_value(val).expect("deserialize ContextOccupancyBreakdown");
-    assert_eq!(
-        breakdown.context_window_tokens,
-        DEFAULT_CONTEXT_WINDOW_TOKENS
-    );
-    assert!(breakdown.context_window_tokens > 0);
+    assert_eq!(breakdown.context_window_tokens, 200_000);
     assert!(breakdown.occupancy_pct >= 0.0);
     assert_eq!(breakdown.used_tokens, 0);
     assert!(!breakdown.compaction_recommended);
@@ -170,7 +193,7 @@ async fn context_meter_returns_valid_breakdown_and_respects_model_profile() {
         provider_id: "openai".to_string(),
         model_id: "o3-mini".to_string(),
         reasoning_effort: None,
-        context_window_tokens: Some(200_000),
+        context_window_tokens: Some(271_360),
         extra_headers: BTreeMap::new(),
         proxy_url: None,
     });
@@ -180,8 +203,60 @@ async fn context_meter_returns_valid_breakdown_and_respects_model_profile() {
     assert_eq!(status2, StatusCode::OK, "context-meter response 2: {val2}");
     let breakdown2: ContextOccupancyBreakdown =
         serde_json::from_value(val2).expect("deserialize updated breakdown");
-    assert_eq!(breakdown2.context_window_tokens, 200_000);
+    assert_eq!(breakdown2.context_window_tokens, 271_360);
     assert!(breakdown2.occupancy_pct >= 0.0);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn context_meter_resolves_placeholder_session_from_active_gateway() {
+    let (_tmp, bridge, server) = spawn_test_server().await;
+    let sid = "w2c-ctx-studio-placeholder";
+    bridge
+        .create_session(CreateSessionRequest {
+            session_id: sid.to_string(),
+            model_id: "axon-default".to_string(),
+            provider_id: "axon-local".to_string(),
+            timestamp_ms: 1_700_000_000_100,
+        })
+        .expect("create placeholder session");
+
+    bridge
+        .configure_gateway(ConfigureGatewayRequest {
+            clear: false,
+            provider_id: Some("openrouter".to_string()),
+            endpoint_url: Some("https://openrouter.example/api/v1".to_string()),
+            default_model: Some("openai/gpt-5.4".to_string()),
+            api_format: GatewayApiFormat::OpenaiCompat,
+            ..Default::default()
+        })
+        .expect("configure gateway");
+
+    let path = format!("/v1/sessions/{sid}/context-meter");
+    let (status, val) = http_json(&server.base_url(), Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "placeholder context-meter: {val}");
+    let auto_breakdown: ContextOccupancyBreakdown =
+        serde_json::from_value(val).expect("deserialize auto breakdown");
+    assert_eq!(auto_breakdown.context_window_tokens, 400_000);
+
+    // Explicit user override for (gateway.provider_id, gateway.default_model) wins.
+    let mut cfg = bridge.config_view().config;
+    cfg.model_profiles.push(ModelProfileV1 {
+        provider_id: "openrouter".to_string(),
+        model_id: "openai/gpt-5.4".to_string(),
+        reasoning_effort: None,
+        context_window_tokens: Some(271_360),
+        extra_headers: BTreeMap::new(),
+        proxy_url: None,
+    });
+    bridge.save_config(cfg).expect("save override profile");
+
+    let (status2, val2) = http_json(&server.base_url(), Method::GET, &path, None).await;
+    assert_eq!(status2, StatusCode::OK, "placeholder override: {val2}");
+    let override_breakdown: ContextOccupancyBreakdown =
+        serde_json::from_value(val2).expect("deserialize override breakdown");
+    assert_eq!(override_breakdown.context_window_tokens, 271_360);
 
     server.shutdown();
 }

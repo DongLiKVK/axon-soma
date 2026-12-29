@@ -430,8 +430,12 @@
   color: var(--accent-text);
 }
 
+.companion-sidebar.is-split:not(.is-fullscreen) {
+  --companion-open-w: max(var(--companion-w, 660px), min(660px, 64vw));
+}
+
 .companion-sidebar.is-split:not(.is-collapsed):not(.is-fullscreen) {
-  width: max(var(--companion-w, 660px), min(660px, 64vw));
+  width: var(--companion-open-w);
 }
 
 .companion-sidebar.is-split .companion-panes-stage {

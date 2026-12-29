@@ -234,11 +234,25 @@ pub(super) async fn handle_window_event(
         Ok(b) => b,
         Err(err) => return error_response(err),
     };
-    let window_id = serde_json::from_slice::<WindowLifecyclePayload>(&bytes)
-        .ok()
-        .map(|p| p.window_id.trim().to_string())
-        .filter(|id| !id.is_empty() && id.len() <= 128)
-        .unwrap_or_else(|| "default".to_string());
+    let window_id = if bytes.trim_ascii().is_empty() {
+        "default".to_string()
+    } else {
+        match serde_json::from_slice::<WindowLifecyclePayload>(&bytes) {
+            Ok(p) => {
+                let id = p.window_id.trim();
+                if id.is_empty() || id.len() > 128 {
+                    "default".to_string()
+                } else {
+                    id.to_string()
+                }
+            }
+            Err(err) => {
+                return error_response(DesktopError::InvalidRequest(format!(
+                    "invalid JSON body: {err}"
+                )));
+            }
+        }
+    };
     if closed {
         state.lifecycle.record_closed(&window_id);
     } else {

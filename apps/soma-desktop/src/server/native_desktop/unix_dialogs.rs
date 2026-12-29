@@ -156,7 +156,7 @@ mod imp {
     use std::process::Command;
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn find_in_path(name: &str) -> Option<PathBuf> {
+    pub(in crate::server::native_desktop) fn find_in_path(name: &str) -> Option<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         let paths = std::env::var_os("PATH")?;
         std::env::split_paths(&paths)
@@ -167,15 +167,23 @@ mod imp {
             })
     }
 
+    fn err_text(stderr: &[u8]) -> String {
+        String::from_utf8_lossy(stderr).trim().to_string()
+    }
+
     fn run_ok(s: &NativeCommandSpec) -> Result<String, (bool, String, Option<i32>)> {
         match Command::new(&s.program).args(&s.args).output() {
-            Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().into()),
+            Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .into()),
             Ok(o) => Err((true, err_text(&o.stderr), o.status.code())),
             Err(e) => Err((e.kind() != ErrorKind::NotFound, e.to_string(), None)),
         }
     }
 
-    pub(super) fn pick_folder_unix(initial_dir: Option<String>) -> PickFolderResponse {
+    pub(in crate::server::native_desktop) fn pick_folder_unix(
+        initial_dir: Option<String>,
+    ) -> PickFolderResponse {
         let mut r = PickFolderResponse::default();
         #[cfg(target_os = "macos")]
         let s = build_macos_pick_folder_cmd(initial_dir.as_deref());
@@ -207,13 +215,19 @@ mod imp {
         r
     }
 
-    pub(super) fn capture_screenshot_unix(mode: &str) -> CaptureScreenshotResponse {
+    pub(in crate::server::native_desktop) fn capture_screenshot_unix(
+        mode: &str,
+    ) -> CaptureScreenshotResponse {
+        static CAPTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mut r = CaptureScreenshotResponse::default();
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let out_path =
-            std::env::temp_dir().join(format!("soma-capture-{}-{ts}.png", std::process::id()));
+        let seq = CAPTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out_path = std::env::temp_dir().join(format!(
+            "soma-capture-{}-{ts}-{seq}.png",
+            std::process::id()
+        ));
         #[cfg(target_os = "macos")]
         let s = build_macos_screencapture_cmd(mode, &out_path);
         #[cfg(target_os = "linux")]
@@ -224,16 +238,50 @@ mod imp {
             return r;
         };
         let output = run_ok(&s);
-        let raw = std::fs::read(&out_path);
-        let _ = std::fs::remove_file(&out_path);
         if let Err((sup, err, _)) = output {
+            let _ = std::fs::remove_file(&out_path);
             (r.supported, r.error) = (sup, Some(err));
             return r;
         }
         r.supported = true;
-        let Some(png) = raw.ok().filter(|b| !b.is_empty()) else {
+        let meta = match std::fs::metadata(&out_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                (r.ok, r.cancelled) = (true, true);
+                return r;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                r.error = Some(format!("failed to inspect captured screenshot: {e}"));
+                return r;
+            }
+        };
+        if meta.len() == 0 {
+            let _ = std::fs::remove_file(&out_path);
             (r.ok, r.cancelled) = (true, true);
             return r;
+        }
+        if meta.len() > MAX_CAPTURE_PNG_BYTES as u64 {
+            let _ = std::fs::remove_file(&out_path);
+            r.error = Some("captured screenshot exceeds 16 MiB limit".into());
+            return r;
+        }
+        let raw = std::fs::read(&out_path);
+        let _ = std::fs::remove_file(&out_path);
+        let png = match raw {
+            Ok(b) if b.is_empty() => {
+                (r.ok, r.cancelled) = (true, true);
+                return r;
+            }
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                (r.ok, r.cancelled) = (true, true);
+                return r;
+            }
+            Err(e) => {
+                r.error = Some(format!("failed to read captured screenshot: {e}"));
+                return r;
+            }
         };
         if png.len() > MAX_CAPTURE_PNG_BYTES {
             r.error = Some("captured screenshot exceeds 16 MiB limit".into());
@@ -249,7 +297,11 @@ mod imp {
         r
     }
 
-    pub(super) fn notify_unix(title: String, body: String, tag: Option<String>) -> NotifyResponse {
+    pub(in crate::server::native_desktop) fn notify_unix(
+        title: String,
+        body: String,
+        tag: Option<String>,
+    ) -> NotifyResponse {
         let mut r = NotifyResponse {
             tag,
             ..Default::default()
@@ -265,7 +317,7 @@ mod imp {
         r
     }
 
-    pub(super) fn reveal_path_unix(
+    pub(in crate::server::native_desktop) fn reveal_path_unix(
         target: &Path,
         _display: String,
     ) -> (bool, bool, bool, Option<String>) {
@@ -274,7 +326,12 @@ mod imp {
         #[cfg(target_os = "linux")]
         let s = build_linux_reveal_cmd(target, target.is_file());
         match Command::new(&s.program).args(&s.args).spawn() {
-            Ok(_) => (true, true, true, None),
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                (true, true, true, None)
+            }
             Err(e) => (
                 false,
                 false,

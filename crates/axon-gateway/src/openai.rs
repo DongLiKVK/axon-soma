@@ -16,8 +16,8 @@ use tokio::time::timeout;
 
 use crate::hardening::{
     MAX_TOOL_CALL_INDEX, MAX_TOOL_CALLS_PER_RESPONSE, UsageAccum, canonicalize_json_value,
-    parse_nested_u64, parse_optional_u64, parse_tool_arguments_object, parse_tool_index,
-    validate_inline_image_attachments,
+    merge_stream_tool_name, parse_nested_u64, parse_optional_u64, parse_tool_arguments_object,
+    parse_tool_index, sanitize_tool_name, validate_inline_image_attachments,
 };
 use crate::model_limits::{
     SseAttempt, adapt_max_tokens_on_400, is_max_tokens_param_unsupported,
@@ -592,24 +592,55 @@ fn build_openai_tools(schemas: &[ToolSchema]) -> Vec<OpenAiToolDef<'_>> {
         .collect()
 }
 
+fn resolve_missing_tool_index(
+    pending: &BTreeMap<usize, PendingOpenAiToolCall>,
+    id: Option<&str>,
+) -> Result<usize, GatewayError> {
+    if let Some(cid) = id.filter(|s| !s.is_empty()) {
+        if let Some((&idx, _)) = pending.iter().find(|(_, e)| e.id == cid) {
+            return Ok(idx);
+        }
+        if let Some((&idx, _)) = pending.iter().find(|(_, e)| e.id.is_empty()) {
+            return Ok(idx);
+        }
+        if !pending.is_empty() {
+            let next = pending
+                .keys()
+                .next_back()
+                .map_or(0, |k| k.saturating_add(1));
+            if next > MAX_TOOL_CALL_INDEX {
+                return Err(GatewayError::Decode(format!(
+                    "tool call index {next} exceeds maximum allowed index {MAX_TOOL_CALL_INDEX}"
+                )));
+            }
+            return Ok(next);
+        }
+    }
+    Ok(pending.keys().next_back().copied().unwrap_or(0))
+}
+
 fn finalize_openai_tool_calls(
     pending: BTreeMap<usize, PendingOpenAiToolCall>,
     active_tools: &[ToolSchema],
 ) -> Result<Vec<ToolCallRequest>, GatewayError> {
     let mut out = Vec::with_capacity(pending.len());
     for (idx, tc) in pending {
-        if tc.name.trim().is_empty() {
-            if !tc.id.trim().is_empty() || !tc.arguments_buf.trim().is_empty() {
+        let name = sanitize_tool_name(&tc.name);
+        if name.is_empty() {
+            if !tc.id.trim().is_empty()
+                || !tc.arguments_buf.trim().is_empty()
+                || !tc.name.is_empty()
+            {
                 return Err(GatewayError::Decode(format!(
-                    "incomplete tool call at index {idx}: missing function name"
+                    "incomplete tool call at index {idx}: missing or invalid function name"
                 )));
             }
             continue;
         }
-        let arguments = parse_tool_arguments_object(&tc.arguments_buf, &tc.name)?;
+        let arguments = parse_tool_arguments_object(&tc.arguments_buf, &name)?;
         let access_mode = active_tools
             .iter()
-            .find(|s| s.name == tc.name)
+            .find(|s| s.name == name)
             .map_or(ToolAccessMode::Mutating, |s| s.access_mode);
         let call_id = if tc.id.trim().is_empty() {
             format!("call_{idx}")
@@ -618,7 +649,7 @@ fn finalize_openai_tool_calls(
         };
         let call = ToolCallRequest {
             call_id,
-            tool_name: tc.name,
+            tool_name: name,
             arguments,
             access_mode,
             timeout_ms: None,
@@ -853,6 +884,7 @@ where
                 let reasoning = delta_obj
                     .get("reasoning_content")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .or_else(|| delta_obj.get("reasoning").and_then(Value::as_str));
                 if let Some(reasoning) = reasoning
                     && !reasoning.is_empty()
@@ -882,8 +914,13 @@ where
                                     .to_string(),
                             ));
                         }
-                        *emitted_any_delta = true;
-                        let index = parse_tool_index(item.get("index"), 0, "index")?;
+                        let index = match item.get("index").filter(|v| !v.is_null()) {
+                            Some(v) => parse_tool_index(Some(v), 0, "index")?,
+                            None => resolve_missing_tool_index(
+                                &acc.tool_calls,
+                                item.get("id").and_then(Value::as_str),
+                            )?,
+                        };
                         if !acc.tool_calls.contains_key(&index)
                             && acc.tool_calls.len() >= MAX_TOOL_CALLS_PER_RESPONSE
                         {
@@ -898,10 +935,8 @@ where
                             entry.id = id.to_string();
                         }
                         if let Some(func) = item.get("function") {
-                            if let Some(name) = func.get("name").and_then(Value::as_str)
-                                && !name.is_empty()
-                            {
-                                entry.name.push_str(name);
+                            if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                merge_stream_tool_name(&mut entry.name, name);
                             }
                             if let Some(args) = func.get("arguments").and_then(Value::as_str) {
                                 entry.arguments_buf.push_str(args);
@@ -910,7 +945,9 @@ where
                     }
                 }
             }
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
+                && !reason.trim().is_empty()
+            {
                 acc.finish_reason = Some(reason.to_string());
             }
         }
@@ -1229,6 +1266,42 @@ fn apply_responses_metadata_and_usage(resp_obj: &Value, acc: &mut ResponsesAccum
     }
 }
 
+fn apply_responses_fc_item(
+    acc: &mut ResponsesAccum,
+    chunk: &Value,
+    overwrite_args: bool,
+) -> Result<(), GatewayError> {
+    let Some(item) = chunk.get("item") else {
+        return Ok(());
+    };
+    if item.get("type").and_then(Value::as_str) != Some("function_call") {
+        return Ok(());
+    }
+    let explicit_idx = chunk
+        .get("output_index")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_tool_index(Some(v), 0, "output_index"))
+        .transpose()?;
+    let item_id = item.get("id").and_then(Value::as_str);
+    let idx = migrate_responses_tool_slot(acc, item_id, explicit_idx)?;
+    let entry = acc.tool_calls.entry(idx).or_default();
+    if let Some(cid) = item.get("call_id").and_then(Value::as_str).or(item_id)
+        && !cid.is_empty()
+    {
+        entry.id = cid.to_string();
+    }
+    if let Some(name) = item.get("name").and_then(Value::as_str) {
+        merge_stream_tool_name(&mut entry.name, name);
+    }
+    if let Some(args) = item.get("arguments").and_then(Value::as_str)
+        && !args.is_empty()
+        && (overwrite_args || entry.arguments_buf.is_empty())
+    {
+        entry.arguments_buf = args.to_string();
+    }
+    Ok(())
+}
+
 fn apply_openai_responses_sse_event<F>(
     event_name: Option<&str>,
     raw: &str,
@@ -1273,40 +1346,9 @@ where
                 on_event(OpenAiStreamDelta::Reasoning(delta));
             }
         }
-        "response.output_item.added" => {
-            if let Some(item) = chunk.get("item")
-                && item.get("type").and_then(Value::as_str) == Some("function_call")
-            {
-                *emitted_any_delta = true;
-                let explicit_idx = chunk
-                    .get("output_index")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_tool_index(Some(v), 0, "output_index"))
-                    .transpose()?;
-                let item_id = item.get("id").and_then(Value::as_str);
-                let idx = migrate_responses_tool_slot(acc, item_id, explicit_idx)?;
-                let entry = acc.tool_calls.entry(idx).or_default();
-                if let Some(cid) = item.get("call_id").and_then(Value::as_str).or(item_id)
-                    && !cid.is_empty()
-                {
-                    entry.id = cid.to_string();
-                }
-                if let Some(name) = item.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    entry.name = name.to_string();
-                }
-                if let Some(args) = item.get("arguments").and_then(Value::as_str)
-                    && !args.is_empty()
-                    && entry.arguments_buf.is_empty()
-                {
-                    entry.arguments_buf = args.to_string();
-                }
-            }
-        }
+        "response.output_item.added" => apply_responses_fc_item(acc, &chunk, false)?,
         "response.function_call_arguments.delta" => {
             if let Some(delta) = chunk.get("delta").and_then(Value::as_str) {
-                *emitted_any_delta = true;
                 let idx = resolve_responses_tool_index(&chunk, acc)?;
                 ensure_responses_tool_slot(acc, idx)?;
                 let entry = acc.tool_calls.entry(idx).or_default();
@@ -1316,10 +1358,8 @@ where
                 {
                     entry.id = cid.to_string();
                 }
-                if let Some(name) = chunk.get("name").and_then(Value::as_str)
-                    && entry.name.is_empty()
-                {
-                    entry.name = name.to_string();
+                if let Some(name) = chunk.get("name").and_then(Value::as_str) {
+                    merge_stream_tool_name(&mut entry.name, name);
                 }
             }
         }
@@ -1330,7 +1370,6 @@ where
             if let Some(args) = chunk.get("arguments").and_then(Value::as_str)
                 && !args.is_empty()
             {
-                *emitted_any_delta = true;
                 entry.arguments_buf = args.to_string();
             }
             if let Some(cid) = chunk.get("call_id").and_then(Value::as_str)
@@ -1338,42 +1377,11 @@ where
             {
                 entry.id = cid.to_string();
             }
-            if let Some(name) = chunk.get("name").and_then(Value::as_str)
-                && entry.name.is_empty()
-            {
-                entry.name = name.to_string();
+            if let Some(name) = chunk.get("name").and_then(Value::as_str) {
+                merge_stream_tool_name(&mut entry.name, name);
             }
         }
-        "response.output_item.done" => {
-            if let Some(item) = chunk.get("item")
-                && item.get("type").and_then(Value::as_str) == Some("function_call")
-            {
-                *emitted_any_delta = true;
-                let explicit_idx = chunk
-                    .get("output_index")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_tool_index(Some(v), 0, "output_index"))
-                    .transpose()?;
-                let item_id = item.get("id").and_then(Value::as_str);
-                let idx = migrate_responses_tool_slot(acc, item_id, explicit_idx)?;
-                let entry = acc.tool_calls.entry(idx).or_default();
-                if let Some(cid) = item.get("call_id").and_then(Value::as_str).or(item_id)
-                    && !cid.is_empty()
-                {
-                    entry.id = cid.to_string();
-                }
-                if let Some(name) = item.get("name").and_then(Value::as_str)
-                    && !name.is_empty()
-                {
-                    entry.name = name.to_string();
-                }
-                if let Some(args) = item.get("arguments").and_then(Value::as_str)
-                    && !args.is_empty()
-                {
-                    entry.arguments_buf = args.to_string();
-                }
-            }
-        }
+        "response.output_item.done" => apply_responses_fc_item(acc, &chunk, true)?,
         "response.created"
         | "response.in_progress"
         | "response.completed"

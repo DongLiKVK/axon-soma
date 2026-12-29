@@ -7,6 +7,14 @@
   const MAX_TIMELINE_STEPS = 40;
   const EMPTY_TURN_SETTLE_MS = 1500;
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const textEncoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+
+  function utf8ByteLength(text) {
+    const s = text === undefined || text === null ? "" : String(text);
+    if (!s) return 0;
+    if (textEncoder) return textEncoder.encode(s).length;
+    return s.length;
+  }
 
   function createSparkleIcon() {
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -63,7 +71,8 @@
   function formatToolPreviewNames(toolNames) {
     const uniq = [];
     for (const raw of toolNames || []) {
-      const name = String(raw || "").trim();
+      const cleaned = String(raw || "").split(/[|<]/)[0].trim();
+      const name = cleaned.length > 28 ? `${cleaned.slice(0, 26)}…` : cleaned;
       if (name && !uniq.includes(name)) uniq.push(name);
     }
     if (!uniq.length) return "";
@@ -80,26 +89,35 @@
       }
     }
     const planCount = tl.planSteps ? tl.planSteps.size : 0;
+    const thinkCount = Number(tl.reasoningCount || 0) + (state.activeReasoningFold ? 1 : 0);
     const totalCount = tl.stepsCount || 0;
     const toolPreview = formatToolPreviewNames(tl.toolNames);
 
+    const processParts = [];
+    if (thinkCount > 0) processParts.push(`思考 ${thinkCount} 次`);
+    if (toolCount > 0) {
+      processParts.push(
+        toolPreview ? `${toolCount} 次工具调用（${toolPreview}）` : `${toolCount} 次工具调用`
+      );
+    }
+
     if (tl.status === "completed") {
-      if (toolCount > 0) {
-        return toolPreview
-          ? `已完成 · ${toolCount} 次工具调用（${toolPreview}）`
-          : `已完成 · ${toolCount} 次工具调用`;
-      }
+      if (processParts.length > 0) return `已完成 · ${processParts.join(" · ")}`;
       if (planCount > 0) return "已完成 · 上下文规划";
       return `已完成 · ${totalCount} 步执行`;
     }
     if (tl.status === "failed") {
-      return `执行失败 · ${toolCount || totalCount} 步`;
+      return `执行失败 · ${processParts.join(" · ") || `${totalCount} 步`}`;
     }
     if (tl.status === "cancelled") {
-      return `已停止 · ${toolCount || totalCount} 步`;
+      return `已停止 · ${processParts.join(" · ") || `${totalCount} 步`}`;
+    }
+    if (state.activeReasoningFold) {
+      return toolCount > 0 ? `正在思考…（已执行 ${doneTools}/${toolCount} 步）` : "正在思考…";
     }
     if (tl.lastActiveTool) {
-      return `正在执行 · ${tl.lastActiveTool}…`;
+      const cleanTool = String(tl.lastActiveTool).split(/[|<]/)[0].trim() || "tool";
+      return `正在执行 · ${cleanTool}…`;
     }
     if (toolCount > 0) {
       return `执行中 · 已完成 ${doneTools}/${toolCount} 步…`;
@@ -108,6 +126,41 @@
       return "正在规划上下文…";
     }
     return "正在执行…";
+  }
+
+  function absorbInterimAssistantCard(tl) {
+    if (!tl || !tl.pendingInterimCard) return;
+    const card = tl.pendingInterimCard;
+    tl.pendingInterimCard = null;
+    if (!card || !card.isConnected) return;
+    const raw =
+      (card.dataset && card.dataset.rawText) ||
+      (card.querySelector(".feed-body") && card.querySelector(".feed-body").textContent) ||
+      "";
+    const text = String(raw || "").trim();
+    if (!text) return;
+    const preview = text.replace(/\s+/g, " ").trim();
+    const shortPreview = preview.length > 64 ? `${preview.slice(0, 64)}…` : preview;
+    const noteNode = el("details", { className: "timeline-step step-note" }, [
+      el("summary", { className: "timeline-step-summary" }, [
+        el("span", { className: "timeline-step-tag badge badge-subtle", text: "说明" }),
+        el("span", { className: "timeline-step-label truncate", text: shortPreview }),
+      ]),
+      el("div", { className: "timeline-step-body" }, [
+        el("div", { className: "timeline-note-text", text }),
+      ]),
+    ]);
+    noteNode.dataset.stepKind = "note";
+    if (card.parentElement) {
+      card.parentElement.removeChild(card);
+    }
+    appendStepNode(tl, noteNode);
+  }
+
+  function registerInterimAssistantCard(card) {
+    const tl = state.activeTurnTimeline;
+    if (!tl || !card) return;
+    tl.pendingInterimCard = card;
   }
 
   function updateTimelineHeader(tl) {
@@ -122,11 +175,33 @@
       tl.metaNode.textContent = parts.join(" · ");
       tl.metaNode.classList.toggle("is-hidden", parts.length === 0);
     }
+    if (tl.footMetrics) {
+      const toolCount = tl.toolSteps ? tl.toolSteps.size : 0;
+      let doneTools = 0;
+      if (tl.toolSteps) {
+        for (const step of tl.toolSteps.values()) {
+          if (step.done) doneTools += 1;
+        }
+      }
+      if (tl.footStepsVal) {
+        tl.footStepsVal.textContent = toolCount > 0 ? `${doneTools}/${toolCount}` : String(tl.stepsCount || 0);
+      }
+      if (tl.footTimeVal) {
+        tl.footTimeVal.textContent = tl.elapsedLabel || formatDurationLabel(tl.startedAt) || "0.0s";
+      }
+      if (tl.footCacheVal) {
+        tl.footCacheVal.textContent = tl.usageSummary || "暂无";
+      }
+      tl.footMetrics.classList.toggle("is-hidden", tl.stepsCount === 0 && tl.status === "running");
+    }
     if (tl.card) {
       tl.card.classList.toggle("is-running", tl.status === "running");
       tl.card.classList.toggle("is-completed", tl.status === "completed");
       tl.card.classList.toggle("is-failed", tl.status === "failed");
       tl.card.classList.toggle("is-cancelled", tl.status === "cancelled");
+    }
+    if (tl.stopBtn) {
+      tl.stopBtn.classList.toggle("is-hidden", tl.status !== "running");
     }
   }
 
@@ -142,8 +217,23 @@
   function ensureTurnTimeline(turnIndex) {
     const idx = turnIndex !== undefined && turnIndex !== null ? turnIndex : "active";
     if (state.activeTurnTimeline) {
-      clearEmptyCompleteTimer(state.activeTurnTimeline);
-      return state.activeTurnTimeline;
+      const activeTl = state.activeTurnTimeline;
+      if (activeTl.turnIndex === "active" && idx !== "active") {
+        activeTl.turnIndex = idx;
+        clearEmptyCompleteTimer(activeTl);
+        return activeTl;
+      }
+      if (idx === "active" || String(activeTl.turnIndex) === String(idx)) {
+        clearEmptyCompleteTimer(activeTl);
+        return activeTl;
+      }
+      if (state.liveTurnInFlight || state.turnRunning) {
+        activeTl.turnIndex = idx;
+        clearEmptyCompleteTimer(activeTl);
+        absorbInterimAssistantCard(activeTl);
+        return activeTl;
+      }
+      completeTurnTimeline(activeTl.turnIndex, "completed", activeTl.lastUsage);
     }
 
     const wasEmpty = !state.hasConversation;
@@ -153,15 +243,43 @@
     const statusDot = el("span", { className: "timeline-fold-dot", "aria-hidden": "true" });
     const summaryLabel = el("span", { className: "timeline-fold-label", text: "正在执行…" });
     const metaNode = el("span", { className: "timeline-fold-meta mono is-hidden", text: "" });
+    const stopBtn = el("button", {
+      type: "button",
+      className: "timeline-stop-btn",
+      text: "停止",
+      title: "停止当前执行",
+      "aria-label": "停止当前执行",
+    });
+    stopBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const abortBtn = $("btn-studio-abort");
+      if (abortBtn && !abortBtn.classList.contains("is-hidden")) {
+        abortBtn.click();
+      } else if (state.activeSessionId && UI.API && typeof UI.API.cancelTurn === "function") {
+        Promise.resolve(UI.API.cancelTurn(state.activeSessionId)).catch(() => {});
+      }
+      stopBtn.disabled = true;
+    });
     const stepsWrap = el("div", { className: "timeline-steps" });
+    const footStepsVal = el("span", { className: "mono", text: "0" });
+    const footTimeVal = el("span", { className: "mono", text: "0.0s" });
+    const footCacheVal = el("span", { className: "mono", text: "暂无" });
+    const footMetrics = el("div", { className: "timeline-foot-metrics is-hidden" }, [
+      el("span", {}, ["步骤 ", footStepsVal]),
+      el("span", {}, ["耗时 ", footTimeVal]),
+      el("span", {}, ["缓存 ", footCacheVal]),
+    ]);
 
     const fold = el("details", { className: "timeline-fold" }, [
       el("summary", { className: "timeline-fold-summary" }, [
         statusDot,
         summaryLabel,
         metaNode,
+        stopBtn,
       ]),
       stepsWrap,
+      footMetrics,
     ]);
 
     if (state.viewMode === "geek_tui") {
@@ -179,6 +297,11 @@
       statusDot,
       summaryLabel,
       metaNode,
+      stopBtn,
+      footMetrics,
+      footStepsVal,
+      footTimeVal,
+      footCacheVal,
       stepsWrap,
       status: "running",
       stepsCount: 0,
@@ -189,6 +312,9 @@
       planSteps: new Map(),
       toolSteps: new Map(),
       toolNames: [],
+      reasoningCount: 0,
+      reasoningChars: 0,
+      pendingInterimCard: null,
       lastActiveTool: "",
       userToggled: false,
       programmaticToggle: false,
@@ -213,11 +339,37 @@
     return tl;
   }
 
+  function evictOneStep(tl) {
+    const children = tl.stepsWrap.children;
+    let victim = null;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      const kind = child.dataset && child.dataset.stepKind;
+      const key = child.dataset && child.dataset.stepKey;
+      if (kind === "tool" && key && tl.toolSteps.has(key)) {
+        const step = tl.toolSteps.get(key);
+        if (step && !step.done) continue;
+      }
+      victim = child;
+      break;
+    }
+    if (!victim) victim = tl.stepsWrap.firstElementChild;
+    if (!victim) return;
+    tl.stepsWrap.removeChild(victim);
+    const kind = victim.dataset && victim.dataset.stepKind;
+    const key = victim.dataset && victim.dataset.stepKey;
+    if (kind === "tool" && key) {
+      tl.toolSteps.delete(key);
+    } else if (kind === "plan" && key) {
+      tl.planSteps.delete(key);
+    }
+  }
+
   function appendStepNode(tl, node) {
     if (!tl || !tl.stepsWrap) return;
     tl.stepsWrap.appendChild(node);
     while (tl.stepsWrap.children.length > MAX_TIMELINE_STEPS) {
-      tl.stepsWrap.removeChild(tl.stepsWrap.firstElementChild);
+      evictOneStep(tl);
     }
     tl.stepsCount += 1;
     updateTimelineHeader(tl);
@@ -228,8 +380,9 @@
     if (!ev) return;
     const tl = ensureTurnTimeline(ev.turn_index);
     const planKey = ev.turn_index !== undefined && ev.turn_index !== null ? String(ev.turn_index) : "active";
+    const hashText = shortHash(ev.prefix_sha256);
     const metaItems = [
-      `prefix=${shortHash(ev.prefix_sha256)}`,
+      `prefix=${hashText}`,
       `bytes=${ev.prefix_bytes ?? 0}`,
       `compacted=${Boolean(ev.compacted)}`,
       `folded=${ev.folded_segments ?? 0}`,
@@ -242,12 +395,14 @@
     const existing = tl.planSteps.get(planKey);
     if (existing) {
       existing.label.textContent = summaryLabel;
+      if (existing.meta) existing.meta.textContent = hashText;
       existing.body.textContent = `Prefix SHA-256: ${ev.prefix_sha256 || "none"}\n${metaItems.join(" · ")}`;
       updateTimelineHeader(tl);
       return;
     }
 
     const label = el("span", { className: "timeline-step-label", text: summaryLabel });
+    const meta = el("span", { className: "timeline-step-meta mono", text: hashText });
     const body = el("pre", {
       className: "timeline-step-pre mono",
       text: `Prefix SHA-256: ${ev.prefix_sha256 || "none"}\n${metaItems.join(" · ")}`,
@@ -256,11 +411,13 @@
       el("summary", { className: "timeline-step-summary" }, [
         el("span", { className: "timeline-step-tag badge badge-subtle", text: "PLAN" }),
         label,
-        el("span", { className: "timeline-step-meta mono", text: shortHash(ev.prefix_sha256) }),
+        meta,
       ]),
       el("div", { className: "timeline-step-body" }, [body]),
     ]);
-    tl.planSteps.set(planKey, { details, label, body });
+    details.dataset.stepKind = "plan";
+    details.dataset.stepKey = planKey;
+    tl.planSteps.set(planKey, { details, label, meta, body });
     appendStepNode(tl, details);
   }
 
@@ -278,33 +435,32 @@
   function ensureReasoningFold(turnIndex) {
     if (state.activeReasoningFold) return state.activeReasoningFold;
 
-    const wasEmpty = !state.hasConversation;
-    state.hasConversation = true;
-    UI.syncWelcomeVisibility(wasEmpty);
+    const tl = ensureTurnTimeline(turnIndex);
+    absorbInterimAssistantCard(tl);
 
     const iconNode = el("span", { className: "reasoning-fold-icon", "aria-hidden": "true" }, [
       createSparkleIcon(),
     ]);
-    const titleNode = el("span", { className: "reasoning-fold-title", text: "正在思考…" });
+    const titleNode = el("span", { className: "reasoning-fold-title timeline-step-label", text: "正在思考…" });
     const previewNode = el("span", { className: "reasoning-fold-preview", text: "" });
-    const metaNode = el("span", { className: "reasoning-fold-meta mono", text: "" });
+    const metaNode = el("span", { className: "reasoning-fold-meta mono timeline-step-meta", text: "" });
     const textNode = el("div", { className: "reasoning-fold-text" });
 
-    const details = el("details", { className: "reasoning-fold" }, [
-      el("summary", { className: "reasoning-fold-summary" }, [
+    const details = el("details", { className: "timeline-step step-reasoning reasoning-fold is-thinking" }, [
+      el("summary", { className: "timeline-step-summary reasoning-fold-summary" }, [
         iconNode,
         titleNode,
         previewNode,
         metaNode,
       ]),
-      el("div", { className: "reasoning-fold-body" }, [textNode]),
+      el("div", { className: "timeline-step-body reasoning-fold-body" }, [textNode]),
     ]);
-
-    const card = el("article", { className: "feed-card kind-reasoning is-thinking" }, [details]);
+    details.dataset.stepKind = "reasoning";
 
     const rf = {
       turnIndex: turnIndex !== undefined && turnIndex !== null ? turnIndex : "active",
-      card,
+      tl,
+      card: details,
       details,
       titleNode,
       previewNode,
@@ -322,15 +478,8 @@
       }
     });
 
-    const stream = $("event-stream");
-    if (stream) {
-      stream.appendChild(card);
-      UI.scrollStreamToBottom(false);
-    }
-    state.feedItems.push({ kind: "reasoning", title: "思考过程", time: nowTime(), isTechLog: false });
-    enforceStreamCap();
-
     state.activeReasoningFold = rf;
+    appendStepNode(tl, details);
     return rf;
   }
 
@@ -345,6 +494,7 @@
     rf.previewNode.textContent = extractReasoningPreview(rf.text);
     const dur = formatDurationLabel(rf.startedAt);
     rf.metaNode.textContent = dur || `${rf.text.length} 字`;
+    if (rf.tl) updateTimelineHeader(rf.tl);
     UI.scrollStreamToBottom(false);
   }
 
@@ -360,12 +510,16 @@
     } else if (status === "cancelled") {
       rf.titleNode.textContent = "已停止思考";
     } else if (secs >= 0.1) {
-      rf.titleNode.textContent = `已深度思考（用时 ${secs.toFixed(1)} 秒）`;
+      rf.titleNode.textContent = `思考 · ${secs.toFixed(1)}s`;
     } else {
       rf.titleNode.textContent = "思考过程";
     }
     rf.previewNode.textContent = "";
     rf.metaNode.textContent = `${rf.text.length} 字`;
+    if (rf.tl) {
+      rf.tl.reasoningCount = Number(rf.tl.reasoningCount || 0) + 1;
+      rf.tl.reasoningChars = Number(rf.tl.reasoningChars || 0) + rf.text.length;
+    }
     if (!rf.userToggled && state.viewMode !== "geek_tui") {
       rf.programmaticToggle = true;
       rf.details.open = false;
@@ -374,6 +528,7 @@
       }, 0);
     }
     state.activeReasoningFold = null;
+    if (rf.tl) updateTimelineHeader(rf.tl);
   }
 
   const FILE_TOOLS = new Set([
@@ -491,6 +646,8 @@
       summary,
       el("div", { className: "timeline-step-body" }, [actionsWrap, argsNode, outputNode, offloadNode, diffWrap]),
     ]);
+    details.dataset.stepKind = "tool";
+    details.dataset.stepKey = key;
 
     const step = {
       key,
@@ -519,6 +676,7 @@
   function recordToolStarted(ev) {
     if (!ev) return;
     const tl = ensureTurnTimeline(ev.turn_index);
+    absorbInterimAssistantCard(tl);
     const step = ensureToolStep(
       tl,
       ev.call_id,
@@ -536,6 +694,7 @@
       syncStepActions(step);
     }
     step.done = false;
+    step.details.classList.add("is-active");
     step.statusBadge.textContent = "执行中";
     step.statusBadge.className = "badge badge-cyan";
     tl.lastActiveTool = ev.tool_name || "tool";
@@ -549,7 +708,7 @@
     step.outputText += ev.chunk;
     step.outputNode.textContent = step.outputText;
     step.outputNode.classList.remove("is-hidden");
-    step.sizeMeta.textContent = `${step.outputText.length}B`;
+    step.sizeMeta.textContent = `${utf8ByteLength(step.outputText)}B`;
   }
 
   function recordToolFinished(ev) {
@@ -557,6 +716,7 @@
     const tl = ensureTurnTimeline(ev.turn_index);
     const step = ensureToolStep(tl, ev.call_id, ev.tool_name, "", "");
     step.done = true;
+    step.details.classList.remove("is-active");
 
     step.statusBadge.textContent = ev.ok ? "✓ 完成" : "✕ 失败";
     step.statusBadge.className = ev.ok ? "badge badge-emerald" : "badge badge-rose";
@@ -578,11 +738,18 @@
       step.offloadNode.classList.remove("is-hidden");
     }
 
-    const preview = ev.output_preview || step.outputText || "(empty)";
-    step.outputText = preview;
-    step.outputNode.textContent = preview;
+    const incomingPreview = ev.output_preview ? String(ev.output_preview) : "";
+    const existingOutput = step.outputText || "";
+    const incomingBytes = utf8ByteLength(incomingPreview);
+    const existingBytes = utf8ByteLength(existingOutput);
+    const finalOutput =
+      existingOutput && existingBytes >= incomingBytes
+        ? existingOutput
+        : incomingPreview || existingOutput;
+    step.outputText = finalOutput;
+    step.outputNode.textContent = finalOutput || "(empty)";
     step.outputNode.classList.remove("is-hidden");
-    step.sizeMeta.textContent = `${preview.length}B`;
+    step.sizeMeta.textContent = `${utf8ByteLength(finalOutput)}B`;
 
     if (ev.unified_diff && typeof UI.buildSplitDiffView === "function") {
       step.diffWrap.replaceChildren(
@@ -618,10 +785,14 @@
 
   function completeTurnTimeline(turnIndex, status, meta) {
     const finalStatus = status || "completed";
-    finalizeReasoningFold(finalStatus);
     const tl = state.activeTurnTimeline;
+    if (tl && (tl.turnIndex !== "active" && turnIndex !== undefined && turnIndex !== null && String(tl.turnIndex) !== String(turnIndex) && !state.liveTurnInFlight)) {
+      return;
+    }
+    finalizeReasoningFold(finalStatus);
     if (!tl) return;
     clearEmptyCompleteTimer(tl);
+    tl.pendingInterimCard = null;
     tl.status = finalStatus;
     tl.lastActiveTool = "";
     tl.elapsedLabel = formatDurationLabel(tl.startedAt);
@@ -632,10 +803,20 @@
     }
     if (tl.toolSteps) {
       for (const step of tl.toolSteps.values()) {
-        if (!step.done && finalStatus === "completed") {
+        if (step.details) step.details.classList.remove("is-active");
+        if (!step.done) {
           step.done = true;
-          step.statusBadge.textContent = "✓ 完成";
-          step.statusBadge.className = "badge badge-emerald";
+          if (finalStatus === "failed") {
+            step.statusBadge.textContent = "✕ 失败";
+            step.statusBadge.className = "badge badge-rose";
+            step.details.classList.add("is-error");
+          } else if (finalStatus === "cancelled") {
+            step.statusBadge.textContent = "■ 已停止";
+            step.statusBadge.className = "badge badge-amber";
+          } else {
+            step.statusBadge.textContent = "✓ 完成";
+            step.statusBadge.className = "badge badge-emerald";
+          }
         }
       }
     }
@@ -681,5 +862,6 @@
     completeTurnTimeline,
     markTimelineTurnEmptyComplete,
     finalizePendingTimeline,
+    registerInterimAssistantCard,
   });
 })();

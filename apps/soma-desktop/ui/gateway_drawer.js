@@ -28,6 +28,9 @@
     runGatewayProbe,
     loadModelProfilesMap,
     saveModelProfileLocal,
+    lookupProbedContextWindow,
+    syncModelProfileToBackend,
+    syncLocalProfilesToBackendOnStartup,
     parseExtraHeadersText,
   } = UI;
 
@@ -40,6 +43,7 @@
   let candidateFetchedModels = [];
   let enabledDraftModels = new Set();
   let suggestedEndpointUrl = "";
+  let lastProvidersSaveOk = true;
 
   function loadLegacyProfiles() {
     try {
@@ -181,8 +185,11 @@
         if (flat.length >= MAX_PROFILES) break;
       }
       localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(flat));
+      lastProvidersSaveOk = true;
+      return true;
     } catch {
-      // Ignore storage quota errors.
+      lastProvidersSaveOk = false;
+      return false;
     }
   }
 
@@ -243,14 +250,44 @@
     return next;
   }
 
-  function deleteProvider(providerKey) {
-    const next = loadProviders().filter((p) => p.id !== providerKey);
-    saveProviders(next);
-    if (state.inMemoryProfileKeys instanceof Map) {
-      state.inMemoryProfileKeys.delete(providerKey);
+  function removeProviderRamKeys(providerKey, providerObj) {
+    const ramMap = state.inMemoryProfileKeys;
+    if (!(ramMap instanceof Map)) return;
+    const keysToDelete = new Set();
+    if (providerKey) keysToDelete.add(providerKey);
+    const prefixes = [];
+    if (providerKey) prefixes.push(`${providerKey}|`);
+    if (providerObj) {
+      const normKey = makeProviderKey(providerObj.provider_id, providerObj.endpoint_url);
+      if (normKey) {
+        keysToDelete.add(normKey);
+        prefixes.push(`${normKey}|`);
+      }
+      for (const m of providerObj.models || []) {
+        keysToDelete.add(makeProfileId(providerObj.provider_id, providerObj.endpoint_url, m));
+      }
     }
+    for (const k of keysToDelete) {
+      ramMap.delete(k);
+    }
+    for (const k of Array.from(ramMap.keys())) {
+      if (typeof k === "string" && prefixes.some((pref) => k.startsWith(pref))) {
+        ramMap.delete(k);
+      }
+    }
+  }
+
+  function deleteProvider(providerKey) {
+    const providers = loadProviders();
+    const target = providers.find((p) => p.id === providerKey);
+    const next = providers.filter((p) => p.id !== providerKey);
+    const saved = saveProviders(next);
+    removeProviderRamKeys(providerKey, target);
     if (editingProviderId === providerKey) {
       editingProviderId = null;
+    }
+    if (!saved) {
+      showToast("本地存储写入失败，服务商移除可能未持久化", true);
     }
     renderProviderSidebar();
     renderModelProfilesList();
@@ -278,6 +315,10 @@
     const vaultRadio = $("gw-storage-vault");
     if (vaultRadio) {
       vaultRadio.disabled = !state.vaultSupported;
+      if (!state.vaultSupported && vaultRadio.checked && $("gw-storage-memory")) {
+        $("gw-storage-memory").checked = true;
+        if (typeof syncGatewayStorageUi === "function") syncGatewayStorageUi();
+      }
       const optLabel = vaultRadio.closest("label");
       if (optLabel) {
         optLabel.title = state.vaultSupported
@@ -362,6 +403,7 @@
         if ($("gw-model")) $("gw-model").value = modelId;
         enabledDraftModels.add(modelId);
         renderFetchedModelsBox();
+        syncAdvancedProfileInputsForCurrentModel();
       });
 
       const row = el("div", { className: `gw-model-chip-row${checked ? " is-checked" : ""}` }, [
@@ -375,8 +417,78 @@
     }
   }
 
-  function fillGatewayFormFromProvider(prov) {
+  function updateContextWindowPlaceholder(
+    providerIdOverride,
+    modelIdOverride,
+    endpointOverride
+  ) {
+    const input = $("gw-context-window");
+    if (!input) return;
+    const pid =
+      providerIdOverride !== undefined
+        ? String(providerIdOverride || "").trim()
+        : $("gw-provider-id")
+          ? $("gw-provider-id").value.trim()
+          : "";
+    const mid =
+      modelIdOverride !== undefined
+        ? String(modelIdOverride || "").trim()
+        : $("gw-model")
+          ? $("gw-model").value.trim()
+          : "";
+    const endpoint =
+      endpointOverride !== undefined
+        ? String(endpointOverride || "").trim()
+        : $("gw-endpoint-url")
+          ? $("gw-endpoint-url").value.trim()
+          : "";
+    const probed =
+      typeof lookupProbedContextWindow === "function"
+        ? lookupProbedContextWindow(pid, mid, endpoint)
+        : null;
+    input.placeholder = probed
+      ? `留空自动识别（已探测：${probed}）`
+      : "留空自动识别（按模型自动匹配，未知默认 128000）";
+  }
+
+  function syncAdvancedProfileInputsForCurrentModel(
+    providerIdOverride,
+    modelIdOverride,
+    endpointOverride
+  ) {
+    ensureAdvancedModelProfileFields();
+    const pid =
+      providerIdOverride !== undefined
+        ? String(providerIdOverride || "").trim()
+        : $("gw-provider-id")
+          ? $("gw-provider-id").value.trim()
+          : "";
+    const mid =
+      modelIdOverride !== undefined
+        ? String(modelIdOverride || "").trim()
+        : $("gw-model")
+          ? $("gw-model").value.trim()
+          : "";
+    const profKey = `${pid}|${mid}`.toLowerCase();
+    const prof = loadModelProfilesMap()[profKey] || {};
+    if ($("gw-reasoning-effort")) $("gw-reasoning-effort").value = prof.reasoning_effort || "";
+    if ($("gw-context-window")) {
+      $("gw-context-window").value = prof.context_window_tokens
+        ? String(prof.context_window_tokens)
+        : "";
+    }
+    if ($("gw-extra-headers")) {
+      const hdrs = prof.extra_headers && typeof prof.extra_headers === "object" ? prof.extra_headers : {};
+      $("gw-extra-headers").value = Object.entries(hdrs)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join("\n");
+    }
+    updateContextWindowPlaceholder(pid, mid, endpointOverride);
+  }
+
+  function fillGatewayFormFromProvider(prov, opts) {
     if (!prov) return;
+    ensureVaultState();
     editingProviderId = prov.id;
     if ($("gw-profile-name")) $("gw-profile-name").value = prov.name || "";
     if ($("gw-api-format")) $("gw-api-format").value = prov.api_format || "openai_compat";
@@ -384,15 +496,24 @@
     if ($("gw-endpoint-url")) $("gw-endpoint-url").value = prov.endpoint_url || "";
     if ($("gw-model")) $("gw-model").value = prov.default_model || "";
     if ($("gw-api-key-env")) $("gw-api-key-env").value = prov.api_key_env || "";
-    if ($("gw-api-key")) $("gw-api-key").value = "";
+    resetApiKeyField();
 
+    const vaultAvailable = state.vaultSupported !== false;
+    const hasVault = hasVaultKeyForProvider(prov.provider_id);
+    const preferVault = Boolean(opts && opts.preferVault);
+    const brokenLocalSafe =
+      prov.storage_mode === "local_safe" &&
+      !hasVault &&
+      (!prov.api_key_env || (state.gateway && !state.gateway.has_auth));
     const effectiveMode =
-      prov.storage_mode === "vault" || hasVaultKeyForProvider(prov.provider_id)
+      prov.storage_mode === "vault" ||
+      hasVault ||
+      ((preferVault || brokenLocalSafe) && vaultAvailable)
         ? "vault"
         : prov.storage_mode === "local_safe"
           ? "local_safe"
           : "memory";
-    if ($("gw-storage-vault") && effectiveMode === "vault" && state.vaultSupported) {
+    if ($("gw-storage-vault") && effectiveMode === "vault" && vaultAvailable) {
       $("gw-storage-vault").checked = true;
     } else if ($("gw-storage-local") && effectiveMode === "local_safe") {
       $("gw-storage-local").checked = true;
@@ -402,15 +523,7 @@
 
     candidateFetchedModels = normalizeModelList(prov.models, prov.default_model);
     enabledDraftModels = new Set(candidateFetchedModels);
-    ensureAdvancedModelProfileFields();
-    const profKey = `${String(prov.provider_id || "").trim()}|${String(prov.default_model || "").trim()}`.toLowerCase();
-    const prof = loadModelProfilesMap()[profKey] || {};
-    if ($("gw-reasoning-effort")) $("gw-reasoning-effort").value = prof.reasoning_effort || "";
-    if ($("gw-context-window")) $("gw-context-window").value = prof.context_window_tokens ? String(prof.context_window_tokens) : "";
-    if ($("gw-extra-headers")) {
-      const hdrs = prof.extra_headers && typeof prof.extra_headers === "object" ? prof.extra_headers : {};
-      $("gw-extra-headers").value = Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join("\n");
-    }
+    syncAdvancedProfileInputsForCurrentModel(prov.provider_id, prov.default_model);
     setEndpointFixSuggestion("");
     syncGatewayStorageUi();
     syncVaultKeyHint();
@@ -419,19 +532,27 @@
   }
 
   function resetGatewayFormForNewProvider() {
+    ensureVaultState();
     editingProviderId = null;
     if ($("gw-profile-name")) $("gw-profile-name").value = "";
     if ($("gw-provider-id")) $("gw-provider-id").value = "";
     if ($("gw-endpoint-url")) $("gw-endpoint-url").value = "";
     if ($("gw-model")) $("gw-model").value = "";
-    if ($("gw-api-key")) $("gw-api-key").value = "";
+    resetApiKeyField();
     if ($("gw-api-key-env")) $("gw-api-key-env").value = "";
     ensureAdvancedModelProfileFields();
     if ($("gw-reasoning-effort")) $("gw-reasoning-effort").value = "";
     if ($("gw-context-window")) $("gw-context-window").value = "";
     if ($("gw-extra-headers")) $("gw-extra-headers").value = "";
+    updateContextWindowPlaceholder("", "");
     candidateFetchedModels = [];
     enabledDraftModels = new Set();
+    if ($("gw-storage-vault") && state.vaultSupported !== false) {
+      $("gw-storage-vault").checked = true;
+    } else if ($("gw-storage-memory")) {
+      $("gw-storage-memory").checked = true;
+    }
+    syncGatewayStorageUi();
     setEndpointFixSuggestion("");
     setGatewayTestStatus("", "");
     syncVaultKeyHint();
@@ -534,6 +655,7 @@
       );
       if (prov) fillGatewayFormFromProvider(prov);
       if ($("gw-model")) $("gw-model").value = profile.default_model || "";
+      syncAdvancedProfileInputsForCurrentModel();
       openGatewayDialog();
       setGatewayTestStatus(
         "warn",
@@ -563,11 +685,38 @@
         (p) => p.id === makeProviderKey(profile.provider_id, profile.endpoint_url)
       );
       if (prov) rememberLastActiveModel(prov, profile.default_model);
+      if (prov && (prov.storage_mode === "vault" || prov.storage_mode === "local_safe")) {
+        try {
+          const profKey = `${profile.provider_id}|${profile.default_model}`.toLowerCase();
+          const prof = loadModelProfilesMap()[profKey] || {};
+          await syncModelProfileToBackend(
+            profile.provider_id,
+            profile.default_model,
+            prof,
+            {
+              provider_id: profile.provider_id,
+              endpoint_url: profile.endpoint_url,
+              default_model: profile.default_model,
+              api_format: profile.api_format || "openai_compat",
+              api_key_env: prov.storage_mode === "local_safe" ? (profile.api_key_env || null) : null,
+            }
+          );
+        } catch {
+          // Non-fatal: activation already succeeded.
+        }
+      }
       state.gatewayReachable = true;
       state.gatewayAuthError = false;
       state.allowUnauthenticatedGateway = false;
       state.gatewayBannerDismissed = false;
       await refreshGatewayStatus();
+      if (typeof UI.refreshContextMeter === "function" && state.activeSessionId) {
+        try {
+          await UI.refreshContextMeter(state.activeSessionId);
+        } catch {
+          // Non-fatal: context meter refresh must not surface as an auth/switch error.
+        }
+      }
       showToast(`已切换模型：${profile.provider_id} · ${profile.default_model}`);
     } catch (err) {
       const prov = loadProviders().find(
@@ -575,6 +724,7 @@
       );
       if (prov) fillGatewayFormFromProvider(prov);
       if ($("gw-model")) $("gw-model").value = profile.default_model || "";
+      syncAdvancedProfileInputsForCurrentModel();
       openGatewayDialog();
       setGatewayTestStatus("warn", `快捷切换需要重新验证密钥：${err.message}`);
       if ($("gw-api-key")) $("gw-api-key").focus();
@@ -692,22 +842,44 @@
     }
   }
 
+  function resetApiKeyField() {
+    const keyInput = $("gw-api-key");
+    if (keyInput) {
+      keyInput.value = "";
+      keyInput.classList.add("is-secret-masked");
+    }
+    const toggleBtn = $("btn-toggle-gw-key");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-pressed", "false");
+      toggleBtn.textContent = "显示";
+    }
+  }
+
   function mergeFetchedModels(models) {
     if (!Array.isArray(models) || models.length === 0) return;
     candidateFetchedModels = normalizeModelList(
       models.concat(candidateFetchedModels),
       $("gw-model").value.trim()
     );
+    let autoSelectedModel = false;
     if (enabledDraftModels.size === 0) {
       const cur = $("gw-model").value.trim();
       if (cur && candidateFetchedModels.includes(cur)) {
         enabledDraftModels.add(cur);
       } else {
         enabledDraftModels.add(models[0]);
-        if (!cur && $("gw-model")) $("gw-model").value = models[0];
+        if (!cur && $("gw-model")) {
+          $("gw-model").value = models[0];
+          autoSelectedModel = true;
+        }
       }
     }
     renderFetchedModelsBox();
+    if (autoSelectedModel) {
+      syncAdvancedProfileInputsForCurrentModel();
+    } else {
+      updateContextWindowPlaceholder();
+    }
   }
 
   function setGatewayTestStatus(level, message) {
@@ -757,12 +929,16 @@
         "上游返回 401 鉴权失败，请检查或重新填入有效的 API Key。"
       );
     }
+    ensureVaultState();
+    const preferVault = Boolean(
+      opts && (opts.reason === "missing_auth" || opts.reason === "auth_failed")
+    );
     if (state.gateway && state.gateway.configured) {
       const existingProv = loadProviders().find(
         (p) => p.id === makeProviderKey(state.gateway.provider_id, state.gateway.endpoint_url)
       );
       if (existingProv && !editingProviderId) {
-        fillGatewayFormFromProvider(existingProv);
+        fillGatewayFormFromProvider(existingProv, { preferVault });
       } else {
         if ($("gw-api-format") && !$("gw-api-format").value) {
           $("gw-api-format").value = state.gateway.api_format || "openai_compat";
@@ -776,7 +952,12 @@
         if ($("gw-model") && !$("gw-model").value.trim()) {
           $("gw-model").value = state.gateway.default_model || "";
         }
+        if (preferVault && state.vaultSupported !== false && $("gw-storage-vault")) {
+          $("gw-storage-vault").checked = true;
+        }
       }
+    } else if (preferVault && state.vaultSupported !== false && $("gw-storage-vault")) {
+      $("gw-storage-vault").checked = true;
     }
     syncGatewayStorageUi();
     renderProviderSidebar();
@@ -1030,6 +1211,13 @@
     if (closeGatewayBtn && gatewayDialog) {
       closeGatewayBtn.addEventListener("click", () => gatewayDialog.close());
     }
+    if (gatewayDialog) {
+      const resetEditingState = () => {
+        editingProviderId = null;
+      };
+      gatewayDialog.addEventListener("close", resetEditingState);
+      gatewayDialog.addEventListener("cancel", resetEditingState);
+    }
     setupDialogLightDismiss(gatewayDialog);
 
     const modelPopover = $("model-quick-popover");
@@ -1089,8 +1277,8 @@
       toggleKeyBtn.addEventListener("click", () => {
         const keyInput = $("gw-api-key");
         if (!keyInput) return;
-        const reveal = keyInput.type === "password";
-        keyInput.type = reveal ? "text" : "password";
+        const reveal = keyInput.classList.contains("is-secret-masked");
+        keyInput.classList.toggle("is-secret-masked", !reveal);
         toggleKeyBtn.setAttribute("aria-pressed", String(reveal));
         toggleKeyBtn.textContent = reveal ? "隐藏" : "显示";
       });
@@ -1098,7 +1286,11 @@
 
     const providerIdInput = $("gw-provider-id");
     if (providerIdInput) {
-      providerIdInput.addEventListener("input", () => syncVaultKeyHint());
+      providerIdInput.addEventListener("input", () => {
+        syncVaultKeyHint();
+        syncAdvancedProfileInputsForCurrentModel();
+        updateContextWindowPlaceholder();
+      });
     }
 
     const modelFilterInput = $("gw-model-filter");
@@ -1109,9 +1301,14 @@
     const modelInput = $("gw-model");
     if (modelInput) {
       modelInput.addEventListener("input", () => {
+        renderFetchedModelsBox();
+        updateContextWindowPlaceholder();
+      });
+      modelInput.addEventListener("change", () => {
         const val = modelInput.value.trim();
         if (val) enabledDraftModels.add(val);
         renderFetchedModelsBox();
+        syncAdvancedProfileInputsForCurrentModel();
       });
     }
 
@@ -1165,11 +1362,21 @@
         if ($("gw-api-key-env") && preset.env_var !== undefined) {
           $("gw-api-key-env").value = preset.env_var;
         }
+        ensureVaultState();
+        resetApiKeyField();
+        if ($("gw-storage-vault") && state.vaultSupported !== false) {
+          $("gw-storage-vault").checked = true;
+        } else if ($("gw-storage-memory")) {
+          $("gw-storage-memory").checked = true;
+        }
+        syncGatewayStorageUi();
         candidateFetchedModels = preset.default_model ? [preset.default_model] : [];
         enabledDraftModels = new Set(candidateFetchedModels);
         setEndpointFixSuggestion("");
         setGatewayTestStatus("", "");
         syncVaultKeyHint();
+        syncAdvancedProfileInputsForCurrentModel();
+        updateContextWindowPlaceholder();
         renderFetchedModelsBox();
         renderProviderSidebar();
         if (btn.dataset.gwPreset === "custom" && $("gw-endpoint-url")) {
@@ -1195,21 +1402,35 @@
 
     const gwForm = $("gateway-config-form");
     if (gwForm) {
-      gwForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
+      let savingGateway = false;
+      const handleGatewaySave = async (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        if (savingGateway) return;
+        if (typeof gwForm.reportValidity === "function" && !gwForm.reportValidity()) {
+          return;
+        }
+        savingGateway = true;
         const saveBtn = $("btn-gw-save");
         if (saveBtn) saveBtn.disabled = true;
         try {
-          const apiKey = $("gw-api-key").value.trim();
+          ensureVaultState();
+          const targetEditingId = editingProviderId;
+          const draftModelsSnapshot = Array.from(enabledDraftModels);
+          const keyInput = $("gw-api-key");
+          const apiKey = keyInput ? keyInput.value.trim() : "";
+          if (keyInput) keyInput.value = "";
           const apiKeyEnv = $("gw-api-key-env") ? $("gw-api-key-env").value.trim() : "";
           const profileName = $("gw-profile-name") ? $("gw-profile-name").value.trim() : "";
+          const vaultAvailable = state.vaultSupported !== false;
           const isVault = Boolean($("gw-storage-vault") && $("gw-storage-vault").checked);
           const isLocalSafe = Boolean($("gw-storage-local") && $("gw-storage-local").checked);
+          const autoUpgradeVault = isLocalSafe && Boolean(apiKey) && vaultAvailable;
+          const effectiveVault = isVault || autoUpgradeVault;
+          const effectiveLocalSafe = isLocalSafe && !autoUpgradeVault;
           const providerId = $("gw-provider-id").value.trim();
           const endpointUrl = $("gw-endpoint-url").value.trim();
           const defaultModel = $("gw-model").value.trim();
           const apiFormat = $("gw-api-format").value;
-          const hasVault = hasVaultKeyForProvider(providerId);
           const extraHdrRaw = $("gw-extra-headers") ? $("gw-extra-headers").value : "";
           const hdrParsed = parseExtraHeadersText(extraHdrRaw);
           if (hdrParsed.error) {
@@ -1228,9 +1449,9 @@
             endpoint_url: endpointUrl,
             default_model: defaultModel,
             api_key: apiKey || null,
-            api_key_env: isLocalSafe && apiKeyEnv ? apiKeyEnv : null,
-            save_to_vault: isVault && Boolean(apiKey),
-            use_vault: (isVault || hasVault) && !apiKey,
+            api_key_env: effectiveLocalSafe && apiKeyEnv ? apiKeyEnv : null,
+            save_to_vault: effectiveVault && Boolean(apiKey),
+            use_vault: effectiveVault && !apiKey,
             vault_key_id: normalizeVaultKeyId(providerId),
           });
           if (res && Array.isArray(res.saved_providers)) {
@@ -1241,39 +1462,51 @@
           state.gatewayAuthError = false;
           state.allowUnauthenticatedGateway =
             !apiKey &&
-            !(isLocalSafe && apiKeyEnv) &&
-            !hasVaultKeyForProvider(providerId) &&
+            !(effectiveLocalSafe && apiKeyEnv) &&
+            !(effectiveVault && hasVaultKeyForProvider(providerId)) &&
             !isLocalNoAuthEndpoint(endpointUrl, providerId);
 
-          if (isLocalSafe) {
-            let baseCfg = {
-              version: 1,
-              sandbox_profile: "workspace_standard",
-            };
-            try {
-              const currentCfg = await API.getConfig();
-              if (currentCfg && currentCfg.config) baseCfg = { ...currentCfg.config };
-            } catch {
-              // Fallback to default config wrapper.
-            }
-            baseCfg.gateway = {
-              provider_id: providerId,
-              endpoint_url: endpointUrl,
-              default_model: defaultModel,
-              api_format: apiFormat,
-              api_key_env: apiKeyEnv || null,
-            };
-            await API.saveUserConfig(baseCfg);
+          const profilePayload = {
+            reasoning_effort: reasoningEffort || null,
+            context_window_tokens: ctxTokens ? Math.floor(ctxTokens) : null,
+            extra_headers: hdrParsed.headers || {},
+          };
+          const gatewayOverride =
+            effectiveVault || effectiveLocalSafe
+              ? {
+                  provider_id: providerId,
+                  endpoint_url: endpointUrl,
+                  default_model: defaultModel,
+                  api_format: apiFormat,
+                  api_key_env: effectiveLocalSafe ? apiKeyEnv || null : null,
+                }
+              : null;
+          let profileSyncError = null;
+          try {
+            await syncModelProfileToBackend(
+              providerId,
+              defaultModel,
+              profilePayload,
+              gatewayOverride
+            );
+          } catch (syncErr) {
+            profileSyncError = syncErr;
           }
 
-          const finalModels = normalizeModelList(
-            Array.from(enabledDraftModels),
-            defaultModel
-          );
-          const storageMode = isVault ? "vault" : isLocalSafe ? "local_safe" : "memory";
+          const nextId = makeProviderKey(providerId, endpointUrl);
+          if (targetEditingId && targetEditingId !== nextId) {
+            const prevProviders = loadProviders();
+            const oldProv = prevProviders.find((p) => p.id === targetEditingId);
+            const remaining = prevProviders.filter((p) => p.id !== targetEditingId);
+            saveProviders(remaining);
+            removeProviderRamKeys(targetEditingId, oldProv);
+          }
+
+          const finalModels = normalizeModelList(draftModelsSnapshot, defaultModel);
+          const storageMode = effectiveVault ? "vault" : effectiveLocalSafe ? "local_safe" : "memory";
           const savedProv = upsertProvider(
             {
-              id: editingProviderId || makeProviderKey(providerId, endpointUrl),
+              id: nextId,
               name: profileName || providerId,
               provider_id: providerId,
               api_format: apiFormat,
@@ -1281,37 +1514,49 @@
               default_model: defaultModel,
               models: finalModels,
               storage_mode: storageMode,
-              api_key_env: isLocalSafe ? apiKeyEnv : "",
+              api_key_env: effectiveLocalSafe ? apiKeyEnv : "",
             },
             apiKey || ""
           );
+          const providersSaved = lastProvidersSaveOk;
           rememberLastActiveModel(savedProv, defaultModel);
-          saveModelProfileLocal(providerId, defaultModel, {
-            reasoning_effort: reasoningEffort || null,
-            context_window_tokens: ctxTokens ? Math.floor(ctxTokens) : null,
-            extra_headers: hdrParsed.headers || {},
-          });
+          saveModelProfileLocal(providerId, defaultModel, profilePayload);
 
-          $("gw-api-key").value = "";
-          const keyInput = $("gw-api-key");
-          if (keyInput && keyInput.type !== "password") keyInput.type = "password";
-          const toggleBtn = $("btn-toggle-gw-key");
-          if (toggleBtn) {
-            toggleBtn.setAttribute("aria-pressed", "false");
-            toggleBtn.textContent = "显示";
-          }
+          resetApiKeyField();
 
           state.gatewayReachable = true;
           state.gatewayBannerDismissed = false;
           syncVaultKeyHint();
           syncTierRoutingDatalist();
           await refreshGatewayStatus();
+          if (typeof UI.refreshContextMeter === "function" && state.activeSessionId) {
+            try {
+              await UI.refreshContextMeter(state.activeSessionId);
+            } catch {
+              // Non-fatal: context meter refresh must not surface as a save/auth error.
+            }
+          }
+          if (profileSyncError) {
+            const syncMsg = profileSyncError.message || String(profileSyncError);
+            const warnMsg = providersSaved
+              ? `网关已启用，但模型画像同步失败：${syncMsg}`
+              : `网关已启用，但本地保存及模型画像同步均失败：${syncMsg}`;
+            setGatewayTestStatus("warn", warnMsg);
+            showToast(warnMsg, true);
+            return;
+          }
+          if (!providersSaved) {
+            const warnMsg = "网关已启用，但本地服务商列表保存失败（可能超出存储配额）";
+            setGatewayTestStatus("warn", warnMsg);
+            showToast(warnMsg, true);
+            return;
+          }
           const dlg = $("gateway-dialog");
           if (dlg && dlg.open) dlg.close();
           showToast(
-            isVault && res && res.vault_saved
+            effectiveVault && res && res.vault_saved
               ? `已通过系统加密保存并启用（${finalModels.length} 个模型）`
-              : isLocalSafe
+              : effectiveLocalSafe
                 ? "已启用并安全保存非密钥配置"
                 : `已启用网关（${finalModels.length} 个模型）`
           );
@@ -1348,9 +1593,25 @@
           setGatewayTestStatus("err", `保存失败：${err.message}`);
           showToast(`网关配置失败: ${err.message}`, true);
         } finally {
+          savingGateway = false;
           if (saveBtn) saveBtn.disabled = false;
         }
-      });
+      };
+
+      gwForm.addEventListener("submit", handleGatewaySave);
+      const saveGwBtn = $("btn-gw-save");
+      if (saveGwBtn) {
+        saveGwBtn.addEventListener("click", handleGatewaySave);
+      }
+      const keyInputEl = $("gw-api-key");
+      if (keyInputEl) {
+        keyInputEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void handleGatewaySave(e);
+          }
+        });
+      }
     }
 
     const clearBtn = $("btn-gw-clear");
@@ -1405,6 +1666,17 @@
         syncGatewayBanner();
       });
     }
+
+    if (typeof syncLocalProfilesToBackendOnStartup === "function") {
+      void syncLocalProfilesToBackendOnStartup()
+        .then(() => {
+          if (typeof UI.refreshContextMeter === "function" && state.activeSessionId) {
+            return UI.refreshContextMeter(state.activeSessionId);
+          }
+          return null;
+        })
+        .catch(() => {});
+    }
   }
 
   function ensureAdvancedModelProfileFields() {
@@ -1427,8 +1699,8 @@
         type: "number",
         id: "gw-context-window",
         min: "1024",
-        step: "1024",
-        placeholder: "例如：128000",
+        step: "1",
+        placeholder: "留空自动识别（按模型自动匹配，未知默认 128000）",
         "aria-label": "上下文窗口 Tokens",
       }),
       el("label", { className: "field-label", for: "gw-extra-headers", text: "自定义 Header（每行 Key: Value）" }),
@@ -1468,5 +1740,7 @@
     runOpenNativeTui,
     bindGatewayDrawerEvents,
     ensureAdvancedModelProfileFields,
+    updateContextWindowPlaceholder,
+    syncAdvancedProfileInputsForCurrentModel,
   });
 })();
