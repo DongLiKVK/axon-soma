@@ -84,6 +84,26 @@ window.somaTaskCard = function (rows) {
 };
 
 (() => {
+  function readSeq(session) {
+    try {
+      const raw = localStorage.getItem("soma.ec.v1." + session);
+      if (raw === null || raw === "") return -1;
+      const n = Number(raw);
+      return Number.isFinite(n) ? Math.floor(n) : -1;
+    } catch (err) {
+      return -1;
+    }
+  }
+  function markRead(session, seq) {
+    const n = Number(seq);
+    if (!Number.isFinite(n)) return;
+    if (n <= readSeq(session)) return;
+    try {
+      localStorage.setItem("soma.ec.v1." + session, String(Math.floor(n)));
+    } catch (err) {
+      return;
+    }
+  }
   const seen = new Map(), pending = new Map();
   const stages = new Set(['accepted', 'manual', 'returned']);
   const active = () => window.SomaUI.state.activeSessionId;
@@ -91,7 +111,10 @@ window.somaTaskCard = function (rows) {
   button.id = 'ec-notice';
   button.type = 'button';
   function render() {
-    pending.delete(active());
+    const current = active();
+    const noticeEntry = pending.get(current);
+    if (noticeEntry != null) markRead(current, typeof noticeEntry === "object" ? noticeEntry.seq : noticeEntry);
+    pending.delete(current);
     if (!pending.size) return button.remove();
     const [session, row] = Array.from(pending).pop();
     button.textContent = `${pending.size} 个会话待查看`;
@@ -114,8 +137,12 @@ window.somaTaskCard = function (rows) {
       }
     }
     if (latest) {
-      pending.delete(session);
-      if (session !== active() && stages.has(latest.stage)) pending.set(session, latest);
+      if (session === active()) {
+        markRead(session, latest.seq);
+        pending.delete(session);
+      } else if (stages.has(latest.stage) && Number(latest.seq) > readSeq(session)) {
+        pending.set(session, latest);
+      }
     }
     render();
   };
