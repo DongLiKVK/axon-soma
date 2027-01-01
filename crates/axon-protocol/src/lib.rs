@@ -13,6 +13,9 @@ mod gateway;
 pub mod redaction;
 mod segments;
 pub mod synoe_v1;
+
+/// Native wire protocol support.
+pub mod native_wire;
 mod tools;
 mod version;
 

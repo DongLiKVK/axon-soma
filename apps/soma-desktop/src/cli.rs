@@ -61,6 +61,9 @@ pub(crate) struct Cli {
     pub(crate) auto_exit: bool,
     #[arg(long)]
     pub(crate) check: bool,
+
+    #[arg(long)]
+    pub(crate) native_ticket: Option<std::path::PathBuf>,
     #[arg(long, default_value = "auto", value_parser = ["auto", "native", "edge"])]
     pub(crate) shell: String,
 }
@@ -260,6 +263,7 @@ mod tests {
                 no_launch: true,
                 auto_exit: true,
                 check: false,
+                native_ticket: None,
                 shell: "auto".to_string(),
             };
             let (backend, _) = build_backend(&cli).expect("build_backend");
@@ -275,4 +279,51 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+#[path = "session.rs"]
+mod session;
+
+pub(crate) fn parse_or_ticket() -> Result<Cli, Box<dyn std::error::Error>> {
+    use std::path::{Component, PathBuf, Prefix};
+
+    let cli = Cli::parse();
+    let Some(path) = cli.native_ticket.as_deref() else {
+        return Ok(cli);
+    };
+
+    let approved = option_env!("AXON_TICKET_SPOOL")
+        .ok_or("native tickets require a spool approved at build time")?;
+    if path.as_os_str() != std::ffi::OsStr::new(approved) {
+        return Err("--native-ticket must exactly match the approved spool".into());
+    }
+    if !path.is_absolute() || approved.starts_with("//") || approved.starts_with(r"\\") {
+        return Err("--native-ticket requires an absolute local path (no UNC)".into());
+    }
+
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) if matches!(prefix.kind(), Prefix::Disk(_)) => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::RootDir | Component::Normal(_) => current.push(component.as_os_str()),
+            _ => return Err("invalid native ticket spool component".into()),
+        }
+        let metadata = std::fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("native ticket spool requires real directories without symlinks".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("native ticket spool cannot traverse reparse points".into());
+            }
+        }
+    }
+    session::run(path, &cli.session)?;
+    std::process::exit(0)
 }

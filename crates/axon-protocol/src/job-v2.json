@@ -1,0 +1,1 @@
+{"v":2,"cap":"synoe.job/2","max_bytes":6144,"roles":{"submit":["soma","axon"],"cancel":["soma","axon"],"progress":["axon","soma"],"finish":["axon","soma"],"review":["axon","lydi"],"receipt":["lydi","soma"],"verdict":["lydi","axon"]},"ids":["project","parent","task","job","base","model","policy"],"deadline_skew_ms":30000,"repairs":2}

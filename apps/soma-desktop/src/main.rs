@@ -6,7 +6,6 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
 #[cfg(feature = "embedded-bridge")]
 use http::Method;
 #[cfg(feature = "embedded-bridge")]
@@ -30,7 +29,7 @@ use cli::{Cli, build_backend};
 use cli::{http_call, now_ms};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let cli = cli::parse_or_ticket()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -304,6 +303,37 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     };
 
     let sid = cli.session.as_str();
+    let (sse_saw_geek, studio_return_ok, tui_res) =
+        check_bridge_view_modes_and_open_tui(addr, sid, &token, &mut rx).await?;
+    handle.shutdown();
+    drop(_temp_guard);
+
+    Ok(serde_json::json!({
+        "ok": ui_assets_ok
+            && health["ok"].as_bool().unwrap_or(false)
+            && sse_saw_geek
+            && studio_return_ok
+            && tui_res.ok,
+        "ui_assets_ok": ui_assets_ok,
+        "shell_kind": meta.shell_kind,
+        "shell_detected": meta.shell_detected,
+        "tui_binary_detected": meta.tui_binary_detected,
+        "engine_online": engine_online,
+        "engine_pid": engine_pid,
+        "view_mode_roundtrip": "studio -> geek_tui -> studio",
+        "sse_received": sse_saw_geek,
+        "studio_return_ok": studio_return_ok,
+        "open_tui_preview": tui_res.command_preview,
+    }))
+}
+
+#[cfg(feature = "embedded-bridge")]
+async fn check_bridge_view_modes_and_open_tui(
+    addr: std::net::SocketAddr,
+    sid: &str,
+    token: &str,
+    rx: &mut tokio::sync::broadcast::Receiver<BridgeEvent>,
+) -> Result<(bool, bool, OpenTuiResponse), Box<dyn std::error::Error>> {
     let create_req = serde_json::to_vec(&CreateSessionRequest {
         session_id: sid.to_string(),
         model_id: "axon-default".to_string(),
@@ -315,7 +345,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         "/v1/sessions",
         Some(create_req),
-        Some(&token),
+        Some(token),
     )
     .await?;
 
@@ -330,7 +360,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{sid}/attach"),
         Some(attach_req),
-        Some(&token),
+        Some(token),
     )
     .await?;
 
@@ -342,7 +372,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{sid}/view-mode"),
         Some(to_geek),
-        Some(&token),
+        Some(token),
     )
     .await?;
 
@@ -368,7 +398,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         &format!("/v1/sessions/{sid}/view-mode"),
         Some(to_studio),
-        Some(&token),
+        Some(token),
     )
     .await?;
     let studio_return_ok = (200..300).contains(&studio_return_res.0);
@@ -381,29 +411,10 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
         Method::POST,
         "/desktop/open-tui",
         Some(tui_req),
-        Some(&token),
+        Some(token),
     )
     .await?;
     let tui_res: OpenTuiResponse = serde_json::from_slice(&tui_res_raw.1)?;
 
-    handle.shutdown();
-    drop(_temp_guard);
-
-    Ok(serde_json::json!({
-        "ok": ui_assets_ok
-            && health["ok"].as_bool().unwrap_or(false)
-            && sse_saw_geek
-            && studio_return_ok
-            && tui_res.ok,
-        "ui_assets_ok": ui_assets_ok,
-        "shell_kind": meta.shell_kind,
-        "shell_detected": meta.shell_detected,
-        "tui_binary_detected": meta.tui_binary_detected,
-        "engine_online": engine_online,
-        "engine_pid": engine_pid,
-        "view_mode_roundtrip": "studio -> geek_tui -> studio",
-        "sse_received": sse_saw_geek,
-        "studio_return_ok": studio_return_ok,
-        "open_tui_preview": tui_res.command_preview,
-    }))
+    Ok((sse_saw_geek, studio_return_ok, tui_res))
 }
