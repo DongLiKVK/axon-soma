@@ -14,12 +14,28 @@
 
   const SVG_NS = "http://www.w3.org/2000/svg";
 
+  function readFiniteNumber(val) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return null;
+    return val;
+  }
+
   function formatCompactNumber(n) {
     const val = Number(n || 0);
     if (!Number.isFinite(val) || val <= 0) return "0";
     if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
     if (val >= 10_000) return `${(val / 1_000).toFixed(1)}k`;
     return String(Math.round(val));
+  }
+
+  function formatMetricNumber(val) {
+    const num = readFiniteNumber(val);
+    if (num === null) return "暂无";
+    return formatCompactNumber(num);
+  }
+
+  function formatMetricBadge(prefix, val) {
+    const num = readFiniteNumber(val);
+    return num === null ? `${prefix} 暂无` : `${prefix} ${formatCompactNumber(num)}`;
   }
 
   function renderMiniSparkline(host, values) {
@@ -101,14 +117,18 @@
     }
     for (const c of filtered.slice().reverse()) {
       const pBadge = provenanceBadgeInfo(c.provenance);
-      const inTok = Number(c.input_tokens || 0);
-      const cachedTok = Number(c.cached_input_tokens || 0);
-      const hitStr = inTok > 0 ? ` · 命中 ${Math.round((cachedTok / inTok) * 100)}%` : "";
-      const outTok = Number(c.output_tokens || 0);
-      const rsnTok = Number(c.reasoning_tokens || 0);
-      const rsnStr = rsnTok > 0 ? `（含推理 ${formatCompactNumber(rsnTok)}）` : "";
-      const ms = Number(c.latency_ms || 0);
-      const latStr = ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+      const inTok = readFiniteNumber(c.input_tokens);
+      const cachedTok = readFiniteNumber(c.cached_input_tokens);
+      const hitStr =
+        inTok !== null && inTok > 0 && cachedTok !== null
+          ? ` · 命中 ${Math.round((cachedTok / inTok) * 100)}%`
+          : "";
+      const outTok = readFiniteNumber(c.output_tokens);
+      const rsnTok = readFiniteNumber(c.reasoning_tokens);
+      const rsnStr = rsnTok !== null && rsnTok > 0 ? `（含推理 ${formatCompactNumber(rsnTok)}）` : "";
+      const ms = readFiniteNumber(c.latency_ms);
+      const latStr =
+        ms === null ? "暂无" : ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
       callsBox.appendChild(
         el("article", { className: "usage-call-card" }, [
           el("div", { className: "card-head-inline" }, [
@@ -125,7 +145,7 @@
           }, [
             el("span", {
               className: "card-footer-meta",
-              text: `输入 ${formatCompactNumber(inTok)}${hitStr} · 输出 ${formatCompactNumber(outTok)}${rsnStr}`,
+              text: `输入 ${formatMetricNumber(inTok)}${hitStr} · 输出 ${formatMetricNumber(outTok)}${rsnStr}`,
             }),
             el("span", {
               className: "mono",
@@ -160,22 +180,26 @@
       state.usageCallsCache = calls;
       state.usageBreakdownCache = b;
 
-      const totalCalls = Number(b.total_calls || 0);
-      const realCalls = Number(b.real_billed_calls || 0);
-      const totalIn = Number(b.total_input_tokens || 0);
-      const totalCached = Number(b.total_cached_input_tokens || 0);
-      const totalOut = Number(b.total_output_tokens || 0);
-      const totalReason = Number(b.total_reasoning_tokens || 0);
-      const cachePct = typeof b.overall_cache_hit_rate_pct === "number" && !Number.isNaN(b.overall_cache_hit_rate_pct)
-        ? Math.max(0, Math.min(100, b.overall_cache_hit_rate_pct))
-        : totalIn > 0
+      const totalCalls = readFiniteNumber(b.total_calls);
+      const realCalls = readFiniteNumber(b.real_billed_calls);
+      const totalIn = readFiniteNumber(b.total_input_tokens);
+      const totalCached = readFiniteNumber(b.total_cached_input_tokens);
+      const totalOut = readFiniteNumber(b.total_output_tokens);
+      const totalReason = readFiniteNumber(b.total_reasoning_tokens);
+      const overallCacheRate = readFiniteNumber(b.overall_cache_hit_rate_pct);
+      const cachePct = overallCacheRate !== null
+        ? Math.max(0, Math.min(100, overallCacheRate))
+        : totalIn !== null && totalIn > 0 && totalCached !== null
           ? Math.max(0, Math.min(100, (totalCached / totalIn) * 100))
           : 0;
-      const reasonPct = totalOut > 0 ? Math.max(0, Math.min(100, (totalReason / totalOut) * 100)) : 0;
+      const reasonPct =
+        totalOut !== null && totalOut > 0 && totalReason !== null
+          ? Math.max(0, Math.min(100, (totalReason / totalOut) * 100))
+          : 0;
 
-      if ($("usage-total-calls")) $("usage-total-calls").textContent = formatCompactNumber(totalCalls);
-      if ($("usage-total-badge")) $("usage-total-badge").textContent = `真实 ${realCalls}`;
-      renderMiniSparkline($("usage-calls-spark"), calls.map((c) => Number(c && c.latency_ms || 0)));
+      if ($("usage-total-calls")) $("usage-total-calls").textContent = formatMetricNumber(totalCalls);
+      if ($("usage-total-badge")) $("usage-total-badge").textContent = formatMetricBadge("真实", realCalls);
+      renderMiniSparkline($("usage-calls-spark"), calls.map((c) => readFiniteNumber(c && c.latency_ms)).filter((v) => v !== null));
 
       if ($("usage-cache-hit")) $("usage-cache-hit").textContent = fmtPct(b.overall_cache_hit_rate_pct);
       if ($("usage-cache-badge")) $("usage-cache-badge").textContent = `真实 ${fmtPct(b.real_cache_hit_rate_pct)}`;
@@ -188,19 +212,20 @@
         meta.cacheHitRatePct = b.overall_cache_hit_rate_pct;
       } else if (calls.length) {
         const last = calls[calls.length - 1];
-        if (last && Number(last.input_tokens || 0) > 0) {
-          meta.cacheHitRatePct =
-            (Number(last.cached_input_tokens || 0) / Number(last.input_tokens)) * 100;
+        const lastIn = readFiniteNumber(last && last.input_tokens);
+        const lastCached = readFiniteNumber(last && last.cached_input_tokens);
+        if (lastIn !== null && lastIn > 0 && lastCached !== null) {
+          meta.cacheHitRatePct = (lastCached / lastIn) * 100;
         }
       }
       UI.renderSessions();
 
-      if ($("usage-in-cached")) $("usage-in-cached").textContent = formatCompactNumber(totalIn);
-      if ($("usage-in-badge")) $("usage-in-badge").textContent = `命中 ${formatCompactNumber(totalCached)}`;
+      if ($("usage-in-cached")) $("usage-in-cached").textContent = formatMetricNumber(totalIn);
+      if ($("usage-in-badge")) $("usage-in-badge").textContent = formatMetricBadge("命中", totalCached);
       if ($("usage-in-fill")) $("usage-in-fill").style.width = `${cachePct.toFixed(1)}%`;
 
-      if ($("usage-out-reason")) $("usage-out-reason").textContent = formatCompactNumber(totalOut);
-      if ($("usage-out-badge")) $("usage-out-badge").textContent = `推理 ${formatCompactNumber(totalReason)}`;
+      if ($("usage-out-reason")) $("usage-out-reason").textContent = formatMetricNumber(totalOut);
+      if ($("usage-out-badge")) $("usage-out-badge").textContent = formatMetricBadge("推理", totalReason);
       if ($("usage-out-fill")) $("usage-out-fill").style.width = `${reasonPct.toFixed(1)}%`;
 
       if (byModelBox) {
@@ -210,16 +235,20 @@
           byModelBox.appendChild(el("div", { className: "empty-hint", text: "暂无模型调用记录。" }));
         } else {
           for (const m of byModel) {
-            const mIn = Number(m.input_tokens || 0);
-            const mCached = Number(m.cached_input_tokens || 0);
-            const mHit = mIn > 0 ? ` · 命中 ${Math.round((mCached / mIn) * 100)}%` : "";
+            const mCalls = readFiniteNumber(m.calls);
+            const mIn = readFiniteNumber(m.input_tokens);
+            const mCached = readFiniteNumber(m.cached_input_tokens);
+            const mHit =
+              mIn !== null && mIn > 0 && mCached !== null
+                ? ` · 命中 ${Math.round((mCached / mIn) * 100)}%`
+                : "";
             byModelBox.appendChild(
               el("div", { className: "audit-row" }, [
                 el("span", { className: "truncate", text: m.model_id }),
                 el("span", {
                   className: "mono",
                   style: "font-size:11.5px;color:var(--ink-muted);flex-shrink:0",
-                  text: `${m.calls} 次${mHit}`,
+                  text: `${mCalls === null ? "暂无" : `${mCalls} 次`}${mHit}`,
                 }),
               ])
             );
@@ -234,13 +263,17 @@
           byPurposeBox.appendChild(el("div", { className: "empty-hint", text: "暂无用途分类记录。" }));
         } else {
           for (const p of byPurpose) {
+            const pCalls = readFiniteNumber(p.calls);
+            const pIn = readFiniteNumber(p.input_tokens);
+            const pOut = readFiniteNumber(p.output_tokens);
+            const pTotal = pIn === null && pOut === null ? null : (pIn || 0) + (pOut || 0);
             byPurposeBox.appendChild(
               el("div", { className: "audit-row" }, [
                 el("span", { className: "truncate", text: p.purpose }),
                 el("span", {
                   className: "mono",
                   style: "font-size:11.5px;color:var(--ink-muted);flex-shrink:0",
-                  text: `${p.calls} 次 · ${formatCompactNumber((p.input_tokens || 0) + (p.output_tokens || 0))}`,
+                  text: `${pCalls === null ? "暂无" : `${pCalls} 次`} · ${formatMetricNumber(pTotal)}`,
                 }),
               ])
             );
@@ -254,20 +287,20 @@
       if (seq !== usageReqSeq || state.activeSessionId !== sessionId) return;
       state.usageCallsCache = [];
       state.usageBreakdownCache = null;
-      if ($("usage-total-calls")) $("usage-total-calls").textContent = "0";
-      if ($("usage-total-badge")) $("usage-total-badge").textContent = "真实 0";
+      if ($("usage-total-calls")) $("usage-total-calls").textContent = "暂无";
+      if ($("usage-total-badge")) $("usage-total-badge").textContent = "真实 暂无";
       if ($("usage-cache-hit")) $("usage-cache-hit").textContent = "暂无";
       if ($("usage-cache-badge")) $("usage-cache-badge").textContent = "真实 暂无";
       if ($("usage-cache-fill")) $("usage-cache-fill").style.width = "0%";
-      if ($("usage-in-cached")) $("usage-in-cached").textContent = "0";
-      if ($("usage-in-badge")) $("usage-in-badge").textContent = "命中 0";
+      if ($("usage-in-cached")) $("usage-in-cached").textContent = "暂无";
+      if ($("usage-in-badge")) $("usage-in-badge").textContent = "命中 暂无";
       if ($("usage-in-fill")) $("usage-in-fill").style.width = "0%";
-      if ($("usage-out-reason")) $("usage-out-reason").textContent = "0";
-      if ($("usage-out-badge")) $("usage-out-badge").textContent = "推理 0";
+      if ($("usage-out-reason")) $("usage-out-reason").textContent = "暂无";
+      if ($("usage-out-badge")) $("usage-out-badge").textContent = "推理 暂无";
       if ($("usage-out-fill")) $("usage-out-fill").style.width = "0%";
       if ($("usage-calls-spark")) $("usage-calls-spark").replaceChildren();
-      if (byModelBox) byModelBox.replaceChildren();
-      if (byPurposeBox) byPurposeBox.replaceChildren();
+      if (byModelBox) byModelBox.replaceChildren(el("div", { className: "empty-hint", text: "暂无统计数据。" }));
+      if (byPurposeBox) byPurposeBox.replaceChildren(el("div", { className: "empty-hint", text: "暂无统计数据。" }));
       renderUsageFilterBar([]);
       if (callsBox) {
         callsBox.replaceChildren(

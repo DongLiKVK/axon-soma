@@ -44,7 +44,11 @@
     sessions: [],
     sessionMeta: new Map(),
     activeSessionId: null,
+    pendingSessionId: null,
+    switchingSession: false,
     selectionSeq: 0,
+    pendingAttachSeq: 0,
+    sseGen: 0,
     activeSessionAbort: null,
     activeDetail: null,
     lastRenderedSeq: 0,
@@ -107,7 +111,25 @@
     usageProvenanceFilter: "all",
     streamAutoScroll: true,
     streamHasUnread: false,
+    chatReadingAnchors: new Map(),
     sessionDrafts: new Map(),
+    geekSessionDrafts: new Map(),
+    sessionAttachments: new Map(),
+    sessionTextAttachments: new Map(),
+    pendingSteerBySession: new Map(),
+    attachmentEpochBySession: new Map(),
+    pendingUploadsBySession: new Map(),
+    textAttachmentEpochBySession: new Map(),
+    activeAttachmentBatchesBySession: new Map(),
+    draftVersionBySession: new Map(),
+    geekDraftVersionBySession: new Map(),
+    stashedDraftsBySession: new Map(),
+    editingQueueItemBySession: new Map(),
+    failedSubmissionsBySession: new Map(),
+    sessionFailureNotices: new Map(),
+    deletedSessionIds: new Set(),
+    latestSubmitSeqBySession: new Map(),
+    inFlightCommandSubmissions: new Map(),
     promptHistory: [],
     inMemoryProfileKeys: new Map(),
     desktopNotifyEnabled: true,
@@ -116,11 +138,338 @@
     toastTimer: null,
   };
 
-  function isStreamNearBottom(threshold = 72) {
+  let suppressForcedBottomScroll = false;
+  let restoringAnchorGuard = 0;
+  let anchorRafId = null;
+  let anchorSettleTimer = null;
+  let anchorRestoreInFlight = false;
+  let userScrolledSinceRestore = false;
+
+  function setInstantScrollTop(stream, nextTop) {
+    if (!stream) return;
+    const safeTop = Math.max(0, Number(nextTop) || 0);
+    if (typeof stream.scrollTo === "function") {
+      try {
+        stream.scrollTo({ top: safeTop, behavior: "instant" });
+        return;
+      } catch {
+        // Fall through for older WebViews / minimal test mocks.
+      }
+    }
+    stream.scrollTop = safeTop;
+  }
+
+  function clearAnchorTimers() {
+    if (anchorRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(anchorRafId);
+      anchorRafId = null;
+    }
+    if (anchorSettleTimer !== null) {
+      clearTimeout(anchorSettleTimer);
+      anchorSettleTimer = null;
+    }
+  }
+
+  function finishAnchorRestore() {
+    clearAnchorTimers();
+    if (anchorRestoreInFlight) {
+      anchorRestoreInFlight = false;
+      restoringAnchorGuard = Math.max(0, restoringAnchorGuard - 1);
+    }
+  }
+
+  function markUserScrolledChat() {
+    finishAnchorRestore();
+    userScrolledSinceRestore = true;
+  }
+
+  function isStreamVisible() {
+    const stream = $("event-stream");
+    if (!stream || stream.classList.contains("is-hidden")) return false;
+    const wb = $("workbench");
+    if (wb && wb.getAttribute("data-stage-view") === "panel") return false;
+    return stream.clientHeight > 0 && stream.scrollHeight > 0;
+  }
+
+  function isStreamNearBottom(threshold = 96) {
     const stream = $("event-stream");
     if (!stream) return true;
     const distance = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
     return distance <= threshold;
+  }
+
+  function getStreamAnchorKey(node) {
+    if (!node || node.nodeType !== 1) return null;
+    if (node.dataset) {
+      if (node.dataset.recordSeq) return `seq:${node.dataset.recordSeq}`;
+      if (node.dataset.cardKey) return `key:${node.dataset.cardKey}`;
+      if (node.dataset.approvalId) return `appr:${node.dataset.approvalId}`;
+    }
+    if (node.id) return `id:${node.id}`;
+    const kindCls = Array.from(node.classList || [])
+      .filter((c) => c.startsWith("kind-"))
+      .join(",");
+    const titleEl = node.querySelector && node.querySelector(".feed-title");
+    const bodyEl = node.querySelector && node.querySelector(".feed-body");
+    const titleText = titleEl ? String(titleEl.textContent || "").trim().slice(0, 40) : "";
+    const bodyText = bodyEl
+      ? String(bodyEl.textContent || "").replace(/\s+/g, " ").trim().slice(0, 64)
+      : "";
+    if (!kindCls && !titleText && !bodyText) return null;
+    return `card:${kindCls}|${titleText}|${bodyText}`;
+  }
+
+  function findStreamAnchorElement(stream, anchor) {
+    if (!stream || !anchor || !stream.children || !stream.children.length) return null;
+    const children = stream.children;
+    const idx = typeof anchor.anchorIdx === "number" ? anchor.anchorIdx : -1;
+    if (idx >= 0 && idx < children.length) {
+      const candidate = children[idx];
+      if (!anchor.anchorKey || getStreamAnchorKey(candidate) === anchor.anchorKey) {
+        return { el: candidate, idx, exact: true };
+      }
+    }
+    if (anchor.anchorKey) {
+      let best = null;
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < children.length; i += 1) {
+        if (getStreamAnchorKey(children[i]) === anchor.anchorKey) {
+          const dist = idx >= 0 ? Math.abs(i - idx) : i;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = children[i];
+            bestIdx = i;
+          }
+        }
+      }
+      if (best) return { el: best, idx: bestIdx, exact: true };
+    }
+    // Anchored card was evicted (e.g. folded into olderTurnsBucket); pick nearest non-bucket card.
+    const startIdx = idx >= 0 ? Math.max(0, Math.min(idx, children.length - 1)) : 0;
+    const fallbackEl = children[startIdx];
+    if (fallbackEl && fallbackEl.classList && fallbackEl.classList.contains("older-turns-bucket") && startIdx + 1 < children.length) {
+      return { el: children[startIdx + 1], idx: startIdx + 1, exact: false };
+    }
+    return { el: fallbackEl, idx: startIdx, exact: false };
+  }
+
+  function saveChatReadingAnchor(sessionIdOverride, opts) {
+    const sid = sessionIdOverride || state.activeSessionId;
+    if (!sid) return null;
+    if (!(state.chatReadingAnchors instanceof Map)) {
+      state.chatReadingAnchors = new Map();
+    }
+    const existing = state.chatReadingAnchors.get(sid) || null;
+    const force = Boolean(opts && opts.force);
+    const respectSettle = Boolean(opts && opts.respectSettle);
+    if (respectSettle && existing && !userScrolledSinceRestore && !force) {
+      return existing;
+    }
+    if ((restoringAnchorGuard > 0 || anchorRestoreInFlight) && !force) {
+      return existing;
+    }
+    if (!isStreamVisible()) {
+      return existing;
+    }
+    const stream = $("event-stream");
+    const forceAtBottom = Boolean(opts && opts.forceAtBottom);
+    const atBottom = forceAtBottom ? true : isStreamNearBottom(96);
+    const streamRect = stream.getBoundingClientRect();
+    const children = stream.children;
+    let anchorIdx = -1;
+    let anchorKey = null;
+    let offsetPx = 0;
+
+    if (!forceAtBottom) {
+      for (let i = 0; i < children.length; i += 1) {
+        const child = children[i];
+        if (!child || typeof child.getBoundingClientRect !== "function") continue;
+        const rect = child.getBoundingClientRect();
+        if (rect.height === 0 && rect.width === 0) continue;
+        const bodyEl = child.querySelector && child.querySelector(".feed-body");
+        const refRect = bodyEl && typeof bodyEl.getBoundingClientRect === "function"
+          ? bodyEl.getBoundingClientRect()
+          : rect;
+        const refBottom = refRect.height > 0 ? refRect.bottom : rect.bottom;
+        if (refBottom > streamRect.top + 16) {
+          anchorIdx = i;
+          anchorKey = getStreamAnchorKey(child);
+          offsetPx = Math.round((rect.top - streamRect.top) * 100) / 100;
+          break;
+        }
+      }
+    }
+    if (anchorIdx < 0 && children.length > 0) {
+      const lastIdx = children.length - 1;
+      const rect = children[lastIdx].getBoundingClientRect();
+      anchorIdx = lastIdx;
+      anchorKey = getStreamAnchorKey(children[lastIdx]);
+      offsetPx = forceAtBottom ? 0 : Math.round((rect.top - streamRect.top) * 100) / 100;
+    }
+
+    const anchor = {
+      atBottom,
+      anchorIdx,
+      anchorKey,
+      offsetPx,
+      scrollTop: Math.round(
+        (forceAtBottom ? Math.max(0, stream.scrollHeight - stream.clientHeight) : stream.scrollTop) * 100
+      ) / 100,
+    };
+    state.chatReadingAnchors.set(sid, anchor);
+    if (sid === state.activeSessionId) {
+      state.streamAutoScroll = atBottom;
+      if (atBottom) state.streamHasUnread = false;
+    }
+    return anchor;
+  }
+
+  function applyReadingAnchorNow(sid) {
+    const stream = $("event-stream");
+    if (!stream || !isStreamVisible()) return false;
+    const anchor = state.chatReadingAnchors instanceof Map ? state.chatReadingAnchors.get(sid) : null;
+    if (!anchor) return false;
+
+    let didScroll = false;
+    restoringAnchorGuard += 1;
+    try {
+      if (anchor.atBottom) {
+        state.streamAutoScroll = true;
+        state.streamHasUnread = false;
+        const maxTop = Math.max(0, stream.scrollHeight - stream.clientHeight);
+        if (Math.abs(maxTop - stream.scrollTop) > 0.5) {
+          setInstantScrollTop(stream, stream.scrollHeight);
+          didScroll = true;
+        }
+      } else {
+        state.streamAutoScroll = false;
+        const found = findStreamAnchorElement(stream, anchor);
+        if (found && found.el && typeof found.el.getBoundingClientRect === "function") {
+          const streamRect = stream.getBoundingClientRect();
+          const elRect = found.el.getBoundingClientRect();
+          // Never apply an evicted card's negative offset to a different fallback card.
+          const targetOffset = !found.exact && anchor.anchorKey
+            ? Math.max(0, anchor.offsetPx)
+            : anchor.offsetPx;
+          const delta = (elRect.top - streamRect.top) - targetOffset;
+          const nextTop = Math.max(0, stream.scrollTop + delta);
+          if (Math.abs(delta) > 0.25 && Math.abs(nextTop - stream.scrollTop) > 0.25) {
+            setInstantScrollTop(stream, nextTop);
+            didScroll = true;
+          }
+          if (!found.exact && anchor.anchorKey) {
+            state.chatReadingAnchors.set(sid, {
+              atBottom: false,
+              anchorIdx: found.idx,
+              anchorKey: getStreamAnchorKey(found.el),
+              offsetPx: Math.round(targetOffset * 100) / 100,
+              scrollTop: Math.round(nextTop * 100) / 100,
+            });
+          }
+        } else if (typeof anchor.scrollTop === "number" && Number.isFinite(anchor.scrollTop)) {
+          const nextTop = Math.max(0, anchor.scrollTop);
+          if (Math.abs(nextTop - stream.scrollTop) > 0.25) {
+            setInstantScrollTop(stream, nextTop);
+            didScroll = true;
+          }
+        }
+      }
+      updateScrollBottomButton();
+      return true;
+    } finally {
+      // Hold guard past the browser's async scroll event only if we mutated scrollTop.
+      if (didScroll && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          restoringAnchorGuard = Math.max(0, restoringAnchorGuard - 1);
+        });
+      } else {
+        restoringAnchorGuard = Math.max(0, restoringAnchorGuard - 1);
+      }
+    }
+  }
+
+  function repinChatReadingAnchor(sessionIdOverride) {
+    const sid = sessionIdOverride || state.activeSessionId;
+    if (!sid || !isStreamVisible()) return false;
+    const anchor = state.chatReadingAnchors instanceof Map ? state.chatReadingAnchors.get(sid) : null;
+    if (!anchor || anchor.atBottom) return false;
+    return applyReadingAnchorNow(sid);
+  }
+
+  function restoreChatReadingAnchor(sessionIdOverride, opts) {
+    const sid = sessionIdOverride || state.activeSessionId;
+    if (!sid) return false;
+    if (!(state.chatReadingAnchors instanceof Map)) {
+      state.chatReadingAnchors = new Map();
+    }
+    const anchor = state.chatReadingAnchors.get(sid);
+    if (!anchor) {
+      if (opts && opts.defaultToBottom) {
+        scrollStreamToBottom(true);
+      }
+      return false;
+    }
+    state.streamAutoScroll = Boolean(anchor.atBottom);
+    if (anchor.atBottom) state.streamHasUnread = false;
+
+    const waitForRaf = opts ? opts.waitForRaf !== false : true;
+    const doubleRaf = Boolean(opts && opts.doubleRaf);
+    const settleMs = opts && typeof opts.settleMs === "number" ? opts.settleMs : 120;
+    finishAnchorRestore();
+    userScrolledSinceRestore = false;
+
+    anchorRestoreInFlight = true;
+    restoringAnchorGuard += 1;
+
+    const appliedNow = applyReadingAnchorNow(sid);
+    const scheduleSettle = () => {
+      if (!anchorRestoreInFlight) return;
+      anchorSettleTimer = setTimeout(() => {
+        anchorSettleTimer = null;
+        if (state.activeSessionId === sid && isStreamVisible()) {
+          applyReadingAnchorNow(sid);
+        }
+        finishAnchorRestore();
+      }, settleMs);
+    };
+
+    if (waitForRaf && typeof requestAnimationFrame === "function") {
+      anchorRafId = requestAnimationFrame(() => {
+        anchorRafId = null;
+        if (!anchorRestoreInFlight || state.activeSessionId !== sid) {
+          finishAnchorRestore();
+          return;
+        }
+        applyReadingAnchorNow(sid);
+        if (doubleRaf) {
+          anchorRafId = requestAnimationFrame(() => {
+            anchorRafId = null;
+            if (!anchorRestoreInFlight || state.activeSessionId !== sid) {
+              finishAnchorRestore();
+              return;
+            }
+            applyReadingAnchorNow(sid);
+            scheduleSettle();
+          });
+        } else {
+          scheduleSettle();
+        }
+      });
+    } else if (settleMs > 0) {
+      scheduleSettle();
+    } else {
+      finishAnchorRestore();
+    }
+    return appliedNow || Boolean(anchor);
+  }
+
+  function setSuppressForcedBottomScroll(flag) {
+    suppressForcedBottomScroll = Boolean(flag);
+  }
+
+  function isRestoringChatAnchor() {
+    return restoringAnchorGuard > 0 || anchorRestoreInFlight;
   }
 
   function updateScrollBottomButton() {
@@ -135,28 +484,133 @@
     }
   }
 
+  function followStreamBottom(stream, sid) {
+    finishAnchorRestore();
+    userScrolledSinceRestore = false;
+    state.streamAutoScroll = true;
+    state.streamHasUnread = false;
+
+    const pinBottomNow = () => {
+      if (!stream || state.activeSessionId !== sid || !state.streamAutoScroll) return;
+      if (isStreamVisible()) {
+        setInstantScrollTop(stream, stream.scrollHeight);
+      }
+      updateScrollBottomButton();
+    };
+
+    anchorRestoreInFlight = true;
+    restoringAnchorGuard += 1;
+    pinBottomNow();
+    saveChatReadingAnchor(sid, { force: true, forceAtBottom: true });
+
+    const scheduleSettle = () => {
+      if (!anchorRestoreInFlight) return;
+      anchorSettleTimer = setTimeout(() => {
+        anchorSettleTimer = null;
+        if (anchorRestoreInFlight && !userScrolledSinceRestore && state.streamAutoScroll) {
+          pinBottomNow();
+          saveChatReadingAnchor(sid, { force: true, forceAtBottom: true });
+        }
+        finishAnchorRestore();
+      }, 80);
+    };
+
+    if (typeof requestAnimationFrame === "function") {
+      anchorRafId = requestAnimationFrame(() => {
+        anchorRafId = null;
+        if (!anchorRestoreInFlight || userScrolledSinceRestore || !state.streamAutoScroll || state.activeSessionId !== sid) {
+          finishAnchorRestore();
+          return;
+        }
+        pinBottomNow();
+        anchorRafId = requestAnimationFrame(() => {
+          anchorRafId = null;
+          if (!anchorRestoreInFlight || userScrolledSinceRestore || !state.streamAutoScroll || state.activeSessionId !== sid) {
+            finishAnchorRestore();
+            return;
+          }
+          pinBottomNow();
+          scheduleSettle();
+        });
+      });
+    } else {
+      finishAnchorRestore();
+    }
+  }
+
   function scrollStreamToBottom(force = false, smooth = false) {
     const stream = $("event-stream");
     if (!stream) return;
-    if (force) {
-      state.streamAutoScroll = true;
-      state.streamHasUnread = false;
-      if (smooth && typeof stream.scrollTo === "function") {
-        stream.scrollTo({ top: stream.scrollHeight, behavior: "smooth" });
-      } else {
-        stream.scrollTop = stream.scrollHeight;
-      }
+    if (force && suppressForcedBottomScroll) {
+      state.streamAutoScroll = false;
       updateScrollBottomButton();
       return;
     }
+    const sid = state.activeSessionId;
+    if (force) {
+      if (smooth && typeof stream.scrollTo === "function") {
+        finishAnchorRestore();
+        userScrolledSinceRestore = false;
+        state.streamAutoScroll = true;
+        state.streamHasUnread = false;
+        stream.scrollTo({ top: stream.scrollHeight, behavior: "smooth" });
+        saveChatReadingAnchor(sid, { force: true, forceAtBottom: true });
+        updateScrollBottomButton();
+      } else {
+        followStreamBottom(stream, sid);
+      }
+      return;
+    }
     if (state.streamAutoScroll) {
-      stream.scrollTop = stream.scrollHeight;
-      state.streamHasUnread = false;
-      updateScrollBottomButton();
+      followStreamBottom(stream, sid);
     } else {
+      repinChatReadingAnchor(sid);
       state.streamHasUnread = true;
       updateScrollBottomButton();
     }
+  }
+
+  function getSessionDraftVersion(sessionId) {
+    if (!sessionId) return 0;
+    if (!(state.draftVersionBySession instanceof Map)) state.draftVersionBySession = new Map();
+    return Number(state.draftVersionBySession.get(sessionId) || 0);
+  }
+
+  function bumpSessionDraftVersion(sessionId) {
+    if (!sessionId) return 0;
+    if (!(state.draftVersionBySession instanceof Map)) state.draftVersionBySession = new Map();
+    const next = getSessionDraftVersion(sessionId) + 1;
+    state.draftVersionBySession.set(sessionId, next);
+    return next;
+  }
+
+  function getGeekDraftVersion(sessionId) {
+    if (!sessionId) return 0;
+    if (!(state.geekDraftVersionBySession instanceof Map)) state.geekDraftVersionBySession = new Map();
+    return Number(state.geekDraftVersionBySession.get(sessionId) || 0);
+  }
+
+  function bumpGeekDraftVersion(sessionId) {
+    if (!sessionId) return 0;
+    if (!(state.geekDraftVersionBySession instanceof Map)) state.geekDraftVersionBySession = new Map();
+    const next = getGeekDraftVersion(sessionId) + 1;
+    state.geekDraftVersionBySession.set(sessionId, next);
+    return next;
+  }
+
+  function isSessionDeleted(sessionId) {
+    if (!sessionId) return false;
+    return state.deletedSessionIds instanceof Set && state.deletedSessionIds.has(sessionId);
+  }
+
+  function nextSubmissionSeq(sessionId) {
+    if (!sessionId) return 0;
+    if (!(state.latestSubmitSeqBySession instanceof Map)) {
+      state.latestSubmitSeqBySession = new Map();
+    }
+    const next = Number(state.latestSubmitSeqBySession.get(sessionId) || 0) + 1;
+    state.latestSubmitSeqBySession.set(sessionId, next);
+    return next;
   }
 
   function getSessionMeta(sessionId) {
@@ -206,7 +660,7 @@
         heartbeatFailCount += 1;
         if (heartbeatFailCount >= 2 && !state.desktopDisconnected) {
           state.desktopDisconnected = true;
-          showToast("本地 Synoe 桌面服务已断开，请关闭窗口后重新启动应用", true);
+          showToast("本地 Soma 桌面服务已断开，请关闭窗口后重新启动应用", true);
         }
       });
   }
@@ -763,6 +1217,12 @@
     ALLOWED_IMAGE_TYPES,
     PANEL_LABELS,
     state,
+    getSessionDraftVersion,
+    bumpSessionDraftVersion,
+    getGeekDraftVersion,
+    bumpGeekDraftVersion,
+    isSessionDeleted,
+    nextSubmissionSeq,
     getSessionMeta,
     sendWindowHeartbeat,
     notifyWindowClosed,
@@ -776,7 +1236,14 @@
     getRuntimeErrors,
     syncWelcomeVisibility,
     updateDomCap,
+    isStreamVisible,
     isStreamNearBottom,
+    markUserScrolledChat,
+    saveChatReadingAnchor,
+    restoreChatReadingAnchor,
+    repinChatReadingAnchor,
+    isRestoringChatAnchor,
+    setSuppressForcedBottomScroll,
     updateScrollBottomButton,
     scrollStreamToBottom,
     setThemeOverride,

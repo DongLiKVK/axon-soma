@@ -372,6 +372,27 @@
     }
   }
 
+  const submittedQueueItemIds = new Set();
+
+  function markQueueItemSubmitted(queueItemId) {
+    const id = queueItemId ? String(queueItemId).trim() : "";
+    if (!id) return true;
+    if (submittedQueueItemIds.has(id)) return false;
+    submittedQueueItemIds.add(id);
+    if (submittedQueueItemIds.size > 500) {
+      const oldest = submittedQueueItemIds.values().next().value;
+      submittedQueueItemIds.delete(oldest);
+    }
+    return true;
+  }
+
+  function clearBgPendingSteer(sessionId) {
+    if (!(state.pendingSteerBySession instanceof Map) || !sessionId) return;
+    const entry = state.pendingSteerBySession.get(sessionId);
+    if (entry && entry.item) entry.item.steer = false;
+    state.pendingSteerBySession.delete(sessionId);
+  }
+
   function connectSse(sessionId) {
     if (state.sse) {
       state.sse.close();
@@ -380,17 +401,21 @@
     cancelCoalesced("refreshCompanionWaiting");
     state.sseWasDisconnected = false;
     const mySeq = state.selectionSeq;
+    const mySseGen = (state.sseGen = (Number(state.sseGen) || 0) + 1);
     const lastEventId =
       state.lastSseEventIdBySession instanceof Map
         ? state.lastSseEventIdBySession.get(sessionId) || 0
         : 0;
     UI.setSseIndicator("warn", "SSE…");
+    const isSubStale = (es) =>
+      state.sse !== es ||
+      mySseGen !== state.sseGen ||
+      mySeq !== state.selectionSeq ||
+      state.activeSessionId !== sessionId;
     const es = API.connectSessionEvents(sessionId, {
       lastEventId,
       onOpen: () => {
-        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
-          return;
-        }
+        if (isSubStale(es)) return;
         const wasDisconnected = Boolean(state.sseWasDisconnected);
         state.sseWasDisconnected = false;
         if (wasDisconnected) {
@@ -401,9 +426,7 @@
         }
       },
       onError: (err) => {
-        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
-          return;
-        }
+        if (isSubStale(es)) return;
         if (err instanceof Error) {
           if (typeof UI.recordRuntimeError === "function") {
             UI.recordRuntimeError("sse.parse", err);
@@ -415,18 +438,15 @@
         }
       },
       onEvent: (ev, eventId) => {
-        if (state.sse !== es || mySeq !== state.selectionSeq || state.activeSessionId !== sessionId) {
-          return;
-        }
+        if (isSubStale(es)) return;
         const parsedId = Number(eventId);
         if (Number.isFinite(parsedId) && parsedId > 0) {
           if (!(state.lastSseEventIdBySession instanceof Map)) {
             state.lastSseEventIdBySession = new Map();
           }
           const prevId = state.lastSseEventIdBySession.get(sessionId) || 0;
-          if (parsedId > prevId) {
-            state.lastSseEventIdBySession.set(sessionId, parsedId);
-          }
+          if (parsedId <= prevId) return;
+          state.lastSseEventIdBySession.set(sessionId, parsedId);
         }
         handleBridgeEvent(ev, mySeq);
       },
@@ -434,49 +454,382 @@
     state.sse = es;
   }
 
-  async function submitQueuedMessage(text) {
-    const trimmed = String(text || "").trim();
-    if (!trimmed || !state.activeSessionId) return;
+  function isUncertainSubmitError(err) {
+    if (!err) return false;
+    if (err.isTimeout || err.isRealTimerTimeout) return true;
+    const status = Number(err.status || 0);
+    if (status === 408 || status === 504) return true;
+    const name = String(err.name || "").toLowerCase();
+    if (name === "aborterror" || name === "timeouterror") return true;
+    const msg = String(err.message || err || "").toLowerCase();
+    return /timeout|timed out|failed to fetch|network|已断开|econnreset|err_connection|http\s*0\b/.test(msg);
+  }
+
+  function buildPendingIntent(sid, rawText, content, images, textAtts, triggerReason, kind, meta) {
+    const imgs = Array.isArray(images) ? images.slice() : [];
+    const texts = Array.isArray(textAtts) ? textAtts.slice() : [];
+    const extra = meta && typeof meta === "object" ? meta : {};
+    const intent = {
+      sessionId: sid,
+      source: extra.source || "studio",
+      kind: kind || "message",
+      rawText: String(rawText || ""),
+      content: String(content || rawText || ""),
+      images: imgs,
+      attachmentIds: imgs.map((a) => (typeof a === "string" ? a : a && a.id)).filter(Boolean),
+      textAttachments: texts,
+      draftVersion:
+        typeof UI.getSessionDraftVersion === "function" ? UI.getSessionDraftVersion(sid) : 0,
+      imageEpoch:
+        typeof UI.getAttachmentEpoch === "function" ? UI.getAttachmentEpoch(sid) : 0,
+      textEpoch:
+        typeof UI.getTextAttachmentEpoch === "function" ? UI.getTextAttachmentEpoch(sid) : 0,
+      triggerReason: triggerReason || "unconfigured",
+    };
+    if (extra.queueItemId) intent.queueItemId = String(extra.queueItemId);
+    if (extra.queueItem) intent.queueItem = extra.queueItem;
+    if (extra.originalInputText !== undefined) {
+      intent.originalInputText = String(extra.originalInputText);
+    }
+    if (extra.fromSlashLive) intent.fromSlashLive = true;
+    if (extra.geekDraftVersion !== undefined && extra.geekDraftVersion !== null) {
+      intent.geekDraftVersion = Number(extra.geekDraftVersion);
+    }
+    return intent;
+  }
+
+  async function submitQueuedMessage(itemOrText, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const item =
+      itemOrText && typeof itemOrText === "object" ? itemOrText : options.queueItem || null;
+    const targetSid = options.sessionId || (item && item.sessionId) || state.activeSessionId;
+    if (!targetSid || (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(targetSid))) {
+      return { ok: false, restored: false, dropped: true };
+    }
+    if (targetSid !== state.activeSessionId) {
+      return { ok: false, restored: false };
+    }
+    const queueItemId = String(options.queueItemId || (item && item.id) || "").trim();
+    if (queueItemId && submittedQueueItemIds.has(queueItemId)) {
+      return { ok: false, restored: false };
+    }
+    const rawText = item
+      ? String(item.rawText !== undefined ? item.rawText : item.text ?? "")
+      : String(itemOrText ?? "");
+    const rawImages = Array.isArray(options.images)
+      ? options.images.slice()
+      : item && Array.isArray(item.images)
+        ? item.images.slice()
+        : [];
+    const fallbackIds = Array.isArray(options.attachmentIds)
+      ? options.attachmentIds.filter(Boolean)
+      : item && Array.isArray(item.attachmentIds)
+        ? item.attachmentIds.filter(Boolean)
+        : [];
+    const imagesForClassify = rawImages.length
+      ? rawImages
+      : fallbackIds.map((id) => ({ id }));
+    const rawTextAtts = Array.isArray(options.textAttachments)
+      ? options.textAttachments.slice()
+      : item && Array.isArray(item.textAttachments)
+        ? item.textAttachments.slice()
+        : [];
+    const kindOverride = options.kind || (item && item.kind) || undefined;
+
+    let cls;
+    if (typeof UI.classifyComposerSubmission === "function") {
+      cls = UI.classifyComposerSubmission({
+        rawText,
+        images: imagesForClassify,
+        textAttachments: rawTextAtts,
+        sessionId: targetSid,
+        kindOverride,
+      });
+    } else {
+      const assembled =
+        item && typeof UI.assembleQueueItemContent === "function"
+          ? UI.assembleQueueItemContent(item)
+          : item
+            ? String(item.text ?? item.rawText ?? "")
+            : rawText;
+      const trimmedFb = String(assembled || rawText || "").trim();
+      const hasImgs = imagesForClassify.length > 0;
+      const hasTxts = rawTextAtts.length > 0;
+      const kindFb =
+        kindOverride || (!hasImgs && !hasTxts && rawText.trim().startsWith("/") ? "command" : "message");
+      const attIdsFb = imagesForClassify
+        .map((a) => (typeof a === "string" ? a : a && a.id))
+        .filter(Boolean);
+      cls = trimmedFb
+        ? {
+            ok: true,
+            reason: "",
+            kind: kindFb,
+            rawText,
+            content: trimmedFb,
+            images: imagesForClassify,
+            attachmentIds: attIdsFb,
+            textAttachments: rawTextAtts,
+          }
+        : {
+            ok: false,
+            reason: hasImgs ? "image_requires_text" : "empty",
+            kind: kindFb,
+            rawText,
+            content: "",
+            images: imagesForClassify,
+            attachmentIds: attIdsFb,
+            textAttachments: rawTextAtts,
+          };
+    }
+
+    const restoreItem = (extra) => {
+      if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(targetSid)) {
+        return false;
+      }
+      if (item && typeof UI.restoreQueuedMessageFront === "function") {
+        UI.restoreQueuedMessageFront(targetSid, item, extra);
+        return true;
+      }
+      return false;
+    };
+
+    if (!cls || !cls.ok) {
+      if (cls && cls.reason === "image_requires_text") {
+        const restored = restoreItem({
+          failed: true,
+          uncertain: false,
+          autoDrainDisabled: true,
+          error: "图片消息需要补充文字说明",
+        });
+        if (state.activeSessionId === targetSid) {
+          showToast("图片消息需要补充文字说明后再发送，已保留在队列", true);
+        }
+        return { ok: false, restored, reason: "image_requires_text" };
+      }
+      return { ok: false, restored: false, reason: (cls && cls.reason) || "empty" };
+    }
+
+    const content = String(cls.content || cls.rawText || "").trim();
+    const attachmentIds = Array.isArray(cls.attachmentIds)
+      ? cls.attachmentIds.filter(Boolean)
+      : fallbackIds;
+    const submitSeq =
+      typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(targetSid) : 0;
+    const submission = {
+      sessionId: targetSid,
+      submitSeq,
+      kind: cls.kind,
+      mode: "queue",
+      rawText: cls.rawText,
+      content,
+      images: rawImages.length ? rawImages : cls.images || [],
+      attachmentIds,
+      textAttachments: rawTextAtts,
+    };
+    const turnOpts = {
+      sessionId: targetSid,
+      submitSeq,
+      kind: cls.kind,
+      attachmentIds,
+      useStagedAttachments: false,
+    };
     try {
-      if (trimmed.startsWith("/")) {
-        await executeSlashCommand(trimmed);
+      if (cls.kind === "command") {
+        if (!markQueueItemSubmitted(queueItemId)) return { ok: false, restored: false };
+        const cmdRes = await executeSlashCommand(cls.rawText || content, {
+          sessionId: targetSid,
+          source: "queue",
+          queueItemId,
+          queueItem: item,
+          submitSeq,
+          originalInputText: cls.rawText || content,
+          deferFailureHandling: true,
+        });
+        if (cmdRes && cmdRes.deferredToGateway) {
+          if (queueItemId) submittedQueueItemIds.delete(queueItemId);
+          const restored = restoreItem({
+            failed: false,
+            uncertain: false,
+            waitingConfig: true,
+            autoDrainDisabled: true,
+            error: "",
+          });
+          return { ok: false, restored, deferredToGateway: true };
+        }
+        if (cmdRes && cmdRes.unknownCommand) {
+          if (queueItemId) submittedQueueItemIds.delete(queueItemId);
+          const restored = restoreItem({
+            failed: true,
+            uncertain: false,
+            autoDrainDisabled: true,
+            error: `未知命令：${cmdRes.cmd || cls.rawText || content}`,
+          });
+          return { ok: false, restored, unknownCommand: true, cmd: cmdRes.cmd };
+        }
+        if (cmdRes && cmdRes.ok === false) {
+          const uncertain = Boolean(
+            cmdRes.uncertain || (cmdRes.err && isUncertainSubmitError(cmdRes.err))
+          );
+          if (!uncertain && queueItemId) submittedQueueItemIds.delete(queueItemId);
+          if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(targetSid)) {
+            return { ok: false, restored: false, uncertain, dropped: true };
+          }
+          const errMsg = cmdRes.error || "命令执行失败";
+          const restored = restoreItem({
+            failed: true,
+            uncertain,
+            waitingConfig: false,
+            autoDrainDisabled: true,
+            error: errMsg,
+          });
+          if (state.activeSessionId === targetSid) {
+            if (uncertain) {
+              showToast("请求超时或结果未知，已保留队列项供核对，未自动重发", true);
+            } else if (!isDuplicateTurnFailure(targetSid, errMsg)) {
+              recordTurnFailure(targetSid, errMsg);
+              UI.appendFeed("error", "SUBMIT FAILED", errMsg);
+              showToast(`发送失败，已保留队列项供核对/编辑重试：${formatFailureToast(errMsg)}`, true);
+            }
+          }
+          return { ok: false, restored, uncertain, error: errMsg };
+        }
+        return { ok: true, kind: "command" };
       } else if (state.gateway && state.gateway.configured) {
         if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
-          state.pendingFirstMessage = trimmed;
-          UI.openGatewayDialog({ reason: "missing_auth" });
-          return;
+          const restored = restoreItem({
+            failed: false,
+            uncertain: false,
+            waitingConfig: true,
+            autoDrainDisabled: true,
+            error: "",
+          });
+          const pendingIntent = buildPendingIntent(
+            targetSid,
+            cls.rawText,
+            content,
+            rawImages.length ? rawImages : cls.images,
+            rawTextAtts,
+            "missing_auth",
+            cls.kind,
+            { source: "queue", queueItemId, queueItem: item }
+          );
+          UI.openGatewayDialog({ reason: "missing_auth", pendingIntent });
+          return { ok: false, restored };
         }
-        await runLiveTurn(trimmed);
+        if (!markQueueItemSubmitted(queueItemId)) return { ok: false, restored: false };
+        submission.mode = "live";
+        await runLiveTurn(content, turnOpts);
+        return { ok: true, kind: "message" };
       } else if (state.allowDryRunWithoutGateway) {
-        await runDryTurn(trimmed);
+        if (!markQueueItemSubmitted(queueItemId)) return { ok: false, restored: false };
+        submission.mode = "dry";
+        await runDryTurn(content, turnOpts);
+        return { ok: true, kind: "message" };
       } else {
-        state.pendingFirstMessage = trimmed;
-        UI.openGatewayDialog({ fromFirstMessage: true });
+        const restored = restoreItem({
+          failed: false,
+          uncertain: false,
+          waitingConfig: true,
+          autoDrainDisabled: true,
+          error: "",
+        });
+        const pendingIntent = buildPendingIntent(
+          targetSid,
+          cls.rawText,
+          content,
+          rawImages.length ? rawImages : cls.images,
+          rawTextAtts,
+          "fromFirstMessage",
+          cls.kind,
+          { source: "queue", queueItemId, queueItem: item }
+        );
+        UI.openGatewayDialog({ fromFirstMessage: true, pendingIntent });
+        return { ok: false, restored };
       }
     } catch (err) {
-      if (isDuplicateTurnFailure(state.activeSessionId, err.message)) return;
-      recordTurnFailure(state.activeSessionId, err.message);
-      UI.appendFeed("error", "SUBMIT FAILED", err.message);
-      showToast(formatFailureToast(err.message), true);
+      const uncertain = isUncertainSubmitError(err);
+      if (!uncertain && queueItemId) {
+        submittedQueueItemIds.delete(queueItemId);
+      }
+      if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(targetSid)) {
+        return { ok: false, restored: false, uncertain, dropped: true };
+      }
+      const errMsg = err && err.message ? String(err.message) : String(err);
+      const restored = restoreItem({
+        failed: true,
+        uncertain,
+        waitingConfig: false,
+        autoDrainDisabled: uncertain ? true : undefined,
+        error: errMsg,
+      });
+      if (!restored && typeof UI.handleTurnSubmissionFailure === "function") {
+        UI.handleTurnSubmissionFailure(submission, err);
+        return { ok: false, restored: false, uncertain };
+      }
+      if (state.activeSessionId === targetSid) {
+        if (uncertain) {
+          showToast("请求超时或结果未知，已保留队列项供核对，未自动重发", true);
+        } else if (!isDuplicateTurnFailure(targetSid, errMsg)) {
+          recordTurnFailure(targetSid, errMsg);
+          UI.appendFeed("error", "SUBMIT FAILED", errMsg);
+          showToast(`发送失败，已保留队列项供核对/编辑重试：${formatFailureToast(errMsg)}`, true);
+        }
+      }
+      return { ok: false, restored, uncertain };
     }
+  }
+
+  function isQueueGatewayDialogBlocking(sid) {
+    const gwDlg = typeof document !== "undefined" ? $("gateway-dialog") : null;
+    return Boolean(
+      gwDlg &&
+        gwDlg.open &&
+        state.pendingFirstMessage &&
+        state.pendingFirstMessage.source === "queue" &&
+        state.pendingFirstMessage.sessionId === sid
+    );
   }
 
   function scheduleQueueDrainAfterTurn(sessionId, allowNormalFifo) {
     const sid = sessionId || state.activeSessionId;
     if (!sid || sid !== state.activeSessionId) return;
+    if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(sid)) return;
+    if (isQueueGatewayDialogBlocking(sid)) return;
     setTimeout(() => {
       if (state.activeSessionId !== sid || state.turnRunning) return;
+      if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(sid)) return;
+      if (isQueueGatewayDialogBlocking(sid)) return;
       if (typeof UI.consumePendingSteer === "function") {
         const steer = UI.consumePendingSteer(sid);
-        if (steer && steer.item && steer.item.text) {
-          void submitQueuedMessage(steer.item.text);
+        if (steer && steer.item && (steer.item.text || steer.item.rawText || (steer.item.attachmentIds && steer.item.attachmentIds.length))) {
+          if (steer.sessionId && steer.sessionId !== sid) return;
+          void submitQueuedMessage(steer.item, {
+            sessionId: sid,
+            queueItem: steer.item,
+            queueItemId: steer.item.id,
+            attachmentIds: steer.item.attachmentIds,
+            useStagedAttachments: false,
+          });
           return;
         }
       }
       if (allowNormalFifo && typeof UI.dequeueNextMessage === "function") {
         const next = UI.dequeueNextMessage(sid);
-        if (next && next.text) {
-          void submitQueuedMessage(next.text);
+        if (next && next.autoDrainDisabled) {
+          if (typeof UI.restoreQueuedMessageFront === "function") {
+            UI.restoreQueuedMessageFront(sid, next);
+          }
+          return;
+        }
+        if (next && (next.text || next.rawText || (next.attachmentIds && next.attachmentIds.length))) {
+          void submitQueuedMessage(next, {
+            sessionId: sid,
+            queueItem: next,
+            queueItemId: next.id,
+            attachmentIds: next.attachmentIds,
+            useStagedAttachments: false,
+          });
         }
       }
     }, 0);
@@ -484,7 +837,27 @@
 
   function handleBridgeEvent(ev, expectedSeq) {
     if (!ev || !ev.type) return;
-    if (ev.seq !== undefined && (!ev.session_id || ev.session_id === state.activeSessionId)) {
+    const evSid = ev.session_id ? String(ev.session_id).trim() : "";
+    if (evSid && typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(evSid)) {
+      return;
+    }
+    const activeSid = state.activeSessionId ? String(state.activeSessionId).trim() : "";
+    const isBgSession = Boolean(evSid && activeSid && evSid !== activeSid);
+    const getExecMeta = (sid) =>
+      typeof UI.ensureSessionExecMeta === "function"
+        ? UI.ensureSessionExecMeta(sid)
+        : UI.getSessionMeta(sid);
+    const setPhase = (sid, phase, opts) => {
+      if (typeof UI.setSessionPhase === "function") {
+        return UI.setSessionPhase(sid, phase, opts);
+      }
+      const m = getExecMeta(sid);
+      m.phase = phase;
+      m.running = phase === "running";
+      return m;
+    };
+
+    if (ev.seq !== undefined && !isBgSession) {
       advanceLastRenderedSeq(ev.seq);
     }
     switch (ev.type) {
@@ -530,10 +903,20 @@
         }
         break;
       case "prompt_planned": {
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).running = true;
+        const targetSid = evSid || activeSid;
+        if (targetSid) {
+          const meta = getExecMeta(targetSid);
+          const pendingCount =
+            isBgSession ? Number(meta.pendingApprovals || 0) : state.pendingApprovals.size;
+          if (pendingCount > 0 || meta.phase === "waiting_approval") {
+            meta.wasRunningBeforeApproval = true;
+            setPhase(targetSid, "waiting_approval");
+          } else {
+            setPhase(targetSid, "running");
+          }
           scheduleRenderSessions();
         }
+        if (isBgSession) break;
         if (typeof UI.recordPromptPlanned === "function") {
           UI.recordPromptPlanned(ev);
         }
@@ -547,9 +930,21 @@
         break;
       }
       case "prefill_heartbeat":
+        if (isBgSession) break;
         UI.showPrefillHeartbeat(ev.elapsed_secs, ev.estimated_context_tokens);
         break;
       case "turn_delta": {
+        if (isBgSession) {
+          const meta = getExecMeta(evSid);
+          if (Number(meta.pendingApprovals || 0) === 0 && meta.phase !== "running") {
+            setPhase(evSid, "running");
+            scheduleRenderSessions();
+          }
+          break;
+        }
+        if (state.pendingApprovals.size === 0) {
+          setPhase(activeSid, "running");
+        }
         UI.hidePrefillHeartbeat();
         if (typeof UI.finalizeReasoningFold === "function") {
           UI.finalizeReasoningFold("completed");
@@ -559,7 +954,7 @@
           const streamTitle =
             state.viewMode === "geek_tui"
               ? `STREAMING · TURN #${ev.turn_index}`
-              : "Synoe · 生成中";
+              : "Soma · 生成中";
           const card = UI.appendFeed("turn", streamTitle, ev.delta || "", ["streaming=true"], false);
           card.classList.add("is-streaming");
           card.dataset.rawText = ev.delta || "";
@@ -607,6 +1002,25 @@
         break;
       }
       case "turn_completed": {
+        if (isBgSession) {
+          clearBgPendingSteer(evSid);
+          const bgRawOut = String(ev.output_text || "");
+          const bgHasOut = bgRawOut.trim().length > 0;
+          const bgMeta = getExecMeta(evSid);
+          bgMeta.wasRunningBeforeApproval = false;
+          if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+            bgMeta.cacheHitRatePct =
+              (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
+          }
+          const bgNextPhase = bgMeta.liveTurnInFlight ? "running" : "completed";
+          setPhase(evSid, bgNextPhase, {
+            hasRealResult: bgHasOut,
+            turnIndex: ev.turn_index,
+            resultSummary: bgHasOut ? bgRawOut.slice(0, 120) : "",
+          });
+          scheduleRenderSessions();
+          break;
+        }
         UI.hidePrefillHeartbeat();
         const hasStreamingForTurn =
           Boolean(state.streamingCard && state.streamingCard.turnIndex === ev.turn_index);
@@ -618,17 +1032,22 @@
           if (typeof UI.markTimelineTurnEmptyComplete === "function") {
             UI.markTimelineTurnEmptyComplete(ev.usage);
           }
-          if (ev.session_id) {
-            const meta = UI.getSessionMeta(ev.session_id);
-            meta.running = Boolean(state.liveTurnInFlight);
-            if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
-              meta.cacheHitRatePct =
-                (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
-            }
+          const meta = getExecMeta(activeSid);
+          meta.wasRunningBeforeApproval = false;
+          if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
+            meta.cacheHitRatePct =
+              (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
           }
           state.reasoningCard = null;
           state.toolOutputCard = null;
-          if (!state.liveTurnInFlight) UI.setTurnRunning(false);
+          if (!state.liveTurnInFlight) {
+            setPhase(activeSid, "completed", {
+              hasRealResult: false,
+              turnIndex: ev.turn_index,
+              resultSummary: "",
+            });
+            UI.setTurnRunning(false, activeSid);
+          }
           scheduleRenderSessions();
           if (typeof UI.refreshContextMeter === "function") {
             UI.refreshContextMeter(state.activeSessionId);
@@ -666,7 +1085,7 @@
             titleNode.textContent =
               state.viewMode === "geek_tui"
                 ? `TURN COMPLETED #${ev.turn_index}`
-                : "Synoe";
+                : "Soma";
           }
           const bodyNode = card.querySelector(".feed-body");
           if (bodyNode) {
@@ -686,7 +1105,7 @@
           const doneTitle =
             state.viewMode === "geek_tui"
               ? `TURN COMPLETED #${ev.turn_index}`
-              : "Synoe";
+              : "Soma";
           const doneCard = UI.appendFeed("turn", doneTitle, rawOut, [
             `provenance=${ev.usage ? ev.usage.provenance : "unknown"}`,
           ]);
@@ -698,9 +1117,14 @@
         if (state.liveTurnInFlight && finishedCard && typeof UI.registerInterimAssistantCard === "function") {
           UI.registerInterimAssistantCard(finishedCard);
         }
-        if (ev.session_id) {
-          const meta = UI.getSessionMeta(ev.session_id);
-          meta.running = Boolean(state.liveTurnInFlight);
+        if (activeSid) {
+          const meta = getExecMeta(activeSid);
+          meta.wasRunningBeforeApproval = false;
+          meta.hasRealResult = hasVisibleOutput;
+          meta.lastTurnIndex = ev.turn_index;
+          meta.lastResultSummary = hasVisibleOutput
+            ? String(cleanCopyText || "").replace(/\s+/g, " ").trim().slice(0, 120)
+            : "";
           if (ev.usage && Number(ev.usage.input_tokens || 0) > 0) {
             meta.cacheHitRatePct =
               (Number(ev.usage.cached_input_tokens || 0) / Number(ev.usage.input_tokens)) * 100;
@@ -708,10 +1132,16 @@
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
-        if (!state.liveTurnInFlight) UI.setTurnRunning(false);
+        if (!state.liveTurnInFlight) {
+          setPhase(activeSid, "completed", {
+            hasRealResult: hasVisibleOutput,
+            turnIndex: ev.turn_index,
+          });
+          UI.setTurnRunning(false, activeSid);
+        }
         if (typeof UI.notifyDesktopIfBackground === "function") {
           const snippet = String(cleanCopyText || "").replace(/\s+/g, " ").trim().slice(0, 120);
-          UI.notifyDesktopIfBackground("Synoe 回复完成", snippet || "当前回合已完成", "turn_completed");
+          UI.notifyDesktopIfBackground("Soma 回复完成", snippet || "当前回合已完成", "turn_completed");
         }
         if (state.gateway && state.gateway.configured) {
           state.gatewayReachable = true;
@@ -731,6 +1161,18 @@
       }
       case "turn_failed": {
         const rawErr = String(ev.error || "unknown error");
+        if (isBgSession) {
+          clearBgPendingSteer(evSid);
+          const bgMeta = getExecMeta(evSid);
+          bgMeta.wasRunningBeforeApproval = false;
+          setPhase(evSid, "failed", {
+            hasRealResult: false,
+            turnIndex: ev.turn_index,
+            resultSummary: "",
+          });
+          scheduleRenderSessions();
+          break;
+        }
         const authErr = isAuthErrorMessage(rawErr);
         if (authErr) {
           state.gatewayAuthError = true;
@@ -745,13 +1187,19 @@
           state.streamingCard.card.classList.remove("is-streaming");
           state.streamingCard = null;
         }
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).running = false;
+        if (activeSid) {
+          const meta = getExecMeta(activeSid);
+          meta.wasRunningBeforeApproval = false;
+          setPhase(activeSid, "failed", {
+            hasRealResult: false,
+            turnIndex: ev.turn_index,
+            resultSummary: "",
+          });
           scheduleRenderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
-        UI.setTurnRunning(false);
+        UI.setTurnRunning(false, activeSid);
         {
           const errStr = rawErr.toLowerCase();
           const looksLikeGatewayError =
@@ -782,14 +1230,27 @@
         }
         if (typeof UI.notifyDesktopIfBackground === "function") {
           UI.notifyDesktopIfBackground(
-            "Synoe 执行失败",
+            "Soma 执行失败",
             rawErr.slice(0, 120),
             "turn_failed"
           );
         }
+        scheduleQueueDrainAfterTurn(ev.session_id, false);
         break;
       }
       case "turn_cancelled":
+        if (isBgSession) {
+          clearBgPendingSteer(evSid);
+          const bgMeta = getExecMeta(evSid);
+          bgMeta.wasRunningBeforeApproval = false;
+          setPhase(evSid, "cancelled", {
+            hasRealResult: false,
+            turnIndex: ev.turn_index,
+            resultSummary: "",
+          });
+          scheduleRenderSessions();
+          break;
+        }
         UI.hidePrefillHeartbeat();
         if (typeof UI.completeTurnTimeline === "function") {
           UI.completeTurnTimeline(ev.turn_index, "cancelled", { reason: ev.reason });
@@ -801,13 +1262,19 @@
           if (titleNode) titleNode.textContent = `TURN CANCELLED #${ev.turn_index}`;
           state.streamingCard = null;
         }
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).running = false;
+        if (activeSid) {
+          const meta = getExecMeta(activeSid);
+          meta.wasRunningBeforeApproval = false;
+          setPhase(activeSid, "cancelled", {
+            hasRealResult: false,
+            turnIndex: ev.turn_index,
+            resultSummary: "",
+          });
           scheduleRenderSessions();
         }
         state.reasoningCard = null;
         state.toolOutputCard = null;
-        UI.setTurnRunning(false);
+        UI.setTurnRunning(false, activeSid);
         UI.appendFeed(
           "system",
           `已停止生成 · #${ev.turn_index}`,
@@ -820,14 +1287,14 @@
         scheduleQueueDrainAfterTurn(ev.session_id, false);
         break;
       case "reasoning_delta": {
-        if (!ev.delta) break;
+        if (isBgSession || !ev.delta) break;
         if (typeof UI.appendReasoningDelta === "function") {
           UI.appendReasoningDelta(ev);
         }
         break;
       }
       case "tool_output_delta": {
-        if (!ev.chunk) break;
+        if (isBgSession || !ev.chunk) break;
         if (typeof UI.appendToolOutputDelta === "function") {
           UI.appendToolOutputDelta(ev);
         }
@@ -840,43 +1307,81 @@
         break;
       }
       case "tool_call_proposed":
-      case "tool_call_started":
+      case "tool_call_started": {
         registerAiCompanionTabSafe(companionTabForAiTool(ev.tool_name), ev.session_id);
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).running = true;
+        const targetSid = evSid || activeSid;
+        if (targetSid) {
+          const meta = getExecMeta(targetSid);
+          const pendingCount = isBgSession ? Number(meta.pendingApprovals || 0) : state.pendingApprovals.size;
+          if (pendingCount > 0 || meta.phase === "waiting_approval") {
+            meta.wasRunningBeforeApproval = true;
+            setPhase(targetSid, "waiting_approval");
+          } else {
+            setPhase(targetSid, "running");
+          }
           scheduleRenderSessions();
         }
+        if (isBgSession) break;
         if (typeof UI.recordToolStarted === "function") {
           UI.recordToolStarted(ev);
         }
         break;
-      case "approval_requested":
+      }
+      case "approval_requested": {
         registerAiCompanionTabSafe("waiting", ev.session_id);
-        if (ev.session_id) {
-          const meta = UI.getSessionMeta(ev.session_id);
-          meta.pendingApprovals = Math.max(meta.pendingApprovals + 1, state.pendingApprovals.size + 1);
+        const targetSid = evSid || activeSid;
+        if (targetSid) {
+          const meta = getExecMeta(targetSid);
+          meta.wasRunningBeforeApproval =
+            meta.phase === "running" ||
+            meta.running ||
+            Boolean(meta.liveTurnInFlight) ||
+            (!isBgSession && Boolean(state.liveTurnInFlight));
+          meta.pendingApprovals = isBgSession
+            ? Number(meta.pendingApprovals || 0) + 1
+            : Math.max(Number(meta.pendingApprovals || 0) + 1, state.pendingApprovals.size + 1);
+          setPhase(targetSid, "waiting_approval");
         }
-        UI.renderApprovalCard(ev.approval);
+        if (!isBgSession) {
+          UI.renderApprovalCard(ev.approval);
+        }
         if (typeof UI.notifyDesktopIfBackground === "function") {
           const t =
             typeof UI.friendlyApprovalTitle === "function" && ev.approval
               ? UI.friendlyApprovalTitle(ev.approval)
               : "有操作等待你的确认";
-          UI.notifyDesktopIfBackground("Synoe 等待你的审批", t, "approval_requested");
+          UI.notifyDesktopIfBackground("Soma 等待你的审批", t, "approval_requested");
         }
         scheduleRenderSessions();
         break;
-      case "approval_resolved":
+      }
+      case "approval_resolved": {
+        if (isBgSession) {
+          const meta = getExecMeta(evSid);
+          meta.pendingApprovals = Math.max(0, Number(meta.pendingApprovals || 0) - 1);
+          if (meta.pendingApprovals === 0 && meta.phase === "waiting_approval") {
+            const shouldResume = Boolean(meta.wasRunningBeforeApproval || meta.liveTurnInFlight);
+            meta.wasRunningBeforeApproval = false;
+            setPhase(evSid, shouldResume ? "running" : "idle");
+          }
+          scheduleRenderSessions();
+          break;
+        }
         UI.markApprovalResolved(ev.approval_id, ev.approved, ev.reason, ev.scope);
-        if (ev.session_id) {
-          const meta = UI.getSessionMeta(ev.session_id);
-          meta.pendingApprovals =
-            ev.session_id === state.activeSessionId
-              ? state.pendingApprovals.size
-              : Math.max(0, meta.pendingApprovals - 1);
+        if (activeSid) {
+          const meta = getExecMeta(activeSid);
+          meta.pendingApprovals = state.pendingApprovals.size;
+          if (meta.pendingApprovals === 0 && meta.phase === "waiting_approval") {
+            const shouldResume = Boolean(
+              meta.wasRunningBeforeApproval || meta.liveTurnInFlight || state.liveTurnInFlight
+            );
+            meta.wasRunningBeforeApproval = false;
+            setPhase(activeSid, shouldResume ? "running" : "idle");
+          }
         }
         scheduleRenderSessions();
         break;
+      }
       case "model_tier_switched": {
         if (ev.session_id === state.activeSessionId) {
           state.modelTier = String(ev.tier || "executor");
@@ -960,6 +1465,7 @@
         break;
       }
       case "tool_call_finished": {
+        if (isBgSession) break;
         if (state.toolOutputCard && state.toolOutputCard.callId === ev.call_id) {
           state.toolOutputCard = null;
         }
@@ -1098,12 +1604,13 @@
         }
         break;
       case "diff_annotations_updated":
-        UI.refreshAnnotations();
+        if (!isBgSession) UI.refreshAnnotations();
         break;
       case "swarm_projected":
-        UI.renderSwarmProjection(ev.projection);
+        UI.renderSwarmProjection(ev.projection || null);
         break;
       case "best_of_n_race_completed":
+        if (isBgSession) break;
         if (ev.report) {
           if (typeof UI.renderRaceReport === "function") UI.renderRaceReport(ev.report);
           const wId = ev.report.winner ? ev.report.winner.candidate_id : "none";
@@ -1149,31 +1656,117 @@
     }
   }
 
-  async function runLiveTurn(content) {
-    if (!state.activeSessionId || !content.trim()) return;
+  async function runLiveTurn(content, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const reqSessionId = options.sessionId || state.activeSessionId;
+    if (!reqSessionId) {
+      throw new Error("当前没有活跃会话，请先新建或选择一个会话");
+    }
+    if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(reqSessionId)) {
+      return;
+    }
+    const hasExplicitIds = Array.isArray(options.attachmentIds);
+    const useStaged = !hasExplicitIds && options.useStagedAttachments === true;
+    const captureImgs = () =>
+      hasExplicitIds
+        ? options.attachmentIds.filter(Boolean)
+        : useStaged && Array.isArray(state.stagedAttachments)
+          ? state.stagedAttachments.filter((a) => a && (!a.sessionId || a.sessionId === reqSessionId))
+          : [];
+    const trimmedContent = String(content ?? "").trim();
+    if (!trimmedContent) {
+      const hasImgs = captureImgs().length > 0;
+      throw new Error(hasImgs ? "图片消息需要补充文字说明后再发送" : "消息内容不能为空");
+    }
+    if (reqSessionId !== state.activeSessionId) return;
     if (!state.gateway || !state.gateway.configured) {
       showToast("请先连接模型", true);
-      UI.openGatewayDialog();
-      return;
+      const pendingIntent = buildPendingIntent(
+        reqSessionId,
+        trimmedContent,
+        trimmedContent,
+        captureImgs(),
+        [],
+        "fromFirstMessage",
+        options.kind || "message",
+        {
+          source: options.source || "studio",
+          originalInputText:
+            options.originalInputText !== undefined ? options.originalInputText : trimmedContent,
+          fromSlashLive: Boolean(options.fromSlashLive),
+          geekDraftVersion: options.geekDraftVersion,
+          queueItemId: options.queueItemId,
+          queueItem: options.queueItem,
+        }
+      );
+      UI.openGatewayDialog({ fromFirstMessage: true, pendingIntent });
+      return { ok: false, deferredToGateway: true };
     }
     if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
-      state.pendingFirstMessage = content.trim();
-      UI.openGatewayDialog({ reason: "missing_auth" });
-      return;
+      const pendingIntent = buildPendingIntent(
+        reqSessionId,
+        trimmedContent,
+        trimmedContent,
+        captureImgs(),
+        [],
+        "missing_auth",
+        options.kind || "message",
+        {
+          source: options.source || "studio",
+          originalInputText:
+            options.originalInputText !== undefined ? options.originalInputText : trimmedContent,
+          fromSlashLive: Boolean(options.fromSlashLive),
+          geekDraftVersion: options.geekDraftVersion,
+          queueItemId: options.queueItemId,
+          queueItem: options.queueItem,
+        }
+      );
+      UI.openGatewayDialog({ reason: "missing_auth", pendingIntent });
+      return { ok: false, deferredToGateway: true };
     }
-    const attachmentIds = state.stagedAttachments.map((a) => a.id);
+    const reqSelSeq = state.selectionSeq;
+    const reqSubmitSeq =
+      options.submitSeq !== undefined && options.submitSeq !== null
+        ? Number(options.submitSeq)
+        : typeof UI.nextSubmissionSeq === "function"
+          ? UI.nextSubmissionSeq(reqSessionId)
+          : 0;
+    const isLatestSubmit = () => {
+      if (!reqSubmitSeq || !(state.latestSubmitSeqBySession instanceof Map)) return true;
+      const latest = Number(state.latestSubmitSeqBySession.get(reqSessionId) || 0);
+      return reqSubmitSeq >= latest;
+    };
+    const meta =
+      typeof UI.ensureSessionExecMeta === "function"
+        ? UI.ensureSessionExecMeta(reqSessionId)
+        : UI.getSessionMeta(reqSessionId);
+    const attachmentIds = hasExplicitIds
+      ? options.attachmentIds.filter(Boolean)
+      : useStaged
+        ? (Array.isArray(state.stagedAttachments)
+            ? state.stagedAttachments
+                .filter((a) => a && (!a.sessionId || a.sessionId === reqSessionId))
+                .map((a) => a.id)
+            : [])
+        : [];
     const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
-    UI.appendFeed("user", "你", content.trim(), attMeta, false, false);
+    UI.appendFeed("user", "你", trimmedContent, attMeta, false, false);
     if (typeof UI.resetTimelineState === "function") {
       UI.resetTimelineState();
     }
     UI.scrollStreamToBottom(true);
-    UI.clearStagedAttachments();
+    if (useStaged) {
+      UI.clearStagedAttachments(reqSessionId);
+    }
+    meta.liveTurnInFlight = true;
     state.liveTurnInFlight = true;
-    UI.setTurnRunning(true);
+    UI.setTurnRunning(true, reqSessionId);
+    if (typeof options.onDispatched === "function") {
+      options.onDispatched();
+    }
     try {
-      await API.submitTurn(state.activeSessionId, {
-        content: content.trim(),
+      await API.submitTurn(reqSessionId, {
+        content: trimmedContent,
         requested_tool_names: [],
         memory_query: null,
         dry_run: false,
@@ -1181,25 +1774,83 @@
         timestamp_ms: Date.now(),
         attachment_ids: attachmentIds,
       });
-      await UI.refreshActiveDetail();
-    } finally {
-      state.liveTurnInFlight = false;
-      if (typeof UI.finalizePendingTimeline === "function") {
-        UI.finalizePendingTimeline();
+      if (
+        !(typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(reqSessionId)) &&
+        state.activeSessionId === reqSessionId &&
+        state.selectionSeq === reqSelSeq
+      ) {
+        await UI.refreshActiveDetail();
       }
-      UI.setTurnRunning(false);
+    } finally {
+      const deleted =
+        typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(reqSessionId);
+      if (!deleted) {
+        const curMeta =
+          typeof UI.ensureSessionExecMeta === "function"
+            ? UI.ensureSessionExecMeta(reqSessionId)
+            : UI.getSessionMeta(reqSessionId);
+        const latest = isLatestSubmit();
+        if (latest) {
+          curMeta.liveTurnInFlight = false;
+        }
+        const stillActive =
+          state.activeSessionId === reqSessionId && state.selectionSeq === reqSelSeq;
+        if (stillActive) {
+          if (latest) {
+            state.liveTurnInFlight = false;
+            if (typeof UI.finalizePendingTimeline === "function") {
+              UI.finalizePendingTimeline();
+            }
+            UI.setTurnRunning(false, reqSessionId);
+          }
+        } else {
+          if (latest && curMeta.phase === "running") {
+            if (typeof UI.setSessionPhase === "function") {
+              UI.setSessionPhase(reqSessionId, curMeta.hasRealResult ? "completed" : "idle");
+            } else {
+              curMeta.running = false;
+            }
+          }
+          scheduleRenderSessions();
+        }
+      }
     }
   }
 
-  async function runDryTurn(content) {
-    if (!state.activeSessionId || !content.trim()) return;
-    const attachmentIds = state.stagedAttachments.map((a) => a.id);
+  async function runDryTurn(content, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
+    const reqSessionId = options.sessionId || state.activeSessionId;
+    if (!reqSessionId) {
+      throw new Error("当前没有活跃会话，请先新建或选择一个会话");
+    }
+    if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(reqSessionId)) {
+      return;
+    }
+    const hasExplicitIds = Array.isArray(options.attachmentIds);
+    const useStaged = !hasExplicitIds && options.useStagedAttachments === true;
+    const attachmentIds = hasExplicitIds
+      ? options.attachmentIds.filter(Boolean)
+      : useStaged
+        ? (Array.isArray(state.stagedAttachments)
+            ? state.stagedAttachments
+                .filter((a) => a && (!a.sessionId || a.sessionId === reqSessionId))
+                .map((a) => a.id)
+            : [])
+        : [];
+    const trimmedContent = String(content ?? "").trim();
+    if (!trimmedContent) {
+      throw new Error(attachmentIds.length > 0 ? "图片消息需要补充文字说明后再发送" : "消息内容不能为空");
+    }
+    if (reqSessionId !== state.activeSessionId) return;
+    const reqSelSeq = state.selectionSeq;
     const attMeta = attachmentIds.length ? [`attachments=${attachmentIds.length}`] : [];
-    UI.appendFeed("user", "你", content.trim(), attMeta, false, false);
+    UI.appendFeed("user", "你", trimmedContent, attMeta, false, false);
     UI.scrollStreamToBottom(true);
-    UI.clearStagedAttachments();
-    const outcome = await API.submitTurn(state.activeSessionId, {
-      content: content.trim(),
+    if (useStaged) {
+      UI.clearStagedAttachments(reqSessionId);
+    }
+    const outcome = await API.submitTurn(reqSessionId, {
+      content: trimmedContent,
       requested_tool_names: [],
       memory_query: null,
       dry_run: true,
@@ -1207,10 +1858,17 @@
       timestamp_ms: Date.now(),
       attachment_ids: attachmentIds,
     });
+    if (
+      (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(reqSessionId)) ||
+      state.activeSessionId !== reqSessionId ||
+      state.selectionSeq !== reqSelSeq
+    ) {
+      return;
+    }
     UI.appendFeed(
       "plan",
-      "Synoe · 规划预览",
-      content.trim(),
+      "Soma · 规划预览",
+      trimmedContent,
       [
         `turn=#${outcome.turn_index}`,
         `prefix=${shortHash(outcome.plan.prefix_sha256)}`,
@@ -1240,7 +1898,8 @@
     await UI.refreshEngine();
   }
 
-  async function executeSlashCommand(raw) {
+  async function executeSlashCommand(raw, opts) {
+    const options = opts && typeof opts === "object" ? opts : {};
     const trimmed = raw.trim();
     const parts = trimmed.split(/\s+/);
     const cmd = parts[0].toLowerCase();
@@ -1300,7 +1959,11 @@
           break;
         case "/approve": {
           const sid = requireActiveSession();
-          const id = rest || Array.from(state.pendingApprovals.keys())[0];
+          const id =
+            rest ||
+            Array.from(state.pendingApprovals.entries())
+              .filter(([, a]) => !a || !a.session_id || String(a.session_id).trim() === String(sid).trim())
+              .map(([k]) => k)[0];
           if (!id) throw new Error("无待审批项");
           await API.resolveApproval(sid, id, {
             approve: true,
@@ -1310,7 +1973,11 @@
         }
         case "/reject": {
           const sid = requireActiveSession();
-          const id = rest || Array.from(state.pendingApprovals.keys())[0];
+          const id =
+            rest ||
+            Array.from(state.pendingApprovals.entries())
+              .filter(([, a]) => !a || !a.session_id || String(a.session_id).trim() === String(sid).trim())
+              .map(([k]) => k)[0];
           if (!id) throw new Error("无待审批项");
           await API.resolveApproval(sid, id, {
             approve: false,
@@ -1331,10 +1998,34 @@
             false
           );
           break;
-        case "/live":
+        case "/live": {
           if (!rest) throw new Error("用法: /live <prompt>");
-          await runLiveTurn(rest);
+          const targetSid = options.sessionId || requireActiveSession();
+          const source = options.source || (state.viewMode === "geek_tui" ? "geek" : "studio");
+          const originalInputText =
+            options.originalInputText !== undefined ? String(options.originalInputText) : raw;
+          const liveRes = await runLiveTurn(rest, {
+            sessionId: targetSid,
+            source,
+            originalInputText,
+            fromSlashLive: true,
+            kind: "message",
+            queueItemId: options.queueItemId,
+            queueItem: options.queueItem,
+            submitSeq: options.submitSeq,
+            onDispatched: options.onDispatched,
+            geekDraftVersion:
+              source === "geek" && typeof UI.getGeekDraftVersion === "function"
+                ? UI.getGeekDraftVersion(targetSid)
+                : undefined,
+            attachmentIds: [],
+            useStagedAttachments: false,
+          });
+          if (liveRes && liveRes.deferredToGateway) {
+            return { ok: false, deferredToGateway: true, cmd: "/live" };
+          }
           break;
+        }
         case "/engine":
           await UI.refreshEngine();
           UI.appendFeed("system", "ENGINE REFRESHED", $("engine-label").textContent);
@@ -1447,16 +2138,36 @@
         }
         default:
           UI.appendFeed("error", "UNKNOWN COMMAND", `未知命令 ${cmd}，输入 /help 查看列表。`);
+          return { ok: false, unknownCommand: true, cmd };
       }
+      return { ok: true, cmd };
     } catch (err) {
-      UI.appendFeed("error", `COMMAND ERROR (${cmd})`, err.message);
-      showToast(err.message, true);
+      const errMsg = err && err.message ? String(err.message) : String(err);
+      const uncertain = isUncertainSubmitError(err);
+      if (!options.deferFailureHandling) {
+        if (!options.sessionId || options.sessionId === state.activeSessionId) {
+          UI.appendFeed("error", `COMMAND ERROR (${cmd})`, errMsg);
+          showToast(errMsg, true);
+        }
+      }
+      return { ok: false, unknownCommand: false, cmd, error: errMsg, err, uncertain };
     }
+  }
+
+  function markQueueItemSubmittedOnce(queueItemId) {
+    return markQueueItemSubmitted(queueItemId);
+  }
+
+  function unmarkQueueItemSubmitted(queueItemId) {
+    const id = queueItemId ? String(queueItemId).trim() : "";
+    if (!id) return;
+    submittedQueueItemIds.delete(id);
   }
 
   Object.assign(UI, {
     SSE_COALESCE_MS,
     isAuthErrorMessage,
+    isUncertainSubmitError,
     recordTurnFailure,
     isDuplicateTurnFailure,
     formatFailureToast,
@@ -1466,6 +2177,8 @@
     runLiveTurn,
     runDryTurn,
     submitQueuedMessage,
+    markQueueItemSubmittedOnce,
+    unmarkQueueItemSubmitted,
     runDispatch,
     executeSlashCommand,
   });

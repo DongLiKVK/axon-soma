@@ -22,6 +22,24 @@
   let selectedSubagentJobId = "";
   const dirTreeCache = new Map();
   const sessionFileTabs = new Map();
+  const WORKTREES_DEFAULT_VISIBLE_LIMIT = 6;
+  const WORKTREE_GROUP_ORDER = ["main", "swarm/", "feature/", "fix/", "release/", "other", "detached"];
+  const WORKTREE_GROUP_LABELS = {
+    main: "主工作树",
+    "swarm/": "swarm/",
+    "feature/": "feature/",
+    "fix/": "fix/",
+    "release/": "release/",
+    other: "其他分支",
+    detached: "游离 HEAD",
+  };
+  let worktreesState = {
+    isGit: false,
+    workspaceRoot: "",
+    worktrees: [],
+  };
+  let worktreesExpandedAll = false;
+  let worktreesGroupOpen = new Map();
 
   function currentFilesFilter() {
     return String(($("companion-files-filter") && $("companion-files-filter").value) || "").trim();
@@ -1373,6 +1391,352 @@
     }
   }
 
+  function normalizeWorktreePathForCompare(rawPath) {
+    let p = String(rawPath || "").trim().replace(/\\/g, "/");
+    if (/^\/\/\?\/unc\//i.test(p)) {
+      p = `//${p.slice(8)}`;
+    } else if (p.startsWith("//?/")) {
+      p = p.slice(4);
+    }
+    if (/^\/\/[^/]/.test(p)) {
+      p = `//${p.slice(2).replace(/\/+/g, "/")}`;
+    } else {
+      p = p.replace(/\/+/g, "/");
+    }
+    if (p.length > 1 && !/^[a-zA-Z]:\/$/.test(p)) {
+      p = p.replace(/\/+$/, "");
+    }
+    const isWin =
+      /^[a-zA-Z]:\//.test(p) ||
+      p.startsWith("//") ||
+      /windows/i.test(String((typeof navigator !== "undefined" && navigator.userAgent) || ""));
+    return isWin ? p.toLowerCase() : p;
+  }
+
+  function resolveCurrentWorktreeIndex(worktrees, workspaceRoot) {
+    if (!Array.isArray(worktrees) || worktrees.length === 0) return -1;
+    const normRoot = normalizeWorktreePathForCompare(workspaceRoot);
+    if (!normRoot) return -1;
+
+    for (let i = 0; i < worktrees.length; i += 1) {
+      const wt = worktrees[i];
+      if (!wt || !wt.path) continue;
+      if (normalizeWorktreePathForCompare(wt.path) === normRoot) {
+        return i;
+      }
+    }
+
+    let bestIdx = -1;
+    let bestLen = -1;
+    for (let i = 0; i < worktrees.length; i += 1) {
+      const wt = worktrees[i];
+      if (!wt || !wt.path) continue;
+      const wtNorm = normalizeWorktreePathForCompare(wt.path);
+      if (!wtNorm) continue;
+      const boundaryPrefix = wtNorm.endsWith("/") ? wtNorm : `${wtNorm}/`;
+      if (normRoot.startsWith(boundaryPrefix) && wtNorm.length > bestLen) {
+        bestIdx = i;
+        bestLen = wtNorm.length;
+      }
+    }
+
+    return bestIdx;
+  }
+
+  function middleEllipsizePath(rawPath, maxLen = 52) {
+    const text = String(rawPath || "");
+    if (text.length <= maxLen) return text;
+    const sep = text.includes("\\") ? "\\" : "/";
+    const parts = text.split(/[\\/]/).filter(Boolean);
+    if (parts.length >= 3) {
+      const tail2 = `${parts[parts.length - 2]}${sep}${parts[parts.length - 1]}`;
+      if (tail2.length + 14 < maxLen) {
+        const headBudget = maxLen - tail2.length - 2;
+        return `${text.slice(0, headBudget)}…${sep}${tail2}`;
+      }
+      const tail1 = parts[parts.length - 1];
+      if (tail1.length + 14 < maxLen) {
+        const headBudget = maxLen - tail1.length - 2;
+        return `${text.slice(0, headBudget)}…${sep}${tail1}`;
+      }
+    }
+    const headLen = Math.max(10, Math.floor((maxLen - 1) * 0.42));
+    const tailLen = Math.max(10, maxLen - 1 - headLen);
+    return `${text.slice(0, headLen)}…${text.slice(text.length - tailLen)}`;
+  }
+
+  function classifyWorktreeGroup(wt) {
+    if (wt.is_main) return "main";
+    const branch = String(wt.branch || "").trim();
+    if (!branch) return "detached";
+    if (branch.startsWith("swarm/")) return "swarm/";
+    if (branch.startsWith("feature/")) return "feature/";
+    if (branch.startsWith("fix/")) return "fix/";
+    if (branch.startsWith("release/")) return "release/";
+    return "other";
+  }
+
+  function buildWorktreeRow(wt) {
+    const exactPath = String(wt.path || "");
+    const branch = String(wt.branch || "").trim();
+    const head = String(wt.head || "").trim();
+    const shortHead = head.length > 12 ? head.slice(0, 12) : head;
+    const isDetached = !branch && !wt.is_main;
+    const label = branch || (wt.is_main ? "主工作区" : "游离 HEAD");
+    const displayText = isDetached
+      ? shortHead || "HEAD"
+      : `${label}${shortHead ? ` · ${shortHead}` : ""}`;
+
+    const badges = [];
+    if (wt.isCurrent) {
+      badges.push(el("span", { className: "badge badge-cyan", text: "当前" }));
+    }
+    if (wt.is_main) {
+      badges.push(el("span", { className: "badge badge-subtle", text: "主工作树" }));
+    } else if (!branch) {
+      badges.push(el("span", { className: "badge badge-amber", text: "游离 HEAD" }));
+    }
+
+    const copyBtn = el("button", {
+      type: "button",
+      className: "btn btn-ghost btn-xs",
+      text: "复制路径",
+      title: `复制路径：${exactPath}`,
+    });
+    copyBtn.addEventListener("click", async () => {
+      if (!exactPath) return;
+      let ok = false;
+      try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(exactPath);
+          ok = true;
+        } else if (typeof UI.copyTextWithFallback === "function") {
+          ok = await UI.copyTextWithFallback(exactPath);
+        }
+      } catch {
+        if (typeof UI.copyTextWithFallback === "function") {
+          ok = await UI.copyTextWithFallback(exactPath);
+        }
+      }
+      showToast(ok ? "已复制工作树路径" : "复制路径失败", !ok);
+    });
+
+    const fillBtn = el("button", {
+      type: "button",
+      className: "btn btn-secondary btn-xs",
+      text: "填入合入",
+      title: `填入合入：${exactPath}`,
+    });
+    fillBtn.addEventListener("click", () => {
+      const wtInput = $("apply-wt-path");
+      const wtDetails = $("ws-worktree-details");
+      if (wtInput) wtInput.value = exactPath;
+      if (wtDetails) wtDetails.open = true;
+      if (wtInput) wtInput.focus();
+      showToast("已填入 Worktree 路径");
+    });
+
+    const switchBtn = wt.isCurrent
+      ? null
+      : el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs",
+          text: "切换目录",
+          title: `切换目录：${exactPath}`,
+        });
+    if (switchBtn) {
+      switchBtn.addEventListener("click", () => {
+        if (typeof UI.switchWorkspaceToPath === "function") {
+          UI.switchWorkspaceToPath(exactPath, false);
+        }
+      });
+    }
+
+    const headTitle = shortHead ? `${label} · ${head}` : label;
+    return el("div", { className: `ws-worktree-row${wt.isCurrent ? " is-current" : ""}` }, [
+      el("div", { className: "ws-worktree-info" }, [
+        el("span", { className: "ws-worktree-branch", title: headTitle }, [
+          ...badges,
+          el("span", {
+            className: "truncate",
+            text: `${badges.length ? " " : ""}${displayText}`,
+          }),
+        ]),
+        el("span", {
+          className: "mono ws-worktree-path truncate",
+          text: middleEllipsizePath(exactPath),
+          title: exactPath,
+        }),
+      ]),
+      el("div", { className: "companion-card-actions" }, [copyBtn, fillBtn, switchBtn]),
+    ]);
+  }
+
+  function renderWorktreesSection() {
+    const wtList = $("ws-worktrees-list");
+    const summaryEl = $("ws-worktrees-summary");
+    const moreWrap = $("ws-worktrees-more-wrap");
+    const searchEl = $("ws-worktrees-search");
+    const groupEl = $("ws-worktrees-group");
+    if (!wtList) return;
+
+    wtList.replaceChildren();
+    if (moreWrap) {
+      moreWrap.replaceChildren();
+      moreWrap.classList.add("is-hidden");
+    }
+
+    if (!worktreesState.isGit) {
+      if (summaryEl) summaryEl.textContent = "0";
+      if (searchEl) searchEl.disabled = true;
+      if (groupEl) groupEl.disabled = true;
+      wtList.appendChild(el("div", { className: "empty-hint", text: "当前目录不是 Git 仓库。" }));
+      return;
+    }
+
+    const allRaw = Array.isArray(worktreesState.worktrees) ? worktreesState.worktrees : [];
+    const total = allRaw.length;
+    if (searchEl) searchEl.disabled = total === 0;
+    if (groupEl) groupEl.disabled = total === 0;
+
+    if (total === 0) {
+      if (summaryEl) summaryEl.textContent = "共 0 个";
+      wtList.appendChild(el("div", { className: "empty-hint", text: "暂无 Worktree 记录。" }));
+      return;
+    }
+
+    const currentIdx = resolveCurrentWorktreeIndex(allRaw, worktreesState.workspaceRoot);
+
+    const entries = allRaw.map((wt, idx) => ({
+      path: String((wt && wt.path) || ""),
+      head: String((wt && wt.head) || ""),
+      branch: String((wt && wt.branch) || ""),
+      is_main: Boolean(wt && wt.is_main),
+      isCurrent: currentIdx >= 0 && idx === currentIdx,
+    }));
+
+    const query = String((searchEl && searchEl.value) || "").trim().toLowerCase();
+    const groupFilter = String((groupEl && groupEl.value) || "all");
+    const isFiltered = query.length > 0 || groupFilter !== "all";
+
+    const matched = entries.filter((wt) => {
+      if (groupFilter === "branch" && !wt.branch.trim()) return false;
+      if (groupFilter === "detached" && Boolean(wt.branch.trim())) return false;
+      if (groupFilter === "main" && !wt.is_main) return false;
+      if (!query) return true;
+      return (
+        wt.branch.toLowerCase().includes(query) ||
+        wt.path.toLowerCase().includes(query) ||
+        wt.head.toLowerCase().includes(query)
+      );
+    });
+
+    if (summaryEl) {
+      summaryEl.textContent = isFiltered
+        ? `共 ${total} 个 · 匹配 ${matched.length}`
+        : `共 ${total} 个`;
+    }
+
+    if (currentIdx === -1) {
+      wtList.appendChild(
+        el("div", {
+          className: "empty-hint ws-worktrees-unknown-hint",
+          role: "status",
+          text: "无法确定当前目录所属工作树，已保留全部切换入口。",
+        })
+      );
+    }
+
+    if (!matched.length) {
+      wtList.appendChild(
+        el("div", { className: "empty-hint", text: "没有匹配的工作树，可尝试调整搜索词或分组筛选。" })
+      );
+      return;
+    }
+
+    const pinned = matched.find((wt) => wt.isCurrent) || null;
+    const rest = pinned ? matched.filter((wt) => wt !== pinned) : matched;
+
+    if (pinned) {
+      wtList.appendChild(buildWorktreeRow(pinned));
+    }
+
+    const showGrouped =
+      rest.length > 0 && (worktreesExpandedAll || groupFilter === "branch" || query.length > 0);
+
+    if (!showGrouped) {
+      const restLimit = Math.max(0, WORKTREES_DEFAULT_VISIBLE_LIMIT - (pinned ? 1 : 0));
+      const visibleRest = rest.slice(0, restLimit);
+      for (const wt of visibleRest) {
+        wtList.appendChild(buildWorktreeRow(wt));
+      }
+      if (moreWrap && matched.length > WORKTREES_DEFAULT_VISIBLE_LIMIT) {
+        const hiddenCount = rest.length - visibleRest.length;
+        const expandBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs full-width",
+          text: `查看全部（展开其余 ${hiddenCount} 个，按分组）`,
+        });
+        expandBtn.addEventListener("click", () => {
+          worktreesExpandedAll = true;
+          renderWorktreesSection();
+        });
+        moreWrap.appendChild(expandBtn);
+        moreWrap.classList.remove("is-hidden");
+      }
+      return;
+    }
+
+    const buckets = new Map();
+    for (const wt of rest) {
+      const key = classifyWorktreeGroup(wt);
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(wt);
+    }
+    const orderedKeys = WORKTREE_GROUP_ORDER.filter((k) => buckets.has(k));
+    const autoOpenAll = query.length > 0 || rest.length <= 12;
+
+    for (let i = 0; i < orderedKeys.length; i += 1) {
+      const key = orderedKeys[i];
+      const items = buckets.get(key);
+      const label = WORKTREE_GROUP_LABELS[key] || key;
+      const defaultOpen = autoOpenAll || i === 0;
+      const isOpen = worktreesGroupOpen.has(key) ? worktreesGroupOpen.get(key) : defaultOpen;
+
+      const details = el("details", { className: "ws-fold-details" });
+      details.open = Boolean(isOpen);
+      details.addEventListener("toggle", () => {
+        worktreesGroupOpen.set(key, details.open);
+      });
+
+      const summary = el("summary", {}, [
+        el("span", { text: `${label} ` }),
+        el("span", { className: "badge badge-subtle mono", text: String(items.length) }),
+      ]);
+      const groupBody = el("div", { className: "ws-worktrees-list" });
+      for (const wt of items) {
+        groupBody.appendChild(buildWorktreeRow(wt));
+      }
+      details.appendChild(summary);
+      details.appendChild(groupBody);
+      wtList.appendChild(details);
+    }
+
+    if (moreWrap && groupFilter !== "branch" && !query && matched.length > WORKTREES_DEFAULT_VISIBLE_LIMIT) {
+      const collapseBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs full-width",
+        text: `收起（仅显示前 ${WORKTREES_DEFAULT_VISIBLE_LIMIT} 个）`,
+      });
+      collapseBtn.addEventListener("click", () => {
+        worktreesExpandedAll = false;
+        renderWorktreesSection();
+      });
+      moreWrap.appendChild(collapseBtn);
+      moreWrap.classList.remove("is-hidden");
+    }
+  }
+
   async function refreshWorkspaceOverview() {
     const ovName = $("ws-overview-name");
     const ovPath = $("ws-overview-path");
@@ -1389,6 +1753,10 @@
       const info = await API.getWorkspaceGitInfo();
       if (reqSeq !== overviewReqSeq) return;
       const wsRoot = (info && info.workspace_root) || state.workspaceRoot || "";
+      if (normalizeWorktreePathForCompare(wsRoot) !== normalizeWorktreePathForCompare(worktreesState.workspaceRoot)) {
+        worktreesExpandedAll = false;
+        worktreesGroupOpen.clear();
+      }
       if (ovName) {
         ovName.textContent =
           typeof UI.workspaceBasename === "function" ? UI.workspaceBasename(wsRoot) : wsRoot || "当前工作区";
@@ -1404,60 +1772,23 @@
         }
         const worktrees = Array.isArray(info.worktrees) ? info.worktrees : [];
         if (wtCountEl) wtCountEl.textContent = String(worktrees.length);
-        if (wtList) {
-          wtList.replaceChildren();
-          if (!worktrees.length) {
-            wtList.appendChild(el("div", { className: "empty-hint", text: "暂无额外 Worktree。" }));
-          } else {
-            for (const wt of worktrees) {
-              const label = wt.branch || (wt.is_main ? "主工作区" : "detached");
-              const fillBtn = el("button", {
-                type: "button",
-                className: "btn btn-secondary btn-xs",
-                text: "填入合入",
-              });
-              fillBtn.addEventListener("click", () => {
-                const wtInput = $("apply-wt-path");
-                const wtDetails = $("ws-worktree-details");
-                if (wtInput) wtInput.value = wt.path;
-                if (wtDetails) wtDetails.open = true;
-                if (wtInput) wtInput.focus();
-                showToast("已填入 Worktree 路径");
-              });
-              const switchBtn = wt.is_main
-                ? null
-                : el("button", {
-                    type: "button",
-                    className: "btn btn-ghost btn-xs",
-                    text: "切换目录",
-                  });
-              if (switchBtn) {
-                switchBtn.addEventListener("click", () => {
-                  if (typeof UI.switchWorkspaceToPath === "function") {
-                    UI.switchWorkspaceToPath(wt.path, false);
-                  }
-                });
-              }
-              wtList.appendChild(
-                el("div", { className: "ws-worktree-row" }, [
-                  el("div", { className: "ws-worktree-info" }, [
-                    el("span", { className: "ws-worktree-branch", text: `${label}${wt.head ? ` · ${wt.head}` : ""}` }),
-                    el("span", { className: "mono ws-worktree-path truncate", text: wt.path, title: wt.path }),
-                  ]),
-                  el("div", { className: "companion-card-actions" }, [fillBtn, switchBtn]),
-                ])
-              );
-            }
-          }
-        }
+        worktreesState = {
+          isGit: true,
+          workspaceRoot: wsRoot,
+          worktrees,
+        };
+        renderWorktreesSection();
       } else {
         if (branchEl) branchEl.textContent = "非 Git";
         if (headEl) headEl.textContent = "—";
         if (dirtyEl) dirtyEl.textContent = "—";
         if (wtCountEl) wtCountEl.textContent = "0";
-        if (wtList) {
-          wtList.replaceChildren(el("div", { className: "empty-hint", text: "当前目录不是 Git 仓库。" }));
-        }
+        worktreesState = {
+          isGit: false,
+          workspaceRoot: wsRoot,
+          worktrees: [],
+        };
+        renderWorktreesSection();
       }
     } catch (err) {
       if (reqSeq !== overviewReqSeq) return;
@@ -1474,6 +1805,18 @@
       if (headEl) headEl.textContent = "—";
       if (dirtyEl) dirtyEl.textContent = "—";
       if (wtCountEl) wtCountEl.textContent = "—";
+      worktreesState = {
+        isGit: false,
+        workspaceRoot: wsRoot,
+        worktrees: [],
+      };
+      const summaryEl = $("ws-worktrees-summary");
+      const moreWrap = $("ws-worktrees-more-wrap");
+      if (summaryEl) summaryEl.textContent = "—";
+      if (moreWrap) {
+        moreWrap.replaceChildren();
+        moreWrap.classList.add("is-hidden");
+      }
       if (wtList) {
         wtList.replaceChildren(el("div", { className: "empty-hint", text: `读取 Git 状态失败：${err.message}` }));
       }
@@ -1594,6 +1937,14 @@
     }
     const wsRefreshOv = $("btn-ws-refresh-overview");
     if (wsRefreshOv) wsRefreshOv.addEventListener("click", () => refreshWorkspaceOverview());
+    const wtSearch = $("ws-worktrees-search");
+    if (wtSearch) {
+      wtSearch.addEventListener("input", () => renderWorktreesSection());
+    }
+    const wtGroup = $("ws-worktrees-group");
+    if (wtGroup) {
+      wtGroup.addEventListener("change", () => renderWorktreesSection());
+    }
     const wsOpenFiles = $("btn-ws-open-files");
     if (wsOpenFiles) {
       wsOpenFiles.addEventListener("click", () => {
@@ -1622,6 +1973,8 @@
   }
 
   Object.assign(UI, {
+    normalizeWorktreePathForCompare,
+    resolveCurrentWorktreeIndex,
     resetCompanionFileTree,
     openFileInCompanion,
     openFileTab,

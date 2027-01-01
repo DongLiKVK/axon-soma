@@ -554,6 +554,76 @@
     return "badge-amber";
   }
 
+  function isNotGitError(err) {
+    const msg = String((err && err.message) || err || "");
+    return /not a git repository|不是\s*Git\s*仓库/i.test(msg);
+  }
+
+  function buildNonGitReviewData() {
+    return {
+      isGit: false,
+      branch: "",
+      headSha: "",
+      clean: true,
+      files: [],
+      rawDiff: "",
+    };
+  }
+
+  function applyNonGitUiState(commitBtn, prBtn, metaNode) {
+    if (metaNode) metaNode.textContent = "非 Git 工作区";
+    if (commitBtn) {
+      commitBtn.disabled = true;
+      commitBtn.title = "当前目录不是 Git 仓库，无法提交";
+    }
+    if (prBtn) {
+      prBtn.disabled = true;
+      prBtn.title = "当前目录不是 Git 仓库，无法生成 PR 草稿";
+    }
+  }
+
+  function isReviewWorkspaceClean() {
+    const data = state.reviewDiffData;
+    if (!data) return false;
+    const files = Array.isArray(data.files) ? data.files : [];
+    return Boolean(data.clean) || files.length === 0;
+  }
+
+  function syncReviewCleanLayout() {
+    const rwBody = document.querySelector("#review-workbench-dialog .rw-body");
+    const cleanEmpty = $("rw-clean-empty-state");
+    const diffPane = document.querySelector("#review-workbench-dialog .rw-diff-pane");
+    const annStrip = document.querySelector("#review-workbench-dialog .rw-annotations-strip");
+    const annList = $("rw-annotations-list");
+    const stripTitle = annStrip ? annStrip.querySelector(".rw-pane-title") : null;
+    const outBox = $("rw-delivery-output");
+
+    const clean = isReviewWorkspaceClean();
+    const isNonGit = Boolean(state.reviewDiffData && state.reviewDiffData.isGit === false);
+    const annCount = Array.isArray(state.annotations) ? state.annotations.length : 0;
+    const hasDeliveryOutput = Boolean(outBox && !outBox.classList.contains("is-hidden"));
+    const hideStrip = clean && annCount === 0 && !hasDeliveryOutput;
+
+    if (cleanEmpty) {
+      const cleanTitle = cleanEmpty.querySelector(".rw-clean-title");
+      const cleanDesc = cleanEmpty.querySelector(".rw-clean-desc");
+      if (isNonGit) {
+        if (cleanTitle) cleanTitle.textContent = "当前目录不是 Git 仓库";
+        if (cleanDesc) cleanDesc.textContent = "无法查看代码差异、提交或生成 PR 草稿；对话、文件与终端等其余功能仍可正常使用。";
+      } else {
+        if (cleanTitle) cleanTitle.textContent = "工作区干净";
+        if (cleanDesc) cleanDesc.textContent = "当前没有未提交变更。有文件改动后，可在这里查看差异并添加行级批注。";
+      }
+    }
+
+    if (rwBody) rwBody.classList.toggle("is-clean", clean);
+    if (cleanEmpty) cleanEmpty.classList.toggle("is-hidden", !clean);
+    if (diffPane) diffPane.classList.toggle("is-hidden", hideStrip);
+    if (annStrip) annStrip.classList.toggle("is-hidden", hideStrip);
+    if (stripTitle) stripTitle.classList.toggle("is-hidden", clean && annCount === 0);
+    if (annList) annList.classList.toggle("is-hidden", clean && annCount === 0);
+  }
+
   function syncReviewAnnotationsUi(items) {
     const list = Array.isArray(items) ? items : state.annotations || [];
     state.annotations = list;
@@ -573,11 +643,16 @@
     if (feedBtn) {
       feedBtn.textContent = `将 ${count} 条评审意见回喂 Agent 修复`;
       feedBtn.disabled = count === 0;
+      feedBtn.classList.toggle("is-hidden", count === 0);
     }
     const clearBtn = $("btn-rw-clear-annotations");
-    if (clearBtn) clearBtn.disabled = count === 0;
+    if (clearBtn) {
+      clearBtn.disabled = count === 0;
+      clearBtn.classList.toggle("is-hidden", count === 0);
+    }
 
     renderReviewAnnotationsSummary(list);
+    syncReviewCleanLayout();
 
     const dlg = $("review-workbench-dialog");
     if (dlg && dlg.open) {
@@ -673,7 +748,12 @@
     const data = state.reviewDiffData;
     const files = data && Array.isArray(data.files) ? data.files : [];
     if (!files.length) {
-      tree.appendChild(el("div", { className: "empty-hint", text: "工作区暂无未提交变更。" }));
+      tree.appendChild(
+        el("div", {
+          className: "empty-hint",
+          text: data && data.isGit === false ? "当前目录不是 Git 仓库。" : "工作区暂无未提交变更。",
+        })
+      );
       return;
     }
 
@@ -718,7 +798,12 @@
     const data = state.reviewDiffData;
     const files = data && Array.isArray(data.files) ? data.files : [];
     if (!files.length) {
-      viewport.appendChild(el("div", { className: "empty-hint", text: "工作区干净，暂无差异可评审。" }));
+      viewport.appendChild(
+        el("div", {
+          className: "empty-hint",
+          text: data && data.isGit === false ? "当前目录不是 Git 仓库，无法查看差异。" : "工作区干净，暂无差异可评审。",
+        })
+      );
       return;
     }
     let selected = files.find((f) => f.path === state.reviewSelectedFile);
@@ -790,6 +875,21 @@
     try {
       const res = await API.getWorkspaceDiff();
       if (reqSeq !== reviewReqSeq) return;
+      const isGit = !(res && res.is_git === false);
+      if (!isGit) {
+        state.reviewDiffData = buildNonGitReviewData();
+        state.reviewSelectedFile = null;
+        state.reviewInlineEditor = null;
+        if (typeof UI.updateChatTaskSummaryBar === "function") {
+          UI.updateChatTaskSummaryBar();
+        }
+        applyNonGitUiState(commitBtn, prBtn, metaNode);
+        syncDiffModeButtons();
+        syncReviewCleanLayout();
+        renderReviewFileTree();
+        renderReviewDiffViewport();
+        return;
+      }
       const rawDiff = (res && (res.diff_text || res.unified_diff || res.diff)) || "";
       const changedFiles = (res && Array.isArray(res.changed_files) && res.changed_files) || [];
       const coreFiles =
@@ -808,12 +908,16 @@
           ? res.summary.deletions
           : files.reduce((acc, f) => acc + f.deletions, 0);
       state.reviewDiffData = {
+        isGit: true,
         branch: (res && res.branch) || "HEAD",
         headSha: (res && res.head_sha) || "",
         clean: Boolean(res && res.clean),
         files,
         rawDiff,
       };
+      if (typeof UI.updateChatTaskSummaryBar === "function") {
+        UI.updateChatTaskSummaryBar();
+      }
       if (!state.reviewSelectedFile || !files.some((f) => f.path === state.reviewSelectedFile)) {
         state.reviewSelectedFile = files.length ? files[0].path : null;
       }
@@ -830,13 +934,31 @@
         metaNode.textContent = `${state.reviewDiffData.branch}${state.reviewDiffData.headSha ? ` @ ${state.reviewDiffData.headSha}` : ""} · ${files.length} 文件 · +${totalAdd} / -${totalDel}`;
       }
       syncDiffModeButtons();
+      syncReviewCleanLayout();
       renderReviewFileTree();
       renderReviewDiffViewport();
     } catch (err) {
       if (reqSeq !== reviewReqSeq) return;
+      if (isNotGitError(err)) {
+        state.reviewDiffData = buildNonGitReviewData();
+        state.reviewSelectedFile = null;
+        state.reviewInlineEditor = null;
+        if (typeof UI.updateChatTaskSummaryBar === "function") {
+          UI.updateChatTaskSummaryBar();
+        }
+        applyNonGitUiState(commitBtn, prBtn, metaNode);
+        syncDiffModeButtons();
+        syncReviewCleanLayout();
+        renderReviewFileTree();
+        renderReviewDiffViewport();
+        return;
+      }
       state.reviewDiffData = null;
       state.reviewSelectedFile = null;
       state.reviewInlineEditor = null;
+      if (typeof UI.updateChatTaskSummaryBar === "function") {
+        UI.updateChatTaskSummaryBar();
+      }
       if (commitBtn) {
         commitBtn.disabled = true;
         commitBtn.title = "工作区 Diff 读取失败";
@@ -845,6 +967,7 @@
         prBtn.disabled = true;
         prBtn.title = "工作区 Diff 读取失败";
       }
+      syncReviewCleanLayout();
       renderReviewFileTree();
       renderReviewDiffViewport();
       if (metaNode) metaNode.textContent = `读取失败: ${err.message}`;
@@ -864,6 +987,10 @@
     if (!dlg || typeof dlg.showModal !== "function") return;
     if (!state.reviewDiffData) {
       showToast("工作区 Diff 尚未加载或读取失败，请刷新后重试", true);
+      return;
+    }
+    if (state.reviewDiffData.isGit === false) {
+      showToast("当前目录不是 Git 仓库，无法执行提交或生成 PR 草稿", true);
       return;
     }
     const normalizedKind = kind === "pr_draft" ? "pr_draft" : "commit";
@@ -933,6 +1060,8 @@
 
     const refreshBtn = $("btn-rw-refresh");
     if (refreshBtn) refreshBtn.addEventListener("click", refreshReviewWorkbench);
+    const emptyRefreshBtn = $("btn-rw-empty-refresh");
+    if (emptyRefreshBtn) emptyRefreshBtn.addEventListener("click", refreshReviewWorkbench);
 
     document.querySelectorAll("[data-diff-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1022,6 +1151,7 @@
             }
             if (opId === deliveryOpSeq && $("rw-commit-message")) $("rw-commit-message").value = "";
             if (opId === deliveryOpSeq && confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
+            syncReviewCleanLayout();
             showToast("已完成本地提交（未 push）");
             await refreshReviewWorkbench();
           } else {
@@ -1037,6 +1167,7 @@
               outBox.classList.remove("is-hidden");
             }
             if (opId === deliveryOpSeq && confirmDlg && confirmDlg.open) confirmDlg.close("confirmed");
+            syncReviewCleanLayout();
             showToast("已生成 PR 草稿");
           }
         } catch (err) {

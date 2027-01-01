@@ -1293,11 +1293,11 @@
       const ov = await API.getEngineOverview();
       if (typeof isStale === "function" && isStale()) return 0;
       container.replaceChildren();
-      if (!ov || !ov.available) {
+      if (!ov || !ov.available || !ov.status) {
         container.appendChild(
           el("div", {
             className: "empty-hint",
-            text: "子智能体与 Mission 编排强制依赖 Axon 算力池 (:4771)，已禁用本地回退；请启动 :4771 后再派发。",
+            text: "未连接算力池（:4771）；单机对话与本地工具可用，启动 :4771 后自动同步全池子智能体与异步任务。",
           })
         );
         return 0;
@@ -1327,12 +1327,14 @@
       }
       for (const m of activeMissions) {
         const needsAction = m.state === "needs_action" || Boolean(m.needs_action_reason);
+        const ownerSid = m && m.session_id ? String(m.session_id).trim() : "";
+        const scopeTag = ownerSid && ownerSid === state.activeSessionId ? "本会话" : "全池";
         container.appendChild(
           el("article", { className: `companion-card${needsAction ? " is-waiting" : ""}` }, [
             el("div", { className: "companion-card-head" }, [
               el("span", {
                 className: "companion-card-title mono truncate",
-                text: `mission:${m.mission_id || "unknown"}`,
+                text: `[${scopeTag}] mission:${m.mission_id || "unknown"}`,
               }),
               el("span", {
                 className: `badge ${needsAction ? "badge-amber" : "badge-cyan"}`,
@@ -1346,10 +1348,15 @@
         );
       }
       for (const w of needsHumanWorkers) {
+        const ownerSid = w && w.session_id ? String(w.session_id).trim() : "";
+        const scopeTag = ownerSid && ownerSid === state.activeSessionId ? "本会话" : "全池";
         container.appendChild(
           el("article", { className: "companion-card is-waiting" }, [
             el("div", { className: "companion-card-head" }, [
-              el("span", { className: "companion-card-title mono truncate", text: w.worker_id || w.id || "worker" }),
+              el("span", {
+                className: "companion-card-title mono truncate",
+                text: `[${scopeTag}] ${w.worker_id || w.id || "worker"}`,
+              }),
               el("span", { className: "badge badge-amber", text: "待人工" }),
             ]),
             w.reason ? el("div", { className: "companion-card-desc", text: String(w.reason) }) : null,
@@ -1359,10 +1366,12 @@
       for (const j of activeJobs.slice(0, 8)) {
         const id = j.jobId || j.job_id || j.id || "job";
         const st = String(j.status || j.state || "running");
+        const ownerSid = j && (j.session_id || j.sessionId) ? String(j.session_id || j.sessionId).trim() : "";
+        const scopeTag = ownerSid && ownerSid === state.activeSessionId ? "本会话" : "全池";
         container.appendChild(
           el("article", { className: "companion-card" }, [
             el("div", { className: "companion-card-head" }, [
-              el("span", { className: "companion-card-title mono truncate", text: id }),
+              el("span", { className: "companion-card-title mono truncate", text: `[${scopeTag}] ${id}` }),
               el("span", { className: "badge badge-cyan", text: st }),
             ]),
           ])
@@ -1515,11 +1524,25 @@
     const moreGrid = $("companion-launcher-more-grid");
     const moreLabel = $("companion-launcher-more-label");
     if (moreToggleBtn && moreGrid) {
+      const LAUNCHER_MORE_STORAGE_KEY = "soma.companionLauncherMoreExpanded";
+      const applyLauncherMoreExpanded = (expanded) => {
+        const flag = Boolean(expanded);
+        moreGrid.classList.toggle("is-hidden", !flag);
+        moreGrid.hidden = !flag;
+        moreToggleBtn.setAttribute("aria-expanded", String(flag));
+        if (moreLabel) moreLabel.textContent = flag ? "收起更多" : "更多";
+      };
+      let savedMoreExpanded = false;
+      try {
+        savedMoreExpanded = localStorage.getItem(LAUNCHER_MORE_STORAGE_KEY) === "true";
+      } catch {}
+      applyLauncherMoreExpanded(savedMoreExpanded);
       moreToggleBtn.addEventListener("click", () => {
-        const expanded = moreGrid.classList.contains("is-hidden");
-        moreGrid.classList.toggle("is-hidden", !expanded);
-        moreToggleBtn.setAttribute("aria-expanded", String(expanded));
-        if (moreLabel) moreLabel.textContent = expanded ? "收起更多" : "更多";
+        const nextExpanded = moreGrid.classList.contains("is-hidden");
+        applyLauncherMoreExpanded(nextExpanded);
+        try {
+          localStorage.setItem(LAUNCHER_MORE_STORAGE_KEY, String(nextExpanded));
+        } catch {}
       });
     }
 
@@ -1679,22 +1702,36 @@
     const roleEl = $("companion-live-role");
     if (!wrap || !btn) return;
 
-    const pendingCount = state.pendingApprovals ? state.pendingApprovals.size : 0;
-    const workers = snapshot && Array.isArray(snapshot.workers) ? snapshot.workers : [];
-    const runningCount =
-      snapshot && typeof snapshot.runningCount === "number"
+    const activeSid = String(state.activeSessionId || "").trim();
+    const pendingCount = state.pendingApprovals
+      ? Array.from(state.pendingApprovals.values()).filter(
+          (a) => !a || !a.session_id || String(a.session_id).trim() === activeSid
+        ).length
+      : 0;
+    const poolValid =
+      Boolean(snapshot && typeof snapshot === "object" && snapshot.valid !== false) &&
+      state.engineAvailable !== false;
+    const workers = poolValid && Array.isArray(snapshot.workers) ? snapshot.workers : [];
+    const runningCount = poolValid
+      ? typeof snapshot.runningCount === "number"
         ? snapshot.runningCount
-        : workers.filter((w) => w.state === "running").length;
-    const completedCount =
-      snapshot && typeof snapshot.completedCount === "number"
+        : workers.filter((w) => w && w.state === "running").length
+      : 0;
+    const completedCount = poolValid
+      ? typeof snapshot.completedCount === "number"
         ? snapshot.completedCount
-        : workers.filter((w) => w.state === "completed").length;
-    const needsHuman =
-      snapshot && typeof snapshot.needsHumanCount === "number"
+        : workers.filter((w) => w && w.state === "completed").length
+      : 0;
+    const needsHuman = poolValid
+      ? typeof snapshot.needsHumanCount === "number"
         ? snapshot.needsHumanCount
-        : workers.filter((w) => w.state === "needs_human").length;
+        : workers.filter((w) => w && w.state === "needs_human").length
+      : 0;
 
     const totalActive = runningCount + pendingCount + needsHuman;
+    if (typeof UI.updateChatTaskSummaryBar === "function") {
+      UI.updateChatTaskSummaryBar(poolValid ? snapshot : null);
+    }
     if (totalActive <= 0 && !state.turnRunning) {
       wrap.classList.add("is-hidden");
       return;
@@ -1704,27 +1741,32 @@
     btn.classList.toggle("is-warn", pendingCount > 0 || needsHuman > 0);
     btn.classList.toggle("is-ok", totalActive === 0 && !state.turnRunning);
 
-    if (pendingCount > 0 || needsHuman > 0) {
-      const waitTotal = pendingCount + needsHuman;
+    if (pendingCount > 0) {
       btn.dataset.targetTab = "waiting";
-      if (titleEl) titleEl.textContent = "等待你确认";
-      if (badgeEl) badgeEl.textContent = String(waitTotal);
-      if (roleEl) roleEl.textContent = `${waitTotal} 项待处理`;
+      if (titleEl) titleEl.textContent = "等待你确认（当前会话）";
+      if (badgeEl) badgeEl.textContent = String(pendingCount);
+      if (roleEl) roleEl.textContent = `${pendingCount} 项待审批`;
       if (fillEl) fillEl.style.width = "100%";
+    } else if (needsHuman > 0) {
+      btn.dataset.targetTab = "waiting";
+      if (titleEl) titleEl.textContent = "全池等待人工确认";
+      if (badgeEl) badgeEl.textContent = String(needsHuman);
+      if (roleEl) roleEl.textContent = `全池 ${needsHuman} 项待处理`;
+      if (fillEl) fillEl.style.width = "100%";
+    } else if (state.turnRunning) {
+      btn.dataset.targetTab = "waiting";
+      if (titleEl) titleEl.textContent = "当前会话执行中";
+      if (badgeEl) badgeEl.textContent = "…";
+      if (roleEl) roleEl.textContent = "本地回合正在生成回复";
+      if (fillEl) fillEl.style.width = "65%";
     } else if (runningCount > 0) {
       const denom = Math.max(1, workers.length || runningCount);
       const pct = Math.max(12, Math.round((completedCount / denom) * 100));
       btn.dataset.targetTab = "subagents";
-      if (titleEl) titleEl.textContent = "并行协作中";
+      if (titleEl) titleEl.textContent = "全池并行协作中";
       if (badgeEl) badgeEl.textContent = `${pct}%`;
-      if (roleEl) roleEl.textContent = `${runningCount} 个运行中`;
+      if (roleEl) roleEl.textContent = `全池 ${runningCount} 个运行中`;
       if (fillEl) fillEl.style.width = `${pct}%`;
-    } else {
-      btn.dataset.targetTab = "waiting";
-      if (titleEl) titleEl.textContent = "主对话执行中";
-      if (badgeEl) badgeEl.textContent = "…";
-      if (roleEl) roleEl.textContent = "正在生成回复";
-      if (fillEl) fillEl.style.width = "65%";
     }
   }
 

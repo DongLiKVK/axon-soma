@@ -1,0 +1,464 @@
+/* Synoe B2 Shallow Brand V2 Tokens, Session Badge, Danger E-Stop, Compact Empty & Motion Guards */
+/* Strictly uses light-dark() / CSS custom properties; zero media color-scheme queries, zero external URLs. */
+
+::selection {
+  background: var(--synoe-selection, light-dark(#F3E3E8, #36262D));
+  color: var(--ink);
+}
+
+/* Fixed-size B2 Session Brand Badge (stage topbar, zero layout shift) */
+html[data-mode="studio"] .synoe-session-brand-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 2px 9px 2px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1;
+  flex-shrink: 0;
+  min-width: 118px;
+  max-width: 290px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  overflow: hidden;
+  transition:
+    background 180ms var(--ease-out-expo),
+    border-color 180ms var(--ease-out-expo),
+    color 180ms var(--ease-out-expo);
+}
+
+.synoe-session-brand-badge[data-size="small"] {
+  height: 26px;
+  padding: 2px 8px 2px 4px;
+  gap: 6px;
+  min-width: 108px;
+}
+
+.synoe-badge-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  overflow: visible;
+}
+
+.synoe-session-brand-badge[data-size="small"] .synoe-badge-icon-slot {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+}
+
+.synoe-motion-svg {
+  display: block;
+  width: 28px;
+  height: 28px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.synoe-session-brand-badge[data-size="small"] .synoe-motion-svg {
+  width: 20px;
+  height: 20px;
+}
+
+.synoe-motion-svg .synoe-rotate-layer {
+  will-change: transform;
+}
+
+.synoe-badge-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.synoe-badge-tier {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.synoe-badge-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+  flex: 0 0 auto;
+}
+
+.synoe-badge-bar {
+  width: 3px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  opacity: 0.45;
+  transition: background 180ms ease, opacity 180ms ease;
+}
+
+.synoe-badge-bar:nth-child(1) { height: 5px; }
+.synoe-badge-bar:nth-child(2) { height: 8px; }
+.synoe-badge-bar:nth-child(3) { height: 11px; }
+
+.synoe-badge-bar.is-on {
+  opacity: 1;
+}
+
+.synoe-badge-sep {
+  color: var(--ink-dim);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.synoe-badge-status {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+/* Tier 1: Light Load (潮汐青) */
+html[data-mode="studio"] .synoe-session-brand-badge[data-tier="light"] {
+  border-color: color-mix(in srgb, var(--tier-light-color) 42%, var(--border));
+  background: color-mix(in srgb, var(--tier-light-color) 9%, var(--bg-surface));
+}
+.synoe-session-brand-badge[data-tier="light"] .synoe-badge-tier {
+  color: var(--tier-light-color);
+}
+.synoe-session-brand-badge[data-tier="light"] .synoe-badge-bar.is-on {
+  background: var(--tier-light-color);
+}
+
+/* Tier 2: Balanced (暮蓝) */
+html[data-mode="studio"] .synoe-session-brand-badge[data-tier="balanced"] {
+  border-color: color-mix(in srgb, var(--tier-balanced-color) 44%, var(--border));
+  background: color-mix(in srgb, var(--tier-balanced-color) 9%, var(--bg-surface));
+}
+.synoe-session-brand-badge[data-tier="balanced"] .synoe-badge-tier {
+  color: var(--tier-balanced-color);
+}
+.synoe-session-brand-badge[data-tier="balanced"] .synoe-badge-bar.is-on {
+  background: var(--tier-balanced-color);
+}
+
+/* Tier 3: Full Speed (02 黑曜紫 - fixed obsidian badge across BOTH light & dark themes) */
+html[data-mode="studio"] .synoe-session-brand-badge[data-tier="full"] {
+  background: #150923;
+  border-color: rgba(181, 104, 255, 0.56);
+  color: #D19BFF;
+}
+.synoe-session-brand-badge[data-tier="full"] .synoe-badge-tier {
+  color: #D19BFF;
+}
+.synoe-session-brand-badge[data-tier="full"] .synoe-badge-bar {
+  background: rgba(181, 104, 255, 0.28);
+  opacity: 0.7;
+}
+.synoe-session-brand-badge[data-tier="full"] .synoe-badge-bar.is-on {
+  background: #B568FF;
+  opacity: 1;
+}
+.synoe-session-brand-badge[data-tier="full"] .synoe-badge-sep {
+  color: rgba(209, 155, 255, 0.52);
+}
+.synoe-session-brand-badge[data-tier="full"] .synoe-badge-status {
+  color: rgba(209, 155, 255, 0.88);
+}
+
+/* Unknown / Disconnected: standard Berry Red mark, neutral status */
+html[data-mode="studio"] .synoe-session-brand-badge[data-tier="unknown"] {
+  border-color: var(--border);
+  background: var(--bg-surface);
+}
+.synoe-session-brand-badge[data-tier="unknown"] .synoe-badge-tier {
+  color: var(--accent-text);
+}
+
+/* Danger E-Stop Button (strictly distinct from Berry Red brand --accent) */
+.btn-danger-estop,
+html[data-mode="studio"] .btn-danger-estop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-color: color-mix(in srgb, var(--err) 55%, transparent);
+  background: var(--err);
+  color: #ffffff;
+  font-weight: 600;
+}
+.btn-danger-estop:hover:not(:disabled),
+html[data-mode="studio"] .btn-danger-estop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 88%, #000000);
+  border-color: var(--err);
+  color: #ffffff;
+}
+.btn-danger-estop:focus-visible {
+  outline: 2px solid var(--err);
+  outline-offset: 2px;
+}
+.btn-danger-estop:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.btn-danger-estop svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+#v022-estop-scope-note {
+  font-size: 11.5px;
+  color: var(--err);
+  line-height: 1.4;
+}
+
+#inspector-dispatch-form button[type="submit"]:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Compact 1-line empty/offline strips for Swarm & Race cards */
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty,
+html[data-mode="studio"] #race-review-card.is-compact-empty,
+html[data-mode="studio"] #race-panel-card.is-compact-empty {
+  padding: 6px 12px;
+  min-height: 36px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-collapse-body,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-foot-grid,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-swimlane-wrap,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-prog-wrap,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-prog-track,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty #swarm-prog-pct,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty #swarm-needs-human-count,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty #swarm-stopped-count {
+  display: none;
+}
+html[data-mode="studio"] #swarm-projection-card[data-swarm-state="empty"] .swarm-collapse-hint,
+html[data-mode="studio"] #swarm-projection-card[data-swarm-state="missing"] .swarm-collapse-hint,
+html[data-mode="studio"] #swarm-projection-card[data-swarm-state="offline"] .swarm-collapse-hint,
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty #swarm-collapse-hint {
+  display: none;
+}
+.swarm-empty-inline-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html[data-mode="studio"] #swarm-projection-card.is-compact-empty .swarm-capsule-head {
+  padding: 2px 0;
+  min-height: 24px;
+}
+html[data-mode="studio"] #race-review-card.is-compact-empty .compact-details:not([open]) .compact-details-body,
+html[data-mode="studio"] #race-panel-card.is-compact-empty .compact-details:not([open]) .compact-details-body {
+  display: none;
+}
+html[data-mode="studio"] #race-review-card.is-compact-empty .compact-details-summary,
+html[data-mode="studio"] #race-panel-card.is-compact-empty .compact-details-summary {
+  min-height: 24px;
+}
+
+/* Pool v0.22 panel stacks cleanly to 1 column at narrow widths (incl. 848x600) */
+@media (max-width: 960px) {
+  html[data-mode="studio"] #pool-v022-panel-root {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+/* Sysmetrics anomaly status tag & dimming WITHOUT changing collapsed 80px height */
+html[data-mode="studio"] .sysmetrics-status-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+}
+html[data-mode="studio"] .sysmetrics-status-tag.is-hidden {
+  display: none;
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="error"] .sysmetrics-status-tag {
+  color: var(--err);
+  background: var(--err-soft);
+  border-color: color-mix(in srgb, var(--err) 36%, transparent);
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="recovered"] .sysmetrics-status-tag {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="stale"] .sysmetrics-rows,
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="error"] .sysmetrics-rows {
+  opacity: 0.56;
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="stale"] .sysmetrics-dot {
+  background: var(--warn);
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="error"] .sysmetrics-dot {
+  background: var(--err);
+}
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="stale"] .sysmetrics-bar-fill,
+html[data-mode="studio"] #sysmetrics-card[data-metrics-state="error"] .sysmetrics-bar-fill {
+  background: var(--ink-dim);
+}
+/* Guarantee head height stays fixed even when status tag is visible */
+html[data-mode="studio"] #sysmetrics-card .sysmetrics-head {
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
+  overflow: hidden;
+}
+html[data-mode="studio"] #sysmetrics-card .sysmetrics-head-left {
+  gap: 5px;
+  overflow: hidden;
+}
+
+/* Narrow composer readability: model label never collapses to 0px at 848x600 / 960x613 */
+html[data-mode="studio"] #btn-composer-model {
+  min-width: 84px;
+  flex-shrink: 0;
+}
+html[data-mode="studio"] #btn-composer-model #composer-model-label {
+  display: inline-block;
+  min-width: 44px;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 980px) {
+  html[data-mode="studio"] .stage-topbar .synoe-session-brand-badge {
+    min-width: 0;
+    max-width: 230px;
+    gap: 5px;
+    padding: 2px 7px 2px 4px;
+  }
+  html[data-mode="studio"] .stage-topbar .synoe-badge-tier {
+    font-size: 11px;
+  }
+  html[data-mode="studio"] .stage-topbar .synoe-badge-sep {
+    display: inline;
+  }
+  html[data-mode="studio"] .stage-topbar .synoe-badge-status {
+    display: inline;
+    font-size: 10.5px;
+    max-width: 76px;
+  }
+  html[data-mode="studio"] #btn-composer-model {
+    min-width: 80px;
+    max-width: 148px;
+  }
+  html[data-mode="studio"] #btn-composer-model #composer-model-label {
+    min-width: 48px;
+    max-width: 112px;
+  }
+}
+@container stage (max-width: 580px) {
+  html[data-mode="studio"] #btn-composer-model {
+    min-width: 78px;
+    flex-shrink: 0;
+  }
+  html[data-mode="studio"] #btn-composer-model #composer-model-label {
+    min-width: 46px;
+    max-width: 108px;
+  }
+}
+
+/* Settings popover reduce-motion row hint alignment */
+#btn-toggle-reduce-motion {
+  justify-content: space-between;
+}
+#btn-toggle-reduce-motion .popover-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-left: auto;
+}
+
+/* Keep left-rail section heading single-line & 2-col nav legible at narrow widths (incl. 848x600) */
+html[data-mode="studio"] .rail-sessions .section-head h2 {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+@media (max-width: 960px) {
+  html[data-mode="studio"] .rail-sessions .section-head {
+    padding: 4px 2px 6px 4px;
+    gap: 4px;
+    min-width: 0;
+  }
+  html[data-mode="studio"] .rail-sessions .rail-ws-actions {
+    gap: 1px;
+  }
+  html[data-mode="studio"] .rail-sessions .rail-ws-actions .icon-btn-xs {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+  }
+  html[data-mode="studio"] nav.rail-nav {
+    padding-inline: 2px;
+    gap: 3px;
+  }
+  html[data-mode="studio"] nav.rail-nav .rail-nav-item {
+    padding: 0 5px;
+    gap: 4px;
+  }
+  html[data-mode="studio"] nav.rail-nav .rail-nav-item svg {
+    width: 15px;
+    height: 15px;
+  }
+}
+
+/* Pending two-state session switch cue (does not steal .is-active) */
+html[data-mode="studio"] .session-item.is-pending-switch {
+  border: 1px dashed var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  color: var(--ink);
+  opacity: 0.88;
+}
+html[data-mode="studio"] .session-item.is-pending-switch .session-live-dot {
+  background: var(--accent);
+}
+
+/* Reduced motion guards: both user toggle and system preference */
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after,
+html[data-reduce-motion="true"] ::view-transition-group(*),
+html[data-reduce-motion="true"] ::view-transition-old(*),
+html[data-reduce-motion="true"] ::view-transition-new(*) {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .synoe-session-brand-badge,
+  .synoe-badge-bar,
+  .synoe-motion-svg *,
+  .btn-danger-estop,
+  .sysmetrics-status-tag {
+    animation: none !important;
+    transition: none !important;
+  }
+}

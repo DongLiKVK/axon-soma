@@ -55,7 +55,34 @@
     return { text: "MCP 已停用", cls: "badge-subtle" };
   }
 
+  function syncExtImportToggleUi() {
+    const details = $("ext-import-details");
+    const btn = $("ext-import-toggle-btn");
+    if (!details || !btn) return;
+    const isOpen = Boolean(details.open);
+    btn.setAttribute("aria-expanded", String(isOpen));
+    btn.textContent = isOpen ? "收起清单编辑器" : "展开清单编辑器";
+  }
+
+  function bindExtensionImportToggle() {
+    const details = $("ext-import-details");
+    const btn = $("ext-import-toggle-btn");
+    if (!details || !btn || btn.dataset.bound === "1") return;
+    btn.dataset.bound = "1";
+    syncExtImportToggleUi();
+    btn.addEventListener("click", () => {
+      details.open = !details.open;
+      syncExtImportToggleUi();
+      if (details.open) {
+        const input = $("ext-manifest-input");
+        if (input && typeof input.focus === "function") input.focus();
+      }
+    });
+    details.addEventListener("toggle", syncExtImportToggleUi);
+  }
+
   async function refreshExtensions() {
+    bindExtensionImportToggle();
     const list = $("extensions-list");
     if (!list) return;
     const seq = ++extReqSeq;
@@ -94,7 +121,7 @@
         list.appendChild(
           el("div", {
             className: "empty-hint",
-            text: "尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。",
+            text: "尚未安装扩展。",
           })
         );
         return;
@@ -114,7 +141,10 @@
 
         const cardChildren = [
           el("div", { className: "card-head-inline" }, [
-            el("span", { className: "ext-title", text: `${ext.name} (${ext.version})` }),
+            el("div", { className: "ext-title-group", style: "display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;" }, [
+              el("span", { className: "ext-title truncate", text: String(ext.name || ext.id || "未命名扩展") }),
+              el("span", { className: "badge badge-subtle mono", text: `v${ext.version || "?"}` }),
+            ]),
             el("div", { className: "ext-badges" }, badgeNodes),
           ]),
         ];
@@ -211,8 +241,43 @@
           type: "button",
           className: "btn btn-ghost btn-xs",
           text: "移除",
+          style: "color:var(--err);",
         });
-        removeBtn.addEventListener("click", async () => {
+        const confirmRemoveBtn = el("button", {
+          type: "button",
+          className: "btn btn-secondary btn-xs is-hidden",
+          text: "确认移除",
+          style: "color:var(--err);border-color:var(--err);",
+          "aria-label": `确认移除扩展 ${ext.name || ext.id}`,
+        });
+        const cancelRemoveBtn = el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-xs is-hidden",
+          text: "取消",
+        });
+
+        const setRemoveConfirmOpen = (open) => {
+          removeBtn.classList.toggle("is-hidden", open);
+          confirmRemoveBtn.classList.toggle("is-hidden", !open);
+          cancelRemoveBtn.classList.toggle("is-hidden", !open);
+          if (open && typeof cancelRemoveBtn.focus === "function") {
+            cancelRemoveBtn.focus({ preventScroll: true });
+          }
+        };
+
+        removeBtn.addEventListener("click", () => {
+          setRemoveConfirmOpen(true);
+        });
+        cancelRemoveBtn.addEventListener("click", () => {
+          setRemoveConfirmOpen(false);
+          if (typeof removeBtn.focus === "function") {
+            removeBtn.focus({ preventScroll: true });
+          }
+        });
+        confirmRemoveBtn.addEventListener("click", async () => {
+          if (confirmRemoveBtn.disabled) return;
+          confirmRemoveBtn.disabled = true;
+          cancelRemoveBtn.disabled = true;
           try {
             await API.removeExtension(ext.id);
             await refreshExtensions();
@@ -220,9 +285,16 @@
             showToast(`已移除扩展 ${ext.id}`);
           } catch (err) {
             showToast(err.message, true);
+            if (confirmRemoveBtn.isConnected) {
+              confirmRemoveBtn.disabled = false;
+              cancelRemoveBtn.disabled = false;
+              setRemoveConfirmOpen(false);
+            }
           }
         });
         actions.appendChild(removeBtn);
+        actions.appendChild(confirmRemoveBtn);
+        actions.appendChild(cancelRemoveBtn);
         cardChildren.push(actions);
 
         list.appendChild(
@@ -235,8 +307,19 @@
       }
     } catch (err) {
       if (seq !== extReqSeq) return;
+      const retryBtn = el("button", {
+        type: "button",
+        className: "btn btn-secondary btn-xs",
+        text: "重试",
+      });
+      retryBtn.addEventListener("click", () => {
+        void refreshExtensions();
+      });
       list.replaceChildren(
-        el("div", { className: "empty-hint", text: `加载扩展失败: ${err.message}` })
+        el("div", { className: "empty-hint", style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" }, [
+          el("span", { text: `加载扩展失败: ${err.message}` }),
+          retryBtn,
+        ])
       );
     }
   }
@@ -279,6 +362,8 @@
     $("tool-arg-content").classList.toggle("is-hidden", name !== "write_file");
   }
 
+
+  bindExtensionImportToggle();
 
   Object.assign(UI, {
     refreshToolsOverview,

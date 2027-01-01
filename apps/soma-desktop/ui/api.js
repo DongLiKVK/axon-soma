@@ -71,7 +71,12 @@
     return cleaned || `请求失败 (HTTP ${status})`;
   }
 
-  async function requestJson(method, path, body) {
+  const requestTimeouts = {
+    submitMs: 0,
+    cancelMs: 10000,
+  };
+
+  async function requestJson(method, path, body, reqOpts) {
     const opts = {
       method,
       credentials: "same-origin",
@@ -84,19 +89,74 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    const rawTimeout = reqOpts && reqOpts.timeoutMs !== undefined ? Number(reqOpts.timeoutMs) : 0;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : 0;
+    let timer = null;
+    let timedOut = false;
+    const controller =
+      timeoutMs > 0 && typeof AbortController === "function" ? new AbortController() : null;
+    if (controller) {
+      opts.signal = controller.signal;
+    }
     let res;
+    let text;
     try {
-      res = await fetch(path, opts);
+      if (controller) {
+        let onTimeoutReject = null;
+        const timeoutPromise = new Promise((_, reject) => {
+          onTimeoutReject = reject;
+        });
+        timer = setTimeout(() => {
+          timedOut = true;
+          try {
+            controller.abort();
+          } catch {
+            // Ignore abort errors on already-settled fetches.
+          }
+          const timeoutErr = new Error(`请求超时 (${timeoutMs}ms)：${method} ${path}`);
+          timeoutErr.name = "TimeoutError";
+          timeoutErr.isTimeout = true;
+          timeoutErr.isRealTimerTimeout = true;
+          timeoutErr.timeoutMs = timeoutMs;
+          onTimeoutReject(timeoutErr);
+        }, timeoutMs);
+        const runFetch = async () => {
+          const r = await fetch(path, opts);
+          const t = await r.text();
+          return { r, t };
+        };
+        const fetchPromise = runFetch();
+        fetchPromise.catch(() => {});
+        const out = await Promise.race([fetchPromise, timeoutPromise]);
+        res = out.r;
+        text = out.t;
+      } else {
+        res = await fetch(path, opts);
+        text = await res.text();
+      }
     } catch (err) {
+      if (timedOut && (!err || !err.isRealTimerTimeout)) {
+        const timeoutErr = new Error(`请求超时 (${timeoutMs}ms)：${method} ${path}`);
+        timeoutErr.name = "TimeoutError";
+        timeoutErr.isTimeout = true;
+        timeoutErr.isRealTimerTimeout = true;
+        timeoutErr.timeoutMs = timeoutMs;
+        timeoutErr.cause = err;
+        throw timeoutErr;
+      }
       if (err instanceof TypeError) {
         const rawMsg = err.message || "Failed to fetch";
         throw new Error(
-          `本地 Synoe 桌面服务已断开或未启动，请关闭当前窗口并重新启动 soma-desktop（原始错误：${rawMsg}）`
+          `本地 Soma 桌面服务已断开或未启动，请关闭当前窗口并重新启动 soma-desktop（原始错误：${rawMsg}）`
         );
       }
       throw err;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     }
-    const text = await res.text();
     let data = null;
     if (text) {
       try {
@@ -117,6 +177,7 @@
 
   window.SomaAPI = {
     engineering: (payload)=>requestJson("POST","/desktop/engineering",payload),
+    requestTimeouts,
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
@@ -267,15 +328,36 @@
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/permission-mode`, {
         permission_mode: permissionMode,
       }),
-    submitTurn: (sessionId, payload) => {
+    submitTurn: (sessionId, payload, reqOpts) => {
       const body = payload ? { ...payload } : {};
       if (Array.isArray(body.attachment_ids) && body.attachment_ids.length === 0) {
         delete body.attachment_ids;
       }
-      return requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/turns`, body);
+      const cfgMs =
+        window.SomaAPI && window.SomaAPI.requestTimeouts
+          ? window.SomaAPI.requestTimeouts.submitMs
+          : requestTimeouts.submitMs;
+      const timeoutMs = reqOpts && reqOpts.timeoutMs !== undefined ? reqOpts.timeoutMs : cfgMs;
+      return requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/turns`,
+        body,
+        { timeoutMs }
+      );
     },
-    cancelTurn: (sessionId) =>
-      requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, {}),
+    cancelTurn: (sessionId, reqOpts) => {
+      const cfgMs =
+        window.SomaAPI && window.SomaAPI.requestTimeouts
+          ? window.SomaAPI.requestTimeouts.cancelMs
+          : requestTimeouts.cancelMs;
+      const timeoutMs = reqOpts && reqOpts.timeoutMs !== undefined ? reqOpts.timeoutMs : cfgMs;
+      return requestJson(
+        "POST",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`,
+        {},
+        { timeoutMs }
+      );
+    },
     dispatchToEngine: (sessionId, payload) =>
       requestJson("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/dispatch`, payload),
 

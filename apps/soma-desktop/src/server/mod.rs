@@ -303,11 +303,34 @@ fn is_canonical_request_path(path: &str) -> bool {
     path.starts_with('/') && !path.contains("//")
 }
 
+async fn drain_oversized_body(mut body: Incoming, max_drain_bytes: usize) {
+    use http_body_util::BodyExt;
+
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        while drained < max_drain_bytes {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(chunk) = frame.data_ref() {
+                        drained = drained.saturating_add(chunk.len());
+                    }
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    })
+    .await;
+}
+
 async fn route_desktop_request(
     state: Arc<DesktopState>,
     req: Request<Incoming>,
 ) -> Response<DesktopBody> {
     if let Err(rej) = state.security.validate_request(&req) {
+        if rej.status == StatusCode::PAYLOAD_TOO_LARGE {
+            let max_body = max_body_bytes_for_path(req.uri().path());
+            drain_oversized_body(req.into_body(), max_body.saturating_add(64 * 1024)).await;
+        }
         return security_error_response(rej);
     }
 
@@ -320,6 +343,7 @@ async fn route_desktop_request(
     }
     let max_body = max_body_bytes_for_path(&path);
     if req.body().size_hint().lower() > max_body as u64 {
+        drain_oversized_body(req.into_body(), max_body.saturating_add(64 * 1024)).await;
         return error_response(DesktopError::PayloadTooLarge(format!(
             "request body exceeds limit of {max_body} bytes"
         )));

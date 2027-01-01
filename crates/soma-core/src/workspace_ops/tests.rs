@@ -1,5 +1,6 @@
 use super::git_ops::workspace_git;
 use super::*;
+use crate::SomaError;
 use std::fs;
 
 fn workspace(name: &str) -> LocalWorkspaceOps {
@@ -88,5 +89,43 @@ fn draft_is_local_even_when_confirmed() {
     assert!(!draft.push_executed);
     assert_eq!(draft.base_branch, "main");
     assert!(draft.body_markdown.contains("changed file.rs"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn git_review_diff_non_git_workspace_returns_clean_not_git() {
+    let ops = workspace("non-git");
+    let root = ops.workspace_root();
+    let status = ops.git_review_diff().unwrap();
+    assert!(!status.is_git);
+    assert!(status.clean);
+    assert!(status.branch.is_empty());
+    assert!(status.head_sha.is_empty());
+    assert!(status.changed_files.is_empty());
+    assert!(status.diff_text.is_empty());
+    assert!(status.parsed_files.is_empty());
+    let err_status = ops.exec_git_status().unwrap_err().to_string();
+    assert!(err_status.contains("not a git repository"));
+    let err_diff = ops
+        .exec_git_diff(&serde_json::json!({}))
+        .unwrap_err()
+        .to_string();
+    assert!(err_diff.contains("not a git repository"));
+    let err_commit = ops
+        .git_commit_confirmed(&GitCommitRequest {
+            message: "msg".into(),
+            files: vec![],
+            confirmed: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_commit, SomaError::InvalidRequest(_)));
+    let err_pr = ops
+        .build_pr_draft(&PrDraftRequest {
+            base_branch: None,
+            title: None,
+            confirmed: false,
+        })
+        .unwrap_err();
+    assert!(matches!(err_pr, SomaError::InvalidRequest(_)));
     fs::remove_dir_all(root).unwrap();
 }

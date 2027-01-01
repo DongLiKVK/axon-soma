@@ -204,7 +204,9 @@ async fn serves_embedded_ui_assets() {
     let html_str = String::from_utf8_lossy(&html);
     assert_eq!(st, StatusCode::OK);
     assert!(ct.contains("text/html"));
-    assert!(html_str.contains("Synoe"));
+    assert!(html_str.contains("<title>Soma</title>"));
+    assert!(html_str.contains(r#"class="brand-name">Soma</span>"#));
+    assert!(html_str.contains("问问 Soma"));
     assert!(html_str.contains("data-mode=\"studio\""));
     assert!(!html_str.contains("data-gw-preset=\"axon\""));
     assert!(html_str.contains("btn-open-tui"));
@@ -245,12 +247,19 @@ async fn serves_embedded_ui_assets() {
     assert!(ct.contains("image/svg+xml"));
     assert!(String::from_utf8_lossy(&svg).contains("<svg"));
 
+    let (st, _ct, manifest_bytes) =
+        send_http(addr, Method::GET, "/manifest.webmanifest", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let manifest_str = String::from_utf8_lossy(&manifest_bytes);
+    assert!(manifest_str.contains(r#""name": "Soma""#));
+    assert!(manifest_str.contains(r#""short_name": "Soma""#));
+
     let (st, ct, ico) = send_http(addr, Method::GET, "/favicon.ico", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(ct.contains("image/x-icon"));
     assert!(ico.starts_with(&[0x00, 0x00, 0x01, 0x00]));
     assert!(ico.len() >= 6);
-    assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 9);
+    assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 10);
 
     let (st, ct, png128) = send_http(addr, Method::GET, "/icon-128.png", None).await;
     assert_eq!(st, StatusCode::OK);
@@ -434,7 +443,7 @@ fn write_app_icon_file_writes_embedded_ico() {
     assert_eq!(icon_path, tmp.path().join("axon-soma-app.ico"));
     let written = std::fs::read(&icon_path).expect("read icon");
     assert_eq!(written, crate::assets::app_icon_ico());
-    assert_eq!(u16::from_le_bytes([written[4], written[5]]), 9);
+    assert_eq!(u16::from_le_bytes([written[4], written[5]]), 10);
     assert_eq!(
         crate::windows_icon_watcher_path(tmp.path()),
         tmp.path().join(crate::WINDOWS_ICON_WATCHER_EXE_NAME)

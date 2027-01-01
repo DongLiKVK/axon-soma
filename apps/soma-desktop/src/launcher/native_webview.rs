@@ -27,7 +27,7 @@ pub const NATIVE_WEBVIEW_SHELL_KIND: &str = "native-webview";
 const WINDOW_STATE_FILE: &str = "window-state.json";
 const UI_PREFS_FILE: &str = "desktop-ui-prefs.json";
 const WEBVIEW_DATA_DIR: &str = "webview2-data";
-const WINDOW_TITLE: &str = "Synoe";
+const WINDOW_TITLE: &str = "Soma";
 const MAX_IPC_COMMAND_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,41 +280,21 @@ fn open_external_url(raw_url: &str) {
     }
 }
 
-/// Runs the native `tao` + `wry` desktop window on the calling (main) thread until closed.
-///
-/// Saves geometry to `<data_dir>/window-state.json`, matches initial background color to
-/// `<data_dir>/desktop-ui-prefs.json`, isolates WebView data under `<data_dir>/webview2-data`,
-/// redirects cross-origin `http(s)` popups to the OS browser, and invokes `on_close` once on exit.
-pub fn run_native_webview_window(
-    spec: &AppWindowSpec,
-    data_dir: &Path,
-    on_close: Box<dyn FnOnce()>,
-) -> Result<(), DesktopError> {
-    let base_url = parse_loopback_http_url(&spec.url)?;
-    if !is_native_webview_available() {
-        return Err(DesktopError::Launcher(
-            "native WebView runtime is not available".to_string(),
-        ));
-    }
-
-    let webview_data_dir = data_dir.join(WEBVIEW_DATA_DIR);
-    std::fs::create_dir_all(&webview_data_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
-
-    let mut state = load_window_state(data_dir);
-    let scheme = read_ui_color_scheme(data_dir);
-    let (bg_rgba, tao_theme, wry_theme) = resolve_theme_from_scheme(scheme.as_deref());
-    let icon = load_window_icon(&webview_data_dir);
-    let devtools = cfg!(debug_assertions) || std::env::var("SOMA_DEVTOOLS").is_ok_and(|v| v == "1");
-
-    let mut el_builder = EventLoopBuilder::<NativeWindowEvent>::with_user_event();
-    #[cfg(windows)]
-    {
-        el_builder.with_theme(Some(tao_theme));
-    }
-    let mut event_loop = el_builder.build();
+#[allow(clippy::too_many_arguments)]
+fn build_native_window_and_webview(
+    event_loop: &tao::event_loop::EventLoop<NativeWindowEvent>,
+    web_context: &mut WebContext,
+    url: &str,
+    base_url: Url,
+    state: &WindowState,
+    scheme: Option<&str>,
+    icon: Option<Icon>,
+    custom_titlebar: bool,
+    devtools: bool,
+) -> Result<(tao::window::Window, WebView), DesktopError> {
+    let (bg_rgba, tao_theme, wry_theme) = resolve_theme_from_scheme(scheme);
     let proxy = event_loop.create_proxy();
 
-    let custom_titlebar = should_use_custom_titlebar(cfg!(windows), env_flag_native_frame());
     let mut win_builder = WindowBuilder::new()
         .with_title(WINDOW_TITLE)
         .with_inner_size(LogicalSize::new(
@@ -344,13 +324,12 @@ pub fn run_native_webview_window(
     }
 
     let window = win_builder
-        .build(&event_loop)
+        .build(event_loop)
         .map_err(|err| DesktopError::Launcher(format!("failed to create native window: {err}")))?;
 
     let ipc_base_url = base_url.clone();
-    let mut web_context = WebContext::new(Some(webview_data_dir));
-    let mut wv_builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_url(&spec.url)
+    let mut wv_builder = WebViewBuilder::new_with_web_context(web_context)
+        .with_url(url)
         .with_clipboard(true)
         .with_background_color(bg_rgba)
         .with_devtools(devtools)
@@ -362,9 +341,9 @@ pub fn run_native_webview_window(
                 let _ = proxy.send_event(ev);
             }
         })
-        .with_new_window_req_handler(move |url, _features| {
-            if should_open_externally(&base_url, &url) {
-                open_external_url(&url);
+        .with_new_window_req_handler(move |target_url, _features| {
+            if should_open_externally(&base_url, &target_url) {
+                open_external_url(&target_url);
             }
             NewWindowResponse::Deny
         });
@@ -387,94 +366,167 @@ pub fn run_native_webview_window(
     #[cfg(not(windows))]
     let _ = wry_theme;
 
-    let mut webview = Some(wv_builder.build(&window).map_err(|err| {
+    let webview = wv_builder.build(&window).map_err(|err| {
         DesktopError::Launcher(format!("failed to initialize native webview: {err}"))
-    })?);
+    })?;
+    Ok((window, webview))
+}
 
-    let mut last_maximized = window.is_maximized();
-    let mut on_close = Some(on_close);
-    let data_dir_owned = data_dir.to_path_buf();
-
-    event_loop.run_return(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::Resized(size),
-                ..
-            } => {
-                let maximized = window.is_maximized();
-                state.maximized = maximized;
-                if maximized != last_maximized {
-                    last_maximized = maximized;
-                    if custom_titlebar {
-                        sync_maximized_state(webview.as_ref(), maximized);
-                    }
-                }
-                if !maximized && !window.is_minimized() {
-                    let logical = size.to_logical::<f64>(window.scale_factor());
-                    state.width = (logical.width.round() as u32).clamp(MIN_WIDTH, MAX_WIDTH);
-                    state.height = (logical.height.round() as u32).clamp(MIN_HEIGHT, MAX_HEIGHT);
+#[allow(clippy::too_many_arguments)]
+fn handle_native_loop_event(
+    event: Event<'_, NativeWindowEvent>,
+    control_flow: &mut ControlFlow,
+    window: &tao::window::Window,
+    webview: &mut Option<WebView>,
+    state: &mut WindowState,
+    last_maximized: &mut bool,
+    custom_titlebar: bool,
+    data_dir: &Path,
+    on_close: &mut Option<Box<dyn FnOnce()>>,
+) {
+    *control_flow = ControlFlow::Wait;
+    match event {
+        Event::WindowEvent {
+            event: WindowEvent::Resized(size),
+            ..
+        } => {
+            let maximized = window.is_maximized();
+            state.maximized = maximized;
+            if maximized != *last_maximized {
+                *last_maximized = maximized;
+                if custom_titlebar {
+                    sync_maximized_state(webview.as_ref(), maximized);
                 }
             }
-            Event::WindowEvent {
-                event: WindowEvent::Moved(pos),
-                ..
-            } => {
-                if !window.is_maximized()
-                    && !window.is_minimized()
-                    && pos.x > MIN_VALID_COORD
-                    && pos.y > MIN_VALID_COORD
-                {
-                    state.x = Some(pos.x);
-                    state.y = Some(pos.y);
+            if !maximized && !window.is_minimized() {
+                let logical = size.to_logical::<f64>(window.scale_factor());
+                state.width = (logical.width.round() as u32).clamp(MIN_WIDTH, MAX_WIDTH);
+                state.height = (logical.height.round() as u32).clamp(MIN_HEIGHT, MAX_HEIGHT);
+            }
+        }
+        Event::WindowEvent {
+            event: WindowEvent::Moved(pos),
+            ..
+        } => {
+            if !window.is_maximized()
+                && !window.is_minimized()
+                && pos.x > MIN_VALID_COORD
+                && pos.y > MIN_VALID_COORD
+            {
+                state.x = Some(pos.x);
+                state.y = Some(pos.y);
+            }
+        }
+        Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } => {
+            state.maximized = window.is_maximized();
+            save_window_state(data_dir, state);
+            if let Some(cb) = on_close.take() {
+                cb();
+            }
+            let _ = webview.take();
+            *control_flow = ControlFlow::Exit;
+        }
+        Event::UserEvent(ev) => match ev {
+            NativeWindowEvent::Drag => {
+                let _ = window.drag_window();
+            }
+            NativeWindowEvent::Minimize => {
+                window.set_minimized(true);
+            }
+            NativeWindowEvent::ToggleMaximize => {
+                let next = !window.is_maximized();
+                window.set_maximized(next);
+                *last_maximized = next;
+                if custom_titlebar {
+                    sync_maximized_state(webview.as_ref(), next);
                 }
             }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
+            NativeWindowEvent::Close => {
                 state.maximized = window.is_maximized();
-                save_window_state(&data_dir_owned, &state);
+                save_window_state(data_dir, state);
                 if let Some(cb) = on_close.take() {
                     cb();
                 }
                 let _ = webview.take();
                 *control_flow = ControlFlow::Exit;
             }
-            Event::UserEvent(ev) => match ev {
-                NativeWindowEvent::Drag => {
-                    let _ = window.drag_window();
-                }
-                NativeWindowEvent::Minimize => {
-                    window.set_minimized(true);
-                }
-                NativeWindowEvent::ToggleMaximize => {
-                    let next = !window.is_maximized();
-                    window.set_maximized(next);
-                    last_maximized = next;
-                    if custom_titlebar {
-                        sync_maximized_state(webview.as_ref(), next);
-                    }
-                }
-                NativeWindowEvent::Close => {
-                    state.maximized = window.is_maximized();
-                    save_window_state(&data_dir_owned, &state);
-                    if let Some(cb) = on_close.take() {
-                        cb();
-                    }
-                    let _ = webview.take();
-                    *control_flow = ControlFlow::Exit;
-                }
-                NativeWindowEvent::SetTheme(hint) => {
-                    let theme = match hint {
-                        WindowThemeHint::Light => TaoTheme::Light,
-                        WindowThemeHint::Dark => TaoTheme::Dark,
-                    };
-                    window.set_theme(Some(theme));
-                }
-            },
-            _ => {}
-        }
+            NativeWindowEvent::SetTheme(hint) => {
+                let theme = match hint {
+                    WindowThemeHint::Light => TaoTheme::Light,
+                    WindowThemeHint::Dark => TaoTheme::Dark,
+                };
+                window.set_theme(Some(theme));
+            }
+        },
+        _ => {}
+    }
+}
+
+/// Runs the native `tao` + `wry` desktop window on the calling (main) thread until closed.
+///
+/// Saves geometry to `<data_dir>/window-state.json`, matches initial background color to
+/// `<data_dir>/desktop-ui-prefs.json`, isolates WebView data under `<data_dir>/webview2-data`,
+/// redirects cross-origin `http(s)` popups to the OS browser, and invokes `on_close` once on exit.
+pub fn run_native_webview_window(
+    spec: &AppWindowSpec,
+    data_dir: &Path,
+    on_close: Box<dyn FnOnce()>,
+) -> Result<(), DesktopError> {
+    let base_url = parse_loopback_http_url(&spec.url)?;
+    if !is_native_webview_available() {
+        return Err(DesktopError::Launcher(
+            "native WebView runtime is not available".to_string(),
+        ));
+    }
+
+    let webview_data_dir = data_dir.join(WEBVIEW_DATA_DIR);
+    std::fs::create_dir_all(&webview_data_dir).map_err(|err| DesktopError::Io(err.to_string()))?;
+
+    let mut state = load_window_state(data_dir);
+    let scheme = read_ui_color_scheme(data_dir);
+    let (_, tao_theme, _) = resolve_theme_from_scheme(scheme.as_deref());
+    let icon = load_window_icon(&webview_data_dir);
+    let devtools = cfg!(debug_assertions) || std::env::var("SOMA_DEVTOOLS").is_ok_and(|v| v == "1");
+
+    let mut el_builder = EventLoopBuilder::<NativeWindowEvent>::with_user_event();
+    #[cfg(windows)]
+    {
+        el_builder.with_theme(Some(tao_theme));
+    }
+    let mut event_loop = el_builder.build();
+    let custom_titlebar = should_use_custom_titlebar(cfg!(windows), env_flag_native_frame());
+    let mut web_context = WebContext::new(Some(webview_data_dir));
+    let (window, built_webview) = build_native_window_and_webview(
+        &event_loop,
+        &mut web_context,
+        &spec.url,
+        base_url,
+        &state,
+        scheme.as_deref(),
+        icon,
+        custom_titlebar,
+        devtools,
+    )?;
+    let mut webview = Some(built_webview);
+    let mut last_maximized = window.is_maximized();
+    let mut on_close = Some(on_close);
+    let data_dir_owned = data_dir.to_path_buf();
+
+    event_loop.run_return(move |event, _, control_flow| {
+        handle_native_loop_event(
+            event,
+            control_flow,
+            &window,
+            &mut webview,
+            &mut state,
+            &mut last_maximized,
+            custom_titlebar,
+            &data_dir_owned,
+            &mut on_close,
+        );
     });
 
     Ok(())

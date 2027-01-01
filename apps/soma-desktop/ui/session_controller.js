@@ -8,9 +8,14 @@
 
   async function refreshSessions() {
     const reqSeq = ++sessionListReqSeq;
+    const prevIds = (UI.state.sessions || []).map((x) => x && x.session_id).filter(Boolean);
     const list = await UI.API.listSessions();
     if (reqSeq !== sessionListReqSeq) return;
+    const nextIds = new Set((list || []).map((x) => x && x.session_id).filter(Boolean));
     UI.state.sessions = list;
+    for (const oldId of prevIds) {
+      if (!nextIds.has(oldId) && oldId !== UI.state.activeSessionId) purgeSessionState(oldId);
+    }
     UI.renderSessions();
   }
 
@@ -62,6 +67,16 @@
     return Boolean(draft && String(draft).trim().length > 0);
   }
 
+  function purgeSessionState(sid) {
+    const s = UI.state;
+    if (!sid) return;
+    if (s.deletedSessionIds && typeof s.deletedSessionIds.add === "function") s.deletedSessionIds.add(sid);
+    if (typeof UI.invalidateAttachmentBatches === "function") UI.invalidateAttachmentBatches(sid); else if (typeof UI.bumpAttachmentEpoch === "function") UI.bumpAttachmentEpoch(sid);
+    if (typeof UI.bumpTextAttachmentEpoch === "function") UI.bumpTextAttachmentEpoch(sid);
+    for (const k of ["sessionMeta", "sessionDrafts", "sessionAttachments", "sessionTextAttachments", "queuedMessages", "pendingSteerBySession", "pendingUploadsBySession", "stashedDraftsBySession", "editingQueueItemBySession", "failedSubmissionsBySession", "sessionFailureNotices", "latestSubmitSeqBySession", "geekSessionDrafts", "geekDraftVersionBySession"]) if (s[k] && typeof s[k].delete === "function") s[k].delete(sid);
+    if (s.pendingFirstMessage && s.pendingFirstMessage.sessionId === sid && typeof UI.clearPendingFirstMessageIntent === "function") UI.clearPendingFirstMessageIntent("session_deleted");
+  }
+
   async function discardEmptySessionIfUnused(sessionId) {
     const state = UI.state;
     if (!sessionId || sessionId === state.activeSessionId) return;
@@ -91,48 +106,51 @@
       }
       await UI.API.deleteSession(sessionId);
       state.sessions = state.sessions.filter((s) => s && s.session_id !== sessionId);
-      if (state.sessionMeta && typeof state.sessionMeta.delete === "function") {
-        state.sessionMeta.delete(sessionId);
-      }
+      purgeSessionState(sessionId);
       UI.renderSessions();
     } catch {
       // Ignore if session gained turns, is active, or was already removed.
     }
   }
 
+  function clearPendingSwitchState() {
+    UI.state.pendingSessionId = null;
+    UI.state.switchingSession = false;
+    if (document.documentElement && document.documentElement.dataset) {
+      delete document.documentElement.dataset.pendingSession;
+    }
+  }
+
+  function snapshotSessionUiState(sid) {
+    if (!sid) return;
+    if (typeof UI.saveChatReadingAnchor === "function") UI.saveChatReadingAnchor(sid, { respectSettle: true });
+    if (typeof UI.saveSessionDraft === "function") UI.saveSessionDraft(sid);
+    if (typeof UI.saveSessionAttachments === "function") UI.saveSessionAttachments(sid);
+  }
+
   async function selectSession(sessionId, animate, opts) {
-    const API = UI.API;
-    const state = UI.state;
-    const $ = UI.$;
-    const showToast = UI.showToast;
+    const { API, state, $, showToast } = UI;
     const adoptSessionMode = Boolean(opts && opts.adoptSessionMode);
     const prevSessionId = state.activeSessionId;
-    const prevLastRenderedSeq = state.lastRenderedSeq;
-    if (draftOwnerSessionId === null && prevSessionId) {
-      draftOwnerSessionId = prevSessionId;
-    }
-    if (
-      draftOwnerSessionId &&
-      draftOwnerSessionId !== sessionId &&
-      typeof UI.saveSessionDraft === "function"
-    ) {
-      UI.saveSessionDraft(draftOwnerSessionId);
-    }
-    if (prevSessionId !== sessionId) {
-      if (typeof UI.restoreSessionDraft === "function") {
-        UI.restoreSessionDraft(sessionId);
-      } else {
-        const inputEl = $("studio-input");
-        if (inputEl) inputEl.value = "";
+
+    // Clicking displayed session A cancels any pending switch to B cleanly (A->B->A) without bumping selectionSeq.
+    if (prevSessionId && sessionId === prevSessionId && state.switchingSession) {
+      if (state.activeSessionAbort && typeof state.activeSessionAbort.abort === "function") {
+        try { state.activeSessionAbort.abort(); } catch {}
       }
-      draftOwnerSessionId = sessionId;
-    } else if (!draftOwnerSessionId) {
-      draftOwnerSessionId = sessionId;
+      state.activeSessionAbort = null;
+      state.pendingAttachSeq = (state.pendingAttachSeq || 0) + 1;
+      clearPendingSwitchState();
+      if (typeof UI.renderSessions === "function") UI.renderSessions();
+      return;
     }
+
+    if (draftOwnerSessionId === null && prevSessionId) draftOwnerSessionId = prevSessionId;
+    if (prevSessionId && prevSessionId !== sessionId) snapshotSessionUiState(prevSessionId);
+    else if (!draftOwnerSessionId) draftOwnerSessionId = sessionId;
+
     const prevTurnCount =
-      state.activeDetail &&
-      state.activeDetail.summary &&
-      state.activeDetail.summary.session_id === prevSessionId
+      state.activeDetail && state.activeDetail.summary && state.activeDetail.summary.session_id === prevSessionId
         ? Number(state.activeDetail.summary.turn_count || 0)
         : null;
     if (state.activeSessionAbort && typeof state.activeSessionAbort.abort === "function") {
@@ -140,17 +158,18 @@
     }
     const abortCtrl = typeof AbortController === "function" ? new AbortController() : null;
     state.activeSessionAbort = abortCtrl;
-    const mySeq = ++state.selectionSeq;
-    const isStale = () =>
-      mySeq !== state.selectionSeq ||
-      state.activeSessionId !== sessionId ||
-      Boolean(abortCtrl && abortCtrl.signal.aborted);
+    const myAttachSeq = (state.pendingAttachSeq = (state.pendingAttachSeq || 0) + 1);
+    const isPendingStale = () => myAttachSeq !== state.pendingAttachSeq || Boolean(abortCtrl && abortCtrl.signal.aborted);
 
-    state.activeSessionId = sessionId;
-    state.lastRenderedSeq = 0;
-    state.sseWasDisconnected = false;
-    state.streamAutoScroll = true;
-    state.streamHasUnread = false;
+    // Two-state switch: keep state.activeSessionId on screen-confirmed A until B commits atomically.
+    if (prevSessionId !== sessionId) {
+      state.pendingSessionId = sessionId;
+      state.switchingSession = true;
+      if (document.documentElement && document.documentElement.dataset) {
+        document.documentElement.dataset.pendingSession = sessionId;
+      }
+      if (typeof UI.renderSessions === "function") UI.renderSessions();
+    }
 
     let detail = null;
     try {
@@ -161,26 +180,90 @@
         switch_view_mode: !adoptSessionMode,
       });
     } catch (err) {
-      if (isStale()) return;
-      state.activeSessionId = prevSessionId;
-      state.lastRenderedSeq = prevLastRenderedSeq;
-      if (prevSessionId && prevSessionId !== sessionId) {
-        if (typeof UI.restoreSessionDraft === "function") {
-          UI.restoreSessionDraft(prevSessionId);
-        }
-        draftOwnerSessionId = prevSessionId;
-      }
-      UI.recordRuntimeError("selectSession.attachClient", err, {
-        toast: true,
-        toastPrefix: "切换会话失败",
-      });
+      if (isPendingStale()) return;
+      clearPendingSwitchState();
+      if (typeof UI.renderSessions === "function") UI.renderSessions();
+      UI.recordRuntimeError("selectSession.attachClient", err, { toast: true, toastPrefix: "切换会话失败" });
       return;
     }
-    if (isStale()) return;
+    if (isPendingStale()) return;
+
+    let page = null;
+    let recordsFetched = false;
+    try {
+      page = await API.listSessionRecords(sessionId, { limit: 50 });
+      recordsFetched = true;
+    } catch (err) {
+      if (isPendingStale()) return;
+      UI.recordRuntimeError("selectSession.listSessionRecords", err);
+      page = {
+        records: (detail.records || []).slice(-50),
+        has_more: false,
+        oldest_seq: null,
+        total_records: (detail.records || []).length,
+      };
+    }
+    if (isPendingStale()) return;
+
+    // Atomic commit point: snapshot A once more, then bump selectionSeq & commit B.
+    if (prevSessionId && prevSessionId !== sessionId) { snapshotSessionUiState(prevSessionId); if (typeof UI.clearPendingFirstMessageIntent === "function") UI.clearPendingFirstMessageIntent("session_switch"); }
+
+    const myCommitSeq = ++state.selectionSeq;
+    const isStale = () => myCommitSeq !== state.selectionSeq || state.activeSessionId !== sessionId;
+    clearPendingSwitchState();
+    state.activeSessionId = sessionId;
+    if (state.deletedSessionIds && typeof state.deletedSessionIds.delete === "function") state.deletedSessionIds.delete(sessionId);
+    state.lastRenderedSeq = 0;
+    state.sseWasDisconnected = false;
+    const savedTargetAnchor = state.chatReadingAnchors instanceof Map ? state.chatReadingAnchors.get(sessionId) : null;
+    state.streamAutoScroll = savedTargetAnchor ? Boolean(savedTargetAnchor.atBottom) : true;
+    state.streamHasUnread = false;
     state.activeDetail = detail;
+
+    if (prevSessionId !== sessionId) {
+      if (typeof UI.restoreSessionDraft === "function") UI.restoreSessionDraft(sessionId);
+      else if ($("studio-input")) $("studio-input").value = "";
+      if (typeof UI.restoreSessionAttachments === "function") UI.restoreSessionAttachments(sessionId);
+      draftOwnerSessionId = sessionId;
+    } else if (!draftOwnerSessionId) {
+      draftOwnerSessionId = sessionId;
+    }
+
     UI.renderHeaderAndRibbon(detail);
 
-    // Cross-workspace session auto-sync: align sandbox workspace when switching projects.
+    const shouldRestoreReadingPos = Boolean(savedTargetAnchor && !savedTargetAnchor.atBottom);
+    if (shouldRestoreReadingPos && typeof UI.setSuppressForcedBottomScroll === "function") UI.setSuppressForcedBottomScroll(true);
+    try {
+      UI.resetFeed(detail, page, animate);
+    } finally {
+      if (shouldRestoreReadingPos && typeof UI.setSuppressForcedBottomScroll === "function") UI.setSuppressForcedBottomScroll(false);
+    }
+    if (shouldRestoreReadingPos && typeof UI.restoreChatReadingAnchor === "function") {
+      UI.restoreChatReadingAnchor(sessionId, { waitForRaf: true, doubleRaf: true });
+    }
+    {
+      const recs = page && Array.isArray(page.records) ? page.records : [];
+      let maxSeq = 0;
+      for (const rec of recs) {
+        const s = Number(rec && rec.seq);
+        if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
+      }
+      if (recordsFetched && recs.length === 0) {
+        const summarySeq = Number(detail && detail.summary && detail.summary.last_seq);
+        if (Number.isFinite(summarySeq) && summarySeq > maxSeq) maxSeq = summarySeq;
+      }
+      state.lastRenderedSeq = maxSeq;
+    }
+
+    state.pendingApprovals.clear();
+    state.approvalCards.clear();
+    state.planReviewCards.clear();
+    UI.updateApprovalsBadge();
+    if (typeof UI.renderSessions === "function") UI.renderSessions();
+    if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
+    if (typeof UI.pushBrandMotionState === "function") UI.pushBrandMotionState();
+
+    // Cross-workspace session auto-sync: align sandbox workspace only after B has committed.
     const sessionWs =
       detail && detail.summary && detail.summary.workspace_root
         ? String(detail.summary.workspace_root).trim()
@@ -234,42 +317,8 @@
         // Non-blocking: old session workspace might no longer exist on disk.
       }
     }
-
-    let page = null;
-    let recordsFetched = false;
-    try {
-      page = await API.listSessionRecords(sessionId, { limit: 50 });
-      recordsFetched = true;
-    } catch (err) {
-      if (isStale()) return;
-      UI.recordRuntimeError("selectSession.listSessionRecords", err);
-      page = {
-        records: (detail.records || []).slice(-50),
-        has_more: false,
-        oldest_seq: null,
-        total_records: (detail.records || []).length,
-      };
-    }
     if (isStale()) return;
-    UI.resetFeed(detail, page, animate);
-    {
-      const recs = page && Array.isArray(page.records) ? page.records : [];
-      let maxSeq = 0;
-      for (const rec of recs) {
-        const s = Number(rec && rec.seq);
-        if (Number.isFinite(s) && s > maxSeq) maxSeq = s;
-      }
-      if (recordsFetched && recs.length === 0) {
-        const summarySeq = Number(detail && detail.summary && detail.summary.last_seq);
-        if (Number.isFinite(summarySeq) && summarySeq > maxSeq) maxSeq = summarySeq;
-      }
-      state.lastRenderedSeq = maxSeq;
-    }
 
-    state.pendingApprovals.clear();
-    state.approvalCards.clear();
-    state.planReviewCards.clear();
-    UI.updateApprovalsBadge();
     try {
       const approvals = await API.listApprovals(sessionId);
       if (isStale()) return;
@@ -322,7 +371,7 @@
     ) {
       void discardEmptySessionIfUnused(prevSessionId);
     }
-    await refreshAnnotationsGuarded(sessionId, mySeq);
+    await refreshAnnotationsGuarded(sessionId, myCommitSeq);
     if (isStale()) return;
     if ($("pane-tokens") && $("pane-tokens").classList.contains("is-active")) {
       UI.refreshUsageCalls();
@@ -433,19 +482,11 @@
   }
 
   async function refreshClientAndPlugins(opts) {
-    const API = UI.API;
-    const state = UI.state;
-    const $ = UI.$;
-    const showToast = UI.showToast;
+    const { API, state, $, showToast } = UI;
     if (opts && opts.hardReload) {
       try {
-        await Promise.race([
-          API.reloadExtensions(),
-          new Promise((resolve) => setTimeout(resolve, 800)),
-        ]);
-      } catch {
-        // Reload page anyway to recover from a stuck UI.
-      }
+        await Promise.race([API.reloadExtensions(), new Promise((r) => setTimeout(r, 800))]);
+      } catch {}
       window.location.reload();
       return;
     }
@@ -543,6 +584,7 @@
     isEmptyQuickSessionSummary,
     hasSavedDraft,
     discardEmptySessionIfUnused,
+    purgeSessionState,
     selectSession,
     createQuickSession,
     refreshClientAndPlugins,

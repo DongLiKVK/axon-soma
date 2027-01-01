@@ -80,12 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if try_run_native_shell(&cli, &spec, &base_url) {
-        let _ = supervisor.shutdown_and_reap("synoe desktop exit");
+        let _ = supervisor.shutdown_and_reap("soma desktop exit");
         #[cfg(feature = "embedded-bridge")]
         if let Some(bridge) = embedded_bridge {
             let _ = rt.block_on(
                 bridge
-                    .shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit")),
+                    .shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("soma desktop exit")),
             );
         }
         handle.shutdown();
@@ -122,11 +122,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             wait_for_headless_exit().await;
         }
     });
-    let _ = supervisor.shutdown_and_reap("synoe desktop exit");
+    let _ = supervisor.shutdown_and_reap("soma desktop exit");
     #[cfg(feature = "embedded-bridge")]
     if let Some(bridge) = embedded_bridge {
         let _ = rt.block_on(
-            bridge.shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("synoe desktop exit")),
+            bridge.shutdown_runtime_and_drain(ShutdownKind::UserExit, Some("soma desktop exit")),
         );
     }
     handle.shutdown();
@@ -278,7 +278,7 @@ async fn run_headless_check(cli: &Cli) -> Result<serde_json::Value, Box<dyn std:
     let ui_css = http_call(addr, Method::GET, "/styles.css", None, None).await?;
     let ui_js = http_call(addr, Method::GET, "/app.js", None, None).await?;
     let ui_assets_ok = ui_html.0 == 200
-        && String::from_utf8_lossy(&ui_html.1).contains("Synoe")
+        && String::from_utf8_lossy(&ui_html.1).contains("<title>Soma</title>")
         && ui_css.0 == 200
         && ui_js.0 == 200;
 

@@ -12,7 +12,7 @@
       }
     } catch {}
   </script>
-  <title>Synoe</title>
+  <title>Soma</title>
   <link rel="icon" type="image/svg+xml" href="/titlebar-blank.svg?v=6">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
@@ -48,17 +48,13 @@
     <header class="topbar geek-only" data-win-drag="true">
       <div class="topbar-left">
         <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-geek" title="点击切回 Studio 模式 (Ctrl+Shift+T)" aria-label="点击切回 Studio 模式">
-          <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
-            <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="currentColor" stroke-width="4.2"/>
-            <circle cx="26.7" cy="36.8" r="3.2" fill="var(--accent)"/>
-            <line x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
-            <circle cx="15.5" cy="21.9" r="2.7" fill="currentColor"/>
-            <line x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
-            <circle cx="42.1" cy="46.4" r="2.7" fill="currentColor"/>
-            <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="var(--accent)" stroke-width="4.0" stroke-linecap="round"/>
-            <circle cx="49.6" cy="14.4" r="4.2" fill="var(--accent)"/>
+          <svg class="brand-logo" width="28" height="28" viewBox="0 0 100 100" aria-hidden="true">
+            <path transform="rotate(1 50 50)" fill="var(--accent)" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+            <path transform="rotate(121 50 50)" fill="currentColor" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+            <path transform="rotate(241 50 50)" fill="currentColor" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+            <circle cx="50" cy="50" r="12" fill="var(--accent)"/>
           </svg>
-          <span class="brand-name">Synoe</span>
+          <span class="brand-name">Soma</span>
           <span class="brand-mode-chip mono">TUI</span>
         </button>
         <div class="session-crumb" id="active-session-pill" title="当前对话">
@@ -88,17 +84,13 @@
       <aside class="left-rail" id="left-rail" aria-label="导航侧栏">
         <div class="rail-header studio-only" data-win-drag="true">
           <button type="button" class="brand brand-mode-toggle" id="btn-brand-mode-studio" title="点击切换到 TUI 模式 (Ctrl+Shift+T)" aria-label="点击切换到 TUI 模式">
-            <svg class="brand-logo" width="28" height="28" viewBox="10 8 46 44" aria-hidden="true">
-              <circle cx="26.7" cy="36.8" r="7.7" fill="none" stroke="currentColor" stroke-width="4.2"/>
-              <circle cx="26.7" cy="36.8" r="3.2" fill="var(--accent)"/>
-              <line x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
-              <circle cx="15.5" cy="21.9" r="2.7" fill="currentColor"/>
-              <line x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"/>
-              <circle cx="42.1" cy="46.4" r="2.7" fill="currentColor"/>
-              <path d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke="var(--accent)" stroke-width="4.0" stroke-linecap="round"/>
-              <circle cx="49.6" cy="14.4" r="4.2" fill="var(--accent)"/>
+            <svg class="brand-logo" width="28" height="28" viewBox="0 0 100 100" aria-hidden="true">
+              <path transform="rotate(1 50 50)" fill="var(--accent)" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+              <path transform="rotate(121 50 50)" fill="currentColor" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+              <path transform="rotate(241 50 50)" fill="currentColor" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+              <circle cx="50" cy="50" r="12" fill="var(--accent)"/>
             </svg>
-            <span class="brand-name">Synoe</span>
+            <span class="brand-name">Soma</span>
           </button>
           <div class="rail-header-actions">
             <button type="button" class="icon-btn rail-refresh-btn" id="btn-rail-refresh" title="刷新状态并重载插件（Shift+点击强制重载页面）" aria-label="刷新状态并重载插件">
@@ -145,20 +137,20 @@
         </div>
 
         <nav class="rail-nav studio-only" aria-label="快捷入口">
-          <button type="button" class="rail-nav-item is-active" id="nav-chat">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item is-active" id="nav-chat" aria-current="page">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
             </svg>
             <span>对话</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-tools">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item" id="nav-tools" aria-current="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
             </svg>
             <span>工作区</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-review">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item" id="nav-review" aria-current="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="18" cy="18" r="3"/>
               <circle cx="6" cy="6" r="3"/>
               <path d="M13 6h3a2 2 0 0 1 2 2v7"/>
@@ -167,8 +159,8 @@
             <span>代码评审</span>
             <span class="badge badge-amber is-hidden" id="nav-review-badge">0</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-dispatch">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item" id="nav-dispatch" aria-current="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="4" y="4" width="16" height="16" rx="2"/>
               <rect x="9" y="9" width="6" height="6"/>
               <line x1="9" y1="1" x2="9" y2="4"/>
@@ -178,15 +170,15 @@
             </svg>
             <span>算力任务</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-memory">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item" id="nav-memory" aria-current="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
               <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
             </svg>
             <span>记忆</span>
           </button>
-          <button type="button" class="rail-nav-item" id="nav-control">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <button type="button" class="rail-nav-item" id="nav-control" aria-current="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
               <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
               <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
@@ -234,11 +226,12 @@
         </section>
 
         <div class="rail-bottom">
-          <section class="sysmetrics-card" id="sysmetrics-card" aria-label="本机性能监控" data-collapsed="false">
-            <button type="button" class="sysmetrics-head" id="btn-sysmetrics-toggle" aria-expanded="true" aria-controls="sysmetrics-body" title="展开或折叠本机性能监控">
+          <section class="sysmetrics-card" id="sysmetrics-card" aria-label="本机性能监控" data-collapsed="true">
+            <button type="button" class="sysmetrics-head" id="btn-sysmetrics-toggle" aria-expanded="false" aria-controls="sysmetrics-details-drawer" title="展开或收起性能曲线与详情">
               <span class="sysmetrics-head-left">
                 <span class="sysmetrics-dot" id="sysmetrics-dot" aria-hidden="true"></span>
                 <span class="sysmetrics-title">本机性能</span>
+                <span class="sysmetrics-status-tag is-hidden" id="sysmetrics-status-tag" aria-live="polite"></span>
               </span>
               <span class="sysmetrics-head-right">
                 <span class="sysmetrics-compact mono" id="sysmetrics-compact">— · —</span>
@@ -248,41 +241,44 @@
               </span>
             </button>
             <div class="sysmetrics-body" id="sysmetrics-body">
-              <div class="sysmetrics-spark-wrap" aria-hidden="true">
-                <svg class="sysmetrics-spark" id="sysmetrics-spark-svg" viewBox="0 0 180 26" preserveAspectRatio="none">
-                  <polyline class="sysmetrics-spark-mem" id="sysmetrics-spark-mem" points=""/>
-                  <polyline class="sysmetrics-spark-cpu" id="sysmetrics-spark-cpu" points=""/>
-                </svg>
-              </div>
-              <div class="sysmetrics-rows">
+              <div class="sysmetrics-rows sysmetrics-grid-2x2">
                 <div class="sysmetrics-row" id="sysmetrics-row-cpu" title="CPU 占用">
                   <div class="sysmetrics-row-head">
-                    <span class="sysmetrics-label mono">CPU</span>
+                    <span class="sysmetrics-label">CPU</span>
                     <span class="sysmetrics-val mono" id="sysmetrics-cpu-val">—</span>
                   </div>
                   <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-cpu-bar"></span></div>
                 </div>
                 <div class="sysmetrics-row" id="sysmetrics-row-mem" title="内存占用">
                   <div class="sysmetrics-row-head">
-                    <span class="sysmetrics-label mono">MEM</span>
+                    <span class="sysmetrics-label">内存</span>
                     <span class="sysmetrics-val mono" id="sysmetrics-mem-val">—</span>
                   </div>
                   <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-mem-bar"></span></div>
                 </div>
                 <div class="sysmetrics-row" id="sysmetrics-row-disk" title="磁盘剩余空间">
                   <div class="sysmetrics-row-head">
-                    <span class="sysmetrics-label mono" id="sysmetrics-disk-label">DISK</span>
+                    <span class="sysmetrics-label" id="sysmetrics-disk-label">磁盘</span>
                     <span class="sysmetrics-val mono" id="sysmetrics-disk-val">—</span>
                   </div>
                   <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-disk-bar"></span></div>
                 </div>
-                <div class="sysmetrics-row is-hidden" id="sysmetrics-row-gpu" title="GPU 占用">
+                <div class="sysmetrics-row" id="sysmetrics-row-gpu" title="GPU 占用">
                   <div class="sysmetrics-row-head">
-                    <span class="sysmetrics-label mono">GPU</span>
-                    <span class="sysmetrics-val mono" id="sysmetrics-gpu-val">—</span>
+                    <span class="sysmetrics-label">GPU</span>
+                    <span class="sysmetrics-val mono" id="sysmetrics-gpu-val">暂无</span>
                   </div>
                   <div class="sysmetrics-bar"><span class="sysmetrics-bar-fill" id="sysmetrics-gpu-bar"></span></div>
                 </div>
+              </div>
+              <div class="sysmetrics-details-drawer is-hidden" id="sysmetrics-details-drawer" hidden>
+                <div class="sysmetrics-spark-wrap" aria-hidden="true">
+                  <svg class="sysmetrics-spark" id="sysmetrics-spark-svg" viewBox="0 0 180 26" preserveAspectRatio="none">
+                    <polyline class="sysmetrics-spark-mem" id="sysmetrics-spark-mem" points=""/>
+                    <polyline class="sysmetrics-spark-cpu" id="sysmetrics-spark-cpu" points=""/>
+                  </svg>
+                </div>
+                <div class="sysmetrics-details-meta mono" id="sysmetrics-details-meta">CPU 与内存近期趋势</div>
               </div>
             </div>
           </section>
@@ -316,6 +312,7 @@
               </svg>
             </button>
             <span class="stage-session-title truncate" id="stage-session-title">default</span>
+            <div class="synoe-session-brand-badge" id="synoe-session-brand-badge" data-tier="unknown" data-phase="idle" data-size="normal" aria-live="polite"></div>
             <button type="button" class="sandbox-pill is-off" id="sandbox-boundary-pill" title="查看本地安全沙箱状态" aria-label="安全沙箱状态">
               <span class="sandbox-dot" id="sandbox-pill-dot" aria-hidden="true"></span>
               <span class="sandbox-pill-label truncate" id="sandbox-pill-label">沙箱检测中</span>
@@ -329,7 +326,7 @@
           <div class="stage-topbar-right">
             <button type="button" class="pill-btn pill-btn-xs synoe-topbar-trigger" id="btn-synoe-phase1-toggle" title="打开 Synoe Phase 1 控台">
               <span class="synoe-trigger-dot" aria-hidden="true"></span>
-              <span>Synoe</span>
+              <span>Synoe 控台</span>
             </button>
             <button type="button" class="pill-btn pill-btn-xs topbar-cmd-btn" id="btn-open-command-palette" title="打开全局命令面板 (Ctrl+K)">
               <span>命令</span>
@@ -389,6 +386,8 @@
 
         <div class="prefill-heartbeat-bar is-hidden" id="prefill-heartbeat-bar" role="status" aria-live="polite"></div>
 
+        <div id="chat-task-summary-bar" class="chat-task-summary is-hidden" role="region" aria-label="当前任务摘要"></div>
+
         <!-- Gemini-Style 2-Row Input Capsule (Studio Mode) -->
         <div class="composer-wrap studio-only" id="composer-wrap">
           <!-- Smart Auto-Scroll Return Pill (anchored cleanly above the composer) -->
@@ -402,7 +401,7 @@
               <div class="composer-attachments is-hidden" id="composer-attachments" aria-label="已附加图片"></div>
               <input type="file" id="composer-attachment-input" class="is-hidden" accept="image/png,image/jpeg,image/webp" multiple aria-label="上传图片附件">
               <label for="studio-input" class="visually-hidden">输入消息</label>
-              <textarea id="studio-input" rows="1" placeholder="问问 Synoe"></textarea>
+              <textarea id="studio-input" rows="1" placeholder="问问 Soma"></textarea>
               <div class="composer-bar">
                 <div class="composer-bar-left">
                   <button type="button" class="composer-icon-btn composer-add-anchor" id="btn-composer-add" popovertarget="composer-add-popover" title="添加截图、图片或打开快捷工具" aria-label="添加与工具">
@@ -441,6 +440,13 @@
                     <span id="composer-model-label">连接模型</span>
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="6 9 12 15 18 9"/>
+                    </svg>
+                  </button>
+                  <button type="button" class="composer-icon-btn composer-more-anchor" id="btn-composer-more" popovertarget="composer-more-popover" title="更多输入工具" aria-label="更多输入工具" aria-haspopup="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="5" cy="12" r="1.2"/>
+                      <circle cx="12" cy="12" r="1.2"/>
+                      <circle cx="19" cy="12" r="1.2"/>
                     </svg>
                   </button>
                   <button type="submit" class="send-btn" id="btn-studio-send" title="发送 (Enter)" aria-label="发送">
@@ -563,10 +569,23 @@
               </div>
             </div>
             <div class="ws-subblock">
-              <div class="subhead">Git Worktrees</div>
+              <div class="subhead">Git 工作树</div>
+              <div class="ws-worktrees-toolbar" id="ws-worktrees-toolbar">
+                <label class="visually-hidden" for="ws-worktrees-search">搜索工作树</label>
+                <input type="search" id="ws-worktrees-search" class="ws-worktrees-search" placeholder="搜索路径或分支…" autocomplete="off">
+                <label class="visually-hidden" for="ws-worktrees-group">分组筛选工作树</label>
+                <select id="ws-worktrees-group" class="ws-worktrees-group" aria-label="分组筛选工作树">
+                  <option value="all">全部</option>
+                  <option value="branch">按分支</option>
+                  <option value="detached">游离HEAD</option>
+                  <option value="main">主工作树</option>
+                </select>
+                <span class="badge badge-subtle mono ws-worktrees-summary" id="ws-worktrees-summary">0</span>
+              </div>
               <div class="ws-worktrees-list" id="ws-worktrees-list">
                 <div class="empty-hint">非 Git 仓库或暂无额外 Worktree。</div>
               </div>
+              <div class="ws-worktrees-more-wrap is-hidden" id="ws-worktrees-more-wrap"></div>
             </div>
           </section>
 
@@ -659,29 +678,43 @@
 
         <!-- Extensions Tab (Anti-Breakage Contract v1) -->
         <div class="drawer-pane" id="pane-extensions">
-          <div class="inspector-card">
-            <div class="card-head-inline">
-              <h3>扩展管理</h3>
-              <span class="badge badge-emerald" id="ext-contract-badge">Contract v1</span>
+          <div class="ext-top-row">
+            <div class="inspector-card ext-manage-card" id="ext-manage-card">
+              <div class="card-head-inline">
+                <h3>扩展管理</h3>
+                <span class="badge badge-emerald" id="ext-contract-badge">Contract v1</span>
+              </div>
+              <div class="honesty-note">进程隔离 · 能力协商 · 只增不改清单。坏插件只会单独隔离，不影响核心与其它扩展。</div>
+              <div class="ext-toolbar">
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-reload-extensions">刷新</button>
+                <button type="button" class="btn btn-primary btn-xs" id="btn-install-sample-ext">安装示例扩展</button>
+              </div>
             </div>
-            <div class="honesty-note">进程隔离 · 能力协商 · 只增不改清单。坏插件只会单独隔离，不影响核心与其它扩展。</div>
-            <div class="ext-toolbar">
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-reload-extensions">刷新</button>
-              <button type="button" class="btn btn-primary btn-xs" id="btn-install-sample-ext">安装示例扩展</button>
+
+            <div class="inspector-card ext-import-entry-card" id="ext-import-entry-card">
+              <div class="card-head-inline">
+                <h3>导入清单</h3>
+                <span class="badge badge-subtle">JSON</span>
+              </div>
+              <div class="honesty-note">按需展开清单编辑器，验证能力声明后再安装。</div>
+              <div class="ext-toolbar">
+                <button type="button" class="btn btn-secondary btn-xs" id="ext-import-toggle-btn" aria-expanded="false" aria-controls="ext-import-details">展开清单编辑器</button>
+              </div>
             </div>
           </div>
 
-          <div class="extensions-list" id="extensions-list">
-            <div class="empty-hint">尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。</div>
-          </div>
-
-          <details class="inspector-card ext-import-details">
+          <details class="inspector-card ext-import-details" id="ext-import-details">
             <summary class="ext-import-summary">导入 JSON 清单</summary>
             <form class="dialog-form" id="extension-install-form">
+              <label class="visually-hidden" for="ext-manifest-input">扩展 JSON 清单</label>
               <textarea id="ext-manifest-input" class="mono" rows="7" placeholder='{"manifest_version":1,"id":"my-ext","name":"My Pack","version":"1.0.0","required_capabilities":["skills.v1"]}' required></textarea>
               <button type="submit" class="btn btn-primary btn-xs full-width">验证并安装</button>
             </form>
           </details>
+
+          <div class="extensions-list" id="extensions-list">
+            <div class="empty-hint">尚未安装扩展，点击“安装示例扩展”体验声明式 Skill 包。</div>
+          </div>
         </div>
 
         <!-- Automation Tab (Schedules & Goal Loops) -->
@@ -691,6 +724,15 @@
 
         <!-- Dispatch / 4771 Tab -->
         <div class="drawer-pane" id="pane-dispatch">
+          <section class="compute-overview-strip" id="compute-overview-strip" aria-label="算力运行状态概览">
+            <div class="compute-src-pills">
+              <span class="compute-src-pill" id="compute-src-local"><span class="compute-src-dot is-ok" aria-hidden="true"></span>本机会话：可用</span>
+              <span class="compute-src-pill" id="compute-src-pool"><span class="compute-src-dot" aria-hidden="true"></span>算力池：未连接</span>
+              <span class="compute-src-pill" id="compute-src-health"><span class="compute-src-dot" aria-hidden="true"></span>健康检测：待检测</span>
+            </div>
+            <div class="compute-offline-actions" id="compute-offline-actions"></div>
+          </section>
+
           <div class="inspector-card">
             <div class="card-head-inline">
               <h3>算力池</h3>
@@ -782,25 +824,29 @@
             </div>
           </div>
 
-          <div class="inspector-card" id="race-review-card">
-            <div class="card-head-inline">
-              <h3>竞速对比</h3>
-              <div class="ext-badges">
-                <span class="badge badge-subtle" id="race-status-badge">空闲</span>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-race">刷新</button>
+          <div class="inspector-card race-review-card" id="race-review-card">
+            <details id="race-review-details" class="compact-details">
+              <summary class="compact-details-summary">
+                <span class="compact-details-title">竞速对比</span>
+                <span class="ext-badges">
+                  <span class="badge badge-subtle" id="race-status-badge">空闲</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-race">刷新</button>
+                </span>
+              </summary>
+              <div class="compact-details-body">
+                <div class="honesty-note">自动对比各候选的验证结果与改动边界，仅在你确认后合入。</div>
+                <div class="race-candidates-grid" id="race-candidates-grid">
+                  <div class="empty-hint">当前会话暂无竞速对比记录。</div>
+                </div>
+                <div class="subhead">获胜候选差异</div>
+                <pre class="code-box" id="race-winner-diff-box">暂无获胜差异。</pre>
+                <div class="race-apply-bar is-hidden" id="race-apply-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btn-race-preview-apply">预览合入</button>
+                  <button type="button" class="btn btn-primary btn-xs" id="btn-race-confirm-apply" disabled>确认合入获胜者</button>
+                </div>
+                <pre class="code-box is-hidden" id="race-apply-result-box"></pre>
               </div>
-            </div>
-            <div class="honesty-note">自动对比各候选的验证结果与改动边界，仅在你确认后合入。</div>
-            <div class="race-candidates-grid" id="race-candidates-grid">
-              <div class="empty-hint">当前会话暂无竞速对比记录。</div>
-            </div>
-            <div class="subhead">获胜候选差异</div>
-            <pre class="code-box" id="race-winner-diff-box">暂无获胜差异。</pre>
-            <div class="race-apply-bar is-hidden" id="race-apply-actions">
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-race-preview-apply">预览合入</button>
-              <button type="button" class="btn btn-primary btn-xs" id="btn-race-confirm-apply" disabled>确认合入获胜者</button>
-            </div>
-            <pre class="code-box is-hidden" id="race-apply-result-box"></pre>
+            </details>
           </div>
 
           <div class="inspector-card swarm-capsule-card" id="swarm-projection-card">
@@ -835,55 +881,65 @@
         </div>
         <!-- Memory Tab -->
         <div class="drawer-pane" id="pane-memory">
-          <form class="inspector-card" id="memory-write-form">
-            <h3>保存长期记忆</h3>
-            <input type="text" id="mem-topic" placeholder="主题（如：项目约定）" required>
-            <div class="form-row-2">
-              <select id="mem-scope" aria-label="Memory Scope">
-                <option value="project">项目级</option>
-                <option value="user">个人偏好</option>
-                <option value="session_archive">会话归档</option>
-              </select>
-              <select id="mem-trust" aria-label="Trust Tier">
-                <option value="user">用户确认</option>
-                <option value="tool">工具输出</option>
-                <option value="agent">助手总结</option>
-              </select>
+          <div class="memory-layout-grid">
+            <div class="inspector-card memory-write-card" id="memory-write-card">
+              <form class="memory-write-form-inner" id="memory-write-form">
+                <h3>保存长期记忆</h3>
+                <input type="text" id="mem-topic" placeholder="主题（如：项目约定）" required>
+                <div class="form-row-2">
+                  <select id="mem-scope" aria-label="Memory Scope">
+                    <option value="project">项目级</option>
+                    <option value="user">个人偏好</option>
+                    <option value="session_archive">会话归档</option>
+                  </select>
+                  <select id="mem-trust" aria-label="Trust Tier">
+                    <option value="user">用户确认</option>
+                    <option value="tool">工具输出</option>
+                    <option value="agent">助手总结</option>
+                  </select>
+                </div>
+                <input type="text" id="mem-tags" placeholder="标签（逗号分隔，可选）">
+                <textarea id="mem-content" rows="4" placeholder="希望 Soma 记住的内容" required></textarea>
+                <button type="submit" class="btn btn-primary btn-sm full-width">保存记忆</button>
+              </form>
             </div>
-            <input type="text" id="mem-tags" placeholder="标签（逗号分隔，可选）">
-            <textarea id="mem-content" rows="3" placeholder="希望 Synoe 记住的内容" required></textarea>
-            <button type="submit" class="btn btn-primary btn-sm full-width">保存记忆</button>
-          </form>
 
-          <form class="inspector-card" id="memory-recall-form">
-            <h3>查找记忆</h3>
-            <div class="form-row-inline">
-              <input type="text" id="recall-query" placeholder="输入关键词…" required>
-              <button type="submit" class="btn btn-secondary btn-sm">查找</button>
-            </div>
-            <div class="recall-results" id="recall-results">
-              <div class="empty-hint">按相关性检索已保存的记忆。</div>
-            </div>
-          </form>
+            <div class="memory-right-stack">
+              <div class="inspector-card memory-recall-card" id="memory-recall-card">
+                <form class="memory-recall-form-inner" id="memory-recall-form">
+                  <h3>查找记忆</h3>
+                  <div class="form-row-inline">
+                    <input type="text" id="recall-query" placeholder="输入关键词…" required>
+                    <button type="submit" class="btn btn-secondary btn-sm">查找</button>
+                  </div>
+                  <div class="recall-results" id="recall-results">
+                    <div class="empty-hint">按相关性检索已保存的记忆。</div>
+                  </div>
+                </form>
+              </div>
 
-          <div class="inspector-card" id="memory-evolve-card">
-            <div class="card-head-inline">
-              <h3>自进化记忆审核</h3>
-              <div class="ext-badges">
-                <button type="button" class="btn btn-secondary btn-xs" id="btn-run-reflect">运行反思</button>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-candidates">刷新</button>
+              <div class="inspector-card" id="memory-evolve-card">
+                <div class="card-head-inline">
+                  <h3>自进化记忆审核</h3>
+                  <div class="ext-badges">
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-run-reflect">运行反思</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-candidates">刷新</button>
+                  </div>
+                </div>
+                <div class="honesty-note">反思仅产出候选教训，须通过确定性回归门禁后才可晋升至长期记忆。</div>
+                <div class="evolve-candidates-list" id="evolve-candidates-list">
+                  <div class="empty-hint">暂无待审核的自进化候选记忆。</div>
+                </div>
               </div>
             </div>
-            <div class="honesty-note">反思仅产出候选教训，须通过确定性回归门禁后才可晋升至长期记忆。</div>
-            <div class="evolve-candidates-list" id="evolve-candidates-list">
-              <div class="empty-hint">暂无待审核的自进化候选记忆。</div>
-            </div>
+
+            <div id="memory-wide-reader" class="memory-wide-reader is-hidden" role="region" aria-label="记忆详情展开阅读"></div>
           </div>
         </div>
 
         <!-- Token Calls Tab (Harness v3) -->
         <div class="drawer-pane" id="pane-tokens">
-          <div class="inspector-card">
+          <div class="inspector-card" id="usage-summary-card">
             <div class="card-head-inline">
               <h3>用量汇总</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-usage-calls">刷新</button>
@@ -922,6 +978,10 @@
                 <div class="metric-track" aria-hidden="true"><div class="metric-fill is-accent" id="usage-out-fill"></div></div>
               </div>
             </div>
+          </div>
+
+          <div class="inspector-card" id="usage-distribution-card">
+            <h3>用量分布</h3>
             <div class="subhead">按模型</div>
             <div class="usage-agg-list" id="usage-by-model">
               <div class="empty-hint">暂无模型调用记录。</div>
@@ -932,7 +992,7 @@
             </div>
           </div>
 
-          <div class="inspector-card">
+          <div class="inspector-card usage-recent-card" id="usage-recent-card">
             <h3>近期调用</h3>
             <div class="usage-filter-bar" id="usage-provenance-filter" role="group" aria-label="调用来源筛选">
               <button type="button" class="usage-filter-btn is-active" data-usage-filter="all" aria-pressed="true">全部 0</button>
@@ -977,7 +1037,7 @@
 
         <!-- Skills / Rules / BG Processes Tab (Harness v3) -->
         <div class="drawer-pane" id="pane-harness">
-          <div class="inspector-card">
+          <div class="inspector-card" id="harness-diag-card">
             <div class="card-head-inline">
               <h3>配置来源与沙箱诊断</h3>
               <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-harness">刷新</button>
@@ -991,7 +1051,7 @@
             </div>
           </div>
 
-          <div class="inspector-card">
+          <div class="inspector-card" id="harness-skills-card">
             <h3>技能与命令</h3>
             <div class="subhead">技能列表</div>
             <div class="skills-list" id="skills-list">
@@ -1003,29 +1063,50 @@
             </div>
           </div>
 
-          <form class="inspector-card" id="permission-rules-form">
-            <h3>权限规则</h3>
-            <label class="field-label" for="rule-allow-tools">允许工具 (allow_tools，逗号分隔)</label>
-            <input type="text" id="rule-allow-tools" placeholder="例如：read_file, list_files">
-            <label class="field-label" for="rule-deny-tools">拒绝工具 (deny_tools，逗号分隔)</label>
-            <input type="text" id="rule-deny-tools" placeholder="例如：run_command">
-            <label class="field-label" for="rule-allow-cmd">允许命令前缀 (allow_command_prefixes)</label>
-            <input type="text" id="rule-allow-cmd" placeholder="例如：cargo test, git status">
-            <label class="field-label" for="rule-deny-cmd">拒绝命令前缀 (deny_command_prefixes)</label>
-            <input type="text" id="rule-deny-cmd" placeholder="例如：rm -rf, git push">
-            <label class="field-label" for="rule-allow-globs">允许写入 Glob (allow_write_globs)</label>
-            <input type="text" id="rule-allow-globs" placeholder="例如：src/**, tests/**">
-            <label class="field-label" for="rule-deny-globs">拒绝写入 Glob (deny_write_globs)</label>
-            <input type="text" id="rule-deny-globs" placeholder="例如：.env*, Cargo.lock">
-            <button type="submit" class="btn btn-primary btn-xs full-width" id="btn-save-rules">保存权限规则</button>
-          </form>
-
-          <div class="inspector-card">
+          <div class="inspector-card" id="harness-bg-card">
             <h3>后台进程</h3>
             <div class="bg-processes-list" id="bg-processes-list">
               <div class="empty-hint">当前会话无后台进程。</div>
             </div>
           </div>
+
+          <section class="inspector-card perm-rules-card" id="permission-rules-card" aria-labelledby="perm-rules-heading">
+            <form class="perm-rules-form-inner" id="permission-rules-form">
+              <div class="card-head-inline">
+                <h3 id="perm-rules-heading">权限规则</h3>
+                <span class="badge badge-subtle">逗号分隔</span>
+              </div>
+              <div class="perm-rules-grid">
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-allow-tools">允许工具</label>
+                  <input type="text" id="rule-allow-tools" placeholder="例如：read_file, list_files">
+                </div>
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-deny-tools">拒绝工具</label>
+                  <input type="text" id="rule-deny-tools" placeholder="例如：run_command">
+                </div>
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-allow-cmd">允许命令前缀</label>
+                  <input type="text" id="rule-allow-cmd" placeholder="例如：cargo test, git status">
+                </div>
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-deny-cmd">拒绝命令前缀</label>
+                  <input type="text" id="rule-deny-cmd" placeholder="例如：rm -rf, git push">
+                </div>
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-allow-globs">允许写入路径</label>
+                  <input type="text" id="rule-allow-globs" placeholder="例如：src/**, tests/**">
+                </div>
+                <div class="perm-rule-cell">
+                  <label class="field-label" for="rule-deny-globs">拒绝写入路径</label>
+                  <input type="text" id="rule-deny-globs" placeholder="例如：.env*, Cargo.lock">
+                </div>
+              </div>
+              <div class="form-actions perm-rules-actions">
+                <button type="submit" class="btn btn-primary btn-xs" id="btn-save-rules">保存权限规则</button>
+              </div>
+            </form>
+          </section>
         </div>
 
         <!-- Audit Tab -->
@@ -1261,21 +1342,22 @@
                 </span>
               </button>
 
-              <button type="button" class="companion-capsule-btn is-more-toggle" id="btn-companion-launcher-more" aria-expanded="false" aria-controls="companion-launcher-more-grid">
-                <span class="companion-capsule-icon is-tone-muted" aria-hidden="true">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <circle cx="5" cy="12" r="1"/>
-                    <circle cx="12" cy="12" r="1"/>
-                    <circle cx="19" cy="12" r="1"/>
-                  </svg>
-                </span>
-                <span class="companion-capsule-body">
-                  <span class="companion-capsule-head">
-                    <span class="companion-capsule-title" id="companion-launcher-more-label">更多</span>
-                  </span>
-                </span>
-              </button>
             </div>
+
+            <button type="button" class="companion-capsule-btn is-more-toggle" id="btn-companion-launcher-more" aria-expanded="false" aria-controls="companion-launcher-more-grid">
+              <span class="companion-capsule-icon is-tone-muted" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="5" cy="12" r="1"/>
+                  <circle cx="12" cy="12" r="1"/>
+                  <circle cx="19" cy="12" r="1"/>
+                </svg>
+              </span>
+              <span class="companion-capsule-body">
+                <span class="companion-capsule-head">
+                  <span class="companion-capsule-title" id="companion-launcher-more-label">更多</span>
+                </span>
+              </span>
+            </button>
 
             <div class="companion-launcher-grid companion-launcher-more-grid is-hidden" id="companion-launcher-more-grid">
               <button type="button" class="companion-capsule-btn" data-launcher-action="review">
@@ -1604,6 +1686,29 @@
       </button>
     </div>
 
+    <!-- Compact Composer Overflow Popover (shown when stage is narrow / right pane open) -->
+    <div id="composer-more-popover" class="composer-more-popover studio-only" popover="auto" aria-label="更多输入工具">
+      <div class="popover-group-label">快捷工具</div>
+      <div class="composer-more-list" id="composer-more-list">
+        <button type="button" class="popover-item" id="btn-composer-more-attach">
+          <span class="popover-item-label">附加图片</span>
+          <span class="menu-hint">PNG / WebP</span>
+        </button>
+        <button type="button" class="popover-item" id="btn-composer-more-workspace">
+          <span class="popover-item-label">切换工作区</span>
+          <span class="menu-chevron">›</span>
+        </button>
+        <button type="button" class="popover-item" id="btn-composer-more-permission">
+          <span class="popover-item-label">切换权限模式</span>
+          <span class="menu-hint">Shift+Tab</span>
+        </button>
+        <button type="button" class="popover-item" id="btn-composer-more-tier">
+          <span class="popover-item-label">模型档位</span>
+          <span class="menu-chevron">›</span>
+        </button>
+      </div>
+    </div>
+
     <!-- Lightweight Quick Add / Screenshot Menu Popover -->
     <div id="composer-add-popover" class="composer-add-popover studio-only" popover="auto" aria-label="添加附件或快捷工具">
       <div class="popover-group-label">附件与快捷入口</div>
@@ -1644,24 +1749,26 @@
     <!-- Gemini-Style Floating Settings Popover (Anchored to Bottom-Left Gear) -->
     <div id="settings-popover" class="settings-popover studio-only" popover="auto" aria-label="设置">
       <div class="popover-group-label">连接与模型</div>
-      <button type="button" class="popover-item" id="menu-open-gateway">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/>
-        </svg>
-        <span class="popover-item-label">模型连接</span>
-        <span class="menu-hint" id="menu-model-hint">未配置</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-extensions">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z"/>
-        </svg>
-        <span class="popover-item-label">扩展插件</span>
-        <span class="menu-chevron">›</span>
-      </button>
+      <div class="settings-menu-group" role="menu" aria-label="连接与模型">
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-gateway">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2v4"/><path d="M12 18v4"/><path d="m4.93 4.93 2.83 2.83"/><path d="m16.24 16.24 2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/>
+          </svg>
+          <span class="popover-item-label">模型连接</span>
+          <span class="menu-hint" id="menu-model-hint">未配置</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-extensions">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z"/>
+          </svg>
+          <span class="popover-item-label">扩展插件</span>
+          <span class="menu-chevron">›</span>
+        </button>
+      </div>
 
-      <div class="popover-group-label">偏好设置</div>
+      <div class="popover-group-label">偏好与外观</div>
       <div class="settings-theme-row">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="4"/>
           <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/>
         </svg>
@@ -1676,60 +1783,67 @@
         <input type="checkbox" id="toggle-desktop-notify" checked>
         <span>后台完成 / 待审批时发送系统通知</span>
       </label>
-      <button type="button" class="popover-item" id="btn-open-tui" title="热切换到原生 ratatui 终端">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="4" width="20" height="16" rx="2"/>
-          <path d="m7 9 3 3-3 3"/>
-          <line x1="13" y1="15" x2="17" y2="15"/>
-        </svg>
-        <span class="popover-item-label">打开原生终端</span>
-      </button>
+      <button type="button" class="popover-item" id="btn-toggle-reduce-motion" role="menuitemcheckbox" aria-checked="false"><span>减少动态效果</span><span class="popover-hint" id="menu-reduce-motion-hint">关</span></button>
 
-      <div class="popover-group-label">数据与关于</div>
-      <button type="button" class="popover-item" id="menu-open-tokens">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>
-        </svg>
-        <span class="popover-item-label">Token Calls 用量</span>
-        <span class="menu-chevron">›</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-checkpoints">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
-        </svg>
-        <span class="popover-item-label">Checkpoints / Fork</span>
-        <span class="menu-chevron">›</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-harness">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
-        </svg>
-        <span class="popover-item-label">Skills · 规则 · 后台进程</span>
-        <span class="menu-chevron">›</span>
-      </button>
-      <button type="button" class="popover-item" id="menu-open-audit">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-          <polyline points="14 2 14 8 20 8"/>
-        </svg>
-        <span class="popover-item-label">账单与审计</span>
-        <span class="menu-chevron">›</span>
-      </button>
-      <button type="button" class="popover-item" id="btn-copy-diagnostics" title="自动脱敏 API Key、私网 IP 与用户名，方便提 Issue">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="9" y="9" width="13" height="13" rx="2"/>
-          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-        </svg>
-        <span class="popover-item-label">复制诊断信息（已脱敏）</span>
-      </button>
-      <button type="button" class="popover-item" id="btn-open-onboarding" title="重新打开首次配置向导">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="10"/>
-          <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
-          <line x1="12" y1="17" x2="12.01" y2="17"/>
-        </svg>
-        <span class="popover-item-label">配置向导</span>
-      </button>
+      <div class="popover-group-label">控制台与数据</div>
+      <div class="settings-menu-group" role="menu" aria-label="控制台与数据">
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-tokens">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>
+          </svg>
+          <span class="popover-item-label">Token Calls 用量</span>
+          <span class="menu-chevron">›</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-checkpoints">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
+          </svg>
+          <span class="popover-item-label">Checkpoints / Fork</span>
+          <span class="menu-chevron">›</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-harness">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2 4 5v6c0 5.5 3.4 10.4 8 11 4.6-.6 8-5.5 8-11V5l-8-3Z"/>
+          </svg>
+          <span class="popover-item-label">Skills · 规则 · 后台进程</span>
+          <span class="menu-chevron">›</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="menu-open-audit">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+          </svg>
+          <span class="popover-item-label">账单与审计</span>
+          <span class="menu-chevron">›</span>
+        </button>
+      </div>
+
+      <div class="popover-group-label">工具与帮助</div>
+      <div class="settings-menu-group" role="menu" aria-label="工具与帮助">
+        <button type="button" class="popover-item" role="menuitem" id="btn-open-tui" title="热切换到原生 ratatui 终端">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="16" rx="2"/>
+            <path d="m7 9 3 3-3 3"/>
+            <line x1="13" y1="15" x2="17" y2="15"/>
+          </svg>
+          <span class="popover-item-label">打开原生终端</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="btn-copy-diagnostics" title="自动脱敏 API Key、私网 IP 与用户名，方便提 Issue">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          <span class="popover-item-label">复制诊断信息（已脱敏）</span>
+        </button>
+        <button type="button" class="popover-item" role="menuitem" id="btn-open-onboarding" title="重新打开首次配置向导">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+            <line x1="12" y1="17" x2="12.01" y2="17"/>
+          </svg>
+          <span class="popover-item-label">配置向导</span>
+        </button>
+      </div>
       <div class="settings-ext-slots" id="settings-ext-slots" aria-label="扩展设置区块"></div>
 
       <div class="popover-meta" id="brand-meta">v0.1.0 · MITNC-1.1</div>
@@ -1765,23 +1879,30 @@
           </aside>
 
           <div class="gw-hub-main">
+            <div class="gw-mode-header" id="gw-mode-header">
+              <span class="badge badge-subtle" id="gw-mode-badge">新增连接</span>
+              <span class="gw-mode-subtitle" id="gw-mode-subtitle">选择服务商预设或填写兼容端点与密钥。</span>
+            </div>
             <div class="gw-local-discover-bar is-hidden" id="gw-local-discover-bar" role="status"></div>
 
             <form class="dialog-form" id="gateway-config-form" autocomplete="off" aria-labelledby="gateway-dialog-title">
-              <div class="quick-chips" role="group" aria-label="主流模型预设">
-                <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
-                <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
-                <button type="button" class="chip-btn" data-gw-preset="deepseek">DeepSeek</button>
-                <button type="button" class="chip-btn" data-gw-preset="gemini">Gemini</button>
-                <button type="button" class="chip-btn" data-gw-preset="openrouter">OpenRouter</button>
-                <button type="button" class="chip-btn" data-gw-preset="siliconflow">硅基流动</button>
-                <button type="button" class="chip-btn" data-gw-preset="zhipu">智谱 GLM</button>
-                <button type="button" class="chip-btn" data-gw-preset="kimi">Kimi</button>
-                <button type="button" class="chip-btn" data-gw-preset="qwen">通义千问</button>
-                <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
-                <button type="button" class="chip-btn" data-gw-preset="lmstudio">LM Studio</button>
-                <button type="button" class="chip-btn" data-gw-preset="custom">自定义兼容端点</button>
-              </div>
+              <details id="gw-presets-section" class="gw-presets-details" open>
+                <summary class="gw-presets-summary">主流服务商预设</summary>
+                <div class="quick-chips" role="group" aria-label="主流模型预设">
+                  <button type="button" class="chip-btn" data-gw-preset="openai">OpenAI</button>
+                  <button type="button" class="chip-btn" data-gw-preset="anthropic">Anthropic</button>
+                  <button type="button" class="chip-btn" data-gw-preset="deepseek">DeepSeek</button>
+                  <button type="button" class="chip-btn" data-gw-preset="gemini">Gemini</button>
+                  <button type="button" class="chip-btn" data-gw-preset="openrouter">OpenRouter</button>
+                  <button type="button" class="chip-btn" data-gw-preset="siliconflow">硅基流动</button>
+                  <button type="button" class="chip-btn" data-gw-preset="zhipu">智谱 GLM</button>
+                  <button type="button" class="chip-btn" data-gw-preset="kimi">Kimi</button>
+                  <button type="button" class="chip-btn" data-gw-preset="qwen">通义千问</button>
+                  <button type="button" class="chip-btn" data-gw-preset="ollama">本地 Ollama</button>
+                  <button type="button" class="chip-btn" data-gw-preset="lmstudio">LM Studio</button>
+                  <button type="button" class="chip-btn" data-gw-preset="custom">自定义兼容端点</button>
+                </div>
+              </details>
 
               <div class="form-row-2">
                 <div class="gw-field">
@@ -1929,6 +2050,14 @@
         </div>
       </div>
       <div class="rw-body">
+        <div class="rw-clean-empty-state is-hidden" id="rw-clean-empty-state" role="status" aria-live="polite">
+          <svg class="rw-clean-icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5"/>
+          </svg>
+          <strong class="rw-clean-title">工作区干净</strong>
+          <p class="empty-hint rw-clean-desc">当前没有未提交变更。有文件改动后，可在这里查看差异并添加行级批注。</p>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-rw-empty-refresh">重新检查变更</button>
+        </div>
         <aside class="rw-file-pane" aria-label="变更文件树">
           <div class="rw-pane-title">变更文件</div>
           <div class="rw-file-tree" id="rw-file-tree">
@@ -2037,6 +2166,7 @@
   <script src="/extension_slots.js"></script>
   <script src="/workspace_switcher.js"></script>
   <script src="/session_controller.js"></script>
+  <script src="/synoe_brand_motion.js"></script>
   <script src="/intent.js"></script>
   <script src="/app.js"></script>
   <script src="/bind.js"></script>

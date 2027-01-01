@@ -6,6 +6,156 @@
 
   let globalErrorBoundaryInstalled = false;
 
+  const NARROW_EXCLUSION_WIDTH = 1040;
+  const REDUCE_MOTION_KEY = "synoe.reduce_motion";
+  let enforcingNarrowExcl = false;
+  let narrowExclObserver = null;
+  let streamAnchorObserver = null;
+
+  function isNarrowViewport() {
+    return window.innerWidth <= NARROW_EXCLUSION_WIDTH;
+  }
+
+  function isLeftRailOpen() {
+    const rail = $("left-rail");
+    return Boolean(rail && !rail.classList.contains("is-collapsed"));
+  }
+
+  function isCompanionSidebarOpen() {
+    const side = $("companion-sidebar");
+    return Boolean(side && !side.classList.contains("is-collapsed"));
+  }
+
+  function enforceNarrowExclusion(preferred) {
+    if (enforcingNarrowExcl || !isNarrowViewport() || state.viewMode === "geek_tui") return;
+    if (!isLeftRailOpen() || !isCompanionSidebarOpen()) return;
+    enforcingNarrowExcl = true;
+    try {
+      if (preferred === "companion") {
+        if (typeof UI.setSidebarCollapsed === "function") UI.setSidebarCollapsed(true);
+      } else {
+        if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(false);
+      }
+    } finally {
+      enforcingNarrowExcl = false;
+    }
+  }
+
+  function installNarrowExclusionObserver() {
+    if (narrowExclObserver || typeof MutationObserver !== "function") return;
+    const rail = $("left-rail");
+    const side = $("companion-sidebar");
+    if (!rail && !side) return;
+    let lastLeftOpen = isLeftRailOpen();
+    let lastCompOpen = isCompanionSidebarOpen();
+    narrowExclObserver = new MutationObserver(() => {
+      const leftOpen = isLeftRailOpen();
+      const compOpen = isCompanionSidebarOpen();
+      if (!enforcingNarrowExcl && isNarrowViewport() && state.viewMode !== "geek_tui") {
+        if (leftOpen && !lastLeftOpen && compOpen) {
+          enforceNarrowExclusion("left");
+        } else if (compOpen && !lastCompOpen && leftOpen) {
+          enforceNarrowExclusion("companion");
+        }
+      }
+      lastLeftOpen = isLeftRailOpen();
+      lastCompOpen = isCompanionSidebarOpen();
+    });
+    if (rail) {
+      narrowExclObserver.observe(rail, { attributes: true, attributeFilter: ["class"] });
+    }
+    if (side) {
+      narrowExclObserver.observe(side, { attributes: true, attributeFilter: ["class"] });
+    }
+  }
+
+  function readStoredReduceMotion() {
+    try {
+      const val = localStorage.getItem(REDUCE_MOTION_KEY);
+      if (val === "true") return true;
+      if (val === "false") return false;
+    } catch {}
+    return null;
+  }
+
+  function getSystemReduceMotion() {
+    return Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function getEffectiveReduceMotion() {
+    const stored = readStoredReduceMotion();
+    return stored !== null ? stored : getSystemReduceMotion();
+  }
+
+  function applyReduceMotionPreference(reduced, opts) {
+    const flag = Boolean(reduced);
+    if (opts && opts.persist) {
+      try {
+        localStorage.setItem(REDUCE_MOTION_KEY, flag ? "true" : "false");
+      } catch {}
+    }
+    document.documentElement.dataset.reduceMotion = flag ? "true" : "false";
+    const btn = $("btn-toggle-reduce-motion");
+    if (btn) btn.setAttribute("aria-checked", String(flag));
+    const hint = $("menu-reduce-motion-hint");
+    if (hint) hint.textContent = flag ? "开" : "关";
+    window.dispatchEvent(new CustomEvent("synoe:motion-pref-change", { detail: { reduced: flag } }));
+    if (UI.BrandMotion && typeof UI.BrandMotion.setReducedMotion === "function") {
+      UI.BrandMotion.setReducedMotion(flag);
+    }
+  }
+
+  function bindReduceMotionToggle() {
+    applyReduceMotionPreference(getEffectiveReduceMotion(), { persist: false });
+    const btn = $("btn-toggle-reduce-motion");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        const next = !getEffectiveReduceMotion();
+        applyReduceMotionPreference(next, { persist: true });
+      });
+    }
+    if (window.matchMedia) {
+      const rmMql = window.matchMedia("(prefers-reduced-motion: reduce)");
+      rmMql.addEventListener("change", (e) => {
+        if (readStoredReduceMotion() === null) {
+          applyReduceMotionPreference(Boolean(e.matches), { persist: false });
+        }
+      });
+    }
+    window.addEventListener("storage", (e) => {
+      if (e.key === REDUCE_MOTION_KEY) {
+        applyReduceMotionPreference(getEffectiveReduceMotion(), { persist: false });
+      }
+    });
+  }
+
+  function openLeftRailRespectingNarrow() {
+    if (isNarrowViewport() && isCompanionSidebarOpen()) {
+      enforcingNarrowExcl = true;
+      try {
+        if (typeof UI.setCompanionOpen === "function") UI.setCompanionOpen(false);
+      } finally {
+        enforcingNarrowExcl = false;
+      }
+    }
+    UI.setSidebarCollapsed(false);
+  }
+
+  function toggleCompanionRespectingNarrow() {
+    const willOpen = !isCompanionSidebarOpen();
+    if (willOpen && isNarrowViewport() && isLeftRailOpen()) {
+      enforcingNarrowExcl = true;
+      try {
+        UI.setSidebarCollapsed(true);
+      } finally {
+        enforcingNarrowExcl = false;
+      }
+    }
+    if (typeof UI.toggleCompanionSidebar === "function") UI.toggleCompanionSidebar();
+  }
+
   function postNativeWindowControl(action) {
     if (!window.ipc || typeof window.ipc.postMessage !== "function") return;
     try {
@@ -109,7 +259,11 @@
     const sidebarBtn = $("btn-toggle-sidebar");
     if (sidebarBtn) sidebarBtn.addEventListener("click", () => UI.setSidebarCollapsed(true));
     const expandSidebarBtn = $("btn-expand-sidebar");
-    if (expandSidebarBtn) expandSidebarBtn.addEventListener("click", () => UI.setSidebarCollapsed(false));
+    if (expandSidebarBtn) expandSidebarBtn.addEventListener("click", openLeftRailRespectingNarrow);
+    installNarrowExclusionObserver();
+    window.addEventListener("resize", () => {
+      enforceNarrowExclusion("left");
+    });
 
     const quickNewBtn = $("btn-quick-new-chat");
     if (quickNewBtn) quickNewBtn.addEventListener("click", () => UI.createQuickSession());
@@ -168,15 +322,28 @@
 
     const captureAndAttach = async (mode) => {
       hideComposerAddPopover();
+      const originSid = state.activeSessionId;
+      const originEpoch = typeof UI.getAttachmentEpoch === "function"
+        ? UI.getAttachmentEpoch(originSid)
+        : 0;
+      const isEpochStale = () =>
+        Boolean(
+          originSid &&
+            typeof UI.getAttachmentEpoch === "function" &&
+            UI.getAttachmentEpoch(originSid) !== originEpoch
+        );
       showToast(mode === "fullscreen" ? "正在截取全屏…" : "正在启动框选截图…（按 Esc 取消）");
       try {
         const res = await API.captureScreenshot(mode);
+        if (isEpochStale()) return;
         if (!res || res.cancelled) {
-          showToast("已取消截图");
+          if (state.activeSessionId === originSid) showToast("已取消截图");
           return;
         }
         if (!res.ok || !res.data_base64) {
-          showToast((res && res.error) || "截图失败", true);
+          if (state.activeSessionId === originSid) {
+            showToast((res && res.error) || "截图失败", true);
+          }
           return;
         }
         const mediaType = res.media_type || "image/png";
@@ -186,18 +353,34 @@
           media_type: mediaType,
           data_base64: res.data_base64,
         });
+        if (isEpochStale()) return;
         const dataUrl = `data:${mediaType};base64,${res.data_base64}`;
-        state.stagedAttachments.push({
+        const item = {
           id: meta.id,
           filename: meta.filename || filename,
           media_type: meta.media_type || mediaType,
           data_url: dataUrl,
-        });
-        if (typeof UI.renderStagedAttachments === "function") UI.renderStagedAttachments();
-        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-        showToast(`已附加截图：${meta.filename || filename}`);
+        };
+        let committed = false;
+        if (typeof UI.commitSessionImageAttachment === "function") {
+          committed = Boolean(UI.commitSessionImageAttachment(originSid, originEpoch, null, item));
+        } else if (state.activeSessionId === originSid) {
+          state.stagedAttachments.push({ ...item, sessionId: originSid, draftEpoch: originEpoch });
+          if (typeof UI.renderStagedAttachments === "function") UI.renderStagedAttachments();
+          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+          committed = true;
+        }
+        if (committed) {
+          showToast(
+            state.activeSessionId === originSid
+              ? `已附加截图：${item.filename}`
+              : `截图已存入原会话 ${originSid}：${item.filename}`
+          );
+        }
       } catch (err) {
-        showToast(`截图附加失败: ${err.message}`, true);
+        if (state.activeSessionId === originSid) {
+          showToast(`截图附加失败: ${err.message}`, true);
+        }
       }
     };
 
@@ -249,10 +432,11 @@
     const abortBtn = $("btn-studio-abort");
     if (abortBtn) {
       abortBtn.addEventListener("click", async () => {
-        if (!state.activeSessionId) return;
+        const targetSid = state.activeSessionId;
+        if (!targetSid) return;
         abortBtn.disabled = true;
         try {
-          await API.cancelTurn(state.activeSessionId);
+          await API.cancelTurn(targetSid);
           showToast("正在停止生成…");
         } catch (err) {
           showToast(`停止失败: ${err.message}`, true);
@@ -281,6 +465,59 @@
     const copyDiagBtn = $("btn-copy-diagnostics");
     if (copyDiagBtn) copyDiagBtn.addEventListener("click", UI.copyDiagnosticsReport);
 
+    bindReduceMotionToggle();
+
+    const settingsTrigger = $("btn-settings-menu");
+    const settingsPop = $("settings-popover");
+    if (settingsPop) {
+      const getSettingsMenuItems = () =>
+        Array.from(
+          settingsPop.querySelectorAll(
+            ':is([role="menuitem"], [role="menuitemcheckbox"]):not([disabled]):not([hidden]):not(.is-hidden)'
+          )
+        );
+      settingsPop.addEventListener("toggle", (e) => {
+        if (settingsTrigger) {
+          settingsTrigger.setAttribute("aria-expanded", String(e.newState === "open"));
+        }
+      });
+      settingsPop.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          UI.closeSettingsPopover();
+          if (settingsTrigger && typeof settingsTrigger.focus === "function") {
+            settingsTrigger.focus();
+          }
+          return;
+        }
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+        const items = getSettingsMenuItems();
+        if (!items.length) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement);
+        let nextIdx = 0;
+        if (e.key === "ArrowDown") nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+        else if (e.key === "ArrowUp") nextIdx = curIdx < 0 ? items.length - 1 : (curIdx - 1 + items.length) % items.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = items.length - 1;
+        items[nextIdx].focus();
+      });
+      if (settingsTrigger) {
+        settingsTrigger.addEventListener("keydown", (e) => {
+          if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+          e.preventDefault();
+          if (!settingsPop.matches(":popover-open") && typeof settingsPop.showPopover === "function") {
+            try { settingsPop.showPopover(); } catch {}
+          }
+          const items = getSettingsMenuItems();
+          if (!items.length) return;
+          const target = e.key === "ArrowUp" ? items[items.length - 1] : items[0];
+          if (target) target.focus();
+        });
+      }
+    }
+
     UI.bindGatewayDrawerEvents();
 
     const attachBtn = $("btn-composer-attach");
@@ -290,8 +527,11 @@
       attachInput.addEventListener("change", async () => {
         const files = Array.from(attachInput.files || []);
         attachInput.value = "";
-        for (const file of files) {
-          await UI.uploadImageFile(file);
+        if (!files.length) return;
+        if (typeof UI.handleAttachmentFilesBatch === "function") {
+          await UI.handleAttachmentFilesBatch(files, { source: "picker" });
+        } else {
+          for (const file of files) await UI.uploadImageFile(file);
         }
       });
     }
@@ -300,13 +540,23 @@
     if (studioInputEl) {
       studioInputEl.addEventListener("paste", async (e) => {
         const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
-        const imageItems = items.filter((item) => item.kind === "file" && ALLOWED_IMAGE_TYPES.has(item.type));
-        if (!imageItems.length) return;
-        const files = imageItems.map((it) => it.getAsFile()).filter(Boolean);
+        const fileItems = items.filter((item) => {
+          if (!item || item.kind !== "file") return false;
+          if (ALLOWED_IMAGE_TYPES.has(item.type)) return true;
+          const f = item.getAsFile && item.getAsFile();
+          return Boolean(f && typeof UI.isSupportedTextFile === "function" && UI.isSupportedTextFile(f));
+        });
+        if (!fileItems.length) return;
+        const files = fileItems.map((it) => it.getAsFile()).filter(Boolean);
         if (!files.length) return;
         e.preventDefault();
-        for (const file of files) {
-          await UI.uploadImageFile(file);
+        if (typeof UI.handleAttachmentFilesBatch === "function") {
+          await UI.handleAttachmentFilesBatch(files, { source: "paste" });
+        } else {
+          for (const file of files) {
+            if (ALLOWED_IMAGE_TYPES.has(file.type)) await UI.uploadImageFile(file);
+            else if (typeof UI.addStagedTextAttachment === "function") await UI.addStagedTextAttachment(file);
+          }
         }
       });
     }
@@ -427,21 +677,27 @@
 
     const inspectorBtn = $("btn-toggle-inspector");
     if (inspectorBtn) {
-      inspectorBtn.addEventListener("click", () => {
-        if (typeof UI.toggleCompanionSidebar === "function") UI.toggleCompanionSidebar();
-      });
+      inspectorBtn.addEventListener("click", toggleCompanionRespectingNarrow);
+    }
+    const companionBtn = $("btn-toggle-companion");
+    if (companionBtn) {
+      companionBtn.addEventListener("click", toggleCompanionRespectingNarrow);
     }
     const subpageCompanionBtn = $("btn-subpage-toggle-companion");
     if (subpageCompanionBtn) {
-      subpageCompanionBtn.addEventListener("click", () => {
-        if (typeof UI.toggleCompanionSidebar === "function") UI.toggleCompanionSidebar();
-      });
+      subpageCompanionBtn.addEventListener("click", toggleCompanionRespectingNarrow);
     }
     if (typeof UI.bindCompanionSidebarEvents === "function") {
       UI.bindCompanionSidebarEvents();
     }
     const closeInspectorBtn = $("btn-close-inspector");
-    if (closeInspectorBtn) closeInspectorBtn.addEventListener("click", () => UI.setInspectorOpen(false));
+    if (closeInspectorBtn) {
+      closeInspectorBtn.addEventListener("click", () => {
+        UI.setInspectorOpen(false);
+        const input = $("studio-input");
+        if (state.viewMode === "studio" && input && typeof input.focus === "function") input.focus();
+      });
+    }
     const engineChip = $("engine-chip");
     if (engineChip) {
       engineChip.addEventListener("click", async () => {
@@ -472,7 +728,8 @@
           });
         } else if (kind === "diff") {
           await UI.runDryTurn(
-            "### 示例改动预览\n```diff\n-const theme = \"stiff-dashboard\";\n+const theme = \"warm-approachable-studio\";\n```"
+            "### 示例改动预览\n```diff\n-const theme = \"stiff-dashboard\";\n+const theme = \"warm-approachable-studio\";\n```",
+            { sessionId: state.activeSessionId, attachmentIds: [], useStagedAttachments: false }
           );
         } else if (kind === "engine") {
           await UI.refreshEngine();
@@ -835,7 +1092,7 @@
         );
         const input = $("studio-input");
         if (state.composerTab === "turn") {
-          input.placeholder = "问 Synoe，或描述你想做的修改…";
+          input.placeholder = "问 Soma，或描述你想做的修改…";
         } else if (state.composerTab === "live") {
           input.placeholder = "通过已连接的模型开始实时对话…";
         } else if (state.composerTab === "dispatch") {
@@ -847,95 +1104,257 @@
     });
 
     document.querySelectorAll("[data-quick]").forEach((btn) => {
-      btn.addEventListener("click", () => UI.executeSlashCommand(btn.dataset.quick));
+      btn.addEventListener("click", () =>
+        UI.executeSlashCommand(btn.dataset.quick, {
+          sessionId: state.activeSessionId,
+          source: "quick",
+          originalInputText: btn.dataset.quick,
+        })
+      );
     });
 
     $("studio-composer-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const inputEl = $("studio-input");
-      const text = inputEl.value;
-      const hasTextAtt = Boolean(
-        Array.isArray(state.stagedTextAttachments) && state.stagedTextAttachments.length > 0
-      );
-      if (!text.trim() && !hasTextAtt) return;
-      const rawTrimmed = text.trim();
-      const isSlash = rawTrimmed.startsWith("/") && !hasTextAtt;
-      const trimmed =
-        !isSlash && typeof UI.consumeStagedTextAttachments === "function"
-          ? UI.consumeStagedTextAttachments(rawTrimmed)
-          : rawTrimmed;
-      if (!trimmed) return;
       const submitSessionId = state.activeSessionId;
-      try {
-        if (typeof UI.closeComposerSuggest === "function") UI.closeComposerSuggest();
-        if (state.turnRunning && submitSessionId && typeof UI.enqueueMessage === "function") {
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
-          inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
-          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-          UI.enqueueMessage(submitSessionId, trimmed);
-          showToast("已加入待发送队列（可编辑或立即纠偏）");
+      const text = inputEl.value;
+      const capturedImages = Array.isArray(state.stagedAttachments)
+        ? state.stagedAttachments
+            .filter((a) => a && a.id && (!a.sessionId || a.sessionId === submitSessionId))
+            .map((a) => ({ ...a, sessionId: submitSessionId }))
+        : [];
+      const capturedTextAtts = Array.isArray(state.stagedTextAttachments)
+        ? state.stagedTextAttachments
+            .filter((a) => a && (!a.sessionId || a.sessionId === submitSessionId))
+            .map((a) => ({ ...a, sessionId: submitSessionId }))
+        : [];
+      if (typeof UI.hasPendingAttachmentBatch === "function" && UI.hasPendingAttachmentBatch(submitSessionId)) {
+        showToast("附件仍在上传中，请稍候完成后再发送", true);
+        return;
+      }
+      const cls = typeof UI.classifyComposerSubmission === "function"
+        ? UI.classifyComposerSubmission({
+            rawText: text,
+            images: capturedImages,
+            textAttachments: capturedTextAtts,
+            sessionId: submitSessionId,
+          })
+        : {
+            ok: Boolean(text.trim() || capturedTextAtts.length),
+            reason: !text.trim() && capturedImages.length ? "image_requires_text" : "empty",
+            kind: capturedImages.length === 0 && capturedTextAtts.length === 0 && text.trim().startsWith("/") ? "command" : "message",
+            rawText: text.trim(),
+            content: text.trim(),
+            images: capturedImages,
+            attachmentIds: capturedImages.map((a) => a.id),
+            textAttachments: capturedTextAtts,
+          };
+      if (!cls.ok) {
+        if (cls.reason === "image_requires_text") {
+          showToast("图片消息需要补充文字说明后再发送", true);
+          if (inputEl && typeof inputEl.focus === "function") inputEl.focus();
+        }
+        return;
+      }
+
+      const clearCurrentComposer = () => {
+        inputEl.value = "";
+        if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
+        if (typeof UI.clearStagedAttachments === "function") UI.clearStagedAttachments(submitSessionId);
+        if (typeof UI.clearStagedTextAttachments === "function") UI.clearStagedTextAttachments(submitSessionId);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+      };
+      const makePendingIntent = (triggerReason) => ({
+        sessionId: submitSessionId,
+        kind: cls.kind,
+        rawText: cls.rawText,
+        content: cls.content,
+        images: cls.images.slice(),
+        attachmentIds: cls.attachmentIds.slice(),
+        textAttachments: cls.textAttachments.slice(),
+        draftVersion: typeof UI.getSessionDraftVersion === "function" ? UI.getSessionDraftVersion(submitSessionId) : 0,
+        imageEpoch: typeof UI.getAttachmentEpoch === "function" ? UI.getAttachmentEpoch(submitSessionId) : 0,
+        textEpoch: typeof UI.getTextAttachmentEpoch === "function" ? UI.getTextAttachmentEpoch(submitSessionId) : 0,
+        triggerReason,
+      });
+
+      if (typeof UI.closeComposerSuggest === "function") UI.closeComposerSuggest();
+      if (state.turnRunning && submitSessionId && typeof UI.enqueueMessage === "function") {
+        if (typeof UI.finishQueueItemEdit === "function") UI.finishQueueItemEdit(submitSessionId);
+        if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(cls.rawText || cls.content);
+        const enqueued = UI.enqueueMessage(submitSessionId, cls.rawText, {
+          kind: cls.kind,
+          images: cls.images,
+          textAttachments: cls.textAttachments,
+        });
+        if (!enqueued) return;
+        clearCurrentComposer();
+        showToast("已加入待发送队列（可编辑或立即纠偏）");
+        return;
+      }
+      if (cls.kind === "command") {
+        const rawInputText = text;
+        if (typeof UI.saveSessionDraft === "function") UI.saveSessionDraft(submitSessionId, rawInputText);
+        const inputVersion = typeof UI.getSessionDraftVersion === "function"
+          ? UI.getSessionDraftVersion(submitSessionId)
+          : 0;
+        if (!(state.inFlightCommandSubmissions instanceof Map)) {
+          state.inFlightCommandSubmissions = new Map();
+        }
+        const inFlightKey = `${submitSessionId}|studio`;
+        const existingInFlight = state.inFlightCommandSubmissions.get(inFlightKey);
+        if (existingInFlight && existingInFlight.inputVersion === inputVersion) {
           return;
         }
-        if (isSlash) {
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(trimmed);
-          inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
-          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-          await UI.executeSlashCommand(trimmed);
-        } else if (state.gateway && state.gateway.configured) {
-          if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
-            state.pendingFirstMessage = trimmed;
-            UI.openGatewayDialog({ reason: "missing_auth" });
-            return;
+        const submitSeq = typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(submitSessionId) : 0;
+        const token = `${Date.now()}-${submitSeq}-${Math.random().toString(16).slice(2, 8)}`;
+        const submission = {
+          id: `cmd-${Date.now()}-${submitSeq}`,
+          sessionId: submitSessionId,
+          submitSeq,
+          source: "studio",
+          kind: "command",
+          rawText: cls.rawText,
+          originalInputText: rawInputText,
+          content: cls.rawText,
+          images: [],
+          attachmentIds: [],
+          textAttachments: [],
+        };
+        let dispatched = false;
+        const clearStudioIfUnchanged = () => {
+          if (
+            state.activeSessionId === submitSessionId &&
+            (typeof UI.getSessionDraftVersion !== "function" || UI.getSessionDraftVersion(submitSessionId) === inputVersion) &&
+            inputEl.value === rawInputText
+          ) {
+            inputEl.value = "";
+            if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
+            if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+          } else if (state.activeSessionId !== submitSessionId) {
+            const saved = state.sessionDrafts instanceof Map ? state.sessionDrafts.get(submitSessionId) : null;
+            if (
+              saved === rawInputText &&
+              (typeof UI.getSessionDraftVersion !== "function" || UI.getSessionDraftVersion(submitSessionId) === inputVersion) &&
+              typeof UI.clearSessionDraft === "function"
+            ) {
+              UI.clearSessionDraft(submitSessionId);
+            }
           }
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
-          inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
-          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-          await UI.runLiveTurn(trimmed);
-        } else if (state.allowDryRunWithoutGateway) {
-          if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(rawTrimmed || trimmed);
-          inputEl.value = "";
-          if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(submitSessionId);
-          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
-          await UI.runDryTurn(trimmed);
+        };
+        state.inFlightCommandSubmissions.set(inFlightKey, {
+          sessionId: submitSessionId,
+          mode: "studio",
+          inputVersion,
+          token,
+          rawText: cls.rawText,
+          startedAt: Date.now(),
+        });
+        try {
+          const cmdRes = await UI.executeSlashCommand(cls.rawText, {
+            sessionId: submitSessionId,
+            source: "studio",
+            originalInputText: rawInputText,
+            submitSeq,
+            deferFailureHandling: true,
+            onDispatched: () => {
+              dispatched = true;
+              if (typeof UI.finishQueueItemEdit === "function") UI.finishQueueItemEdit(submitSessionId);
+              if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(cls.rawText);
+              clearStudioIfUnchanged();
+            },
+          });
+          if (cmdRes && cmdRes.deferredToGateway) {
+            if (typeof UI.saveSessionDraft === "function") {
+              const keepText = state.activeSessionId === submitSessionId ? inputEl.value : rawInputText;
+              UI.saveSessionDraft(submitSessionId, keepText);
+            }
+          } else if (cmdRes && cmdRes.unknownCommand) {
+            if (state.activeSessionId === submitSessionId) {
+              if (!inputEl.value.trim()) {
+                inputEl.value = rawInputText;
+                if (typeof UI.saveSessionDraft === "function") UI.saveSessionDraft(submitSessionId, rawInputText);
+                if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+              }
+              if (typeof inputEl.focus === "function") inputEl.focus();
+              showToast(`未知命令 ${cmdRes.cmd || cls.rawText}，已恢复输入`, true);
+            }
+          } else if (cmdRes && cmdRes.ok === false) {
+            submission.uncertain = Boolean(cmdRes.uncertain);
+            if (typeof UI.handleTurnSubmissionFailure === "function") {
+              UI.handleTurnSubmissionFailure(
+                submission,
+                cmdRes.err || new Error(cmdRes.error || "命令执行失败")
+              );
+            }
+          } else if (!dispatched) {
+            if (typeof UI.finishQueueItemEdit === "function") UI.finishQueueItemEdit(submitSessionId);
+            if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(cls.rawText);
+            clearStudioIfUnchanged();
+          }
+        } catch (err) {
+          if (typeof UI.handleTurnSubmissionFailure === "function") {
+            UI.handleTurnSubmissionFailure(submission, err);
+          }
+        } finally {
+          const cur = state.inFlightCommandSubmissions.get(inFlightKey);
+          if (cur && cur.token === token) {
+            state.inFlightCommandSubmissions.delete(inFlightKey);
+          }
+        }
+        return;
+      }
+      if (state.gateway && state.gateway.configured) {
+        if (typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
+          UI.openGatewayDialog({ reason: "missing_auth", pendingIntent: makePendingIntent("missing_auth") });
+          return;
+        }
+      } else if (!state.allowDryRunWithoutGateway) {
+        UI.openGatewayDialog({ fromFirstMessage: true, pendingIntent: makePendingIntent("from_first_message") });
+        return;
+      }
+
+      const mode = state.gateway && state.gateway.configured ? "live" : "dry";
+      const submitSeq = typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(submitSessionId) : 0;
+      const submission = {
+        id: `sub-${Date.now()}-${submitSeq}`,
+        sessionId: submitSessionId,
+        submitSeq,
+        kind: cls.kind,
+        mode,
+        rawText: cls.rawText,
+        content: cls.content,
+        images: cls.images.slice(),
+        attachmentIds: cls.attachmentIds.slice(),
+        textAttachments: cls.textAttachments.slice(),
+      };
+      if (typeof UI.finishQueueItemEdit === "function") UI.finishQueueItemEdit(submitSessionId);
+      if (typeof UI.recordPromptHistory === "function") UI.recordPromptHistory(cls.rawText || cls.content);
+      clearCurrentComposer();
+      try {
+        const turnOpts = {
+          sessionId: submitSessionId,
+          attachmentIds: cls.attachmentIds,
+          useStagedAttachments: false,
+          submitSeq,
+        };
+        if (mode === "live") {
+          await UI.runLiveTurn(cls.content, turnOpts);
         } else {
-          state.pendingFirstMessage = trimmed;
-          UI.openGatewayDialog({ fromFirstMessage: true });
+          await UI.runDryTurn(cls.content, turnOpts);
         }
       } catch (err) {
-        if (
-          inputEl &&
-          !inputEl.value.trim() &&
-          state.activeSessionId === submitSessionId &&
-          (rawTrimmed || trimmed)
-        ) {
-          inputEl.value = rawTrimmed || trimmed;
-          if (typeof UI.saveSessionDraft === "function") {
-            UI.saveSessionDraft(submitSessionId, inputEl.value);
-          }
-          if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+        if (typeof UI.handleTurnSubmissionFailure === "function") {
+          UI.handleTurnSubmissionFailure(submission, err);
         }
-        if (
-          typeof UI.isDuplicateTurnFailure === "function" &&
-          UI.isDuplicateTurnFailure(submitSessionId, err.message)
-        ) {
-          return;
-        }
-        if (typeof UI.recordTurnFailure === "function") {
-          UI.recordTurnFailure(submitSessionId, err.message);
-        }
-        UI.appendFeed("error", "SUBMIT FAILED", err.message);
-        const toastMsg =
-          typeof UI.formatFailureToast === "function"
-            ? UI.formatFailureToast(err.message)
-            : err.message;
-        showToast(toastMsg, true);
       }
     });
 
     $("studio-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.repeat) {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         if (e.isComposing || e.keyCode === 229) return;
@@ -947,6 +1366,20 @@
       }
     });
 
+    const geekInputEl = $("geek-input");
+    if (geekInputEl) {
+      geekInputEl.addEventListener("input", () => {
+        if (typeof UI.saveGeekDraft === "function") {
+          UI.saveGeekDraft(state.activeSessionId, geekInputEl.value);
+        }
+      });
+      geekInputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.repeat) {
+          e.preventDefault();
+        }
+      });
+    }
+
     const geekPromptForm = $("geek-prompt-form");
     if (geekPromptForm) {
       geekPromptForm.addEventListener("submit", async (e) => {
@@ -954,27 +1387,163 @@
         const geekInput = $("geek-input");
         if (!geekInput) return;
         const text = geekInput.value;
-        if (!text.trim()) return;
+        const trimmed = text.trim();
+        if (!trimmed) return;
         const submitSessionId = state.activeSessionId;
-        geekInput.value = "";
-        try {
-          if (text.trim().startsWith("/")) await UI.executeSlashCommand(text);
-          else if (state.gateway && state.gateway.configured) await UI.runLiveTurn(text);
-          else await UI.runDryTurn(text);
-        } catch (err) {
-          if (!geekInput.value.trim() && state.activeSessionId === submitSessionId) {
-            geekInput.value = text;
+        const isCmd = trimmed.startsWith("/");
+        const mode = state.gateway && state.gateway.configured ? "live" : "dry";
+        const submitSeq = typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(submitSessionId) : 0;
+        const submission = {
+          id: `geek-${Date.now()}-${submitSeq}`,
+          sessionId: submitSessionId,
+          submitSeq,
+          source: "geek",
+          kind: isCmd ? "command" : "message",
+          mode,
+          rawText: trimmed,
+          originalInputText: text,
+          content: trimmed,
+          images: [],
+          attachmentIds: [],
+          textAttachments: [],
+          createdAt: Date.now(),
+        };
+        if (!isCmd && mode === "live" && typeof UI.gatewayNeedsAuth === "function" && UI.gatewayNeedsAuth(state.gateway)) {
+          if (typeof UI.saveGeekDraft === "function") UI.saveGeekDraft(submitSessionId, text);
+          const geekDraftVersion = typeof UI.getGeekDraftVersion === "function"
+            ? UI.getGeekDraftVersion(submitSessionId)
+            : 0;
+          UI.openGatewayDialog({
+            reason: "missing_auth",
+            pendingIntent: {
+              sessionId: submitSessionId,
+              source: "geek",
+              kind: "message",
+              rawText: trimmed,
+              originalInputText: text,
+              content: trimmed,
+              images: [],
+              attachmentIds: [],
+              textAttachments: [],
+              draftVersion: geekDraftVersion,
+              geekDraftVersion,
+              imageEpoch: 0,
+              textEpoch: 0,
+              triggerReason: "missing_auth",
+            },
+          });
+          return;
+        }
+        if (isCmd) {
+          if (typeof UI.saveGeekDraft === "function") UI.saveGeekDraft(submitSessionId, text);
+          const inputVersion = typeof UI.getGeekDraftVersion === "function"
+            ? UI.getGeekDraftVersion(submitSessionId)
+            : 0;
+          if (!(state.inFlightCommandSubmissions instanceof Map)) {
+            state.inFlightCommandSubmissions = new Map();
           }
-          if (
-            typeof UI.isDuplicateTurnFailure === "function" &&
-            UI.isDuplicateTurnFailure(submitSessionId, err.message)
-          ) {
+          const inFlightKey = `${submitSessionId}|geek`;
+          const existingInFlight = state.inFlightCommandSubmissions.get(inFlightKey);
+          if (existingInFlight && existingInFlight.inputVersion === inputVersion) {
             return;
           }
-          if (typeof UI.recordTurnFailure === "function") {
-            UI.recordTurnFailure(submitSessionId, err.message);
+          const token = `${Date.now()}-${submitSeq}-${Math.random().toString(16).slice(2, 8)}`;
+          let dispatched = false;
+          const clearGeekIfUnchanged = () => {
+            if (
+              state.activeSessionId === submitSessionId &&
+              (typeof UI.getGeekDraftVersion !== "function" || UI.getGeekDraftVersion(submitSessionId) === inputVersion) &&
+              geekInput.value === text
+            ) {
+              geekInput.value = "";
+              if (typeof UI.clearGeekDraft === "function") UI.clearGeekDraft(submitSessionId);
+            } else if (state.activeSessionId !== submitSessionId) {
+              const saved = state.geekSessionDrafts instanceof Map ? state.geekSessionDrafts.get(submitSessionId) : null;
+              if (
+                saved === text &&
+                (typeof UI.getGeekDraftVersion !== "function" || UI.getGeekDraftVersion(submitSessionId) === inputVersion) &&
+                typeof UI.clearGeekDraft === "function"
+              ) {
+                UI.clearGeekDraft(submitSessionId);
+              }
+            }
+          };
+          state.inFlightCommandSubmissions.set(inFlightKey, {
+            sessionId: submitSessionId,
+            mode: "geek",
+            inputVersion,
+            token,
+            rawText: trimmed,
+            startedAt: Date.now(),
+          });
+          try {
+            const cmdRes = await UI.executeSlashCommand(trimmed, {
+              sessionId: submitSessionId,
+              source: "geek",
+              originalInputText: text,
+              submitSeq,
+              deferFailureHandling: true,
+              onDispatched: () => {
+                dispatched = true;
+                clearGeekIfUnchanged();
+              },
+            });
+            if (cmdRes && cmdRes.deferredToGateway) {
+              if (typeof UI.saveGeekDraft === "function") {
+                const keepText = state.activeSessionId === submitSessionId ? geekInput.value : text;
+                UI.saveGeekDraft(submitSessionId, keepText);
+              }
+            } else if (cmdRes && cmdRes.unknownCommand) {
+              if (state.activeSessionId === submitSessionId) {
+                if (geekInput.value === text) {
+                  if (typeof UI.saveGeekDraft === "function") UI.saveGeekDraft(submitSessionId, text);
+                  if (typeof geekInput.focus === "function") geekInput.focus();
+                } else if (!geekInput.value.trim()) {
+                  geekInput.value = text;
+                  if (typeof UI.saveGeekDraft === "function") UI.saveGeekDraft(submitSessionId, text);
+                  if (typeof geekInput.focus === "function") geekInput.focus();
+                }
+                showToast(`未知命令 ${cmdRes.cmd || trimmed}，已恢复输入`, true);
+              }
+            } else if (cmdRes && cmdRes.ok === false) {
+              submission.uncertain = Boolean(cmdRes.uncertain);
+              if (typeof UI.handleTurnSubmissionFailure === "function") {
+                UI.handleTurnSubmissionFailure(
+                  submission,
+                  cmdRes.err || new Error(cmdRes.error || "命令执行失败")
+                );
+              }
+            } else if (!dispatched) {
+              clearGeekIfUnchanged();
+            }
+          } catch (err) {
+            if (typeof UI.handleTurnSubmissionFailure === "function") {
+              UI.handleTurnSubmissionFailure(submission, err);
+            }
+          } finally {
+            const cur = state.inFlightCommandSubmissions.get(inFlightKey);
+            if (cur && cur.token === token) {
+              state.inFlightCommandSubmissions.delete(inFlightKey);
+            }
           }
-          UI.appendFeed("error", "ERR", err.message);
+          return;
+        }
+        geekInput.value = "";
+        if (typeof UI.clearGeekDraft === "function") UI.clearGeekDraft(submitSessionId);
+        try {
+          const turnOpts = {
+            sessionId: submitSessionId,
+            attachmentIds: [],
+            useStagedAttachments: false,
+            submitSeq,
+            source: "geek",
+          };
+          if (mode === "live") await UI.runLiveTurn(trimmed, turnOpts);
+          else await UI.runDryTurn(trimmed, turnOpts);
+        } catch (err) {
+          if (typeof UI.handleTurnSubmissionFailure === "function") {
+            UI.handleTurnSubmissionFailure(submission, err);
+          }
         }
       });
     }
@@ -1028,16 +1597,89 @@
 
     const streamEl = $("event-stream");
     if (streamEl) {
+      let scrollAnchorSettleRaf = null;
+      let scrollAnchorSettleTimer = null;
+      const cancelScrollAnchorSettle = () => {
+        if (scrollAnchorSettleRaf !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollAnchorSettleRaf);
+          scrollAnchorSettleRaf = null;
+        }
+        if (scrollAnchorSettleTimer !== null) {
+          clearTimeout(scrollAnchorSettleTimer);
+          scrollAnchorSettleTimer = null;
+        }
+      };
+      const resampleAnchorIfSettled = (settleSid) => {
+        if (state.activeSessionId !== settleSid) return;
+        if (typeof UI.isRestoringChatAnchor === "function" && UI.isRestoringChatAnchor()) return;
+        if (typeof UI.isStreamVisible === "function" && !UI.isStreamVisible()) return;
+        const nearBottom = UI.isStreamNearBottom(96);
+        state.streamAutoScroll = nearBottom;
+        if (nearBottom) state.streamHasUnread = false;
+        if (typeof UI.saveChatReadingAnchor === "function") {
+          UI.saveChatReadingAnchor(settleSid);
+        }
+        UI.updateScrollBottomButton();
+      };
+      const scheduleScrollAnchorSettle = (settleSid) => {
+        cancelScrollAnchorSettle();
+        if (typeof requestAnimationFrame === "function") {
+          scrollAnchorSettleRaf = requestAnimationFrame(() => {
+            scrollAnchorSettleRaf = requestAnimationFrame(() => {
+              scrollAnchorSettleRaf = null;
+              resampleAnchorIfSettled(settleSid);
+              // One extra delayed pass for deferred content-visibility:auto expansions.
+              scrollAnchorSettleTimer = setTimeout(() => {
+                scrollAnchorSettleTimer = null;
+                resampleAnchorIfSettled(settleSid);
+              }, 80);
+            });
+          });
+        }
+      };
+      const onUserScrollIntent = () => {
+        if (typeof UI.markUserScrolledChat === "function") {
+          UI.markUserScrolledChat();
+        }
+      };
+      streamEl.addEventListener("wheel", onUserScrollIntent, { passive: true });
+      streamEl.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+      streamEl.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+      streamEl.addEventListener("keydown", (e) => {
+        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) {
+          onUserScrollIntent();
+        }
+      });
       streamEl.addEventListener(
         "scroll",
         () => {
+          if (typeof UI.isRestoringChatAnchor === "function" && UI.isRestoringChatAnchor()) {
+            return;
+          }
+          onUserScrollIntent();
+          const sid = state.activeSessionId;
           const nearBottom = UI.isStreamNearBottom(96);
           state.streamAutoScroll = nearBottom;
           if (nearBottom) state.streamHasUnread = false;
+          if (typeof UI.saveChatReadingAnchor === "function") {
+            UI.saveChatReadingAnchor(sid);
+          }
+          scheduleScrollAnchorSettle(sid);
           UI.updateScrollBottomButton();
         },
         { passive: true }
       );
+      if (!streamAnchorObserver && typeof MutationObserver === "function") {
+        streamAnchorObserver = new MutationObserver(() => {
+          cancelScrollAnchorSettle();
+          if (state.streamAutoScroll) return;
+          if (typeof UI.isStreamVisible === "function" && !UI.isStreamVisible()) return;
+          if (typeof UI.repinChatReadingAnchor === "function") {
+            UI.repinChatReadingAnchor(state.activeSessionId);
+          }
+        });
+        streamAnchorObserver.observe(streamEl, { childList: true });
+      }
     }
 
     const scrollBottomBtn = $("btn-scroll-bottom");
@@ -1083,7 +1725,11 @@
         const prompt = chip.dataset.starterPrompt || "";
         if (!prompt) return;
         if (prompt.startsWith("/")) {
-          await UI.executeSlashCommand(prompt);
+          await UI.executeSlashCommand(prompt, {
+            sessionId: state.activeSessionId,
+            source: "quick",
+            originalInputText: prompt,
+          });
           return;
         }
         const input = $("studio-input");
@@ -1258,6 +1904,7 @@
         UI.renderRecallHits(hits);
         showToast(`召回 ${hits.length} 条记忆`);
       } catch (err) {
+        if (typeof UI.renderRecallError === "function") UI.renderRecallError(err.message);
         showToast(err.message, true);
       }
     });
@@ -1308,6 +1955,7 @@
           });
           $("ann-comment").value = "";
           await UI.refreshAnnotations();
+          if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
           showToast("已暂存行级批注");
         } catch (err) {
           showToast(err.message, true);
@@ -1333,6 +1981,7 @@
             timestamp_ms: Date.now(),
           });
           await UI.refreshAnnotations();
+          if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
           showToast("已将批注回喂 Agent");
         } catch (err) {
           showToast(err.message, true);
@@ -1357,6 +2006,7 @@
         try {
           await API.clearAnnotations(state.activeSessionId);
           await UI.refreshAnnotations();
+          if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
           showToast("已清空暂存批注");
         } catch (err) {
           showToast(err.message, true);
@@ -1476,11 +2126,13 @@
         const pop = $("settings-popover");
         const permPop = $("permission-quick-popover");
         const wsPop = $("workspace-quick-popover");
+        const morePop = $("composer-more-popover");
         if (
           hasOpenModal ||
           (pop && pop.matches(":popover-open")) ||
           (permPop && permPop.matches(":popover-open")) ||
-          (wsPop && wsPop.matches(":popover-open"))
+          (wsPop && wsPop.matches(":popover-open")) ||
+          (morePop && morePop.matches(":popover-open"))
         ) {
           return;
         }
@@ -1506,8 +2158,9 @@
           }
         }
         if (state.turnRunning && state.activeSessionId) {
+          const targetSid = state.activeSessionId;
           e.preventDefault();
-          API.cancelTurn(state.activeSessionId)
+          API.cancelTurn(targetSid)
             .then(() => showToast("正在停止生成… (Esc)"))
             .catch((err) => showToast(`停止失败: ${err.message}`, true));
           return;
@@ -1543,10 +2196,14 @@
         UI.createQuickSession();
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === "." && !hasOpenModal) {
         e.preventDefault();
-        if (typeof UI.toggleCompanionSidebar === "function") UI.toggleCompanionSidebar();
+        toggleCompanionRespectingNarrow();
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        UI.toggleSidebar();
+        if (isLeftRailOpen()) {
+          UI.setSidebarCollapsed(true);
+        } else {
+          openLeftRailRespectingNarrow();
+        }
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !hasOpenModal) {
         const k = e.key.toLowerCase();
         if (k === "y" && state.pendingApprovals.size > 0) {
@@ -1599,6 +2256,7 @@
     window.addEventListener("beforeunload", UI.notifyWindowClosed);
     UI.setSidebarCollapsed(window.innerWidth < 900);
     UI.setInspectorOpen(false);
+    enforceNarrowExclusion("left");
     if (window.matchMedia) {
       const mql = window.matchMedia("(prefers-color-scheme: dark)");
       mql.addEventListener("change", (e) => {
@@ -1677,7 +2335,11 @@
         await UI.selectSession(preferred.session_id, false, { adoptSessionMode: true });
       }
       if (staleEmpty.length) {
-        await Promise.allSettled(staleEmpty.map((s) => UI.discardEmptySessionIfUnused(s.session_id)));
+        await Promise.allSettled(
+          staleEmpty.map((s) =>
+            UI.discardEmptySessionIfUnused(s.session_id)
+          )
+        );
         await UI.refreshSessions();
       }
     } catch (err) {
@@ -1698,13 +2360,14 @@
     if (typeof UI.initAutomationPanel === "function") UI.initAutomationPanel();
     if (typeof UI.initOnboarding === "function") UI.initOnboarding();
     if (typeof UI.initSystemMetricsCard === "function") UI.initSystemMetricsCard();
+    if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
     state.engineTimer = setInterval(UI.refreshEngine, 10000);
   }
 
   function notifyDesktopIfBackground(title, body, tag) {
     if (!state.desktopNotifyEnabled) return;
     if (!document.hidden && typeof document.hasFocus === "function" && document.hasFocus()) return;
-    const cleanTitle = String(title || "Synoe").trim().slice(0, 120);
+    const cleanTitle = String(title || "Soma").trim().slice(0, 120);
     const cleanBody = String(body || "").replace(/\s+/g, " ").trim().slice(0, 180);
     if (!cleanTitle) return;
     API.sendDesktopNotification({

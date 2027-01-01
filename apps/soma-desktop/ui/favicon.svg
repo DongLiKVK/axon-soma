@@ -1,31 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 8 46 44" width="64" height="64" role="img" aria-label="Axon Soma">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="64" height="64" role="img" aria-label="Soma">
   <style>
     :root {
       color-scheme: light dark;
     }
-    .soma-ink { stroke: #1b1b1f; }
-    .soma-fill { fill: #1b1b1f; }
-    .soma-accent-stroke { stroke: #e8521a; }
-    .soma-accent-fill { fill: #e8521a; }
+    .synoe-petal { fill: #191B22; }
+    .synoe-brand { fill: #BC2354; }
     @media (prefers-color-scheme: dark) {
-      .soma-ink { stroke: #f0f0f3; }
-      .soma-fill { fill: #f0f0f3; }
-      .soma-accent-stroke { stroke: #f06024; }
-      .soma-accent-fill { fill: #f06024; }
+      .synoe-petal { fill: #F5F6F9; }
+      .synoe-brand { fill: #FF849F; }
     }
     @supports (color: light-dark(black, white)) {
-      .soma-ink { stroke: light-dark(#1b1b1f, #f0f0f3); }
-      .soma-fill { fill: light-dark(#1b1b1f, #f0f0f3); }
-      .soma-accent-stroke { stroke: light-dark(#e8521a, #f06024); }
-      .soma-accent-fill { fill: light-dark(#e8521a, #f06024); }
+      .synoe-petal { fill: light-dark(#191B22, #F5F6F9); }
+      .synoe-brand { fill: light-dark(#BC2354, #FF849F); }
     }
   </style>
-  <circle class="soma-ink" cx="26.7" cy="36.8" r="7.7" fill="none" stroke-width="4.2"/>
-  <circle class="soma-accent-fill" cx="26.7" cy="36.8" r="3.2"/>
-  <line class="soma-ink" x1="21.6" y1="30.7" x2="16.5" y2="23.5" stroke-width="3.2" stroke-linecap="round"/>
-  <circle class="soma-fill" cx="15.5" cy="21.9" r="2.7"/>
-  <line class="soma-ink" x1="33.3" y1="41.1" x2="40.5" y2="45.3" stroke-width="3.2" stroke-linecap="round"/>
-  <circle class="soma-fill" cx="42.1" cy="46.4" r="2.7"/>
-  <path class="soma-accent-stroke" d="M 32.8 31.5 C 38.4 27.2 39.5 19.7 47.5 15.5" fill="none" stroke-width="4.0" stroke-linecap="round"/>
-  <circle class="soma-accent-fill" cx="49.6" cy="14.4" r="4.2"/>
+  <path class="synoe-brand" transform="rotate(1 50 50)" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+  <path class="synoe-petal" transform="rotate(121 50 50)" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+  <path class="synoe-petal" transform="rotate(241 50 50)" d="M7.649 60.761C5.863 54.396 4.842 49.640 5.500 44.000 6.900 32.000 16.052 29.834 23.504 20.426 30.956 11.018 30.000 8.800 41.000 6.600 45.700 5.660 48.633 5.073 53.121 4.176Q54.000 4.000 53.895 6.414C52.807 18.484 43.520 22.300 36.000 27.000 22.840 35.225 29.119 51.844 11.647 60.454Q8.000 62.000 7.649 60.761Z"/>
+  <circle class="synoe-brand" cx="50" cy="50" r="12"/>
 </svg>

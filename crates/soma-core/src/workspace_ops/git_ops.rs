@@ -83,14 +83,40 @@ fn action_path(root: &Path, rel: &str) -> Result<PathBuf, SomaError> {
     Ok(resolved)
 }
 
+pub(super) fn is_git_worktree(root: &Path) -> bool {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output();
+    matches!(
+        output,
+        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+    )
+}
+
 impl LocalWorkspaceOps {
     pub fn git_review_diff(&self) -> Result<WorkspaceGitStatus, SomaError> {
         let root = self.workspace_root();
+        if !is_git_worktree(&root) {
+            return Ok(WorkspaceGitStatus {
+                workspace_root: root.display().to_string(),
+                is_git: false,
+                branch: String::new(),
+                head_sha: String::new(),
+                clean: true,
+                changed_files: Vec::new(),
+                diff_text: String::new(),
+                summary: super::diff_parse::DiffSummary::default(),
+                parsed_files: Vec::new(),
+            });
+        }
         let changed_files = changed_paths(&root)?;
         let diff_text = workspace_git(&root, &["diff"])?;
         let (summary, parsed_files) = super::diff_parse::parse_unified_diff(&diff_text);
         Ok(WorkspaceGitStatus {
             workspace_root: root.display().to_string(),
+            is_git: true,
             branch: current_branch(&root)?,
             head_sha: workspace_git(&root, &["rev-parse", "--short", "HEAD"])
                 .unwrap_or_default()
@@ -173,6 +199,9 @@ impl LocalWorkspaceOps {
             return Err(SomaError::InvalidRequest("invalid commit message".into()));
         }
         let root = self.workspace_root();
+        if !is_git_worktree(&root) {
+            return Err(SomaError::InvalidRequest("not a git repository".into()));
+        }
         for file in &req.files {
             action_path(&root, file)?;
         }
@@ -204,6 +233,9 @@ impl LocalWorkspaceOps {
 
     pub fn build_pr_draft(&self, req: &PrDraftRequest) -> Result<PrDraftResponse, SomaError> {
         let root = self.workspace_root();
+        if !is_git_worktree(&root) {
+            return Err(SomaError::InvalidRequest("not a git repository".into()));
+        }
         let head_branch = current_branch(&root)?;
         let base_branch = req.base_branch.as_deref().unwrap_or("main").to_owned();
         let mut changed_files = changed_paths(&root)?;
@@ -249,6 +281,11 @@ impl LocalWorkspaceOps {
 
     pub(super) fn exec_git_status(&self) -> Result<String, SomaError> {
         let status = self.git_review_diff()?;
+        if !status.is_git {
+            return Err(SomaError::Io(
+                "git status failed: not a git repository".into(),
+            ));
+        }
         let mut out = format!(
             "branch: {}\nhead: {}\nclean: {}",
             status.branch,
@@ -281,7 +318,13 @@ impl LocalWorkspaceOps {
             .filter(|s| !s.is_empty());
 
         let diff_text = if !staged && path_filter.is_none() {
-            self.git_review_diff()?.diff_text
+            let status = self.git_review_diff()?;
+            if !status.is_git {
+                return Err(SomaError::Io(
+                    "git status failed: not a git repository".into(),
+                ));
+            }
+            status.diff_text
         } else {
             let root = self.workspace_root();
             let mut git_args = vec!["diff"];

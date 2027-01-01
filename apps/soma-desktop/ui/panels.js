@@ -5,6 +5,55 @@
   const { API, PANEL_LABELS, state, el, $, shortHash, showToast, provenanceBadgeInfo, fmtPct } = UI;
 
   const CONTROL_TABS = new Set(["tokens", "checkpoints", "harness", "extensions", "automation", "audit", "home"]);
+  const paneScrollPositions = new Map();
+  let lastFocusBeforeModal = null;
+
+  function saveActivePaneScroll() {
+    const drawer = $("right-drawer");
+    if (!drawer || drawer.classList.contains("is-collapsed")) return;
+    const active = document.querySelector(".drawer-pane.is-active");
+    if (!active || !active.id || !active.id.startsWith("pane-")) return;
+    const key = active.id.slice("pane-".length);
+    paneScrollPositions.set(key, active.scrollTop || 0);
+  }
+
+  function restorePaneScroll(paneView) {
+    const drawer = $("right-drawer");
+    if (drawer) drawer.scrollTop = 0;
+    const nextPane = $(`pane-${paneView}`);
+    if (!nextPane) return;
+    const saved = paneScrollPositions.get(paneView) ?? 0;
+    nextPane.scrollTop = saved;
+    requestAnimationFrame(() => {
+      if (drawer) drawer.scrollTop = 0;
+      if (nextPane.classList.contains("is-active")) {
+        nextPane.scrollTop = saved;
+      }
+    });
+  }
+
+  function captureModalTriggerFocus() {
+    const ae = document.activeElement;
+    if (ae && ae.nodeType === 1 && ae !== document.body && ae !== document.documentElement) {
+      lastFocusBeforeModal = ae;
+    } else {
+      lastFocusBeforeModal = null;
+    }
+  }
+
+  function restoreModalTriggerFocus() {
+    const target = lastFocusBeforeModal;
+    lastFocusBeforeModal = null;
+    if (
+      target &&
+      target.isConnected &&
+      typeof target.focus === "function" &&
+      target.getClientRects &&
+      target.getClientRects().length > 0
+    ) {
+      target.focus({ preventScroll: true });
+    }
+  }
   const PAGE_TITLES = {
     tools: "工作区与工具",
     dispatch: "算力与任务编排",
@@ -88,8 +137,17 @@
     const isControl = CONTROL_TABS.has(view);
     const group = isControl ? "control" : view;
     state.lastDrawerView = view;
+    saveActivePaneScroll();
     const drawer = $("right-drawer");
     const wb = $("workbench");
+    const wasPanelStage = Boolean(wb && wb.getAttribute("data-stage-view") === "panel");
+    const wasModalOpen = isControlModalOpen();
+    if (!isControl && !wasPanelStage && typeof UI.saveChatReadingAnchor === "function") {
+      UI.saveChatReadingAnchor(state.activeSessionId, { respectSettle: true });
+    }
+    if (isControl && !wasModalOpen) {
+      captureModalTriggerFocus();
+    }
     if (drawer) {
       drawer.setAttribute("data-panel-view", paneView);
       drawer.setAttribute("data-panel-group", group);
@@ -97,6 +155,9 @@
     }
     if (wb) {
       wb.setAttribute("data-stage-view", isControl ? "chat" : "panel");
+    }
+    if (isControl && wasPanelStage && typeof UI.restoreChatReadingAnchor === "function") {
+      UI.restoreChatReadingAnchor(state.activeSessionId, { waitForRaf: true, doubleRaf: true });
     }
     setBackdropVisible(
       Boolean(
@@ -113,6 +174,7 @@
     document.querySelectorAll(".drawer-pane").forEach((p) =>
       p.classList.toggle("is-active", p.id === `pane-${paneView}`)
     );
+    restorePaneScroll(paneView);
 
     const homeLabel = $("drawer-home-label");
     const crumb = $("drawer-current-label");
@@ -156,6 +218,16 @@
           ? state.lastDrawerView
           : "tokens");
       const isControl = CONTROL_TABS.has(target);
+      const wasPanelStage = Boolean(wb && wb.getAttribute("data-stage-view") === "panel");
+      if (!isControl && !wasPanelStage && typeof UI.saveChatReadingAnchor === "function") {
+        UI.saveChatReadingAnchor(state.activeSessionId, { respectSettle: true });
+      }
+      if (!drawer.classList.contains("is-collapsed")) {
+        saveActivePaneScroll();
+      }
+      if (isControl && !isControlModalOpen()) {
+        captureModalTriggerFocus();
+      }
       if (wb) wb.setAttribute("data-stage-view", isControl ? "chat" : "panel");
       drawer.classList.toggle("is-modal-sheet", isControl);
       drawer.classList.remove("is-collapsed");
@@ -165,11 +237,20 @@
       }
       setDrawerView(target);
     } else {
+      const wasModal = isControlModalOpen();
+      const wasPanelStage = Boolean(wb && wb.getAttribute("data-stage-view") === "panel");
+      saveActivePaneScroll();
       drawer.classList.add("is-collapsed");
       drawer.inert = true;
       setBackdropVisible(false);
       if (wb) wb.setAttribute("data-stage-view", "chat");
       syncRailNavActive(false, "chat");
+      if (wasPanelStage && typeof UI.restoreChatReadingAnchor === "function") {
+        UI.restoreChatReadingAnchor(state.activeSessionId, { waitForRaf: true, doubleRaf: true });
+      }
+      if (wasModal) {
+        restoreModalTriggerFocus();
+      }
     }
   }
 

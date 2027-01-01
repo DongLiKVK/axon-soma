@@ -95,7 +95,7 @@
 
     return el("div", { className: "onboarding-pane" }, [
       el("h2", { className: "onboarding-section-title", text: "确认默认工作区目录" }),
-      el("p", { className: "onboarding-desc", text: "Synoe 仅在你授权的工作区内读取文件、查看改动和运行命令。" }),
+      el("p", { className: "onboarding-desc", text: "Soma 仅在你授权的工作区内读取文件、查看改动和运行命令。" }),
       input,
       el("div", { className: "onboarding-inline-actions" }, [pickBtn, applyBtn]),
       el("div", { id: "ob-ws-status", className: "onboarding-status is-hidden", role: "status" }),

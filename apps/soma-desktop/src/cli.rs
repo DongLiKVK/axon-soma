@@ -36,7 +36,7 @@ pub(crate) const DEFAULT_AXON_ENGINE_URL: &str = "http://127.0.0.1:4771";
 #[derive(Debug, Parser)]
 #[command(
     name = "soma-desktop",
-    about = "Axon Soma dual-mode desktop workbench (Studio + Geek TUI)"
+    about = "Soma dual-mode desktop workbench (Studio + Geek TUI)"
 )]
 pub(crate) struct Cli {
     #[arg(long, default_value = DEFAULT_BRIDGE_HOST)]

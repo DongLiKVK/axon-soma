@@ -357,7 +357,7 @@
         }
         return {
           kind: "turn",
-          title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Synoe",
+          title: state.viewMode === "geek_tui" ? `SEQ ${rec.seq} · TURN #${ev.turn_index}` : "Soma",
           body: text,
           metaItems,
           time: nowTime(),
@@ -377,7 +377,7 @@
         title:
           state.viewMode === "geek_tui"
             ? `SEQ ${rec.seq} · TURN #${ev.turn_index}`
-            : `Synoe · Turn #${ev.turn_index}`,
+            : `Soma · Turn #${ev.turn_index}`,
         body: segText,
         metaItems,
         time: nowTime(),
@@ -417,6 +417,19 @@
       state.planReviewCards.clear();
     }
     if (typeof UI.updateApprovalsBadge === "function") UI.updateApprovalsBadge();
+    if (typeof UI.updateChatTaskSummaryBar === "function") UI.updateChatTaskSummaryBar();
+    {
+      const nextSid = (detail && detail.summary && detail.summary.session_id) || state.activeSessionId || "";
+      const nextMeta = ensureSessionExecMeta(nextSid);
+      const isRun = nextMeta.phase === "running";
+      state.turnRunning = isRun;
+      state.liveTurnInFlight = Boolean(nextMeta.liveTurnInFlight);
+      const abortBtn = $("btn-studio-abort");
+      const sendBtn = $("btn-studio-send");
+      if (abortBtn) abortBtn.classList.toggle("is-hidden", !isRun);
+      if (sendBtn) sendBtn.classList.toggle("is-hidden", isRun);
+      pushBrandMotionState();
+    }
     state.hasMore = false;
     state.oldestSeq = null;
     state.totalRecords = 0;
@@ -587,6 +600,304 @@
   }
 
   let studioLabelObserversInstalled = false;
+  let lastPoolWorkersSnapshot = [];
+
+  const VALID_SESSION_PHASES = new Set([
+    "idle",
+    "running",
+    "waiting_approval",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+  ]);
+  const PROFILE_DISPLAY_LABELS = {
+    light: "轻载",
+    balanced: "均衡",
+    full: "极限全速",
+  };
+
+  function ensureSessionExecMeta(sessionId) {
+    const meta = UI.getSessionMeta(sessionId);
+    if (!VALID_SESSION_PHASES.has(meta.phase)) {
+      meta.phase = meta.running ? "running" : "idle";
+    }
+    if (typeof meta.hasRealResult !== "boolean") meta.hasRealResult = false;
+    if (typeof meta.lastResultSummary !== "string") meta.lastResultSummary = "";
+    if (meta.lastTurnIndex === undefined) meta.lastTurnIndex = null;
+    if (typeof meta.wasRunningBeforeApproval !== "boolean") meta.wasRunningBeforeApproval = false;
+    if (typeof meta.liveTurnInFlight !== "boolean") meta.liveTurnInFlight = false;
+    return meta;
+  }
+
+  function countActiveSessionPendingApprovals(activeSid) {
+    if (!(state.pendingApprovals instanceof Map) || !activeSid) return 0;
+    let count = 0;
+    for (const appr of state.pendingApprovals.values()) {
+      if (!appr || !appr.session_id || String(appr.session_id).trim() === activeSid) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function resolveActiveSessionPhase() {
+    const activeSid = String(state.activeSessionId || "").trim();
+    const meta = ensureSessionExecMeta(activeSid);
+    const pendingCount = countActiveSessionPendingApprovals(activeSid);
+    if (pendingCount > 0) return { phase: "waiting_approval", pendingCount, meta };
+    if (meta.phase === "waiting_approval" && (meta.running || state.turnRunning || meta.liveTurnInFlight)) {
+      return { phase: "running", pendingCount: 0, meta };
+    }
+    if (VALID_SESSION_PHASES.has(meta.phase)) {
+      return { phase: meta.phase, pendingCount: 0, meta };
+    }
+    return { phase: state.turnRunning ? "running" : "idle", pendingCount: 0, meta };
+  }
+
+  function pushBrandMotionState() {
+    if (typeof UI.syncBrandMotion !== "function") return;
+    const confirmed =
+      typeof UI.getConfirmedProfile === "function"
+        ? UI.getConfirmedProfile()
+        : state.confirmedProfile || null;
+    const poolConnected =
+      state.engineAvailable === true &&
+      Boolean(!confirmed || confirmed.status !== "disconnected");
+    const confirmedTier =
+      poolConnected &&
+      confirmed &&
+      confirmed.status === "confirmed" &&
+      (confirmed.tier === "light" || confirmed.tier === "balanced" || confirmed.tier === "full")
+        ? confirmed.tier
+        : null;
+    const tierStatusText = confirmedTier
+      ? PROFILE_DISPLAY_LABELS[confirmedTier] || confirmedTier
+      : !poolConnected || (confirmed && confirmed.status === "disconnected")
+        ? "单机模式"
+        : "档位未知";
+
+    const { phase, pendingCount, meta } = resolveActiveSessionPhase();
+    const executing =
+      phase === "running" &&
+      pendingCount === 0 &&
+      Boolean(meta.running || state.turnRunning || meta.liveTurnInFlight);
+
+    let localStatusText = "本地就绪";
+    if (phase === "running") localStatusText = "本地回合执行中";
+    else if (phase === "waiting_approval") {
+      localStatusText = pendingCount > 0 ? `等待审批（${pendingCount} 项）` : "等待审批";
+    } else if (phase === "paused") localStatusText = "本地回合已暂停";
+    else if (phase === "completed") {
+      localStatusText = meta.hasRealResult ? "本地回合已完成" : "本地回合结束";
+    } else if (phase === "failed") localStatusText = "本地回合失败";
+    else if (phase === "cancelled") localStatusText = "本地回合已取消";
+
+    UI.syncBrandMotion({
+      tier: confirmedTier,
+      executing,
+      phase,
+      poolConnected,
+      localStatusText,
+      tierStatusText,
+    });
+  }
+
+  function setSessionPhase(sessionId, nextPhase, opts) {
+    const sid = String(sessionId || state.activeSessionId || "").trim();
+    const phase = VALID_SESSION_PHASES.has(nextPhase) ? nextPhase : "idle";
+    const meta = ensureSessionExecMeta(sid);
+    meta.phase = phase;
+    meta.running = phase === "running";
+    if (opts && typeof opts === "object") {
+      if (Object.prototype.hasOwnProperty.call(opts, "hasRealResult")) {
+        meta.hasRealResult = Boolean(opts.hasRealResult);
+      }
+      if (opts.resultSummary !== undefined) {
+        meta.lastResultSummary = String(opts.resultSummary || "");
+      }
+      if (opts.turnIndex !== undefined) {
+        meta.lastTurnIndex = opts.turnIndex;
+      }
+    }
+    if (sid && sid === state.activeSessionId) {
+      const isRun = phase === "running";
+      state.turnRunning = isRun;
+      const abortBtn = $("btn-studio-abort");
+      const sendBtn = $("btn-studio-send");
+      if (abortBtn) abortBtn.classList.toggle("is-hidden", !isRun);
+      if (sendBtn) sendBtn.classList.toggle("is-hidden", isRun);
+      updateChatTaskSummaryBar();
+      pushBrandMotionState();
+    }
+    return meta;
+  }
+
+  function scrollToLatestSessionResult() {
+    const stream = $("event-stream");
+    if (!stream) return false;
+    const cards = stream.querySelectorAll(".feed-card.kind-turn:not(.is-tech-log)");
+    if (!cards.length) return false;
+    const last = cards[cards.length - 1];
+    if (last && typeof last.scrollIntoView === "function") {
+      last.scrollIntoView({ behavior: "smooth", block: "center" });
+      return true;
+    }
+    return false;
+  }
+
+  function updateChatTaskSummaryBar(swarmSnapshot) {
+    if (swarmSnapshot === null) {
+      lastPoolWorkersSnapshot = [];
+    } else if (swarmSnapshot && typeof swarmSnapshot === "object") {
+      lastPoolWorkersSnapshot =
+        swarmSnapshot.valid !== false && Array.isArray(swarmSnapshot.workers)
+          ? swarmSnapshot.workers
+          : [];
+    }
+    const bar = $("chat-task-summary-bar");
+    if (!bar) return;
+    if (state.viewMode === "geek_tui") {
+      bar.replaceChildren();
+      bar.classList.add("is-hidden");
+      return;
+    }
+
+    const activeSid = String(state.activeSessionId || "").trim();
+    const { phase, pendingCount, meta } = resolveActiveSessionPhase();
+
+    // Only include workers that have a PROVEN session_id matching activeSid.
+    // Pool-wide workers without verified session_id MUST NEVER appear here.
+    const verifiedSessionWorkers =
+      activeSid && state.engineAvailable !== false && state.swarmProjectionValid !== false
+        ? lastPoolWorkersSnapshot.filter(
+            (w) => w && w.session_id && String(w.session_id).trim() === activeSid
+          )
+        : [];
+    const runningWorkers = verifiedSessionWorkers.filter((w) => w.state === "running").length;
+    const needsHumanWorkers = verifiedSessionWorkers.filter((w) => w.state === "needs_human").length;
+
+    const annOwnedByCurrent =
+      !state.annotationsSessionId || state.annotationsSessionId === activeSid;
+    const annCount =
+      annOwnedByCurrent && Array.isArray(state.annotations) ? state.annotations.length : 0;
+
+    const reviewOwnedByCurrent =
+      !state.reviewDiffSessionId || state.reviewDiffSessionId === activeSid;
+    const reviewFiles =
+      reviewOwnedByCurrent && state.reviewDiffData
+        ? Array.isArray(state.reviewDiffData.files)
+          ? state.reviewDiffData.files
+          : Array.isArray(state.reviewDiffData.changed_files)
+            ? state.reviewDiffData.changed_files
+            : []
+        : [];
+    const changedFilesCount = reviewFiles.length;
+
+    const chips = [];
+    const actions = [];
+
+    // Summary bar only surfaces actionable, session-proven entries so it never
+    // redundantly repeats "回合执行中" right below #synoe-session-brand-badge.
+    if (phase === "completed" && meta.hasRealResult) {
+      chips.push(el("span", { className: "badge badge-emerald", text: "已完成" }));
+      const resBtn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "查看结果",
+      });
+      resBtn.addEventListener("click", () => {
+        scrollToLatestSessionResult();
+      });
+      actions.push(resBtn);
+    }
+
+    if (pendingCount > 0 || phase === "waiting_approval") {
+      chips.push(
+        el("span", {
+          className: "badge badge-amber",
+          text: pendingCount > 0 ? `待审 ${pendingCount} 项` : "等待审批",
+        })
+      );
+      const btn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "查看审批",
+      });
+      btn.addEventListener("click", () => {
+        if (typeof UI.scrollToLatestApproval === "function") {
+          if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(false);
+          UI.scrollToLatestApproval();
+        } else if (typeof UI.setCompanionOpen === "function") {
+          UI.setCompanionOpen(true, "waiting");
+        }
+      });
+      actions.push(btn);
+    }
+
+    if (runningWorkers > 0 || needsHumanWorkers > 0) {
+      const swarmParts = [];
+      if (runningWorkers > 0) swarmParts.push(`${runningWorkers} 运行`);
+      if (needsHumanWorkers > 0) swarmParts.push(`${needsHumanWorkers} 待人工`);
+      chips.push(
+        el("span", {
+          className: `badge ${needsHumanWorkers > 0 ? "badge-amber" : "badge-subtle"}`,
+          text: `协作 ${swarmParts.join(" · ")}`,
+        })
+      );
+      const btn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "算力",
+      });
+      btn.addEventListener("click", () => {
+        if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(true, "dispatch");
+      });
+      actions.push(btn);
+    }
+    if (annCount > 0 || changedFilesCount > 0) {
+      const revParts = [];
+      if (changedFilesCount > 0) revParts.push(`${changedFilesCount} 变更`);
+      if (annCount > 0) revParts.push(`${annCount} 批注`);
+      chips.push(el("span", { className: "badge badge-subtle", text: revParts.join(" · ") }));
+      const btn = el("button", {
+        type: "button",
+        className: "btn btn-ghost btn-xs",
+        text: "评审",
+      });
+      btn.addEventListener("click", () => {
+        if (typeof UI.openReviewWorkbench === "function") UI.openReviewWorkbench();
+        else if (typeof UI.setInspectorOpen === "function") UI.setInspectorOpen(true, "tools");
+      });
+      actions.push(btn);
+    }
+
+    if (!chips.length) {
+      bar.replaceChildren();
+      bar.classList.add("is-hidden");
+      return;
+    }
+
+    const itemsWrap = el("div", { className: "chat-task-summary-items" }, chips);
+    itemsWrap.style.display = "flex";
+    itemsWrap.style.alignItems = "center";
+    itemsWrap.style.gap = "6px";
+    itemsWrap.style.flexWrap = "wrap";
+    itemsWrap.style.minWidth = "0";
+
+    const actionsWrap = actions.length
+      ? el("div", { className: "chat-task-summary-actions" }, actions)
+      : null;
+    if (actionsWrap) {
+      actionsWrap.style.display = "flex";
+      actionsWrap.style.alignItems = "center";
+      actionsWrap.style.gap = "4px";
+      actionsWrap.style.flexShrink = "0";
+    }
+
+    bar.replaceChildren(itemsWrap, ...(actionsWrap ? [actionsWrap] : []));
+    bar.classList.remove("is-hidden");
+  }
 
   function installStudioLabelObservers() {
     if (studioLabelObserversInstalled || typeof MutationObserver !== "function") return;
@@ -607,6 +918,18 @@
       sync();
       const observer = new MutationObserver(sync);
       observer.observe(node, { characterData: true, childList: true, subtree: true });
+    }
+    for (const badgeId of ["ribbon-approvals", "nav-review-badge"]) {
+      const node = $(badgeId);
+      if (!node) continue;
+      const summaryObs = new MutationObserver(() => updateChatTaskSummaryBar());
+      summaryObs.observe(node, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+      });
     }
     if (attached > 0) studioLabelObserversInstalled = true;
   }
@@ -656,7 +979,7 @@
     const studioInput = $("studio-input");
     if (studioInput) {
       studioInput.placeholder =
-        raw === "plan_only" ? "描述任务以生成只读规划方案…" : "问问 Synoe";
+        raw === "plan_only" ? "描述任务以生成只读规划方案…" : "问问 Soma";
     }
   }
 
@@ -813,8 +1136,9 @@
 
   function formatRelativeTime(tsMs, turnCount) {
     const n = Number(tsMs || 0);
+    const safeTurns = Number.isFinite(Number(turnCount)) ? Math.max(0, Math.round(Number(turnCount))) : 0;
     if (!Number.isFinite(n) || n <= 0) {
-      return turnCount > 0 ? `${turnCount}轮` : "";
+      return safeTurns > 0 ? `${safeTurns}轮` : "";
     }
     const diffSec = Math.max(0, Math.floor((Date.now() - n) / 1000));
     if (diffSec < 60) return "刚刚";
@@ -1045,6 +1369,9 @@
         const itemsBox = el("div", { className: "session-group-items" });
         for (const s of visibleItems) {
           const active = s.session_id === state.activeSessionId;
+          const pendingSwitch = Boolean(
+            state.pendingSessionId && s.session_id === state.pendingSessionId && !active
+          );
           const isPinned = pinnedSet.has(s.session_id);
           const isArchived = archivedSet.has(s.session_id);
           const meta = UI.getSessionMeta(s.session_id);
@@ -1082,12 +1409,22 @@
                   })
                 : null;
 
+          const metaNodes = [];
+          if (statusBadge) metaNodes.push(statusBadge);
+          else if (relTime) metaNodes.push(el("span", { className: "session-rel-time", text: relTime }));
+          const metaWrap = metaNodes.length
+            ? el("span", { className: "session-item-meta" }, metaNodes)
+            : null;
+          const timeHint = relTime ? ` · ${relTime}` : "";
+
           const btn = el(
             "button",
             {
               type: "button",
-              className: `session-item${active ? " is-active" : ""}${isPinned ? " is-pinned" : ""}`,
-              title: `${primaryLabel} (${s.session_id}) · 权限：${permZh} · ${turnCount} 轮 · ${dotLabel}`,
+              className: `session-item${active ? " is-active" : ""}${pendingSwitch ? " is-pending-switch" : ""}${isPinned ? " is-pinned" : ""}`,
+              "aria-current": active ? "page" : null,
+              "aria-busy": pendingSwitch ? "true" : null,
+              title: `${primaryLabel} (${s.session_id}) · 权限：${permZh} · ${turnCount} 轮${timeHint} · ${dotLabel}`,
             },
             [
               el("div", { className: "session-item-top" }, [
@@ -1098,9 +1435,8 @@
                       "aria-hidden": statusBadge ? "true" : null,
                     })
                   : null,
-                el("span", { className: "session-item-id", text: primaryLabel }),
-                statusBadge,
-                relTime ? el("span", { className: "session-rel-time", text: relTime }) : null,
+                el("span", { className: "session-item-id", text: primaryLabel, title: primaryLabel }),
+                metaWrap,
               ]),
             ]
           );
@@ -1137,6 +1473,7 @@
             if (!isArchived && !active && turnCount === 0 && s.session_id !== "default" && String(s.session_id).startsWith("chat-")) {
               try {
                 await API.deleteSession(s.session_id);
+                if (typeof UI.purgeSessionState === "function") UI.purgeSessionState(s.session_id);
                 state.sessions = state.sessions.filter((x) => x && x.session_id !== s.session_id);
                 renderSessions();
                 showToast(`已清理空会话 ${s.session_id}`);
@@ -1165,7 +1502,7 @@
           });
 
           itemsBox.appendChild(
-            el("div", { className: `session-item-row${active ? " is-active-row" : ""}` }, [
+            el("div", { className: `session-item-row${active ? " is-active-row" : ""}${pendingSwitch ? " is-pending-switch-row" : ""}` }, [
               btn,
               el("div", { className: "session-hover-actions" }, [moreBtn, archiveBtn, pinBtn]),
             ])
@@ -1259,12 +1596,52 @@
     if (lbl) lbl.textContent = label;
   }
 
-  function setTurnRunning(running) {
+  function setTurnRunning(running, targetSessionId) {
+    const sid = String(targetSessionId || state.activeSessionId || "").trim();
+    const activeSid = String(state.activeSessionId || "").trim();
+    const meta = ensureSessionExecMeta(sid);
+    if (sid && activeSid && sid !== activeSid) {
+      if (running) {
+        if (Number(meta.pendingApprovals || 0) > 0 || meta.phase === "waiting_approval") {
+          meta.wasRunningBeforeApproval = true;
+          meta.running = false;
+        } else {
+          meta.phase = "running";
+          meta.running = true;
+        }
+      } else if (meta.phase === "running") {
+        meta.phase = "idle";
+        meta.running = false;
+      } else {
+        meta.running = false;
+      }
+      return;
+    }
+
     state.turnRunning = Boolean(running);
+    const pendingCount = countActiveSessionPendingApprovals(activeSid);
+    if (running) {
+      if (pendingCount > 0 || meta.phase === "waiting_approval") {
+        meta.wasRunningBeforeApproval = true;
+        meta.phase = "waiting_approval";
+        meta.running = false;
+      } else {
+        meta.phase = "running";
+        meta.running = true;
+      }
+    } else if (meta.phase === "running") {
+      meta.phase = "idle";
+      meta.running = false;
+    } else {
+      meta.running = false;
+    }
+
     const abortBtn = $("btn-studio-abort");
     const sendBtn = $("btn-studio-send");
     if (abortBtn) abortBtn.classList.toggle("is-hidden", !state.turnRunning);
     if (sendBtn) sendBtn.classList.toggle("is-hidden", state.turnRunning);
+    updateChatTaskSummaryBar();
+    pushBrandMotionState();
   }
 
   function hidePrefillHeartbeat() {
@@ -1282,6 +1659,7 @@
   }
 
   Object.assign(UI, {
+    SVG_NS,
     PERMISSION_LABELS_ZH,
     formatPermissionLabel,
     formatStudioSandboxLabel,
@@ -1300,6 +1678,10 @@
     loadOlderRecords,
     renderSessions,
     syncPermissionUi,
+    ensureSessionExecMeta,
+    setSessionPhase,
+    pushBrandMotionState,
+    updateChatTaskSummaryBar,
     renderHeaderAndRibbon,
     setSseIndicator,
     setTurnRunning,

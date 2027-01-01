@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
+fn verify_and_collect_pure_dom_ui_bundle() -> (std::path::PathBuf, String, String, String) {
     let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
     let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
     let css = read_ui_css(&ui_dir);
@@ -29,10 +28,7 @@ async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
             "cdnjs.",
             "fonts.googleapis.com",
         ] {
-            assert!(
-                !content.contains(cdn),
-                "{path} must not reference CDN {cdn}"
-            );
+            assert!(!content.contains(cdn), "{path} references CDN {cdn}");
         }
         if node_available {
             let check = std::process::Command::new("node")
@@ -50,101 +46,36 @@ async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
         combined_js.push('\n');
     }
 
-    for (name, text) in [("index.html", &html), ("styles.css", &css)] {
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-        ] {
-            if name == "index.html" {
-                assert!(!text.contains(forbidden), "{name} contains {forbidden}");
-            }
-        }
-        for cdn in [
-            "unpkg.com",
-            "jsdelivr.net",
-            "cdnjs.",
-            "fonts.googleapis.com",
-        ] {
-            assert!(!text.contains(cdn), "{name} must not reference CDN {cdn}");
-        }
-    }
-
-    // New HTML element IDs
-    for marker in [
-        "id=\"lsp-status-pill\"",
-        "id=\"composer-tier-select\"",
-        "id=\"memory-evolve-card\"",
-        "id=\"evolve-candidates-list\"",
-        "id=\"btn-run-reflect\"",
-        "id=\"btn-refresh-candidates\"",
-        "value=\"planner\"",
-        "value=\"executor\"",
-        "value=\"fast\"",
-        "value=\"fallback\"",
+    for forbidden in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
     ] {
-        assert!(
-            html.contains(marker),
-            "index.html missing W2 autonomy marker: {marker}"
-        );
+        assert!(!html.contains(forbidden), "index.html contains {forbidden}");
     }
-
-    // 3-level approval, Plan Review, LSP, Model Tier, Self-Evolving Memory & SSE handlers
-    for marker in [
-        "getLspStatus",
-        "getPlanReview",
-        "resolvePlanReview",
-        "getModelTier",
-        "setModelTier",
-        "reflectSession",
-        "listEvolvedCandidates",
-        "gateEvolvedCandidate",
-        "promoteEvolvedCandidate",
-        "rollbackEvolvedCandidate",
-        "允许一次",
-        "本会话允许",
-        "永久规则",
-        "拒绝",
-        "doResolve(true, \"once\")",
-        "doResolve(true, \"session\")",
-        "doResolve(true, \"always\")",
-        "renderPlanReviewCard",
-        "markPlanReviewResolved",
-        "批准并执行",
-        "驳回计划",
-        "refreshLspStatus",
-        "refreshModelTier",
-        "refreshEvolvedCandidates",
-        "runSessionReflection",
-        "回归门禁",
-        "晋升",
-        "回滚",
-        "case \"plan_review_proposed\":",
-        "case \"plan_review_resolved\":",
-        "case \"model_tier_switched\":",
-        "case \"reflection_completed\":",
-        "case \"memory_candidate_updated\":",
-        "case \"notification\":",
+    for cdn in [
+        "unpkg.com",
+        "jsdelivr.net",
+        "cdnjs.",
+        "fonts.googleapis.com",
     ] {
-        assert!(
-            combined_js.contains(marker),
-            "split JS missing W2 autonomy marker: {marker}"
-        );
+        assert!(!html.contains(cdn), "index.html references CDN {cdn}");
+        assert!(!css.contains(cdn), "styles.css references CDN {cdn}");
     }
 
-    assert!(
-        css.contains(".topbar-lsp-pill")
-            && css.contains(".composer-tier-select")
-            && css.contains(".kind-plan-review")
-            && css.contains(".evolve-candidate-card"),
-        "styles.css missing W2 autonomy classes"
-    );
+    (ui_dir, html, css, combined_js)
+}
 
-    // Embedded route smoke checks for the new soma-core endpoints.
-    let tmp = TempDir::new().expect("tempdir");
-    let bridge = open_temp_bridge(&tmp);
-    let handle = start_desktop_server(
+fn assert_all_markers(text: &str, label: &str, markers: &[&str]) {
+    for marker in markers {
+        assert!(text.contains(marker), "{label} missing marker: {marker}");
+    }
+}
+
+async fn start_embedded_test_desktop_server(tmp: &TempDir) -> crate::DesktopServerHandle {
+    let bridge = open_temp_bridge(tmp);
+    start_desktop_server(
         DesktopBackend::Embedded(bridge),
         Arc::new(DryRunTuiSpawner),
         DesktopServerConfig {
@@ -155,9 +86,10 @@ async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
         },
     )
     .await
-    .expect("start desktop server");
-    let addr = handle.addr();
+    .expect("start desktop server")
+}
 
+async fn verify_w2_autonomy_embedded_routes(addr: SocketAddr) {
     let create = serde_json::to_value(CreateSessionRequest {
         session_id: "w2-ui-smoke".to_string(),
         model_id: "axon-default".to_string(),
@@ -212,96 +144,104 @@ async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
     let cand_json: serde_json::Value =
         serde_json::from_slice(&cand_bytes).expect("parse candidates");
     assert!(cand_json.is_array());
+}
 
+#[tokio::test]
+async fn w2_autonomy_ui_markers_pure_dom_and_routes() {
+    let (_ui_dir, html, css, combined_js) = verify_and_collect_pure_dom_ui_bundle();
+
+    assert_all_markers(
+        &html,
+        "index.html W2 autonomy",
+        &[
+            "id=\"lsp-status-pill\"",
+            "id=\"composer-tier-select\"",
+            "id=\"memory-evolve-card\"",
+            "id=\"evolve-candidates-list\"",
+            "id=\"btn-run-reflect\"",
+            "id=\"btn-refresh-candidates\"",
+            "value=\"planner\"",
+            "value=\"executor\"",
+            "value=\"fast\"",
+            "value=\"fallback\"",
+        ],
+    );
+
+    assert_all_markers(
+        &combined_js,
+        "split JS W2 autonomy",
+        &[
+            "getLspStatus",
+            "getPlanReview",
+            "resolvePlanReview",
+            "getModelTier",
+            "setModelTier",
+            "reflectSession",
+            "listEvolvedCandidates",
+            "gateEvolvedCandidate",
+            "promoteEvolvedCandidate",
+            "rollbackEvolvedCandidate",
+            "允许一次",
+            "本会话允许",
+            "永久规则",
+            "拒绝",
+            "doResolve(true, \"once\")",
+            "doResolve(true, \"session\")",
+            "doResolve(true, \"always\")",
+            "renderPlanReviewCard",
+            "markPlanReviewResolved",
+            "批准并执行",
+            "驳回计划",
+            "refreshLspStatus",
+            "refreshModelTier",
+            "refreshEvolvedCandidates",
+            "runSessionReflection",
+            "回归门禁",
+            "晋升",
+            "回滚",
+            "case \"plan_review_proposed\":",
+            "case \"plan_review_resolved\":",
+            "case \"model_tier_switched\":",
+            "case \"reflection_completed\":",
+            "case \"memory_candidate_updated\":",
+            "case \"notification\":",
+        ],
+    );
+
+    assert!(
+        css.contains(".topbar-lsp-pill")
+            && css.contains(".composer-tier-select")
+            && css.contains(".kind-plan-review")
+            && css.contains(".evolve-candidate-card"),
+        "styles.css missing W2 autonomy classes"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let handle = start_embedded_test_desktop_server(&tmp).await;
+    verify_w2_autonomy_embedded_routes(handle.addr()).await;
     handle.shutdown();
 }
 
 #[tokio::test]
 async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
-    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
-    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
-    let css = read_ui_css(&ui_dir);
+    let (ui_dir, html, css, combined_js) = verify_and_collect_pure_dom_ui_bundle();
 
-    let node_available = std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
-
-    let mut combined_js = String::new();
-    for path in crate::assets::JS_ASSET_PATHS {
-        let file = ui_dir.join(path.trim_start_matches('/'));
-        let content = std::fs::read_to_string(&file).expect("read js asset");
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-        ] {
-            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
-        }
-        for cdn in [
-            "unpkg.com",
-            "jsdelivr.net",
-            "cdnjs.",
-            "fonts.googleapis.com",
-        ] {
-            assert!(
-                !content.contains(cdn),
-                "{path} must not reference CDN {cdn}"
-            );
-        }
-        if node_available {
-            let check = std::process::Command::new("node")
-                .arg("--check")
-                .arg(&file)
-                .output()
-                .expect("run node --check");
-            assert!(
-                check.status.success(),
-                "node --check failed for {path}: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
-        }
-        combined_js.push_str(&content);
-        combined_js.push('\n');
-    }
-
-    for forbidden in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-    ] {
-        assert!(!html.contains(forbidden), "index.html contains {forbidden}");
-    }
-    for cdn in [
-        "unpkg.com",
-        "jsdelivr.net",
-        "cdnjs.",
-        "fonts.googleapis.com",
-    ] {
-        assert!(!html.contains(cdn), "index.html references CDN {cdn}");
-        assert!(!css.contains(cdn), "styles.css references CDN {cdn}");
-    }
-
-    // Minimalist centered empty workbench + primary composer workspace/model controls + dismissible offline banner.
-    for marker in [
-        "id=\"gateway-status-banner\"",
-        "id=\"btn-banner-configure\"",
-        "id=\"btn-banner-retry\"",
-        "id=\"btn-banner-dryrun\"",
-        "id=\"btn-banner-dismiss\"",
-        "id=\"btn-composer-workspace\"",
-        "id=\"btn-composer-model\"",
-        "id=\"workspace-quick-popover\"",
-        "id=\"quick-workspace-form\"",
-        "id=\"btn-quick-open-tools\"",
-    ] {
-        assert!(
-            html.contains(marker),
-            "index.html missing W3-C marker: {marker}"
-        );
-    }
+    assert_all_markers(
+        &html,
+        "index.html W3-C",
+        &[
+            "id=\"gateway-status-banner\"",
+            "id=\"btn-banner-configure\"",
+            "id=\"btn-banner-retry\"",
+            "id=\"btn-banner-dryrun\"",
+            "id=\"btn-banner-dismiss\"",
+            "id=\"btn-composer-workspace\"",
+            "id=\"btn-composer-model\"",
+            "id=\"workspace-quick-popover\"",
+            "id=\"quick-workspace-form\"",
+            "id=\"btn-quick-open-tools\"",
+        ],
+    );
     assert!(
         !html.contains("id=\"composer-meta-strip\""),
         "redundant composer-meta-strip should be removed from index.html"
@@ -311,32 +251,30 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
         "redundant btn-topbar-review should be removed from index.html"
     );
 
-    for marker in [
-        "syncGatewayBanner",
-        "retryGatewayConnection",
-        "gatewayBannerDismissed",
-        "gatewayReachable",
-        "tool_loading_mode",
-        "quick-workspace-form",
-        "e.shiftKey && e.key.toLowerCase() === \"t\"",
-        "Ctrl+Shift+T",
-    ] {
-        assert!(
-            combined_js.contains(marker),
-            "split JS missing W3-C marker: {marker}"
-        );
-    }
+    assert_all_markers(
+        &combined_js,
+        "split JS W3-C",
+        &[
+            "syncGatewayBanner",
+            "retryGatewayConnection",
+            "gatewayBannerDismissed",
+            "gatewayReachable",
+            "tool_loading_mode",
+            "quick-workspace-form",
+            "e.shiftKey && e.key.toLowerCase() === \"t\"",
+            "Ctrl+Shift+T",
+        ],
+    );
 
-    for marker in [
-        ".gateway-status-banner",
-        ".gateway-status-banner.is-offline",
-        ".workspace-quick-popover",
-    ] {
-        assert!(
-            css.contains(marker),
-            "styles.css missing W3-C class: {marker}"
-        );
-    }
+    assert_all_markers(
+        &css,
+        "styles.css W3-C",
+        &[
+            ".gateway-status-banner",
+            ".gateway-status-banner.is-offline",
+            ".workspace-quick-popover",
+        ],
+    );
     assert!(
         !css.contains("prefers-color-scheme"),
         "styles.css must rely on [data-effective-theme] / color-scheme instead of prefers-color-scheme"
@@ -352,21 +290,8 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
         "favicon.svg should use light-dark() for consistent light/dark theme contrast"
     );
 
-    // Embedded server smoke check for landing page, gateway status, config loading mode, and workspace switch.
     let tmp = TempDir::new().expect("tempdir");
-    let bridge = open_temp_bridge(&tmp);
-    let handle = start_desktop_server(
-        DesktopBackend::Embedded(bridge),
-        Arc::new(DryRunTuiSpawner),
-        DesktopServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            engine_url: None,
-            data_dir: tmp.path().to_path_buf(),
-        },
-    )
-    .await
-    .expect("start desktop server");
+    let handle = start_embedded_test_desktop_server(&tmp).await;
     let addr = handle.addr();
 
     let (st, _, root_html) = send_http(addr, Method::GET, "/", None).await;
@@ -399,125 +324,65 @@ async fn w3c_minimal_landing_banner_and_zero_innerhtml_regression() {
 
 #[tokio::test]
 async fn w4a_healthy_slots_and_race_review_pure_dom_e2e() {
-    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
-    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
-    let css = read_ui_css(&ui_dir);
+    let (_ui_dir, html, css, combined_js) = verify_and_collect_pure_dom_ui_bundle();
 
-    let node_available = std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
+    assert_all_markers(
+        &html,
+        "index.html W4-A",
+        &[
+            "id=\"healthy-slots-bar\"",
+            "id=\"healthy-slots-mode-badge\"",
+            "id=\"btn-refresh-healthy-slots\"",
+            "id=\"healthy-slots-online\"",
+            "id=\"healthy-slots-degraded\"",
+            "id=\"healthy-slots-coprocessor\"",
+            "id=\"healthy-slots-detail-list\"",
+            "id=\"race-review-card\"",
+            "id=\"race-status-badge\"",
+            "id=\"btn-refresh-race\"",
+            "id=\"race-candidates-grid\"",
+            "id=\"race-winner-diff-box\"",
+            "id=\"race-apply-actions\"",
+            "id=\"btn-race-preview-apply\"",
+            "id=\"btn-race-confirm-apply\"",
+            "id=\"race-apply-result-box\"",
+        ],
+    );
 
-    let mut combined_js = String::new();
-    for path in crate::assets::JS_ASSET_PATHS {
-        let file = ui_dir.join(path.trim_start_matches('/'));
-        let content = std::fs::read_to_string(&file).expect("read js asset");
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-        ] {
-            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
-        }
-        for cdn in [
-            "unpkg.com",
-            "jsdelivr.net",
-            "cdnjs.",
-            "fonts.googleapis.com",
-        ] {
-            assert!(!content.contains(cdn), "{path} references CDN {cdn}");
-        }
-        if node_available {
-            let check = std::process::Command::new("node")
-                .arg("--check")
-                .arg(&file)
-                .output()
-                .expect("run node --check");
-            assert!(
-                check.status.success(),
-                "node --check failed for {path}: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
-        }
-        combined_js.push_str(&content);
-        combined_js.push('\n');
-    }
+    assert_all_markers(
+        &combined_js,
+        "split JS W4-A",
+        &[
+            "getHealthySlots",
+            "validatePlanDag",
+            "runSessionRace",
+            "getLatestRace",
+            "refreshHealthySlots",
+            "renderHealthySlots",
+            "refreshLatestRace",
+            "renderRaceReport",
+            "previewRaceWinnerApply",
+            "confirmRaceWinnerApply",
+            "best_of_n_race_completed",
+            "coprocessor_summary_ready",
+        ],
+    );
 
-    for marker in [
-        "id=\"healthy-slots-bar\"",
-        "id=\"healthy-slots-mode-badge\"",
-        "id=\"btn-refresh-healthy-slots\"",
-        "id=\"healthy-slots-online\"",
-        "id=\"healthy-slots-degraded\"",
-        "id=\"healthy-slots-coprocessor\"",
-        "id=\"healthy-slots-detail-list\"",
-        "id=\"race-review-card\"",
-        "id=\"race-status-badge\"",
-        "id=\"btn-refresh-race\"",
-        "id=\"race-candidates-grid\"",
-        "id=\"race-winner-diff-box\"",
-        "id=\"race-apply-actions\"",
-        "id=\"btn-race-preview-apply\"",
-        "id=\"btn-race-confirm-apply\"",
-        "id=\"race-apply-result-box\"",
-    ] {
-        assert!(
-            html.contains(marker),
-            "index.html missing W4-A marker: {marker}"
-        );
-    }
+    assert_all_markers(
+        &css,
+        "styles.css W4-A",
+        &[
+            ".healthy-slots-bar",
+            ".healthy-slots-strip",
+            ".race-candidates-grid",
+            ".race-candidate-card.is-winner",
+            ".race-candidate-card.is-eliminated",
+            ".race-apply-bar",
+        ],
+    );
 
-    for marker in [
-        "getHealthySlots",
-        "validatePlanDag",
-        "runSessionRace",
-        "getLatestRace",
-        "refreshHealthySlots",
-        "renderHealthySlots",
-        "refreshLatestRace",
-        "renderRaceReport",
-        "previewRaceWinnerApply",
-        "confirmRaceWinnerApply",
-        "best_of_n_race_completed",
-        "coprocessor_summary_ready",
-    ] {
-        assert!(
-            combined_js.contains(marker),
-            "split JS missing W4-A marker: {marker}"
-        );
-    }
-
-    for marker in [
-        ".healthy-slots-bar",
-        ".healthy-slots-strip",
-        ".race-candidates-grid",
-        ".race-candidate-card.is-winner",
-        ".race-candidate-card.is-eliminated",
-        ".race-apply-bar",
-    ] {
-        assert!(
-            css.contains(marker),
-            "styles.css missing W4-A class: {marker}"
-        );
-    }
-
-    // Live embedded desktop server roundtrip: offline standalone healthy-slots (200),
-    // plan/validate-dag, and empty race state (200 null).
     let tmp = TempDir::new().expect("tempdir");
-    let bridge = open_temp_bridge(&tmp);
-    let handle = start_desktop_server(
-        DesktopBackend::Embedded(bridge),
-        Arc::new(DryRunTuiSpawner),
-        DesktopServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            engine_url: None,
-            data_dir: tmp.path().to_path_buf(),
-        },
-    )
-    .await
-    .expect("start desktop server");
+    let handle = start_embedded_test_desktop_server(&tmp).await;
     let addr = handle.addr();
 
     let (st, _, hs_bytes) = send_http(addr, Method::GET, "/v1/engine/healthy-slots", None).await;
@@ -565,152 +430,7 @@ async fn w4a_healthy_slots_and_race_review_pure_dom_e2e() {
     handle.shutdown();
 }
 
-#[tokio::test]
-async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
-    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
-    let html = std::fs::read_to_string(ui_dir.join("index.html")).expect("read index.html");
-    let css = read_ui_css(&ui_dir);
-
-    assert!(
-        crate::assets::JS_ASSET_PATHS.contains(&"/composer_ux.js"),
-        "JS_ASSET_PATHS must include /composer_ux.js"
-    );
-    assert!(
-        crate::assets::JS_ASSET_PATHS.contains(&"/companion_sidebar.js"),
-        "JS_ASSET_PATHS must include /companion_sidebar.js"
-    );
-
-    let node_available = std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
-
-    let mut combined_js = String::new();
-    for path in crate::assets::JS_ASSET_PATHS {
-        let file = ui_dir.join(path.trim_start_matches('/'));
-        let content = std::fs::read_to_string(&file).expect("read js asset");
-        for forbidden in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-        ] {
-            assert!(!content.contains(forbidden), "{path} contains {forbidden}");
-        }
-        for cdn in [
-            "unpkg.com",
-            "jsdelivr.net",
-            "cdnjs.",
-            "fonts.googleapis.com",
-        ] {
-            assert!(!content.contains(cdn), "{path} references CDN {cdn}");
-        }
-        if node_available {
-            let check = std::process::Command::new("node")
-                .arg("--check")
-                .arg(&file)
-                .output()
-                .expect("run node --check");
-            assert!(
-                check.status.success(),
-                "node --check failed for {path}: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
-        }
-        combined_js.push_str(&content);
-        combined_js.push('\n');
-    }
-
-    for marker in [
-        "id=\"composer-suggest-popover\"",
-        "id=\"btn-scroll-bottom\"",
-        "id=\"permission-quick-popover\"",
-        "id=\"right-drawer-resizer\"",
-        "id=\"btn-rail-refresh\"",
-        "id=\"btn-brand-mode-studio\"",
-        "id=\"btn-brand-mode-geek\"",
-        "id=\"pending-approval-bar\"",
-        "id=\"nav-chat\"",
-        "id=\"nav-control\"",
-        "data-stage-view=\"chat\"",
-        "id=\"companion-sidebar\"",
-        "id=\"companion-browser-frame\"",
-        "id=\"companion-plugins-list\"",
-        "id=\"companion-waiting-approvals\"",
-        "/composer_ux.js",
-        "/companion_sidebar.js",
-        "Shift+Tab",
-    ] {
-        assert!(
-            html.contains(marker),
-            "index.html missing ergonomics marker: {marker}"
-        );
-    }
-
-    for marker in [
-        "listWorkspaceFiles",
-        "scrollStreamToBottom",
-        "e.key === \"Tab\" && e.shiftKey",
-        "isComposing",
-        "recordPromptHistory",
-        "saveSessionDraft",
-        "restoreSessionDraft",
-        "bindComposerUxEvents",
-        "refreshClientAndPlugins",
-        "scrollToLatestApproval",
-        "toggleCompanionSidebar",
-        "refreshCompanionWaiting",
-        "adoptSessionMode",
-        "soma.viewMode",
-    ] {
-        assert!(
-            combined_js.contains(marker),
-            "split JS missing ergonomics marker: {marker}"
-        );
-    }
-
-    for marker in [
-        ".composer-suggest",
-        ".scroll-bottom-btn",
-        ".permission-quick-popover",
-        ".welcome-starters",
-        ".drawer-resizer",
-        ".feed-actions",
-        ".right-drawer > :not(.drawer-resizer)",
-        "--drawer-w",
-        "container-name: stage",
-        ".companion-sidebar",
-    ] {
-        assert!(
-            css.contains(marker),
-            "styles.css missing ergonomics class: {marker}"
-        );
-    }
-
-    let tmp = TempDir::new().expect("tempdir");
-    let ws = tmp.path().join("workspace");
-    std::fs::create_dir_all(ws.join("src")).expect("create src");
-    std::fs::create_dir_all(ws.join(".git")).expect("create .git");
-    std::fs::create_dir_all(ws.join("target")).expect("create target");
-    std::fs::write(ws.join("src/hello.rs"), "fn main() {}\n").expect("write hello.rs");
-    std::fs::write(ws.join(".git/hello_ignored.txt"), "skip").expect("write git ignored");
-    std::fs::write(ws.join("target/hello_ignored.bin"), "skip").expect("write target ignored");
-
-    let bridge = open_temp_bridge(&tmp);
-    let handle = start_desktop_server(
-        DesktopBackend::Embedded(bridge),
-        Arc::new(DryRunTuiSpawner),
-        DesktopServerConfig {
-            host: "127.0.0.1".to_string(),
-            port: 0,
-            engine_url: None,
-            data_dir: tmp.path().to_path_buf(),
-        },
-    )
-    .await
-    .expect("start desktop server");
-    let addr = handle.addr();
-
+async fn verify_workspace_files_and_woff2_routes(addr: SocketAddr, ws: &std::path::Path) {
     let (st, _, _) = send_http(
         addr,
         Method::POST,
@@ -738,7 +458,6 @@ async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
         "ignored directories must be excluded: {files:?}"
     );
 
-    // Official Axon Soma website fonts must be embedded locally with font/woff2 MIME type.
     for font_path in [
         "/fonts/ibm-plex-sans-latin.woff2",
         "/fonts/ibm-plex-mono-400-latin.woff2",
@@ -755,22 +474,101 @@ async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
             "expected woff2 magic bytes for {font_path}"
         );
     }
+}
 
-    // Verify official website visual tokens and composer select overflow fix.
-    for token in [
-        "#f5f4f0",
-        "#101013",
-        "#e8521a",
-        "#f06024",
-        "IBM Plex Sans",
-        "IBM Plex Mono",
-        "width: auto;",
-    ] {
-        assert!(
-            css.contains(token),
-            "styles.css missing official Soma site token: {token}"
-        );
-    }
+#[tokio::test]
+async fn harness_ergonomics_composer_scroll_and_workspace_files_e2e() {
+    let (_ui_dir, html, css, combined_js) = verify_and_collect_pure_dom_ui_bundle();
 
+    assert!(
+        crate::assets::JS_ASSET_PATHS.contains(&"/composer_ux.js"),
+        "JS_ASSET_PATHS must include /composer_ux.js"
+    );
+    assert!(
+        crate::assets::JS_ASSET_PATHS.contains(&"/companion_sidebar.js"),
+        "JS_ASSET_PATHS must include /companion_sidebar.js"
+    );
+
+    assert_all_markers(
+        &html,
+        "index.html ergonomics",
+        &[
+            "id=\"composer-suggest-popover\"",
+            "id=\"btn-scroll-bottom\"",
+            "id=\"permission-quick-popover\"",
+            "id=\"right-drawer-resizer\"",
+            "id=\"btn-rail-refresh\"",
+            "id=\"btn-brand-mode-studio\"",
+            "id=\"btn-brand-mode-geek\"",
+            "id=\"pending-approval-bar\"",
+            "id=\"nav-chat\"",
+            "id=\"nav-control\"",
+            "data-stage-view=\"chat\"",
+            "id=\"companion-sidebar\"",
+            "id=\"companion-browser-frame\"",
+            "id=\"companion-plugins-list\"",
+            "id=\"companion-waiting-approvals\"",
+            "/composer_ux.js",
+            "/companion_sidebar.js",
+            "Shift+Tab",
+        ],
+    );
+
+    assert_all_markers(
+        &combined_js,
+        "split JS ergonomics",
+        &[
+            "listWorkspaceFiles",
+            "scrollStreamToBottom",
+            "e.key === \"Tab\" && e.shiftKey",
+            "isComposing",
+            "recordPromptHistory",
+            "saveSessionDraft",
+            "restoreSessionDraft",
+            "bindComposerUxEvents",
+            "refreshClientAndPlugins",
+            "scrollToLatestApproval",
+            "toggleCompanionSidebar",
+            "refreshCompanionWaiting",
+            "adoptSessionMode",
+            "soma.viewMode",
+        ],
+    );
+
+    assert_all_markers(
+        &css,
+        "styles.css ergonomics",
+        &[
+            ".composer-suggest",
+            ".scroll-bottom-btn",
+            ".permission-quick-popover",
+            ".welcome-starters",
+            ".drawer-resizer",
+            ".feed-actions",
+            ".right-drawer > :not(.drawer-resizer)",
+            "--drawer-w",
+            "container-name: stage",
+            ".companion-sidebar",
+            "#f5f4f0",
+            "#101013",
+            "#BC2354",
+            "#FF849F",
+            "IBM Plex Sans",
+            "IBM Plex Mono",
+            "width: auto;",
+        ],
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(ws.join("src")).expect("create src");
+    std::fs::create_dir_all(ws.join(".git")).expect("create .git");
+    std::fs::create_dir_all(ws.join("target")).expect("create target");
+    std::fs::write(ws.join("src/hello.rs"), "fn main() {}\n").expect("write hello.rs");
+    std::fs::write(ws.join(".git/hello_ignored.txt"), "skip").expect("write git ignored");
+    std::fs::write(ws.join("target/hello_ignored.bin"), "skip").expect("write target ignored");
+
+    let handle = start_embedded_test_desktop_server(&tmp).await;
+    verify_workspace_files_and_woff2_routes(handle.addr(), &ws).await;
     handle.shutdown();
 }

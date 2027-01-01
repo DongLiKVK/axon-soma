@@ -15,7 +15,7 @@ $owner.Show()
 $owner.Activate()
 try {
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = '选择 Axon Soma 工作区文件夹'
+    $dlg.Description = '选择 Soma 工作区文件夹'
     if ($dlg.PSObject.Properties['UseDescriptionForTitle']) {
         $dlg.UseDescriptionForTitle = $true
     }
@@ -296,7 +296,7 @@ if (-not $sent) {
     $ni = New-Object System.Windows.Forms.NotifyIcon
     $ni.Icon = [System.Drawing.SystemIcons]::Information
     $ni.BalloonTipTitle = $title
-    $ni.BalloonTipText = $(if ($body) { $body } else { 'Axon Soma' })
+    $ni.BalloonTipText = $(if ($body) { $body } else { 'Soma' })
     $ni.Visible = $true
     $ni.ShowBalloonTip(4000)
     Start-Sleep -Milliseconds 1200

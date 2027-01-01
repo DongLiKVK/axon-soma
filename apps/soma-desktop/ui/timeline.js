@@ -243,6 +243,7 @@
     const statusDot = el("span", { className: "timeline-fold-dot", "aria-hidden": "true" });
     const summaryLabel = el("span", { className: "timeline-fold-label", text: "正在执行…" });
     const metaNode = el("span", { className: "timeline-fold-meta mono is-hidden", text: "" });
+    const stopSid = state.activeSessionId;
     const stopBtn = el("button", {
       type: "button",
       className: "timeline-stop-btn",
@@ -253,11 +254,13 @@
     stopBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const targetSid = stopSid || state.activeSessionId;
+      if (!targetSid) return;
       const abortBtn = $("btn-studio-abort");
-      if (abortBtn && !abortBtn.classList.contains("is-hidden")) {
+      if (targetSid === state.activeSessionId && abortBtn && !abortBtn.classList.contains("is-hidden")) {
         abortBtn.click();
-      } else if (state.activeSessionId && UI.API && typeof UI.API.cancelTurn === "function") {
-        Promise.resolve(UI.API.cancelTurn(state.activeSessionId)).catch(() => {});
+      } else if (UI.API && typeof UI.API.cancelTurn === "function") {
+        Promise.resolve(UI.API.cancelTurn(targetSid)).catch(() => {});
       }
       stopBtn.disabled = true;
     });

@@ -44,6 +44,7 @@
   let enabledDraftModels = new Set();
   let suggestedEndpointUrl = "";
   let lastProvidersSaveOk = true;
+  let lastProviderSidebarSig = null;
 
   function loadLegacyProfiles() {
     try {
@@ -285,6 +286,7 @@
     removeProviderRamKeys(providerKey, target);
     if (editingProviderId === providerKey) {
       editingProviderId = null;
+      syncGatewayModeHeader("add");
     }
     if (!saved) {
       showToast("本地存储写入失败，服务商移除可能未持久化", true);
@@ -486,10 +488,36 @@
     updateContextWindowPlaceholder(pid, mid, endpointOverride);
   }
 
+  function syncGatewayModeHeader(mode, prov) {
+    const badge = $("gw-mode-badge");
+    const subtitle = $("gw-mode-subtitle");
+    const presets = $("gw-presets-section");
+    const isEdit = mode === "edit" && Boolean(prov);
+    if (badge) {
+      badge.textContent = isEdit ? "编辑连接" : "新增连接";
+      badge.className = isEdit ? "badge badge-cyan" : "badge badge-subtle";
+    }
+    if (subtitle) {
+      if (isEdit) {
+        const pid = String(prov.provider_id || prov.name || "custom").trim();
+        const ep = String(prov.endpoint_url || "").trim();
+        subtitle.textContent = ep ? `${pid} · ${ep}` : pid;
+        subtitle.title = ep || pid;
+      } else {
+        subtitle.textContent = "选择服务商预设或填写兼容端点与密钥。";
+        subtitle.title = "";
+      }
+    }
+    if (presets) {
+      presets.open = !isEdit;
+    }
+  }
+
   function fillGatewayFormFromProvider(prov, opts) {
     if (!prov) return;
     ensureVaultState();
     editingProviderId = prov.id;
+    syncGatewayModeHeader("edit", prov);
     if ($("gw-profile-name")) $("gw-profile-name").value = prov.name || "";
     if ($("gw-api-format")) $("gw-api-format").value = prov.api_format || "openai_compat";
     if ($("gw-provider-id")) $("gw-provider-id").value = prov.provider_id || "";
@@ -534,6 +562,7 @@
   function resetGatewayFormForNewProvider() {
     ensureVaultState();
     editingProviderId = null;
+    syncGatewayModeHeader("add");
     if ($("gw-profile-name")) $("gw-profile-name").value = "";
     if ($("gw-provider-id")) $("gw-provider-id").value = "";
     if ($("gw-endpoint-url")) $("gw-endpoint-url").value = "";
@@ -561,73 +590,147 @@
     if ($("gw-endpoint-url")) $("gw-endpoint-url").focus();
   }
 
+  function computeProviderRowInfo(prov, activeKey) {
+    const isSelected = editingProviderId === prov.id;
+    const isActive = Boolean(activeKey && activeKey === prov.id);
+    const hasVault = hasVaultKeyForProvider(prov.provider_id);
+    const hasRam = Boolean(lookupRamKey(prov.provider_id, prov.endpoint_url, prov.default_model));
+    const keyBadge = hasVault
+      ? "DPAPI"
+      : prov.storage_mode === "local_safe" && prov.api_key_env
+        ? "ENV"
+        : hasRam
+          ? "内存"
+          : isLocalNoAuthEndpoint(prov.endpoint_url, prov.provider_id)
+            ? "本地"
+            : "需密钥";
+    return {
+      btnClass: `gw-provider-item${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`,
+      dotClass: `gw-provider-dot${isActive ? " is-ok" : ""}`,
+      subText: `${prov.models.length || 1} 模型 · ${keyBadge}`,
+      delTitle: `移除服务商 ${prov.name}`,
+    };
+  }
+
   function renderProviderSidebar() {
     const list = $("gw-provider-list");
     if (!list) return;
     const providers = loadProviders();
-    list.replaceChildren();
-    if (!providers.length) {
-      list.appendChild(
-        el("div", { className: "empty-hint", text: "暂无服务商，点击右侧预设快速添加。" })
-      );
-      return;
-    }
     const activeGw = state.gateway;
     const activeKey =
       activeGw && activeGw.configured
         ? makeProviderKey(activeGw.provider_id, activeGw.endpoint_url)
         : "";
+    const vaultKey =
+      state.vaultProviders instanceof Set
+        ? Array.from(state.vaultProviders).sort().join(",")
+        : "";
+    const ramKey =
+      state.inMemoryProfileKeys instanceof Map
+        ? Array.from(state.inMemoryProfileKeys.keys()).sort().join(",")
+        : "";
+    const sig = JSON.stringify({
+      editingProviderId,
+      activeKey,
+      vaultKey,
+      ramKey,
+      providers: providers.map((p) => [
+        p.id,
+        p.name,
+        p.provider_id,
+        p.endpoint_url,
+        p.storage_mode,
+        p.api_key_env,
+        Array.isArray(p.models) ? p.models.length : 0,
+      ]),
+    });
+    const existingRows = Array.from(list.children || []);
+    if (sig === lastProviderSidebarSig && existingRows.length > 0) {
+      return;
+    }
+    lastProviderSidebarSig = sig;
+    if (!providers.length) {
+      list.replaceChildren(
+        el("div", { className: "empty-hint", text: "暂无服务商，点击右侧预设快速添加。" })
+      );
+      return;
+    }
 
+    const canReuseInPlace =
+      existingRows.length === providers.length &&
+      providers.every(
+        (p, idx) =>
+          existingRows[idx] &&
+          typeof existingRows[idx].getAttribute === "function" &&
+          existingRows[idx].getAttribute("data-provider-id") === p.id
+      );
+
+    if (canReuseInPlace) {
+      for (let i = 0; i < providers.length; i += 1) {
+        const prov = providers[i];
+        const row = existingRows[i];
+        const info = computeProviderRowInfo(prov, activeKey);
+        const pickBtn = row.querySelector(".gw-provider-item");
+        const dot = row.querySelector(".gw-provider-dot");
+        const nameEl = row.querySelector(".gw-provider-name");
+        const subEl = row.querySelector(".gw-provider-sub");
+        const delBtn = row.querySelector(".gw-provider-del");
+        if (pickBtn && pickBtn.className !== info.btnClass) pickBtn.className = info.btnClass;
+        if (dot && dot.className !== info.dotClass) dot.className = info.dotClass;
+        if (nameEl && nameEl.textContent !== prov.name) nameEl.textContent = prov.name;
+        if (subEl && subEl.textContent !== info.subText) subEl.textContent = info.subText;
+        if (delBtn) {
+          if (delBtn.title !== info.delTitle) delBtn.title = info.delTitle;
+          delBtn.setAttribute("aria-label", info.delTitle);
+        }
+      }
+      return;
+    }
+
+    list.replaceChildren();
     for (const prov of providers) {
-      const isSelected = editingProviderId === prov.id;
-      const isActive = Boolean(activeKey && activeKey === prov.id);
-      const hasVault = hasVaultKeyForProvider(prov.provider_id);
-      const hasRam = Boolean(lookupRamKey(prov.provider_id, prov.endpoint_url, prov.default_model));
-      const keyBadge = hasVault
-        ? "DPAPI"
-        : prov.storage_mode === "local_safe" && prov.api_key_env
-          ? "ENV"
-          : hasRam
-            ? "内存"
-            : isLocalNoAuthEndpoint(prov.endpoint_url, prov.provider_id)
-              ? "本地"
-              : "需密钥";
+      const provId = prov.id;
+      const info = computeProviderRowInfo(prov, activeKey);
 
       const pickBtn = el(
         "button",
         {
           type: "button",
-          className: `gw-provider-item${isSelected ? " is-selected" : ""}${isActive ? " is-active" : ""}`,
+          className: info.btnClass,
         },
         [
-          el("span", { className: `gw-provider-dot${isActive ? " is-ok" : ""}` }),
+          el("span", { className: info.dotClass }),
           el("div", { className: "gw-provider-meta" }, [
             el("span", { className: "gw-provider-name truncate", text: prov.name }),
             el("span", {
               className: "gw-provider-sub truncate",
-              text: `${prov.models.length || 1} 模型 · ${keyBadge}`,
+              text: info.subText,
             }),
           ]),
         ]
       );
       pickBtn.addEventListener("click", () => {
+        const latest = loadProviders().find((p) => p.id === provId);
+        if (!latest) return;
         setGatewayTestStatus("", "");
-        fillGatewayFormFromProvider(prov);
+        fillGatewayFormFromProvider(latest);
       });
 
       const delBtn = el("button", {
         type: "button",
         className: "icon-btn icon-btn-xs gw-provider-del",
         text: "×",
-        title: `移除服务商 ${prov.name}`,
-        "aria-label": `移除服务商 ${prov.name}`,
+        title: info.delTitle,
+        "aria-label": info.delTitle,
       });
       delBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        deleteProvider(prov.id);
+        deleteProvider(provId);
       });
 
-      list.appendChild(el("div", { className: "gw-provider-row" }, [pickBtn, delBtn]));
+      list.appendChild(
+        el("div", { className: "gw-provider-row", "data-provider-id": provId }, [pickBtn, delBtn])
+      );
     }
   }
 
@@ -909,7 +1012,346 @@
     if (envRow) envRow.classList.toggle("is-hidden", !isLocal);
   }
 
+  let gatewayDialogOpSeq = 0;
+  let closedDialogOpSeq = 0;
+  let closingForProgrammaticResume = false;
+  let gatewaySaveSeq = 0;
+  let activeSaveSeq = 0;
+  let activeSaveDialogOpSeq = 0;
+  let apiKeyEditSeq = 0;
+
+  function clearPendingFirstMessageIntent(_reason) {
+    const intent = state.pendingFirstMessage;
+    state.pendingFirstMessage = null;
+    if (
+      intent &&
+      intent.source === "queue" &&
+      typeof UI.clearQueueWaitingConfig === "function"
+    ) {
+      UI.clearQueueWaitingConfig(intent.sessionId, intent.queueItemId, { cancelled: true });
+    }
+  }
+
+  function isPendingFirstMessageValidForResume(intent, opSeq, opts) {
+    if (!intent || typeof intent !== "object" || !intent.sessionId) return false;
+    if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(intent.sessionId)) {
+      return false;
+    }
+    if (state.pendingFirstMessage !== intent) return false;
+    if (intent.dialogOpSeq !== opSeq || closedDialogOpSeq === opSeq || gatewayDialogOpSeq !== opSeq) {
+      return false;
+    }
+    if (state.activeSessionId !== intent.sessionId || state.switchingSession) return false;
+    if (intent.source === "queue") {
+      if (!intent.queueItemId) return false;
+      const qList =
+        state.queuedMessages instanceof Map ? state.queuedMessages.get(intent.sessionId) : null;
+      const stillQueued =
+        Array.isArray(qList) &&
+        qList.some((x) => x && String(x.id) === String(intent.queueItemId));
+      if (!stillQueued) return false;
+    } else if (intent.source === "geek") {
+      // Geek submissions do not bind to Studio live draft/attachment epochs.
+    } else if (intent.fromSlashLive) {
+      // Studio /live commands do not bind to Studio image/text attachment epochs.
+      if (
+        typeof UI.getSessionDraftVersion === "function" &&
+        UI.getSessionDraftVersion(intent.sessionId) !== intent.draftVersion
+      ) {
+        return false;
+      }
+    } else {
+      if (
+        typeof UI.getSessionDraftVersion === "function" &&
+        UI.getSessionDraftVersion(intent.sessionId) !== intent.draftVersion
+      ) {
+        return false;
+      }
+      if (
+        typeof UI.getAttachmentEpoch === "function" &&
+        UI.getAttachmentEpoch(intent.sessionId) !== intent.imageEpoch
+      ) {
+        return false;
+      }
+      if (
+        typeof UI.getTextAttachmentEpoch === "function" &&
+        UI.getTextAttachmentEpoch(intent.sessionId) !== intent.textEpoch
+      ) {
+        return false;
+      }
+    }
+    if (opts && opts.requireConfiguredGateway && !(state.gateway && state.gateway.configured)) {
+      return false;
+    }
+    return true;
+  }
+
+  function restorePendingIntentDraft(intent) {
+    if (!intent || state.activeSessionId !== intent.sessionId) return;
+    const studioInput = $("studio-input");
+    if (studioInput && !studioInput.value.trim()) {
+      studioInput.value = intent.rawText || "";
+      if (typeof UI.saveSessionDraft === "function") {
+        UI.saveSessionDraft(intent.sessionId, studioInput.value);
+      }
+    }
+    if (Array.isArray(intent.images) && intent.images.length && typeof UI.restoreStagedImages === "function") {
+      UI.restoreStagedImages(intent.sessionId, intent.images);
+    }
+    if (
+      Array.isArray(intent.textAttachments) &&
+      intent.textAttachments.length &&
+      typeof UI.restoreStagedTextAttachments === "function"
+    ) {
+      UI.restoreStagedTextAttachments(intent.sessionId, intent.textAttachments);
+    }
+    if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+  }
+
+  function classifyPendingIntent(intent) {
+    const rawText = String(intent.rawText !== undefined ? intent.rawText : intent.content || "");
+    const rawImages = Array.isArray(intent.images) ? intent.images.slice() : [];
+    const fallbackIds = Array.isArray(intent.attachmentIds)
+      ? intent.attachmentIds.filter(Boolean)
+      : [];
+    const imagesForClassify = rawImages.length
+      ? rawImages
+      : fallbackIds.map((id) => ({ id }));
+    const textAttachments = Array.isArray(intent.textAttachments)
+      ? intent.textAttachments.slice()
+      : [];
+    if (typeof UI.classifyComposerSubmission === "function") {
+      return UI.classifyComposerSubmission({
+        rawText,
+        images: imagesForClassify,
+        textAttachments,
+        sessionId: intent.sessionId,
+        kindOverride: intent.kind || undefined,
+      });
+    }
+    const content = String(intent.content !== undefined ? intent.content : rawText).trim();
+    const attachmentIds = fallbackIds.length
+      ? fallbackIds
+      : imagesForClassify.map((a) => (typeof a === "string" ? a : a && a.id)).filter(Boolean);
+    const hasImgs = imagesForClassify.length > 0 || attachmentIds.length > 0;
+    const kind =
+      intent.kind || (!hasImgs && !textAttachments.length && rawText.trim().startsWith("/") ? "command" : "message");
+    if (!content) {
+      return {
+        ok: false,
+        reason: hasImgs ? "image_requires_text" : "empty",
+        kind,
+        rawText,
+        content: "",
+        images: rawImages,
+        attachmentIds,
+        textAttachments,
+      };
+    }
+    return {
+      ok: true,
+      reason: "",
+      kind,
+      rawText,
+      content,
+      images: rawImages,
+      attachmentIds,
+      textAttachments,
+    };
+  }
+
+  async function resumePendingIntentTurn(intentAtStart, mode) {
+    if (!intentAtStart || !intentAtStart.sessionId) return;
+    const originSid = intentAtStart.sessionId;
+    const source = intentAtStart.source || "studio";
+    if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(originSid)) return;
+    const cls = classifyPendingIntent(intentAtStart);
+    if (!cls || !cls.ok) {
+      if (source === "queue" && typeof UI.clearQueueWaitingConfig === "function") {
+        UI.clearQueueWaitingConfig(originSid, intentAtStart.queueItemId, { cancelled: true });
+      } else if (
+        source === "studio" &&
+        cls &&
+        cls.reason === "image_requires_text" &&
+        state.activeSessionId === originSid
+      ) {
+        showToast("图片消息需要补充文字说明后再发送，已保留附件", true);
+        const input = $("studio-input");
+        if (input && typeof input.focus === "function") input.focus();
+      }
+      return;
+    }
+    if (source === "queue") {
+      const qid = String(intentAtStart.queueItemId || "").trim();
+      if (!qid || typeof UI.removeQueuedMessage !== "function") return;
+      const removed = UI.removeQueuedMessage(originSid, qid);
+      if (!removed) return;
+      if (
+        typeof UI.markQueueItemSubmittedOnce === "function" &&
+        !UI.markQueueItemSubmittedOnce(qid)
+      ) {
+        return;
+      }
+      const submitSeq =
+        typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(originSid) : 0;
+      const attIds = Array.isArray(cls.attachmentIds) ? cls.attachmentIds.filter(Boolean) : [];
+      const content = String(cls.content || cls.rawText || "").trim();
+      try {
+        const turnOpts = {
+          sessionId: originSid,
+          submitSeq,
+          source: "queue",
+          kind: cls.kind,
+          attachmentIds: attIds,
+          useStagedAttachments: false,
+        };
+        if (mode === "dry") {
+          await UI.runDryTurn(content, turnOpts);
+        } else {
+          await UI.runLiveTurn(content, turnOpts);
+        }
+      } catch (turnErr) {
+        const uncertain =
+          typeof UI.isUncertainSubmitError === "function"
+            ? UI.isUncertainSubmitError(turnErr)
+            : false;
+        if (!uncertain && typeof UI.unmarkQueueItemSubmitted === "function") {
+          UI.unmarkQueueItemSubmitted(qid);
+        }
+        if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(originSid)) return;
+        const errMsg = turnErr && turnErr.message ? String(turnErr.message) : String(turnErr);
+        if (typeof UI.restoreQueuedMessageFront === "function") {
+          UI.restoreQueuedMessageFront(originSid, removed, {
+            failed: true,
+            uncertain,
+            waitingConfig: false,
+            autoDrainDisabled: true,
+            error: errMsg,
+          });
+        }
+        if (state.activeSessionId === originSid) {
+          if (uncertain) {
+            showToast("请求超时或结果未知，已保留队列项供核对，未自动重发", true);
+          } else {
+            const toastMsg =
+              typeof UI.formatFailureToast === "function"
+                ? UI.formatFailureToast(errMsg)
+                : errMsg;
+            UI.appendFeed("error", "SUBMIT FAILED", errMsg);
+            showToast(toastMsg, true);
+          }
+        }
+      }
+      return;
+    }
+
+    const submitSeq =
+      typeof UI.nextSubmissionSeq === "function" ? UI.nextSubmissionSeq(originSid) : 0;
+    const isGeek = source === "geek";
+    const isSlashLive = Boolean(intentAtStart.fromSlashLive);
+    const matchesConsumedText = (val) => {
+      const cur = String(val || "").trim();
+      if (!cur) return false;
+      const orig = String(
+        intentAtStart.originalInputText !== undefined ? intentAtStart.originalInputText : ""
+      ).trim();
+      const raw = String(intentAtStart.rawText !== undefined ? intentAtStart.rawText : "").trim();
+      return Boolean((orig && cur === orig) || (raw && cur === raw));
+    };
+    const submission = {
+      sessionId: originSid,
+      submitSeq,
+      source,
+      kind: cls.kind,
+      mode: mode === "dry" ? "dry" : "live",
+      rawText:
+        isSlashLive && intentAtStart.originalInputText !== undefined
+          ? String(intentAtStart.originalInputText)
+          : cls.rawText,
+      content: String(cls.content || cls.rawText || "").trim(),
+      images:
+        isGeek || isSlashLive
+          ? []
+          : Array.isArray(intentAtStart.images)
+            ? intentAtStart.images.slice()
+            : cls.images || [],
+      attachmentIds:
+        isGeek || isSlashLive
+          ? []
+          : Array.isArray(cls.attachmentIds)
+            ? cls.attachmentIds.filter(Boolean)
+            : [],
+      textAttachments:
+        isGeek || isSlashLive
+          ? []
+          : Array.isArray(intentAtStart.textAttachments)
+            ? intentAtStart.textAttachments.slice()
+            : cls.textAttachments || [],
+    };
+    if (isGeek) {
+      const geekInput = $("geek-input");
+      if (state.activeSessionId === originSid && geekInput && matchesConsumedText(geekInput.value)) {
+        geekInput.value = "";
+        if (typeof UI.clearGeekDraft === "function") UI.clearGeekDraft(originSid);
+      }
+    } else if (isSlashLive) {
+      const studioInput = $("studio-input");
+      if (
+        state.activeSessionId === originSid &&
+        studioInput &&
+        matchesConsumedText(studioInput.value)
+      ) {
+        studioInput.value = "";
+        if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(originSid);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+      }
+    } else {
+      const studioInput = $("studio-input");
+      if (studioInput && state.activeSessionId === originSid) studioInput.value = "";
+      if (typeof UI.clearSessionDraft === "function") UI.clearSessionDraft(originSid);
+      if (typeof UI.clearStagedAttachments === "function") UI.clearStagedAttachments(originSid);
+      if (typeof UI.clearStagedTextAttachments === "function") UI.clearStagedTextAttachments(originSid);
+    }
+    try {
+      const turnOpts = {
+        sessionId: originSid,
+        submitSeq,
+        source,
+        kind: cls.kind,
+        fromSlashLive: isSlashLive,
+        originalInputText: intentAtStart.originalInputText,
+        attachmentIds: submission.attachmentIds,
+        useStagedAttachments: false,
+      };
+      if (mode === "dry") {
+        await UI.runDryTurn(submission.content, turnOpts);
+      } else {
+        await UI.runLiveTurn(submission.content, turnOpts);
+      }
+    } catch (turnErr) {
+      if (typeof UI.handleTurnSubmissionFailure === "function") {
+        UI.handleTurnSubmissionFailure(submission, turnErr);
+      } else {
+        if (typeof UI.isSessionDeleted === "function" && UI.isSessionDeleted(originSid)) return;
+        if (!isGeek && !isSlashLive) restorePendingIntentDraft(intentAtStart);
+        if (state.activeSessionId === originSid) {
+          const msg = turnErr && turnErr.message ? String(turnErr.message) : String(turnErr);
+          UI.appendFeed("error", "SUBMIT FAILED", msg);
+          showToast(msg, true);
+        }
+      }
+    }
+  }
+
   function openGatewayDialog(opts) {
+    const opSeq = ++gatewayDialogOpSeq;
+    const saveBtn = $("btn-gw-save");
+    if (saveBtn) saveBtn.disabled = false;
+    if (opts && opts.pendingIntent && typeof opts.pendingIntent === "object" && opts.pendingIntent.sessionId) {
+      state.pendingFirstMessage = { ...opts.pendingIntent, dialogOpSeq: opSeq };
+    } else {
+      state.pendingFirstMessage = null;
+    }
     UI.closeSettingsPopover();
     hideModelQuickPopover();
     ensureAdvancedModelProfileFields();
@@ -930,6 +1372,7 @@
       );
     }
     ensureVaultState();
+    resetApiKeyField();
     const preferVault = Boolean(
       opts && (opts.reason === "missing_auth" || opts.reason === "auth_failed")
     );
@@ -940,6 +1383,9 @@
       if (existingProv && !editingProviderId) {
         fillGatewayFormFromProvider(existingProv, { preferVault });
       } else {
+        if (!editingProviderId) {
+          syncGatewayModeHeader("add");
+        }
         if ($("gw-api-format") && !$("gw-api-format").value) {
           $("gw-api-format").value = state.gateway.api_format || "openai_compat";
         }
@@ -956,8 +1402,13 @@
           $("gw-storage-vault").checked = true;
         }
       }
-    } else if (preferVault && state.vaultSupported !== false && $("gw-storage-vault")) {
-      $("gw-storage-vault").checked = true;
+    } else {
+      if (!editingProviderId) {
+        syncGatewayModeHeader("add");
+      }
+      if (preferVault && state.vaultSupported !== false && $("gw-storage-vault")) {
+        $("gw-storage-vault").checked = true;
+      }
     }
     syncGatewayStorageUi();
     renderProviderSidebar();
@@ -1229,6 +1680,11 @@
     if (gatewayDialog) {
       const resetEditingState = () => {
         editingProviderId = null;
+        if (!closingForProgrammaticResume) {
+          closedDialogOpSeq = gatewayDialogOpSeq;
+          clearPendingFirstMessageIntent("dialog_closed");
+          resetApiKeyField();
+        }
       };
       gatewayDialog.addEventListener("close", resetEditingState);
       gatewayDialog.addEventListener("cancel", resetEditingState);
@@ -1268,21 +1724,31 @@
     const continueDryRunBtn = $("btn-gw-continue-dryrun");
     if (continueDryRunBtn) {
       continueDryRunBtn.addEventListener("click", async () => {
+        const intentAtStart = state.pendingFirstMessage;
+        const opSeqAtStart = intentAtStart ? intentAtStart.dialogOpSeq : gatewayDialogOpSeq;
+        const canResume = isPendingFirstMessageValidForResume(intentAtStart, opSeqAtStart, {
+          requireConfiguredGateway: false,
+        });
         state.allowDryRunWithoutGateway = true;
-        const pending = state.pendingFirstMessage;
         state.pendingFirstMessage = null;
-        if (gatewayDialog && gatewayDialog.open) gatewayDialog.close();
-        if (pending) {
-          const studioInput = $("studio-input");
-          if (studioInput && studioInput.value.trim() === pending) {
-            studioInput.value = "";
-          }
+        if (gatewayDialog && gatewayDialog.open) {
+          closingForProgrammaticResume = true;
           try {
-            await UI.runDryTurn(pending);
-          } catch (err) {
-            UI.appendFeed("error", "SUBMIT FAILED", err.message);
-            showToast(err.message, true);
+            gatewayDialog.close();
+          } finally {
+            closingForProgrammaticResume = false;
           }
+        }
+        if (canResume) {
+          await resumePendingIntentTurn(intentAtStart, "dry");
+        } else if (
+          intentAtStart &&
+          intentAtStart.source === "queue" &&
+          typeof UI.clearQueueWaitingConfig === "function"
+        ) {
+          UI.clearQueueWaitingConfig(intentAtStart.sessionId, intentAtStart.queueItemId, {
+            cancelled: true,
+          });
         }
       });
     }
@@ -1367,6 +1833,7 @@
         const preset = GATEWAY_PRESETS[btn.dataset.gwPreset];
         if (!preset) return;
         editingProviderId = null;
+        syncGatewayModeHeader("add");
         $("gw-api-format").value = preset.api_format;
         $("gw-provider-id").value = preset.provider_id;
         $("gw-endpoint-url").value = preset.endpoint_url;
@@ -1420,11 +1887,18 @@
       let savingGateway = false;
       const handleGatewaySave = async (e) => {
         if (e && typeof e.preventDefault === "function") e.preventDefault();
-        if (savingGateway) return;
+        const intentAtStart = state.pendingFirstMessage;
+        const opSeqAtStart = intentAtStart ? intentAtStart.dialogOpSeq : gatewayDialogOpSeq;
+        if (savingGateway && activeSaveDialogOpSeq === opSeqAtStart) return;
         if (typeof gwForm.reportValidity === "function" && !gwForm.reportValidity()) {
           return;
         }
+        const mySaveSeq = ++gatewaySaveSeq;
+        activeSaveSeq = mySaveSeq;
+        activeSaveDialogOpSeq = opSeqAtStart;
         savingGateway = true;
+        const isSameOpenDialog = () =>
+          gatewayDialogOpSeq === opSeqAtStart && closedDialogOpSeq !== opSeqAtStart;
         const saveBtn = $("btn-gw-save");
         if (saveBtn) saveBtn.disabled = true;
         try {
@@ -1434,6 +1908,9 @@
           const keyInput = $("gw-api-key");
           const apiKey = keyInput ? keyInput.value.trim() : "";
           if (keyInput) keyInput.value = "";
+          const apiKeySeqAtSubmit = apiKeyEditSeq;
+          const hasNewApiKeyEdit = () =>
+            apiKeyEditSeq !== apiKeySeqAtSubmit || Boolean(keyInput && keyInput.value.length > 0);
           const apiKeyEnv = $("gw-api-key-env") ? $("gw-api-key-env").value.trim() : "";
           const profileName = $("gw-profile-name") ? $("gw-profile-name").value.trim() : "";
           const vaultAvailable = state.vaultSupported !== false;
@@ -1537,7 +2014,7 @@
           rememberLastActiveModel(savedProv, defaultModel);
           saveModelProfileLocal(providerId, defaultModel, profilePayload);
 
-          resetApiKeyField();
+          if (isSameOpenDialog() && !hasNewApiKeyEdit()) resetApiKeyField();
 
           state.gatewayReachable = true;
           state.gatewayBannerDismissed = false;
@@ -1545,29 +2022,44 @@
           syncTierRoutingDatalist();
           await refreshGatewayStatus();
           if (typeof UI.refreshContextMeter === "function" && state.activeSessionId) {
-            try {
-              await UI.refreshContextMeter(state.activeSessionId);
-            } catch {
-              // Non-fatal: context meter refresh must not surface as a save/auth error.
-            }
+            void Promise.resolve(UI.refreshContextMeter(state.activeSessionId)).catch(() => {});
           }
           if (profileSyncError) {
             const syncMsg = profileSyncError.message || String(profileSyncError);
             const warnMsg = providersSaved
               ? `网关已启用，但模型画像同步失败：${syncMsg}`
               : `网关已启用，但本地保存及模型画像同步均失败：${syncMsg}`;
-            setGatewayTestStatus("warn", warnMsg);
+            if (isSameOpenDialog()) setGatewayTestStatus("warn", warnMsg);
             showToast(warnMsg, true);
             return;
           }
           if (!providersSaved) {
             const warnMsg = "网关已启用，但本地服务商列表保存失败（可能超出存储配额）";
-            setGatewayTestStatus("warn", warnMsg);
+            if (isSameOpenDialog()) setGatewayTestStatus("warn", warnMsg);
             showToast(warnMsg, true);
             return;
           }
-          const dlg = $("gateway-dialog");
-          if (dlg && dlg.open) dlg.close();
+          const stillSameDialog = isSameOpenDialog();
+          const canCloseAndResume = stillSameDialog && !hasNewApiKeyEdit();
+          const canResume =
+            canCloseAndResume &&
+            isPendingFirstMessageValidForResume(intentAtStart, opSeqAtStart, {
+              requireConfiguredGateway: true,
+            });
+          if (canCloseAndResume && state.pendingFirstMessage === intentAtStart) {
+            state.pendingFirstMessage = null;
+          }
+          if (canCloseAndResume) {
+            const dlg = $("gateway-dialog");
+            if (dlg && dlg.open) {
+              closingForProgrammaticResume = true;
+              try {
+                dlg.close();
+              } finally {
+                closingForProgrammaticResume = false;
+              }
+            }
+          }
           showToast(
             effectiveVault && res && res.vault_saved
               ? `已通过系统加密保存并启用（${finalModels.length} 个模型）`
@@ -1576,40 +2068,29 @@
                 : `已启用网关（${finalModels.length} 个模型）`
           );
 
-          const pending = state.pendingFirstMessage;
-          state.pendingFirstMessage = null;
-          if (pending && state.gateway && state.gateway.configured) {
-            const studioInput = $("studio-input");
-            if (studioInput && studioInput.value.trim() === pending) {
-              studioInput.value = "";
-            }
-            try {
-              await UI.runLiveTurn(pending);
-            } catch (turnErr) {
-              if (
-                !(
-                  typeof UI.isDuplicateTurnFailure === "function" &&
-                  UI.isDuplicateTurnFailure(state.activeSessionId, turnErr.message)
-                )
-              ) {
-                if (typeof UI.recordTurnFailure === "function") {
-                  UI.recordTurnFailure(state.activeSessionId, turnErr.message);
-                }
-                UI.appendFeed("error", "SUBMIT FAILED", turnErr.message);
-                const toastMsg =
-                  typeof UI.formatFailureToast === "function"
-                    ? UI.formatFailureToast(turnErr.message)
-                    : turnErr.message;
-                showToast(toastMsg, true);
-              }
-            }
+          if (canResume) {
+            await resumePendingIntentTurn(intentAtStart, "live");
+          } else if (
+            !(stillSameDialog && hasNewApiKeyEdit()) &&
+            intentAtStart &&
+            intentAtStart.source === "queue" &&
+            typeof UI.clearQueueWaitingConfig === "function"
+          ) {
+            UI.clearQueueWaitingConfig(intentAtStart.sessionId, intentAtStart.queueItemId, {
+              cancelled: true,
+            });
           }
         } catch (err) {
-          setGatewayTestStatus("err", `保存失败：${err.message}`);
+          if (isSameOpenDialog()) {
+            setGatewayTestStatus("err", `保存失败：${err.message}`);
+          }
           showToast(`网关配置失败: ${err.message}`, true);
         } finally {
-          savingGateway = false;
-          if (saveBtn) saveBtn.disabled = false;
+          if (activeSaveSeq === mySaveSeq) {
+            savingGateway = false;
+            activeSaveDialogOpSeq = 0;
+            if (saveBtn) saveBtn.disabled = false;
+          }
         }
       };
 
@@ -1620,6 +2101,9 @@
       }
       const keyInputEl = $("gw-api-key");
       if (keyInputEl) {
+        keyInputEl.addEventListener("input", () => {
+          apiKeyEditSeq += 1;
+        });
         keyInputEl.addEventListener("keydown", (e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -1634,6 +2118,7 @@
       clearBtn.addEventListener("click", async () => {
         try {
           await API.configureGateway({ clear: true });
+          resetApiKeyField();
           setGatewayTestStatus("", "");
           setEndpointFixSuggestion("");
           state.gatewayReachable = null;
@@ -1723,7 +2208,7 @@
         id: "gw-extra-headers",
         className: "mono",
         rows: "3",
-        placeholder: "X-Title: Synoe",
+        placeholder: "X-Title: Soma",
         "aria-label": "自定义 Header",
       }),
     ]);
@@ -1750,6 +2235,7 @@
     syncGatewayBanner,
     retryGatewayConnection,
     openGatewayDialog,
+    clearPendingFirstMessageIntent,
     copyDiagnosticsReport,
     refreshGatewayStatus,
     runOpenNativeTui,

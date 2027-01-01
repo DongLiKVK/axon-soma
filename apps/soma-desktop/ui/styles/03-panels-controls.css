@@ -662,9 +662,8 @@ html[data-mode="studio"] .right-drawer.is-modal-sheet :is(
 }
 
 html[data-mode="studio"] .stream-container {
-  @media (prefers-reduced-motion: no-preference) {
-    scroll-behavior: smooth;
-  }
+  scroll-behavior: auto;
+  overflow-anchor: none;
 }
 
 html[data-mode="studio"] .feed-card {

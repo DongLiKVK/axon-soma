@@ -56,9 +56,15 @@ pub struct ToolExecutionOutput {
     pub sandbox_probe: Option<crate::sandbox::SandboxProbeReport>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceGitStatus {
     pub workspace_root: String,
+    #[serde(default = "default_true")]
+    pub is_git: bool,
     pub branch: String,
     pub head_sha: String,
     pub clean: bool,

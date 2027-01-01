@@ -4,8 +4,19 @@
   const UI = (window.SomaUI = window.SomaUI || {});
   const { API, ALLOWED_IMAGE_TYPES, state, el, $, showToast, buildCodeBlock } = UI;
 
+  function countVisibleSessionApprovals() {
+    const activeSid = state.activeSessionId ? String(state.activeSessionId).trim() : "";
+    let count = 0;
+    for (const appr of state.pendingApprovals.values()) {
+      if (!appr || !appr.session_id || !activeSid || String(appr.session_id).trim() === activeSid) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   function updateApprovalsBadge() {
-    const count = state.pendingApprovals.size;
+    const count = countVisibleSessionApprovals();
     const badge = $("ribbon-approvals");
     if (badge) {
       badge.textContent = String(count);
@@ -77,8 +88,13 @@
   }
 
   function resolveActiveApprovalByHotkey(approved) {
+    const activeSid = state.activeSessionId ? String(state.activeSessionId).trim() : "";
     let targetId = null;
-    for (const id of state.pendingApprovals.keys()) targetId = id;
+    for (const [id, appr] of state.pendingApprovals.entries()) {
+      if (!appr || !appr.session_id || !activeSid || String(appr.session_id).trim() === activeSid) {
+        targetId = id;
+      }
+    }
     if (!targetId) return false;
     const rec = state.approvalCards.get(targetId);
     if (!rec || typeof rec.resolve !== "function") return false;
@@ -236,7 +252,9 @@
 
   function renderApprovalCard(approval) {
     if (!approval || state.approvalCards.has(approval.approval_id)) return;
-    const approvalSessionId = approval.session_id || state.activeSessionId;
+    const activeSid = state.activeSessionId ? String(state.activeSessionId).trim() : "";
+    const approvalSessionId = approval.session_id ? String(approval.session_id).trim() : activeSid;
+    if (approvalSessionId && activeSid && approvalSessionId !== activeSid) return;
     const callArgs = (approval.call && approval.call.arguments) || {};
     const formattedArgs = safeFormatApprovalJson(approval.call && approval.call.arguments);
     state.hasConversation = true;
@@ -364,6 +382,8 @@
     let resolving = false;
     const doResolve = async (approved, scope) => {
       if (resolving) return;
+      const curActiveSid = state.activeSessionId ? String(state.activeSessionId).trim() : "";
+      if (approvalSessionId && curActiveSid && approvalSessionId !== curActiveSid) return;
       const chosenScope = scope === "session" || scope === "always" ? scope : "once";
       if (!ruleState.allowed && chosenScope !== "once") return;
       resolving = true;
@@ -573,9 +593,220 @@
     }
   }
 
-  function clearStagedAttachments() {
-    state.stagedAttachments = [];
-    renderStagedAttachments();
+  let nextUploadToken = 0;
+  let nextBatchSeq = 0;
+
+  function ensureAttachmentEpochMap() {
+    if (!(state.attachmentEpochBySession instanceof Map)) {
+      state.attachmentEpochBySession = new Map();
+    }
+    return state.attachmentEpochBySession;
+  }
+
+  function ensurePendingUploadsMap() {
+    if (!(state.pendingUploadsBySession instanceof Map)) {
+      state.pendingUploadsBySession = new Map();
+    }
+    return state.pendingUploadsBySession;
+  }
+
+  function ensureSessionAttachmentsMap() {
+    if (!(state.sessionAttachments instanceof Map)) {
+      state.sessionAttachments = new Map();
+    }
+    return state.sessionAttachments;
+  }
+
+  function ensureActiveBatchesMap() {
+    if (!(state.activeAttachmentBatchesBySession instanceof Map)) {
+      state.activeAttachmentBatchesBySession = new Map();
+    }
+    return state.activeAttachmentBatchesBySession;
+  }
+
+  function getAttachmentEpoch(sessionId) {
+    if (!sessionId) return 0;
+    return Number(ensureAttachmentEpochMap().get(sessionId) || 0);
+  }
+
+  function bumpAttachmentEpoch(sessionId) {
+    if (!sessionId) return 0;
+    const epochs = ensureAttachmentEpochMap();
+    const next = Number(epochs.get(sessionId) || 0) + 1;
+    epochs.set(sessionId, next);
+    const pendings = ensurePendingUploadsMap();
+    const bucket = pendings.get(sessionId);
+    if (bucket instanceof Map) {
+      for (const rec of bucket.values()) {
+        if (rec) rec.cancelled = true;
+      }
+      pendings.delete(sessionId);
+    }
+    return next;
+  }
+
+  function createAttachmentBatchContext(originSid, source, totalCount) {
+    const sid = originSid || state.activeSessionId || "";
+    const batchSeq = ++nextBatchSeq;
+    const batchCtx = {
+      batchId: `batch-${batchSeq}`,
+      batchSeq,
+      originSessionId: sid,
+      source: source || "picker",
+      totalCount: Number(totalCount || 0),
+      imageEpoch: getAttachmentEpoch(sid),
+      textEpoch:
+        typeof UI.getTextAttachmentEpoch === "function" ? UI.getTextAttachmentEpoch(sid) : 0,
+      cancelled: false,
+    };
+    if (sid) {
+      const batches = ensureActiveBatchesMap();
+      let bucket = batches.get(sid);
+      if (!(bucket instanceof Map)) {
+        bucket = new Map();
+        batches.set(sid, bucket);
+      }
+      bucket.set(batchCtx.batchId, batchCtx);
+    }
+    return batchCtx;
+  }
+
+  function releaseAttachmentBatch(batchCtx) {
+    if (!batchCtx || !batchCtx.originSessionId) return;
+    const batches = ensureActiveBatchesMap();
+    const bucket = batches.get(batchCtx.originSessionId);
+    if (bucket instanceof Map) {
+      bucket.delete(batchCtx.batchId);
+      if (bucket.size === 0) batches.delete(batchCtx.originSessionId);
+    }
+  }
+
+  function isAttachmentBatchValid(batchCtx) {
+    if (!batchCtx || batchCtx.cancelled || !batchCtx.originSessionId) return false;
+    const sid = batchCtx.originSessionId;
+    if (getAttachmentEpoch(sid) !== batchCtx.imageEpoch) return false;
+    if (
+      typeof UI.getTextAttachmentEpoch === "function" &&
+      UI.getTextAttachmentEpoch(sid) !== batchCtx.textEpoch
+    ) {
+      return false;
+    }
+    const bucket = ensureActiveBatchesMap().get(sid);
+    return Boolean(bucket instanceof Map && bucket.get(batchCtx.batchId) === batchCtx);
+  }
+
+  function invalidateAttachmentBatches(sessionId) {
+    if (!sessionId) return;
+    const batches = ensureActiveBatchesMap();
+    const bucket = batches.get(sessionId);
+    if (bucket instanceof Map) {
+      for (const ctx of bucket.values()) {
+        if (ctx) ctx.cancelled = true;
+      }
+      batches.delete(sessionId);
+    }
+    bumpAttachmentEpoch(sessionId);
+    if (typeof UI.bumpTextAttachmentEpoch === "function") {
+      UI.bumpTextAttachmentEpoch(sessionId);
+    }
+  }
+
+  function hasPendingAttachmentBatch(sessionId) {
+    const sid = sessionId || state.activeSessionId;
+    if (!sid) return false;
+    const batches = ensureActiveBatchesMap().get(sid);
+    if (batches instanceof Map && batches.size > 0) return true;
+    const pendings = ensurePendingUploadsMap().get(sid);
+    return Boolean(pendings instanceof Map && pendings.size > 0);
+  }
+
+  function insertAttachmentSorted(list, tagged) {
+    const out = Array.isArray(list) ? list.filter((x) => x && x.id !== tagged.id) : [];
+    out.push(tagged);
+    out.sort((a, b) => Number(a._batchOrder ?? 0) - Number(b._batchOrder ?? 0));
+    return out;
+  }
+
+  function commitSessionImageAttachment(originSid, originEpoch, uploadToken, item) {
+    if (!originSid || !item || !item.id) return false;
+    if (getAttachmentEpoch(originSid) !== originEpoch) return false;
+    if (uploadToken !== null && uploadToken !== undefined) {
+      const pendings = ensurePendingUploadsMap();
+      const bucket = pendings.get(originSid);
+      const rec = bucket instanceof Map ? bucket.get(uploadToken) : null;
+      if (!rec || rec.cancelled || rec.epoch !== originEpoch) return false;
+      bucket.delete(uploadToken);
+      if (bucket.size === 0) pendings.delete(originSid);
+    }
+    const tagged = { ...item, sessionId: originSid, draftEpoch: originEpoch };
+    const store = ensureSessionAttachmentsMap();
+    if (state.activeSessionId === originSid) {
+      state.stagedAttachments = insertAttachmentSorted(state.stagedAttachments, tagged);
+      store.set(originSid, state.stagedAttachments.slice());
+      renderStagedAttachments();
+    } else {
+      const next = insertAttachmentSorted(store.get(originSid), tagged);
+      store.set(originSid, next);
+    }
+    return true;
+  }
+
+  function restoreStagedImages(sessionId, images, opts) {
+    const sid = sessionId || state.activeSessionId;
+    if (!sid) return;
+    const replace = Boolean(opts && opts.replace === true);
+    const list = Array.isArray(images) ? images : [];
+    if (!replace && !list.length) return;
+    const store = ensureSessionAttachmentsMap();
+    const epoch = replace ? bumpAttachmentEpoch(sid) : getAttachmentEpoch(sid);
+    let target = replace
+      ? []
+      : state.activeSessionId === sid
+        ? Array.isArray(state.stagedAttachments)
+          ? state.stagedAttachments.slice()
+          : []
+        : Array.isArray(store.get(sid))
+          ? store.get(sid).slice()
+          : [];
+    for (const img of list) {
+      if (!img || !img.id) continue;
+      target = insertAttachmentSorted(target, { ...img, sessionId: sid, draftEpoch: epoch });
+    }
+    if (target.length) {
+      store.set(sid, target.slice());
+    } else if (replace) {
+      store.delete(sid);
+    }
+    if (state.activeSessionId === sid) {
+      state.stagedAttachments = target;
+      renderStagedAttachments();
+    }
+  }
+
+  function replaceStagedImages(sessionId, images) {
+    return restoreStagedImages(sessionId, images, { replace: true });
+  }
+
+  function clearStagedAttachments(sessionIdOverride) {
+    const targetSid = sessionIdOverride || state.activeSessionId;
+    if (targetSid) {
+      invalidateAttachmentBatches(targetSid);
+      ensureSessionAttachmentsMap().delete(targetSid);
+      if (typeof UI.bumpSessionDraftVersion === "function") {
+        UI.bumpSessionDraftVersion(targetSid);
+      }
+      if (
+        state.pendingFirstMessage &&
+        state.pendingFirstMessage.sessionId === targetSid &&
+        typeof UI.clearPendingFirstMessageIntent === "function"
+      ) {
+        UI.clearPendingFirstMessageIntent("attachments_cleared");
+      }
+    }
+    if (!sessionIdOverride || targetSid === state.activeSessionId) {
+      state.stagedAttachments = [];
+      renderStagedAttachments();
+    }
   }
 
   function renderStagedAttachments() {
@@ -603,7 +834,19 @@
       });
       removeBtn.setAttribute("aria-label", `移除 ${att.filename || "附件"}`);
       removeBtn.addEventListener("click", () => {
+        const ownerSid = (att && att.sessionId) || state.activeSessionId;
         state.stagedAttachments = state.stagedAttachments.filter((item) => item.id !== att.id);
+        if (ownerSid) {
+          const store = ensureSessionAttachmentsMap();
+          const owned = state.stagedAttachments.filter(
+            (item) => item && (!item.sessionId || item.sessionId === ownerSid)
+          );
+          if (owned.length) store.set(ownerSid, owned.slice());
+          else store.delete(ownerSid);
+          if (typeof UI.bumpSessionDraftVersion === "function") {
+            UI.bumpSessionDraftVersion(ownerSid);
+          }
+        }
         renderStagedAttachments();
       });
       strip.appendChild(
@@ -626,15 +869,49 @@
     });
   }
 
-  async function uploadImageFile(file) {
-    if (!file) return;
+  async function uploadImageFile(file, batchCtx, orderKey) {
+    if (!file) return false;
+    const ownBatch = !batchCtx;
+    const ctx = batchCtx || createAttachmentBatchContext(state.activeSessionId, "single", 1);
+    const originSid = ctx.originSessionId;
+    const originEpoch = ctx.imageEpoch;
     const mediaType = file.type || "image/png";
-    if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
-      showToast(`不支持的图片格式: ${mediaType}（仅支持 PNG/JPEG/WebP）`, true);
-      return;
+    const batchOrder = orderKey !== undefined ? Number(orderKey) : ctx.batchSeq * 10000;
+    const noteSuffix = state.activeSessionId !== originSid ? `（原会话 ${originSid}）` : "";
+    if (!originSid) {
+      if (ownBatch) releaseAttachmentBatch(ctx);
+      return false;
     }
+    if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
+      if (isAttachmentBatchValid(ctx)) {
+        showToast(`不支持的图片格式: ${file.name || mediaType}${noteSuffix}`, true);
+      }
+      if (ownBatch) {
+        releaseAttachmentBatch(ctx);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+      }
+      return false;
+    }
+    const uploadToken = ++nextUploadToken;
+    const pendings = ensurePendingUploadsMap();
+    let bucket = pendings.get(originSid);
+    if (!(bucket instanceof Map)) {
+      bucket = new Map();
+      pendings.set(originSid, bucket);
+    }
+    const rec = {
+      filename: file.name || "",
+      mediaType,
+      epoch: originEpoch,
+      cancelled: false,
+    };
+    bucket.set(uploadToken, rec);
+    const isStillValid = () => !rec.cancelled && isAttachmentBatchValid(ctx);
+
     try {
+      if (!isStillValid()) return false;
       const localDataUrl = await readFileAsDataUrl(file);
+      if (!isStillValid()) return false;
       const commaIdx = localDataUrl.indexOf(",");
       const dataBase64 = commaIdx >= 0 ? localDataUrl.slice(commaIdx + 1) : localDataUrl;
       const filename =
@@ -646,23 +923,92 @@
         media_type: mediaType,
         data_base64: dataBase64,
       });
+      if (!isStillValid()) return false;
       let dataUrl = localDataUrl;
       try {
         const detail = await API.getAttachment(meta.id);
+        if (!isStillValid()) return false;
         if (detail && detail.data_url) dataUrl = detail.data_url;
       } catch {
         // Fallback to local data URL if detail fetch fails.
       }
-      state.stagedAttachments.push({
+      if (!isStillValid()) return false;
+      const committed = commitSessionImageAttachment(originSid, originEpoch, uploadToken, {
         id: meta.id,
         filename: meta.filename || filename,
         media_type: meta.media_type || mediaType,
         data_url: dataUrl,
+        _batchOrder: batchOrder,
       });
-      renderStagedAttachments();
-      showToast(`已附加图片：${meta.filename || filename}`);
+      if (committed && state.activeSessionId === originSid) {
+        showToast(`已附加图片：${meta.filename || filename}`);
+      }
+      return committed;
     } catch (err) {
-      showToast(`上传图片失败: ${err.message}`, true);
+      if (isStillValid()) {
+        const failSuffix = state.activeSessionId !== originSid ? `（原会话 ${originSid}）` : "";
+        showToast(`上传图片失败（${file.name || mediaType}）${failSuffix}: ${err.message}`, true);
+      }
+      return false;
+    } finally {
+      const curBucket = pendings.get(originSid);
+      if (curBucket instanceof Map) {
+        curBucket.delete(uploadToken);
+        if (curBucket.size === 0) pendings.delete(originSid);
+      }
+      if (ownBatch) {
+        releaseAttachmentBatch(ctx);
+        if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
+      }
+    }
+  }
+
+  async function handleAttachmentFilesBatch(files, opts) {
+    const list = Array.from(files || []).filter(Boolean);
+    const originSid = (opts && opts.sessionId) || state.activeSessionId;
+    if (!originSid || !list.length) return { added: 0, failed: 0, aborted: !originSid };
+    const ctx = createAttachmentBatchContext(originSid, opts && opts.source, list.length);
+    let added = 0;
+    let failed = 0;
+    let aborted = false;
+    try {
+      for (let idx = 0; idx < list.length; idx += 1) {
+        if (!isAttachmentBatchValid(ctx)) {
+          aborted = true;
+          break;
+        }
+        const file = list[idx];
+        const orderKey = ctx.batchSeq * 10000 + idx;
+        if (ALLOWED_IMAGE_TYPES.has(file.type)) {
+          const ok = await uploadImageFile(file, ctx, orderKey);
+          if (ok) added += 1;
+          else if (!isAttachmentBatchValid(ctx)) {
+            aborted = true;
+            break;
+          } else {
+            failed += 1;
+          }
+        } else if (typeof UI.isSupportedTextFile === "function" && UI.isSupportedTextFile(file)) {
+          const ok = await UI.addStagedTextAttachment(file, ctx, orderKey);
+          if (ok) added += 1;
+          else if (!isAttachmentBatchValid(ctx)) {
+            aborted = true;
+            break;
+          } else {
+            failed += 1;
+          }
+        } else {
+          if (isAttachmentBatchValid(ctx)) {
+            const failSuffix = state.activeSessionId !== originSid ? `（原会话 ${originSid}）` : "";
+            showToast(`不支持的文件格式：${file.name || file.type || "未知"}${failSuffix}`, true);
+          }
+          failed += 1;
+        }
+      }
+      return { added, failed, aborted };
+    } finally {
+      releaseAttachmentBatch(ctx);
+      if (typeof UI.syncComposerSendState === "function") UI.syncComposerSendState();
     }
   }
 
@@ -676,9 +1022,19 @@
     markApprovalResolved,
     renderPlanReviewCard,
     markPlanReviewResolved,
+    getAttachmentEpoch,
+    bumpAttachmentEpoch,
+    createAttachmentBatchContext,
+    isAttachmentBatchValid,
+    invalidateAttachmentBatches,
+    hasPendingAttachmentBatch,
+    commitSessionImageAttachment,
+    restoreStagedImages,
+    replaceStagedImages,
     clearStagedAttachments,
     renderStagedAttachments,
     readFileAsDataUrl,
     uploadImageFile,
+    handleAttachmentFilesBatch,
   });
 })();

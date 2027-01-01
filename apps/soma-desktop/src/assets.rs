@@ -17,6 +17,10 @@ const STYLES_CSS: &str = concat!(
     include_str!("../ui/styles/07-model-hub-preview.css"),
     "\n",
     include_str!("../ui/styles/task_cards.css"),
+    "\n",
+    include_str!("../ui/styles/09-synoe-compact.css"),
+    "\n",
+    include_str!("../ui/styles/10-synoe-brand-v2.css"),
 );
 const SYNOE_PHASE1_CSS: &str = include_str!("../ui/styles/08-synoe-phase1.css");
 const API_JS: &str = include_str!("../ui/api.js");
@@ -53,6 +57,7 @@ const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
 const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
 const WORKSPACE_SWITCHER_JS: &str = include_str!("../ui/workspace_switcher.js");
 const SESSION_CONTROLLER_JS: &str = include_str!("../ui/session_controller.js");
+const SYNOE_BRAND_MOTION_JS: &str = include_str!("../ui/synoe_brand_motion.js");
 const INTENT_JS: &str = include_str!("../ui/intent.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const BIND_JS: &str = include_str!("../ui/bind.js");
@@ -66,12 +71,12 @@ const FAVICON_ICO: &[u8] = include_bytes!("../../../packaging/tauri/icons/icon.i
 const ICON_128_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128.png");
 const ICON_256_PNG: &[u8] = include_bytes!("../../../packaging/tauri/icons/128x128@2x.png");
 const MANIFEST_JSON: &str = r##"{
-  "name": "Synoe",
-  "short_name": "Synoe",
+  "name": "Soma",
+  "short_name": "Soma",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f6f8fc",
-  "theme_color": "#5b8ff2",
+  "background_color": "#15171B",
+  "theme_color": "#BC2354",
   "icons": [
     {
       "src": "/icon-128.png",
@@ -132,6 +137,8 @@ pub const CSS_SLICE_FILES: &[&str] = &[
     "styles/05-companion-layout.css",
     "styles/06-modals-onboarding-polish.css",
     "styles/07-model-hub-preview.css",
+    "styles/09-synoe-compact.css",
+    "styles/10-synoe-brand-v2.css",
 ];
 
 /// Ordered list of all embedded JavaScript static asset routes.
@@ -170,6 +177,7 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/extension_slots.js",
     "/workspace_switcher.js",
     "/session_controller.js",
+    "/synoe_brand_motion.js",
     "/intent.js",
     "/app.js",
     "/bind.js",
@@ -319,6 +327,10 @@ fn asset_tail(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/session_controller.js" => Some((
             "application/javascript; charset=utf-8",
             SESSION_CONTROLLER_JS.as_bytes(),
+        )),
+        "/synoe_brand_motion.js" => Some((
+            "application/javascript; charset=utf-8",
+            SYNOE_BRAND_MOTION_JS.as_bytes(),
         )),
         "/intent.js" => Some((
             "application/javascript; charset=utf-8",

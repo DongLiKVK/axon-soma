@@ -6,6 +6,59 @@
 
   let raceReqSeq = 0;
   let annReqSeq = 0;
+  let engineReqSeq = 0;
+  let slotsReqSeq = 0;
+  let swarmReqSeq = 0;
+
+  const fmtNum = (v, fallback = "暂无") =>
+    typeof v === "number" && Number.isFinite(v) ? String(v) : fallback;
+  const fmtText = (v, fallback = "未知") =>
+    v === null || v === undefined || String(v).trim() === "" ? fallback : String(v);
+  const errMsg = (err) => (err && err.message ? String(err.message) : "未知错误");
+
+  function setDispatchSubmitAvailability(enabled, reason) {
+    const form = $("inspector-dispatch-form");
+    if (!form) return;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (!submitBtn) return;
+    submitBtn.disabled = !enabled;
+    submitBtn.setAttribute("aria-disabled", String(!enabled));
+    submitBtn.title = enabled ? "" : reason || "算力池未连接（:4771 离线），无法派发异步任务";
+    form.dataset.poolOnline = enabled ? "true" : "false";
+  }
+
+  function syncBrandMotionSafe() {
+    if (typeof UI.pushBrandMotionState === "function") {
+      UI.pushBrandMotionState();
+    }
+  }
+
+  function setComputeSrcPill(id, dotTone, text, title) {
+    const node = $(id);
+    if (!node) return;
+    const dotCls = dotTone ? `compute-src-dot is-${dotTone}` : "compute-src-dot";
+    node.title = title || "";
+    node.replaceChildren(
+      el("span", { className: dotCls, "aria-hidden": "true" }),
+      el("span", { text })
+    );
+  }
+
+  function renderComputeOfflineActions(offline) {
+    const wrap = $("compute-offline-actions");
+    if (!wrap) return;
+    if (!offline) {
+      wrap.replaceChildren();
+      return;
+    }
+    const retryBtn = el("button", {
+      type: "button",
+      className: "btn btn-secondary btn-xs",
+      text: "重试连接",
+    });
+    retryBtn.addEventListener("click", () => refreshEngine());
+    wrap.replaceChildren(retryBtn);
+  }
 
   function makeRacePreviewToken(sessionId, report) {
     const w = report && report.winner;
@@ -31,69 +84,110 @@
   }
 
   async function refreshEngine() {
+    const seq = ++engineReqSeq;
     const standaloneLabel = "独立单机模式（可选接入 Axon 算力池）";
     const banner = $("engine-standalone-banner");
+    const bannerTitle = $("engine-standalone-title");
+    const bannerDesc = banner ? banner.querySelector(".standalone-banner-desc") : null;
+    const metricsEl = $("engine-metrics");
     const menuHint = $("menu-engine-hint");
     const dot = $("engine-dot");
     const label = $("engine-label");
     const jobsContainer = $("engine-jobs-list");
 
-    const applyStandalone = () => {
+    const applyStandalone = (reason) => {
       state.engineAvailable = false;
-      state.healthySlots = null;
+      ++slotsReqSeq;
+      ++swarmReqSeq;
       if (dot) dot.className = "status-dot is-standalone";
       if (label) label.textContent = standaloneLabel;
       if (menuHint) menuHint.textContent = "单机";
       if (banner) banner.classList.remove("is-hidden");
-      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "单机";
+      if (bannerTitle) bannerTitle.textContent = "当前未连接本地算力池";
+      if (bannerDesc) {
+        bannerDesc.textContent = "单机对话与本地工具桥接正常可用；启动本地 Axon 算力池（:4771）后点击刷新接入并发算力。";
+      }
+      if (metricsEl) metricsEl.classList.add("is-hidden");
+      if ($("eng-mode-pid")) $("eng-mode-pid").textContent = "未连接";
       if ($("eng-writer")) $("eng-writer").textContent = "暂无";
-      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = "0";
-      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = "0";
-      if ($("eng-running")) $("eng-running").textContent = "0";
-      if ($("eng-queued")) $("eng-queued").textContent = "0";
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = "暂无";
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = "暂无";
+      if ($("eng-running")) $("eng-running").textContent = "暂无";
+      if ($("eng-queued")) $("eng-queued").textContent = "暂无";
+      setDispatchSubmitAvailability(false, "未连接算力池（:4771 离线），启动后可派发异步任务");
+      setComputeSrcPill("compute-src-local", "ok", "本机会话：单机可用", "本地对话与工具桥接独立运行，不依赖算力池");
+      setComputeSrcPill("compute-src-pool", "", "算力池：未连接", reason || "未检测到 :4771 本地算力池");
+      renderComputeOfflineActions(true);
       if (jobsContainer) {
         jobsContainer.replaceChildren(
-          el("div", {
-            className: "empty-hint",
-            text: "连接后显示。",
-          })
+          el("div", { className: "empty-hint", text: "算力池未连接（启动 :4771 后刷新同步）。" })
         );
       }
       renderEngineMissions([], false);
-      renderSwarmProjection({
-        workers: [],
-        needs_human_count: 0,
-        stopped_count: 0,
+      renderSwarmProjection(null);
+      renderHealthySlots({
+        online: false,
+        standalone_mode: true,
+        mode: "standalone_mode",
+        reason: reason || "单机模式（:4771 离线）",
+        local_coprocessor_enabled: false,
       });
+      syncBrandMotionSafe();
       if (typeof UI.refreshPoolV022Panel === "function") UI.refreshPoolV022Panel();
     };
 
     try {
       const ov = await API.getEngineOverview();
+      if (seq !== engineReqSeq) return;
       if (!ov || !ov.available || !ov.status) {
-        applyStandalone();
+        applyStandalone("未检测到 :4771 本地算力池");
+        refreshHealthySlots();
+        refreshLatestRace();
         return;
       }
 
       const status = ov.status;
+      const poolOk = Boolean(status.ok);
       state.engineAvailable = true;
+      ++swarmReqSeq;
       if (banner) banner.classList.add("is-hidden");
-      if (dot) dot.className = `status-dot ${status.ok ? "is-ok" : "is-standalone"}`;
+      if (metricsEl) metricsEl.classList.remove("is-hidden");
+      setDispatchSubmitAvailability(
+        poolOk,
+        poolOk ? "" : "算力池状态异常，暂不可派发异步任务"
+      );
+      if (dot) dot.className = `status-dot ${poolOk ? "is-ok" : "is-standalone"}`;
       if (label) {
-        label.textContent = ov.label || `算力引擎 · ${status.freeReadonlyIdle ?? 0} 空闲`;
+        label.textContent = ov.label
+          ? String(ov.label)
+          : `算力引擎 · ${fmtNum(status.freeReadonlyIdle, "暂无")} 空闲`;
       }
-      if (menuHint) menuHint.textContent = "算力池在线";
+      if (menuHint) menuHint.textContent = poolOk ? "算力池在线" : "算力池异常";
+      setComputeSrcPill("compute-src-local", "ok", "本机会话：可用", "本地对话与工具桥接正常运行");
+      setComputeSrcPill(
+        "compute-src-pool",
+        poolOk ? "ok" : "warn",
+        poolOk ? "算力池：在线" : "算力池：已连接但异常",
+        `来源：/desktop/engine-overview · mode=${fmtText(status.mode, "daemon")}`
+      );
+      renderComputeOfflineActions(false);
       if ($("eng-mode-pid")) {
-        $("eng-mode-pid").textContent = status.ok ? "在线" : "单机";
-        $("eng-mode-pid").title = `${status.mode || "daemon"} · pid=${status.pid || 0}`;
+        $("eng-mode-pid").textContent = poolOk ? "在线" : "异常";
+        const pidText = typeof status.pid === "number" && Number.isFinite(status.pid) ? String(status.pid) : "未知";
+        $("eng-mode-pid").title = `${fmtText(status.mode, "daemon")} · pid=${pidText}`;
       }
       if ($("eng-writer")) {
-        $("eng-writer").textContent = status.writerEnabled ? "已开启" : "已关闭";
+        $("eng-writer").textContent =
+          typeof status.writerEnabled === "boolean"
+            ? status.writerEnabled
+              ? "已开启"
+              : "已关闭"
+            : "暂无";
       }
-      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = String(status.freeReadonlyIdle ?? 0);
-      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = String(status.freeWriterIdle ?? 0);
-      if ($("eng-running")) $("eng-running").textContent = String(status.runningJobs ?? 0);
-      if ($("eng-queued")) $("eng-queued").textContent = String(status.queuedJobs ?? 0);
+      if ($("eng-ro-idle")) $("eng-ro-idle").textContent = fmtNum(status.freeReadonlyIdle);
+      if ($("eng-wr-idle")) $("eng-wr-idle").textContent = fmtNum(status.freeWriterIdle);
+      if ($("eng-running")) $("eng-running").textContent = fmtNum(status.runningJobs);
+      if ($("eng-queued")) $("eng-queued").textContent = fmtNum(status.queuedJobs);
 
       if (jobsContainer) {
         const jobsPayload = ov.jobs;
@@ -109,8 +203,8 @@
           jobsContainer.appendChild(el("div", { className: "empty-hint", text: "当前无近期任务。" }));
         } else {
           for (const j of jobs.slice(0, 6)) {
-            const id = j.jobId || j.job_id || j.id || "job";
-            const st = j.status || j.state || "unknown";
+            const id = fmtText(j && (j.jobId || j.job_id || j.id), "未知任务");
+            const st = fmtText(j && (j.status || j.state), "unknown");
             const stLabel =
               st === "completed"
                 ? "已完成"
@@ -129,10 +223,10 @@
                   : st === "running"
                     ? "badge-cyan"
                     : "badge-subtle";
-            const titleText = j.taskKind || j.task_kind || j.role || "异步任务";
+            const titleText = fmtText(j && (j.taskKind || j.task_kind || j.role), "异步任务");
             jobsContainer.appendChild(
               el("div", { className: "job-item", title: id }, [
-                el("span", { className: "truncate", text: String(titleText) }),
+                el("span", { className: "truncate", text: titleText }),
                 el("span", { className: `badge ${badgeClass}`, text: stLabel }),
               ])
             );
@@ -141,29 +235,41 @@
       }
 
       renderEngineMissions(Array.isArray(ov.missions) ? ov.missions : [], true);
-      if (ov.swarm) {
+      const runningJobs =
+        typeof status.runningJobs === "number" && Number.isFinite(status.runningJobs)
+          ? status.runningJobs
+          : null;
+      const hasSwarmObj = Boolean(ov.swarm && typeof ov.swarm === "object");
+      if (!hasSwarmObj || (runningJobs === 0 && !ov.swarm)) {
+        renderSwarmProjection(null);
+      } else {
         renderSwarmProjection(ov.swarm);
       }
+      syncBrandMotionSafe();
       refreshHealthySlots();
       refreshLatestRace();
       if (typeof UI.refreshPoolV022Panel === "function") UI.refreshPoolV022Panel();
-    } catch {
-      applyStandalone();
+    } catch (err) {
+      if (seq !== engineReqSeq) return;
+      applyStandalone(`算力池状态获取失败：${errMsg(err)}`);
       refreshHealthySlots();
       refreshLatestRace();
     }
   }
 
   async function refreshHealthySlots() {
+    const seq = ++slotsReqSeq;
     try {
       const data = await API.getHealthySlots("writer", "");
+      if (seq !== slotsReqSeq) return;
       renderHealthySlots(data);
-    } catch {
+    } catch (err) {
+      if (seq !== slotsReqSeq) return;
       renderHealthySlots({
         online: false,
         standalone_mode: true,
         mode: "standalone_mode",
-        reason: "单机模式（:4771 离线）",
+        reason: `健康检测不可用（${errMsg(err)}）`,
         local_coprocessor_enabled: false,
       });
     }
@@ -171,6 +277,8 @@
 
   function renderHealthySlots(data) {
     state.healthySlots = data || null;
+    const bar = $("healthy-slots-bar");
+    const strip = bar ? bar.querySelector(".healthy-slots-strip") : null;
     const modeBadge = $("healthy-slots-mode-badge");
     const onlineEl = $("healthy-slots-online");
     const degradedEl = $("healthy-slots-degraded");
@@ -179,71 +287,94 @@
 
     const isOnline = Boolean(data && data.online && !data.standalone_mode);
     if (!isOnline) {
+      const poolUp = state.engineAvailable === true;
+      setComputeSrcPill(
+        "compute-src-health",
+        poolUp ? "err" : "",
+        poolUp ? "健康检测：不可用" : "健康检测：未连接",
+        fmtText(data && data.reason, "来源：/v1/engine/healthy-slots（离线）")
+      );
+      if (strip) strip.classList.add("is-hidden");
       if (modeBadge) {
-        modeBadge.className = "badge badge-subtle";
-        modeBadge.textContent = "单机";
+        modeBadge.className = poolUp ? "badge badge-rose" : "badge badge-subtle";
+        modeBadge.textContent = poolUp ? "不可用" : "未连接";
       }
-      if (onlineEl) onlineEl.textContent = "0";
-      if (degradedEl) degradedEl.textContent = "0";
-      if (cpEl) cpEl.textContent = "单机";
+      if (onlineEl) onlineEl.textContent = "暂无";
+      if (degradedEl) degradedEl.textContent = "暂无";
+      if (cpEl) cpEl.textContent = poolUp ? "未知" : "未连接";
       if (list) {
         list.replaceChildren(
           el("div", {
             className: "empty-hint",
-            text: "连接后显示槽位健康状态。",
+            text: poolUp ? "健康检测接口暂不可用，请稍后重试。" : "未连接算力池，暂无槽位健康数据。",
           })
         );
       }
       return;
     }
 
+    if (strip) strip.classList.remove("is-hidden");
     const w = data.writer || {};
     const r = data.readonly || {};
-    const healthyCount =
-      (Array.isArray(w.healthy_slots) ? w.healthy_slots.length : 0) +
-      (Array.isArray(r.healthy_slots) ? r.healthy_slots.length : 0);
+    const healthyW = Array.isArray(w.healthy_slots) ? w.healthy_slots : [];
+    const healthyR = Array.isArray(r.healthy_slots) ? r.healthy_slots : [];
+    const healthyCount = healthyW.length + healthyR.length;
     const exclW = Array.isArray(w.exclusions) ? w.exclusions : [];
     const exclR = Array.isArray(r.exclusions) ? r.exclusions : [];
     const degradedTotal = exclW.length + exclR.length;
     const cp = data.local_coprocessor || null;
+    const isDegraded = Boolean(w.all_degraded_fallback);
+    const splitWarn = state.engineAvailable === false ? " · 与算力池总览状态不一致，请刷新" : "";
+
+    setComputeSrcPill(
+      "compute-src-health",
+      isDegraded ? "warn" : "ok",
+      isDegraded ? `健康检测：降级 (${healthyCount})` : `健康检测：在线 (${healthyCount})`,
+      `来源：/v1/engine/healthy-slots${splitWarn}`
+    );
 
     if (modeBadge) {
-      modeBadge.className = w.all_degraded_fallback ? "badge badge-amber" : "badge badge-emerald";
-      modeBadge.textContent = w.all_degraded_fallback ? "降级" : "在线";
+      modeBadge.className = isDegraded ? "badge badge-amber" : "badge badge-emerald";
+      modeBadge.textContent = isDegraded ? "降级" : "在线";
     }
     if (onlineEl) onlineEl.textContent = String(healthyCount);
     if (degradedEl) degradedEl.textContent = String(degradedTotal);
     if (cpEl) {
       cpEl.textContent = cp
-        ? `${cp.slot_id}${cp.is_lan_or_local ? " (局域网)" : ""}`
+        ? `${fmtText(cp.slot_id, "未知协处理器")}${cp.is_lan_or_local ? " (局域网)" : ""}`
         : data.local_coprocessor_enabled
           ? "未就绪"
           : "已关闭";
     }
     if (!list) return;
     list.replaceChildren();
-    if (w.all_degraded_fallback && w.diagnostic) {
-      list.appendChild(el("div", { className: "ext-diag", text: w.diagnostic }));
+    if (isDegraded && w.diagnostic) {
+      list.appendChild(el("div", { className: "ext-diag", text: String(w.diagnostic) }));
     }
     const allHealthy = [
-      ...(Array.isArray(w.healthy_slots) ? w.healthy_slots.map((s) => ({ ...s, role: "写" })) : []),
-      ...(Array.isArray(r.healthy_slots) ? r.healthy_slots.map((s) => ({ ...s, role: "读" })) : []),
+      ...healthyW.map((s) => ({ ...(s || {}), role: "写" })),
+      ...healthyR.map((s) => ({ ...(s || {}), role: "读" })),
     ];
     for (const s of allHealthy.slice(0, 6)) {
-      const p95 = s.profile && typeof s.profile.p95_ms === "number" ? `${s.profile.p95_ms}ms` : "";
+      const slotId = fmtText(s && s.slot_id, "未知槽位");
+      const p95 =
+        s && s.profile && typeof s.profile.p95_ms === "number" && Number.isFinite(s.profile.p95_ms)
+          ? `${s.profile.p95_ms}ms`
+          : "";
       list.appendChild(
-        el("span", { className: "slot-chip", title: s.reason || s.slot_id }, [
+        el("span", { className: "slot-chip", title: fmtText(s && s.reason, slotId) }, [
           el("span", { className: "slot-chip-dot is-ok", "aria-hidden": "true" }),
-          el("span", { text: String(s.slot_id) }),
+          el("span", { text: slotId }),
           p95 ? el("span", { className: "slot-chip-meta", text: p95 }) : null,
         ])
       );
     }
     for (const ex of [...exclW, ...exclR].slice(0, 6)) {
+      const slotId = fmtText(ex && ex.slot_id, "未知槽位");
       list.appendChild(
-        el("span", { className: "slot-chip", title: ex.reason || "已排除" }, [
+        el("span", { className: "slot-chip", title: fmtText(ex && ex.reason, "已排除") }, [
           el("span", { className: "slot-chip-dot is-warn", "aria-hidden": "true" }),
-          el("span", { text: String(ex.slot_id) }),
+          el("span", { text: slotId }),
           el("span", { className: "slot-chip-meta", text: "离线" }),
         ])
       );
@@ -255,14 +386,18 @@
 
   async function refreshLatestRace() {
     const sessionId = state.activeSessionId;
-    if (!sessionId) return;
+    if (!sessionId) {
+      renderRaceReport(null);
+      return;
+    }
     const seq = ++raceReqSeq;
     try {
       const report = await API.getLatestRace(sessionId);
       if (seq !== raceReqSeq || state.activeSessionId !== sessionId) return;
       renderRaceReport(report);
     } catch {
-      // ignore transient error
+      if (seq !== raceReqSeq || state.activeSessionId !== sessionId) return;
+      renderRaceReport(null);
     }
   }
 
@@ -273,6 +408,8 @@
     if (!preservePreview) {
       state.raceApplyPreviewToken = null;
     }
+    const card = $("race-review-card");
+    const details = $("race-review-details");
     const badge = $("race-status-badge");
     const grid = $("race-candidates-grid");
     const diffBox = $("race-winner-diff-box");
@@ -287,25 +424,38 @@
     }
 
     if (!report) {
+      if (card) card.classList.add("is-compact-empty");
+      if (details) details.open = false;
       if (badge) {
         badge.className = "badge badge-subtle";
-        badge.textContent = "idle";
+        badge.textContent = state.engineAvailable === false ? "未连接" : "空闲";
       }
       if (grid) {
         grid.replaceChildren(
-          el("div", { className: "empty-hint", text: "当前会话尚无 Best-of-N 竞速记录。" })
+          el("div", {
+            className: "empty-hint",
+            text:
+              state.engineAvailable === false
+                ? "未连接算力池（:4771），暂无竞速对比记录。"
+                : "当前会话暂无竞速对比记录。",
+          })
         );
       }
-      if (diffBox) diffBox.textContent = "暂无获胜 Diff。";
+      if (diffBox) diffBox.textContent = "暂无获胜差异。";
       if (actions) actions.classList.add("is-hidden");
       return;
     }
 
     const winner = report.winner || null;
     const eliminated = Array.isArray(report.eliminated) ? report.eliminated : [];
+    const hasRaceContent = Boolean(winner || eliminated.length > 0);
+    if (card) card.classList.toggle("is-compact-empty", !hasRaceContent);
+    if (details) details.open = hasRaceContent;
     if (badge) {
       badge.className = winner ? "badge badge-emerald" : "badge badge-rose";
-      badge.textContent = winner ? `winner: ${winner.candidate_id}` : "no winner";
+      badge.textContent = winner
+        ? `获胜: ${fmtText(winner.candidate_id, "未知候选")}`
+        : "无获胜候选";
     }
 
     if (grid) {
@@ -314,40 +464,49 @@
       if (winner) cards.push({ item: winner, isWinner: true });
       for (const e of eliminated) cards.push({ item: e, isWinner: false });
       for (const entry of cards) {
-        const c = entry.item;
+        const c = entry.item || {};
         const cls = entry.isWinner
           ? "race-candidate-card is-winner"
           : "race-candidate-card is-eliminated";
         const tagCls = entry.isWinner ? "badge-emerald" : "badge-rose";
         const tagText = entry.isWinner ? "获胜" : "淘汰";
-        const exitLabel = c.exit_code === null || c.exit_code === undefined ? "none" : String(c.exit_code);
+        const exitLabel =
+          typeof c.exit_code === "number" && Number.isFinite(c.exit_code) ? String(c.exit_code) : "暂无";
         const body = [
           el("div", { className: "card-head-inline" }, [
-            el("span", { className: "mono", text: c.candidate_id || "cand" }),
+            el("span", { className: "mono", text: fmtText(c.candidate_id, "未知候选") }),
             el("span", { className: `badge ${tagCls}`, text: tagText }),
           ]),
           el("div", {
             className: "mono race-candidate-meta",
-            text: `+${c.added_lines ?? 0} -${c.removed_lines ?? 0} (${c.total_changed_lines ?? 0} 行) · exit=${exitLabel} · ${c.total_duration_ms ?? 0}ms`,
+            text: `+${fmtNum(c.added_lines)} -${fmtNum(c.removed_lines)} (${fmtNum(c.total_changed_lines)} 行) · exit=${exitLabel} · ${fmtNum(c.total_duration_ms)}ms`,
           }),
         ];
         if (c.slot_id) {
-          body.push(el("div", { className: "mono race-candidate-meta", text: `slot: ${c.slot_id}` }));
+          body.push(
+            el("div", {
+              className: "mono race-candidate-meta",
+              text: `节点: ${fmtText(c.slot_id, "未知槽位")}`,
+            })
+          );
         }
         if (!entry.isWinner && c.elimination_reason) {
           body.push(
-            el("div", { className: "ext-diag", text: `淘汰原因: ${c.elimination_reason}` })
+            el("div", { className: "ext-diag", text: `淘汰原因: ${String(c.elimination_reason)}` })
           );
         }
         grid.appendChild(el("article", { className: cls }, body));
       }
+      if (!cards.length) {
+        grid.appendChild(el("div", { className: "empty-hint", text: "当前会话暂无竞速对比记录。" }));
+      }
     }
 
     if (diffBox) {
+      const unified =
+        typeof report.winner_unified_diff === "string" ? report.winner_unified_diff.trim() : "";
       diffBox.textContent =
-        (report.winner_unified_diff && report.winner_unified_diff.trim()) ||
-        (winner && winner.diff_preview) ||
-        "无可用 Unified Diff。";
+        unified || (winner && winner.diff_preview ? String(winner.diff_preview) : "暂无获胜差异。");
     }
     if (actions) {
       actions.classList.toggle("is-hidden", !winner);
@@ -386,11 +545,14 @@
       if (confirmBtn) confirmBtn.disabled = false;
       if (resultBox) {
         resultBox.classList.remove("is-hidden");
-        resultBox.textContent = `[${res.status}] ${res.message}\n${res.diff_preview || ""}`;
+        const stText = fmtText(res && res.status, "未知状态");
+        const msgText = fmtText(res && res.message, "暂无说明");
+        const diffText = res && typeof res.diff_preview === "string" ? res.diff_preview : "";
+        resultBox.textContent = `[${stText}] ${msgText}${diffText ? `\n${diffText}` : ""}`;
       }
       showToast("已生成合入预览，请核对后点击确认合入");
     } catch (err) {
-      showToast(`预览合入失败: ${err.message}`, true);
+      showToast(`预览合入失败: ${errMsg(err)}`, true);
     }
   }
 
@@ -421,9 +583,9 @@
       }
       if (state.activeSessionId === sessionId && resultBox) {
         resultBox.classList.remove("is-hidden");
-        resultBox.textContent = `[${res.status}] ${res.message}`;
+        resultBox.textContent = `[${fmtText(res && res.status, "未知状态")}] ${fmtText(res && res.message, "暂无说明")}`;
       }
-      showToast(`已显式合入获胜候选 ${winner.candidate_id}`);
+      showToast(`已显式合入获胜候选 ${fmtText(winner.candidate_id, "未知候选")}`);
     } catch (err) {
       if (
         confirmBtn &&
@@ -432,7 +594,7 @@
       ) {
         confirmBtn.disabled = false;
       }
-      showToast(`确认合入失败: ${err.message}`, true);
+      showToast(`确认合入失败: ${errMsg(err)}`, true);
     }
   }
 
@@ -453,6 +615,7 @@
     const sessionId = ownerSessionId || state.activeSessionId;
     const arr = Array.isArray(items) ? items : [];
     state.annotations = arr;
+    state.annotationsSessionId = sessionId || "";
     const isEmpty = !sessionId || arr.length === 0;
     const feedAnnBtn = $("btn-feed-annotations");
     if (feedAnnBtn) {
@@ -475,11 +638,12 @@
       return;
     }
     for (const ann of arr) {
-      const annId = ann.id || ann.annotation_id;
+      const annId = ann && (ann.id || ann.annotation_id);
+      const startLine = fmtNum(ann && ann.start_line, "?");
       const range =
-        ann.end_line && ann.end_line !== ann.start_line
-          ? `${ann.start_line}-${ann.end_line}`
-          : String(ann.start_line);
+        ann && ann.end_line && ann.end_line !== ann.start_line
+          ? `${startLine}-${fmtNum(ann.end_line, "?")}`
+          : startLine;
       const delBtn = el("button", {
         type: "button",
         className: "btn btn-ghost btn-xs",
@@ -496,28 +660,35 @@
               : refreshAnnotations());
           }
         } catch (err) {
-          showToast(err.message, true);
+          showToast(errMsg(err), true);
           if (delBtn.isConnected) delBtn.disabled = false;
         }
       });
       box.appendChild(
         el("div", { className: "annotation-item" }, [
           el("div", { className: "card-head-inline" }, [
-            el("span", { className: "mono", text: `${ann.file_path}:${range}` }),
+            el("span", { className: "mono", text: `${fmtText(ann && ann.file_path, "未知文件")}:${range}` }),
             delBtn,
           ]),
-          el("div", { text: ann.comment }),
+          el("div", { text: fmtText(ann && ann.comment, "") }),
         ])
       );
     }
   }
 
   async function refreshSwarmProjection() {
+    const seq = ++swarmReqSeq;
     try {
       const proj = await API.getSwarmProjection();
+      if (seq !== swarmReqSeq) return;
+      if (!proj || typeof proj !== "object") {
+        renderSwarmProjection(null);
+        return;
+      }
       renderSwarmProjection(proj);
     } catch {
-      // ignore offline engine errors
+      if (seq !== swarmReqSeq) return;
+      renderSwarmProjection(null);
     }
   }
 
@@ -629,41 +800,129 @@
     bindSwarmCollapseToggle();
     const list = $("swarm-workers-list");
     const card = $("swarm-projection-card");
-    if (!list) return;
+    const hasProjection = Boolean(projection && typeof projection === "object");
+    const poolOnline = state.engineAvailable !== false;
+    const valid = hasProjection && poolOnline;
     const workers =
-      projection && Array.isArray(projection.workers) ? projection.workers : [];
-    const needsHumanCount =
-      projection && typeof projection.needs_human_count === "number"
-        ? projection.needs_human_count
-        : workers.filter((w) => w.state === "needs_human").length;
-    const stoppedCount =
-      projection && typeof projection.stopped_count === "number"
-        ? projection.stopped_count
-        : workers.filter((w) => w.state === "stopped").length;
-    const runningCount = workers.filter((w) => w.state === "running").length;
-    const completedCount = workers.filter((w) => w.state === "completed").length;
-    const pct = workers.length ? Math.round((completedCount / workers.length) * 100) : 0;
+      valid && Array.isArray(projection.workers) ? projection.workers : [];
+
+    state.swarmWorkers = valid ? workers : [];
+    state.swarmProjectionValid = valid;
 
     const nhEl = $("swarm-needs-human-count");
-    if (nhEl) nhEl.textContent = `待处理: ${needsHumanCount}`;
     const stEl = $("swarm-stopped-count");
+    const fillEl = $("swarm-prog-fill");
+    const pctEl = $("swarm-prog-pct");
+
+    if (!valid) {
+      if (nhEl) nhEl.textContent = poolOnline ? "无快照" : "未连接";
+      if (stEl) stEl.textContent = "";
+      if ($("swarm-kv-active")) $("swarm-kv-active").textContent = "暂无";
+      if ($("swarm-kv-pending")) $("swarm-kv-pending").textContent = "暂无";
+      if ($("swarm-kv-done")) $("swarm-kv-done").textContent = "暂无";
+      if ($("swarm-kv-stopped")) $("swarm-kv-stopped").textContent = "暂无";
+      if (fillEl) fillEl.style.width = "0%";
+      if (pctEl) pctEl.textContent = "";
+      if (card) {
+        card.classList.remove("is-complete");
+        card.classList.add("is-compact-empty");
+        card.dataset.swarmState = poolOnline ? "missing" : "offline";
+      }
+      renderSwarmSwimlanes([]);
+      if (typeof UI.syncCompanionLiveCapsule === "function") {
+        UI.syncCompanionLiveCapsule(null);
+      }
+      if (typeof UI.updateChatTaskSummaryBar === "function") {
+        UI.updateChatTaskSummaryBar(null);
+      }
+      if (list) {
+        list.replaceChildren(
+          el("div", {
+            className: "empty-hint",
+            text: poolOnline
+              ? "全池在线，但暂无实时协作快照（等待全池上报）。"
+              : "未连接算力池（:4771），单机对话可用；启动 :4771 后刷新。",
+          })
+        );
+      }
+      return;
+    }
+
+    const needsHumanCount =
+      typeof projection.needs_human_count === "number" && Number.isFinite(projection.needs_human_count)
+        ? projection.needs_human_count
+        : workers.filter((w) => w && w.state === "needs_human").length;
+    const stoppedCount =
+      typeof projection.stopped_count === "number" && Number.isFinite(projection.stopped_count)
+        ? projection.stopped_count
+        : workers.filter((w) => w && w.state === "stopped").length;
+    const runningCount = workers.filter((w) => w && w.state === "running").length;
+    const completedCount = workers.filter((w) => w && w.state === "completed").length;
+    const pct = workers.length ? Math.round((completedCount / workers.length) * 100) : 0;
+
+    if (workers.length === 0) {
+      if (nhEl) nhEl.textContent = "";
+      if (stEl) stEl.textContent = "";
+      if ($("swarm-kv-active")) $("swarm-kv-active").textContent = "0";
+      if ($("swarm-kv-pending")) $("swarm-kv-pending").textContent = "0";
+      if ($("swarm-kv-done")) $("swarm-kv-done").textContent = "0";
+      if ($("swarm-kv-stopped")) $("swarm-kv-stopped").textContent = "0";
+      if (fillEl) fillEl.style.width = "0%";
+      if (pctEl) pctEl.textContent = "";
+      if (card) {
+        card.classList.remove("is-complete");
+        card.classList.add("is-compact-empty");
+        card.dataset.swarmState = "empty";
+      }
+      renderSwarmSwimlanes([]);
+      if (typeof UI.syncCompanionLiveCapsule === "function") {
+        UI.syncCompanionLiveCapsule({
+          workers: [],
+          needsHumanCount: 0,
+          runningCount: 0,
+          completedCount: 0,
+          valid: true,
+          poolWide: true,
+        });
+      }
+      if (list) {
+        list.replaceChildren(
+          el("div", { className: "empty-hint", text: "全池在线，当前无协作任务（0 个运行中）。" })
+        );
+      }
+      return;
+    }
+
+    if (nhEl) nhEl.textContent = `待处理: ${needsHumanCount}`;
     if (stEl) stEl.textContent = `已停止: ${stoppedCount}`;
     if ($("swarm-kv-active")) $("swarm-kv-active").textContent = String(runningCount);
     if ($("swarm-kv-pending")) $("swarm-kv-pending").textContent = String(needsHumanCount);
     if ($("swarm-kv-done")) $("swarm-kv-done").textContent = String(completedCount);
     if ($("swarm-kv-stopped")) $("swarm-kv-stopped").textContent = String(stoppedCount);
-    if ($("swarm-prog-fill")) $("swarm-prog-fill").style.width = `${pct}%`;
-    if ($("swarm-prog-pct")) $("swarm-prog-pct").textContent = `${pct}%`;
-    if (card) card.classList.toggle("is-complete", workers.length > 0 && completedCount === workers.length);
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (card) {
+      card.classList.toggle("is-complete", workers.length > 0 && completedCount === workers.length);
+      card.classList.remove("is-compact-empty");
+      card.dataset.swarmState = "active";
+    }
 
     renderSwarmSwimlanes(workers);
     if (typeof UI.syncCompanionLiveCapsule === "function") {
-      UI.syncCompanionLiveCapsule({ workers, needsHumanCount, runningCount, completedCount });
+      UI.syncCompanionLiveCapsule({
+        workers,
+        needsHumanCount,
+        runningCount,
+        completedCount,
+        valid: true,
+        poolWide: true,
+      });
     }
 
+    if (!list) return;
     list.replaceChildren();
     if (!workers.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: "暂无并发协作任务。" }));
+      list.appendChild(el("div", { className: "empty-hint", text: "全池当前无并发协作任务。" }));
       return;
     }
     for (const w of workers) {
@@ -701,7 +960,7 @@
         ]),
       ];
       if (w.slot_id) {
-        children.push(el("div", { className: "mono", style: "font-size:11px;color:var(--ink-dim)", text: `节点：${w.slot_id}` }));
+        children.push(el("div", { className: "mono", style: "font-size:11px;color:var(--ink-dim)", text: `节点：${fmtText(w.slot_id, "未知槽位")}` }));
       }
       if (w.diff_summary) {
         children.push(el("div", { style: "font-size:11.5px;color:var(--ink-muted)", text: w.diff_summary }));
@@ -722,7 +981,7 @@
     list.replaceChildren();
     const items = Array.isArray(missions) ? missions : [];
     if (!engineOnline && !items.length) {
-      list.appendChild(el("div", { className: "empty-hint", text: "连接后显示。" }));
+      list.appendChild(el("div", { className: "empty-hint", text: "算力池未连接。" }));
       return;
     }
     if (!items.length) {
@@ -730,11 +989,11 @@
       return;
     }
     for (const m of items.slice(0, 8)) {
-      const id = String(m.mission_id || m.missionId || "mission");
-      const st = String(m.state || "unknown");
-      const phase = m.phase ? String(m.phase) : "";
-      const jobCount = Array.isArray(m.job_ids || m.jobIds) ? (m.job_ids || m.jobIds).length : 0;
-      const reason = m.needs_action_reason || m.needsActionReason || "";
+      const id = fmtText(m && (m.mission_id || m.missionId), "未知编排");
+      const st = fmtText(m && m.state, "unknown");
+      const phase = m && m.phase ? String(m.phase) : "";
+      const jobCount = Array.isArray(m && (m.job_ids || m.jobIds)) ? (m.job_ids || m.jobIds).length : 0;
+      const reason = (m && (m.needs_action_reason || m.needsActionReason)) || "";
       const needsAction = st === "needs_action" || Boolean(reason);
       const badgeCls = needsAction
         ? "badge-amber"
@@ -754,7 +1013,9 @@
               ? "已取消"
               : st === "running"
                 ? "运行中"
-                : st;
+                : st === "unknown"
+                  ? "未知"
+                  : st;
       const badgeText = needsAction ? "需要确认" : phase ? `${stLabel} · ${phase}` : stLabel;
       const children = [
         el("div", { className: "card-head-inline" }, [
@@ -788,5 +1049,6 @@
     renderAnnotations,
     refreshSwarmProjection,
     renderSwarmProjection,
+    setDispatchSubmitAvailability,
   });
 })();
