@@ -180,7 +180,7 @@ pub fn migrate_from_claude(
         skills_lint: None,
     };
 
-    // 1. Discover CLAUDE.md instructions (natively read by Axon Soma's skills_discovery).
+    // 1. Discover CLAUDE.md instructions (natively read by Soma's skills_discovery).
     migrate_instructions(
         &opts.source_dir,
         opts.user_claude_dir.as_deref(),
@@ -365,7 +365,7 @@ pub fn format_migration_report_text(report: &ClaudeMigrationReport) -> String {
         "DRY-RUN PREVIEW (pass --apply to write into .soma/)"
     };
     let mut lines = vec![
-        format!("Axon Soma Claude Code Migration [{mode}]"),
+        format!("Soma Claude Code Migration [{mode}]"),
         format!("Source: {}", report.source_dir),
         format!("Target: {}", report.target_workspace),
         String::new(),
@@ -451,7 +451,7 @@ fn migrate_instructions(
     if root_claude.is_file() {
         if root_agents.is_file() {
             report.manual_actions.push(
-                "Both AGENTS.md and CLAUDE.md exist at workspace root; Axon Soma loads AGENTS.md first — merge any unique instructions from CLAUDE.md if needed.".to_string(),
+                "Both AGENTS.md and CLAUDE.md exist at workspace root; Soma loads AGENTS.md first — merge any unique instructions from CLAUDE.md if needed.".to_string(),
             );
         } else {
             let matched = discovered
@@ -472,7 +472,7 @@ fn migrate_instructions(
     let dot_claude_md = source_dir.join(".claude").join("CLAUDE.md");
     if dot_claude_md.is_file() {
         report.manual_actions.push(format!(
-            "Found '{}'; Axon Soma discovers root CLAUDE.md/AGENTS.md directly — copy or link rules you want active into root AGENTS.md.",
+            "Found '{}'; Soma discovers root CLAUDE.md/AGENTS.md directly — copy or link rules you want active into root AGENTS.md.",
             dot_claude_md.display()
         ));
     }
@@ -509,8 +509,7 @@ fn process_settings_json(
         report.skipped_unsafe.push(MigrationSkippedItem {
             source: source_label.to_string(),
             item: "dangerouslySkipPermissions: true".to_string(),
-            reason: "sandbox and approval bypass flags are strictly forbidden in Axon Soma"
-                .to_string(),
+            reason: "sandbox and approval bypass flags are strictly forbidden in Soma".to_string(),
         });
     }
 

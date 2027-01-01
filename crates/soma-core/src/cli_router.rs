@@ -11,7 +11,7 @@ use crate::{DEFAULT_AXON_ENGINE_URL, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT};
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "soma",
-    about = "Axon Soma — unified pure-Rust coding agent CLI, TUI, and desktop launcher"
+    about = "Soma — unified pure-Rust coding agent CLI, TUI, and desktop launcher"
 )]
 pub struct SomaCli {
     #[command(subcommand)]

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Synoe",
+  "productName": "Soma",
   "version": "0.1.0",
   "identifier": "dev.axon.soma",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Synoe",
+        "title": "Soma",
         "width": 1440,
         "height": 920,
         "minWidth": 848,

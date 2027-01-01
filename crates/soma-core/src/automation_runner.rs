@@ -303,7 +303,7 @@ impl AutomationRunner {
         self.owner.read().clone()
     }
 
-    /// Updates whether the Synoe client surface is currently open (atomic and status only).
+    /// Updates whether the Soma client surface is currently open (atomic and status only).
     pub fn set_client_open(&self, open: bool) {
         self.synoe_open.store(open, Ordering::SeqCst);
         self.status.write().synoe_open = open;
@@ -323,7 +323,7 @@ impl AutomationRunner {
 
         if !self.synoe_open.load(Ordering::SeqCst) {
             return Err(SomaError::InvalidRequest(
-                "cannot start automation runner while Synoe client is closed".to_string(),
+                "cannot start automation runner while Soma client is closed".to_string(),
             ));
         }
         if self.status.read().lifecycle_state == RuntimeLifecycleState::AwaitingRecovery

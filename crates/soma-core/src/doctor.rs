@@ -366,7 +366,7 @@ pub async fn run_doctor_report(opts: &DoctorOptions) -> Result<DoctorReport, Som
 pub fn format_doctor_report_text(report: &DoctorReport) -> String {
     let mut lines = vec![
         format!(
-            "Axon Soma Doctor v{} (protocol {}, {}, {}/{})",
+            "Soma Doctor v{} (protocol {}, {}, {}/{})",
             report.identity.version,
             report.identity.protocol_version,
             report.identity.license,
