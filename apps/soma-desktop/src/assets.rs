@@ -15,6 +15,8 @@ const STYLES_CSS: &str = concat!(
     include_str!("../ui/styles/06-modals-onboarding-polish.css"),
     "\n",
     include_str!("../ui/styles/07-model-hub-preview.css"),
+    "\n",
+    include_str!("../ui/styles/task_cards.css"),
 );
 const SYNOE_PHASE1_CSS: &str = include_str!("../ui/styles/08-synoe-phase1.css");
 const API_JS: &str = include_str!("../ui/api.js");

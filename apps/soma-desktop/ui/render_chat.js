@@ -1063,7 +1063,7 @@
           const permMode = String(s.permission_mode || meta.permissionMode || "safe_auto");
           const permZh = formatPermissionLabel(permMode);
           const turnCount = Number(s.turn_count || 0);
-          const primaryLabel = aliases[s.session_id] || s.title || (turnCount > 0 ? s.session_id : "新对话");
+          const primaryLabel = aliases[s.session_id] || s.title || (window.SomaUI.state.engineeringSessions?.has(s.session_id) ? "协议验证 · " + (s.session_id === "default" ? "默认" : s.session_id.slice(-6)) : turnCount > 0 ? s.session_id : "新对话 · " + (s.session_id === "default" ? "默认" : s.session_id.slice(-6)));
           const relTime = formatRelativeTime(
             s.updated_at_ms || s.last_activity_ms || s.created_at_ms || 0,
             turnCount

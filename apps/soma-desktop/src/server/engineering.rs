@@ -20,6 +20,7 @@ struct Submission {
     session: String,
     action: String,
     id: String,
+    command: Option<String>,
 }
 
 fn identifier(value: &str, limit: usize) -> bool {
@@ -44,6 +45,15 @@ fn parse_request(bytes: &[u8]) -> Option<Submission> {
     }
     let input: Submission = serde_json::from_slice(bytes).ok()?;
     if !identifier(&input.session, SESSION_LIMIT) {
+        return None;
+    }
+    if let Some(command) = input.command.as_deref()
+        && (input.action != "contract-check"
+            || !matches!(
+                command,
+                "请让 Axon 验证协议并交给 Lydi 验收" | "/工程 检查协议" | "/工程 验证协议"
+            ))
+    {
         return None;
     }
     match input.action.as_str() {
@@ -114,7 +124,7 @@ fn history(root: &Path, session: &str) -> io::Result<Value> {
     if bytes.len() as u64 > HISTORY_LIMIT {
         return Err(invalid());
     }
-    let data: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let mut data: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let rows = data.as_array().ok_or_else(invalid)?;
     if rows
         .iter()
@@ -122,6 +132,7 @@ fn history(root: &Path, session: &str) -> io::Result<Value> {
     {
         return Err(invalid());
     }
+    super::metadata::enrich(root, session, &mut data);
     Ok(data)
 }
 
@@ -158,6 +169,13 @@ pub(super) async fn handle(
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable"),
         };
     }
+    let bytes = match prepare(root, &input, &bytes) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            return error(StatusCode::CONFLICT, "duplicate");
+        }
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "write failed"),
+    };
     match publish(root, &input, &bytes) {
         Ok(()) => json_response(StatusCode::OK, &json!({"ok": true})),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -165,6 +183,42 @@ pub(super) async fn handle(
         }
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "submission failed"),
     }
+}
+
+fn prepare(root: &Path, input: &Submission, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let Some(command) = &input.command else {
+        return Ok(bytes.to_vec());
+    };
+
+    let name = format!("s-{}--{}.json", input.session, input.id);
+    match fs::symlink_metadata(root.join("inbox").join(&name)) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "inbox entry exists",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let dir = root.join("commands");
+    fs::create_dir_all(&dir)?;
+    check_directory(&dir)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))?;
+    file.write_all(json!(command).to_string().as_bytes())?;
+    file.sync_all()?;
+
+    Ok(json!({
+        "session": input.session,
+        "action": input.action,
+        "id": input.id,
+    })
+    .to_string()
+    .into_bytes())
 }
 
 #[cfg(test)]

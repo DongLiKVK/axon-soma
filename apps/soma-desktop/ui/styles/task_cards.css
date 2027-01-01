@@ -1,0 +1,243 @@
+/* Soma engineering timeline — the host supplies the column flex container. */
+.center-stage > #engineering-timeline.studio-only {
+  --ec-muted: #b6acbc;
+  --ec-rose: #f3a8bf;
+  box-sizing: border-box;
+  flex: 0 1 auto;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 36vh;
+  padding: min(1.5vh, 12px) clamp(8px, 3%, 24px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #574652 transparent;
+  color: #eee9f0;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.center-stage:has(> #event-stream.is-hidden + #engineering-timeline.studio-only:not([hidden]):not(.is-hidden)) #welcome-hero {
+  display: none !important;
+}
+
+.center-stage:has(> #event-stream.is-hidden) > #event-stream + #engineering-timeline.studio-only:not([hidden]):not(.is-hidden) {
+  flex: 1 1 0;
+  max-height: none;
+}
+
+.center-stage > #engineering-timeline.studio-only:is([hidden], .is-hidden),
+#engineering-timeline [hidden],
+#ec-notice[hidden] {
+  display: none !important;
+}
+
+#engineering-timeline :where(*) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+
+#engineering-timeline > * {
+  width: 100%;
+  max-width: 850px;
+  margin-inline: auto;
+}
+
+#engineering-timeline .ec-task + .ec-task {
+  margin-top: 16px;
+}
+
+#engineering-timeline .ec-task > .ec-user {
+  width: fit-content;
+  max-width: 85%;
+  margin: 0 0 8px auto;
+  padding: 7px 12px;
+  border: 1px solid #58374b;
+  border-radius: 15px 15px 4px 15px;
+  background: #372433;
+  color: #ffedf5;
+  white-space: pre-wrap;
+}
+
+#engineering-timeline .ec-task > .ec-user:empty {
+  display: none;
+}
+
+#engineering-timeline .ec-card {
+  padding: 12px clamp(10px, 3%, 16px);
+  border: 1px solid #39323e;
+  border-radius: 14px;
+  background: #201e25;
+  box-shadow: 0 2px 6px #0002;
+}
+
+#engineering-timeline .ec-card + .ec-card {
+  margin-top: 8px;
+}
+
+#engineering-timeline .ec-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: #faf5fb;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+#engineering-timeline .ec-head :is(.ec-title, h2, h3, h4) {
+  margin: 0;
+  font: inherit;
+}
+
+#engineering-timeline .ec-status {
+  display: inline-block;
+  margin-inline-start: auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #37313f;
+  color: #e0d5e9;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+#engineering-timeline .ec-status[data-stage="accepted"] {
+  background: #183c34;
+  color: #93efd0;
+}
+
+#engineering-timeline .ec-status[data-stage="manual"] {
+  background: #44321c;
+  color: #ffd28a;
+}
+
+#engineering-timeline .ec-status[data-stage="returned"] {
+  background: #492332;
+  color: #ffadc5;
+}
+
+#engineering-timeline .ec-summary {
+  margin: 7px 0 0;
+  color: #e2dce6;
+  white-space: pre-wrap;
+}
+
+#engineering-timeline .ec-meta {
+  margin: 5px 0 0;
+  color: var(--ec-muted);
+  font-size: 12px;
+}
+
+#engineering-timeline details {
+  margin-top: 9px;
+  border-top: 1px solid #3b3440;
+  font-size: 13px;
+}
+
+#engineering-timeline details > summary {
+  padding: 7px 0 2px;
+  color: var(--ec-rose);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+#engineering-timeline details[open] > summary,
+#engineering-timeline details > summary:hover {
+  color: #ffd6e4;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+#engineering-timeline :is(pre, code) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#engineering-timeline table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+/* Sidebar placement and the drag attribute belong to the host. */
+#ec-notice {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  flex: 0 0 auto;
+  min-width: 0;
+  width: calc(100% - 20px);
+  margin: 5px 10px 8px;
+  padding: 8px 10px;
+  border: 1px solid #503549;
+  border-radius: 10px;
+  background: #2a1e2b;
+  color: #f2b6cb;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+#ec-notice[data-win-drag="false"] {
+  pointer-events: auto;
+}
+
+#ec-notice > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#ec-notice:hover {
+  background: #3b2839;
+  border-color: #895369;
+  color: #ffe1ed;
+}
+
+#ec-notice:focus-visible,
+#engineering-timeline details > summary:focus-visible {
+  outline: 2px solid #f69bb9;
+  outline-offset: 2px;
+}
+
+@media (max-width: 520px) {
+  .center-stage > #engineering-timeline.studio-only {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+
+  #engineering-timeline .ec-task > .ec-user {
+    max-width: 95%;
+  }
+
+  #engineering-timeline .ec-card {
+    padding: 9px;
+  }
+}
+
+html[data-mode="studio"][data-empty="true"] .center-stage > #engineering-timeline.studio-only:not([hidden]) {
+  padding-top: 72px;
+  width: 100%;
+}
+
+html[data-mode="studio"][data-empty="true"] .center-stage > #composer-wrap {
+  width: 100%;
+}
+
+html[data-mode="studio"][data-empty="true"] .center-stage #ec-notice {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

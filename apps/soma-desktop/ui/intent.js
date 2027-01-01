@@ -1,78 +1,122 @@
-window.makeEngineeringChat = function makeEngineeringChat({ send, events } = {}) {
-  const pending = new Map();
-  let activeSession = null;
-  let revision = 0;
+window.somaTaskCard = function (rows) {
+  'use strict';
 
-  function nonempty(value) {
-    return typeof value === 'string' && value.trim().length > 0;
+  const stages = new Map([
+    ['queued', ['排队中', '请等待 Axon 开始处理。']],
+    ['remote', ['远端检查完成', '请等待后续执行结果。']],
+    ['planning', ['执行中', 'Axon 正在执行，请等待结果。']],
+    ['pending', ['待验收', '请等待 Lydi 独立验收。']],
+    ['accepted', ['验收通过', '验收已通过，可查看凭证。']],
+    ['returned', ['已退回', '请核对退回原因，修正后重新提交。']],
+    ['manual', ['转人工', '请人工核对任务状态与凭证。']]
+  ]);
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = String(text);
+    return node;
   }
 
-  function timeline() {
-    return typeof document === 'undefined' ? null : document.getElementById('engineering-timeline');
-  }
+  const last = rows[rows.length - 1];
+  const [label, action] = stages.get(last.stage) || ['状态未知', '请核对任务状态。'];
+  const writebackError = last.stage === 'manual' && rows.some(row => row.stage === 'pending');
+  const article = element('article', 'ec-task');
+  article.id = 'ec-' + rows[0].id;
 
-  function selectSession(session) {
-    if (session === activeSession) return;
-    activeSession = session;
-    revision++;
-    const node = timeline();
-    if (node) node.textContent = '';
-  }
-
-  async function submit(session, text, clientId) {
-    if (!nonempty(session) || !nonempty(clientId) || typeof text !== 'string' ||
-        typeof send !== 'function') return false;
-    const command = text.trim();
-    if (command !== '/工程 验证协议' && command !== '/工程 检查协议' && command.trim() !== '请让 Axon 验证协议并交给 Lydi 验收') return false;
-
-    selectSession(session);
-    let requests = pending.get(session);
-    if (!requests) {
-      requests = new Map();
-      pending.set(session, requests);
+  // Optional observations may be absent from a later status update.
+  let command, usage, elapsed, proof;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (!command && typeof row.command === 'string' && row.command.trim()) {
+      command = row.command;
     }
-    if (requests.has(clientId)) return requests.get(clientId);
-
-    // Register the promise before invoking send, even for synchronous callbacks.
-    const request = Promise.resolve()
-      .then(() => send(session, { action: 'contract-check', id: clientId }))
-      .then(() => true)
-      .finally(() => {
-        requests.delete(clientId);
-        if (!requests.size) pending.delete(session);
-      });
-    requests.set(clientId, request);
-    return request;
-  }
-
-  async function restore(session) {
-    if (!nonempty(session)) return false;
-    selectSession(session);
-    const current = ++revision;
-    if (typeof events !== 'function') return false;
-    const records = await events(session);
-    if (current !== revision || !Array.isArray(records)) return false;
-
-    const latest = new Map();
-    for (const record of records) {
-      if (!record || typeof record !== 'object' || Array.isArray(record) ||
-          record.session !== session || !nonempty(record.id) || !nonempty(record.job) ||
-          !nonempty(record.stage) || typeof record.detail !== 'string' ||
-          !Number.isSafeInteger(record.seq) || record.seq < 0) continue;
-      const previous = latest.get(record.id);
-      if (!previous || record.seq > previous.seq) latest.set(record.id, record);
+    if (elapsed == null && /^(?:\d+)(?:\.\d+)?$/.test(String(row.elapsed_ms)) &&
+        Number.isFinite(Number(row.elapsed_ms))) {
+      elapsed = Number(row.elapsed_ms);
     }
-
-    const node = timeline();
-    if (!node || current !== revision) return;
-    node.textContent = '';
-    const ordered = Array.from(latest.values()).sort((a, b) => a.seq - b.seq);
-    for (const { job, stage, detail } of ordered) {
-      const row = document.createElement('div');
-      row.textContent = `任务：${job} 阶段：${stage} 详情：${detail}`;
-      node.appendChild(row);
+    if (typeof row.detail !== 'string') continue;
+    if (!usage) {
+      const match = /\bused\s*[:=]?\s*(\d+(?:,\d{3})*)\s*\/\s*(\d+(?:,\d{3})*)\b/i.exec(row.detail);
+      if (match) usage = match[1] + '/' + match[2];
+    }
+    if (!proof) {
+      const match = /\b(?:proof(?:[ _-]*(?:hash|sha256))?|sha256)\b[\s:="'：]*(?:sha256:)?([a-f0-9]{4,128})\b/i.exec(row.detail);
+      if (match) proof = match[1];
     }
   }
 
-  return { submit, restore };
+  if (command) article.appendChild(element('div', 'ec-user', command));
+  const card = element('div', 'ec-card');
+  card.style.borderRadius = '16px';
+  article.appendChild(card);
+  const head = element('div', 'ec-head');
+  head.appendChild(element('strong', null, '协议验证'));
+  const status = element('span', 'ec-status', label);
+  status.setAttribute('data-stage', last.stage);
+  head.appendChild(status);
+  card.appendChild(head);
+  card.appendChild(element('p', 'ec-summary', writebackError ? '回写异常，需人工核对' : action));
+
+  const meta = ['执行方：Axon'];
+  if (last.stage === 'accepted' || last.stage === 'returned') {
+    meta.push('Lydi 独立判定：' + label);
+  }
+  if (usage) meta.push('Token：' + usage);
+  const model = rows.find(r=>r.model)?.model;
+  if (model) meta.push(model);
+  if (elapsed != null) meta.push('耗时：' + (elapsed / 1000).toFixed(1) + ' s');
+  card.appendChild(element('div', 'ec-meta', meta.join(' · ')));
+
+  const details = element('details');
+  details.appendChild(element('summary', null, '查看过程与凭证'));
+  const sequence = rows.map(row => {
+    const stage = stages.get(row.stage);
+    return stage ? stage[0] : '状态未知';
+  });
+  details.appendChild(element('div', null, sequence.join(' → ')));
+  const jobs = new Set(rows.map(row => row.job).filter(job => job != null && String(job).trim()));
+  if (jobs.size) details.appendChild(element('div', null, '作业 ID：' + Array.from(jobs).join('、')));
+  details.appendChild(element('div', null, '任务 ID：' + rows[0].id));
+  if (proof) details.appendChild(element('div', null, '凭证哈希：' + proof));
+  card.appendChild(details);
+  return article;
 };
+
+(() => {
+  const seen = new Map(), pending = new Map();
+  const stages = new Set(['accepted', 'manual', 'returned']);
+  const active = () => window.SomaUI.state.activeSessionId;
+  const button = document.createElement('button');
+  button.id = 'ec-notice';
+  button.type = 'button';
+  function render() {
+    pending.delete(active());
+    if (!pending.size) return button.remove();
+    const [session, row] = Array.from(pending).pop();
+    button.textContent = `${pending.size} 个会话待查看`;
+    button.onclick = async () => {
+      await window.SomaUI.selectSession(session);
+      render();
+      setTimeout(() => {
+        if (active() === session) document.getElementById('ec-' + row.id)?.scrollIntoView();
+      }, 150);
+    };
+    const anchor = document.getElementById('btn-quick-new-chat');
+    if (anchor && anchor.previousSibling !== button) anchor.before(button);
+  }
+  window.somaTaskNotify = (session, rows) => {
+    let latest;
+    for (const row of rows) {
+      if (Number(row.seq) > (seen.get(session) ?? -Infinity)) {
+        seen.set(session, Number(row.seq));
+        latest = row;
+      }
+    }
+    if (latest) {
+      pending.delete(session);
+      if (session !== active() && stages.has(latest.stage)) pending.set(session, latest);
+    }
+    render();
+  };
+})();

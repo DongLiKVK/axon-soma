@@ -1,134 +1,179 @@
-(function bind() {
+(() => {
   'use strict';
 
-  if (!window.SomaUI?.state) {
-    window.setTimeout(bind, 50);
-    return;
-  }
+  function start() {
+    const UI = window.SomaUI;
+    const stream = document.getElementById('event-stream');
+    if (!UI?.state || !stream) return setTimeout(start, 50);
 
-  const chat = window.makeEngineeringChat({
-    send: (session, { action, id }) => window.SomaAPI.engineering({ session, action, id }),
-    events: session => window.SomaAPI.engineering({ session, action: 'history', id: '' })
-  });
-  const byId = id => document.getElementById(id);
-  const active = () => window.SomaUI.state.activeSessionId;
-  const pending = new Map();
-  const timeline = document.createElement('pre');
-  timeline.id = 'engineering-timeline';
-  timeline.hidden = true;
-  const preview = document.createElement('pre');
-  for (const element of [timeline, preview]) {
-    element.style.maxHeight = '110px';
-    element.style.overflowY = 'auto';
-  }
-  let restoring = false;
-  let restoreQueue = Promise.resolve();
-  const message = error => error?.message || String(error || '工程请求失败');
-  let view;
+    const timeline = document.createElement('section');
+    timeline.id = 'engineering-timeline';
+    timeline.className = 'studio-only';
+    timeline.hidden = true;
+    stream.parentNode.insertBefore(timeline, stream.nextSibling);
 
-  function render(v) {
-    if (view !== v || active() !== v.session) return;
-    const form = byId('studio-composer-form');
-    if (form && form.previousSibling !== timeline) form.parentNode.insertBefore(timeline, form);
-    if (!timeline.parentNode) document.body.appendChild(timeline);
-    const output = restoring ? preview : timeline;
-    if (restoring) {
-      timeline.hidden = true;
-      timeline.parentNode.insertBefore(preview, timeline);
-    } else if (preview.parentNode) {
-      preview.parentNode.removeChild(preview);
+    const validId = value => typeof value === 'string' && value.trim().length > 0;
+    const requests = new Map();
+    const submissions = new Map();
+    let active, generation = 0, signature = '', cursor = 0, backgroundBusy = false;
+
+    function render(rows) {
+      const groups = new Map();
+      for (const row of rows) {
+        if (!groups.has(row.id)) groups.set(row.id, []);
+        groups.get(row.id).push(row);
+      }
+      for (const group of groups.values()) group.sort((a, b) => a.seq - b.seq);
+      const next = JSON.stringify([...groups]);
+      if (signature === next) return;
+
+      const expanded = new Map();
+      for (const card of timeline.children) {
+        expanded.set(card.dataset.taskId, Array.from(card.querySelectorAll('details'), d => d.open));
+      }
+      const cards = [];
+      for (const [id, group] of groups) {
+        const card = window.somaTaskCard(group);
+        card.dataset.taskId = id;
+        const previous = expanded.get(id);
+        if (previous) card.querySelectorAll('details').forEach((detail, i) => {
+          if (i < previous.length) detail.open = previous[i];
+        });
+        cards.push(card);
+      }
+      const scroll = [];
+      for (let node = timeline; node; node = node.parentElement) {
+        scroll.push([node, node.scrollTop, node.scrollLeft]);
+      }
+      timeline.replaceChildren(...cards);
+      timeline.hidden = !cards.length;
+      for (const [node, top, left] of scroll) {
+        node.scrollTop = top;
+        node.scrollLeft = left;
+      }
+      signature = next;
     }
-    output.textContent = [v.history, v.loadError, v.error].filter(Boolean).join('\n');
-    output.hidden = !output.textContent.trim();
-  }
 
-  function restore(v, force = false) {
-    if (!v.session || (v.loading && !force)) return;
-    v.loading = true;
-    const revision = ++v.revision;
-    const current = () => view === v && active() === v.session && revision === v.revision;
-    // Serialize writers to the shared DOM target and show only committed text.
-    restoreQueue = restoreQueue.then(async () => {
+    async function history(session, force = false) {
+      if (!validId(session) || (!force && requests.has(session))) return;
+      const token = {};
+      const view = generation;
+      requests.set(session, token);
       try {
-        if (!current()) return;
-        restoring = true;
-        render(v);
-        timeline.textContent = '';
-        await chat.restore(v.session);
-        if (!current()) return;
-        // Read rendered div boundaries synchronously before the next paint.
-        timeline.hidden = false;
-        v.history = timeline.innerText;
-        v.loadError = '';
+        const result = await window.SomaAPI.engineering({session, action: 'history', id: ''});
+        if (requests.get(session) !== token) return;
+        const data = Array.isArray(result) ? result : result?.rows;
+        if (result?.ok === false || !Array.isArray(data)) throw new Error('工程历史格式错误');
+        const rows = data.filter(row => row?.session === session && validId(row.id) &&
+          Number.isSafeInteger(row.seq) && row.seq >= 0);
+        window.somaTaskNotify(session, rows);
+        if (rows.length) {
+          const state = UI.state;
+          if (!(state.engineeringSessions instanceof Set)) {
+            state.engineeringSessions = new Set(state.engineeringSessions || []);
+          }
+          if (!state.engineeringSessions.has(session)) {
+            state.engineeringSessions.add(session);
+            UI.renderSessions();
+          }
+        }
+        if (view === generation && session === active && session === UI.state.activeSessionId) {
+          render(rows);
+        }
       } catch (error) {
-        if (current()) v.loadError = message(error);
+        console.error('读取工程历史失败', error);
       } finally {
-        if (revision === v.revision) v.loading = false;
-        timeline.hidden = true;
-        timeline.textContent = '';
-        restoring = false;
-        render(sync());
+        if (requests.get(session) === token) requests.delete(session);
       }
-    });
+    }
+
+    function syncSession() {
+      const session = UI.state.activeSessionId;
+      if (session === active) return false;
+      active = session;
+      generation++;
+      timeline.hidden = true;
+      timeline.replaceChildren();
+      signature = '';
+      history(session, true);
+      return true;
+    }
+
+    function watch() {
+      syncSession();
+      if (window.requestAnimationFrame) window.requestAnimationFrame(watch);
+      else setTimeout(watch, 50);
+    }
+    watch();
+    setInterval(async () => {
+      if (!syncSession()) history(active);
+      if (backgroundBusy) return;
+      const sessions = [...new Set((UI.state.sessions || []).map(s => s?.session_id)
+        .filter(id => validId(id) && id !== active))];
+      if (!sessions.length) return;
+      cursor %= sessions.length;
+      backgroundBusy = true;
+      try {
+        await history(sessions[cursor++]);
+      } finally {
+        backgroundBusy = false;
+      }
+    }, 3000);
+
+    const commands = new Set(['请让 Axon 验证协议并交给 Lydi 验收', '/工程 验证协议', '/工程 检查协议']);
+    const attached = () => [UI.state.stagedAttachments, UI.state.stagedTextAttachments]
+      .some(items => items && (items.length || items.size));
+
+    document.addEventListener('submit', async event => {
+      if (event.target.id !== 'studio-composer-form') return;
+      const input = document.getElementById('studio-input');
+      if (input?.tagName !== 'TEXTAREA') return;
+      const draft = input.value;
+      const text = draft.trim();
+      if (!commands.has(text)) return;
+      if (attached()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        UI.showToast('请先移除附件，再提交工程检查');
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      syncSession();
+      const session = UI.state.activeSessionId;
+      if (!validId(session)) {
+        UI.showToast('请先选择会话');
+        return;
+      }
+      const key = JSON.stringify([session, text]);
+      if (submissions.has(key)) return;
+      const view = generation;
+      let edited = false;
+      const markEdited = () => { edited = true; };
+      input.addEventListener('input', markEdited);
+      submissions.set(key, true);
+      UI.state.engineeringSessions ??= new Set();
+      UI.state.engineeringSessions.add(session);
+      UI.renderSessions();
+      try {
+        const result = await window.SomaAPI.engineering({
+          session, action: 'contract-check', id: crypto.randomUUID(), command: text
+        });
+        if (result === false || result?.ok === false || result?.error) throw new Error('工程请求未成功');
+        if (!edited && view === generation && session === UI.state.activeSessionId &&
+            input === document.getElementById('studio-input') && input.value === draft && !attached()) {
+          input.value = '';
+          input.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+        history(session, true);
+      } catch (error) {
+        UI.showToast('提交工程检查失败，请重试');
+      } finally {
+        input.removeEventListener('input', markEdited);
+        submissions.delete(key);
+      }
+    }, true);
   }
 
-  function sync(refresh = false) {
-    const session = active();
-    if (!view || session !== view.session) {
-      view = { session, revision: 0 };
-      render(view);
-      refresh = true;
-    }
-    if (refresh) restore(view);
-    return view;
-  }
-
-  document.addEventListener('submit', async event => {
-    if (event.target?.id !== 'studio-composer-form') return;
-    const input = byId('studio-input');
-    const draft = input?.value;
-    const text = draft?.trim();
-    if (text !== '/工程 验证协议' && text !== '/工程 检查协议' && text.trim() !== '请让 Axon 验证协议并交给 Lydi 验收') return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-
-    const v = sync();
-    const { session } = v;
-    const { stagedAttachments, stagedTextAttachments } = window.SomaUI.state;
-    const attached = [stagedAttachments, stagedTextAttachments].some(items => items?.length || items?.size);
-    if (!session || attached) {
-      v.error = session ? '工程命令不支持附件' : '请先选择会话';
-      render(v);
-      return;
-    }
-    if (pending.has(session)) return;
-    try {
-      const id = window.crypto.randomUUID();
-      {
-        const ui = window.SomaUI ??= {};
-        const state = ui.state ??= {};
-        if (!(state.engineeringSessions instanceof Set)) state.engineeringSessions = new Set();
-        state.engineeringSessions.add(session);
-      }
-      pending.set(session, id);
-      v.error = '';
-      render(v);
-      await chat.submit(session, text, id);
-      if (view !== v || active() !== session) return;
-      if (byId('studio-input') === input && input.value === draft) {
-        input.value = '';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
-      restore(v, true);
-    } catch (error) {
-      v.error = message(error);
-      render(v);
-    } finally {
-      pending.delete(session);
-    }
-  }, true);
-
-  sync();
-  window.setInterval(sync, 200);
-  window.setInterval(() => sync(true), 3000);
+  start();
 })();

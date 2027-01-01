@@ -1,6 +1,7 @@
 mod engineering;
 mod gateway_routes;
 mod lifecycle;
+mod metadata;
 mod native_desktop;
 mod proxy;
 mod route_handlers;
