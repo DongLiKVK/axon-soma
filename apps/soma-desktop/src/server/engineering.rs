@@ -1,0 +1,213 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use http::StatusCode;
+use http_body_util::{BodyExt, Limited};
+use serde_json::{Value, json};
+
+use super::route_handlers::json_response;
+
+const REQUEST_LIMIT: usize = 2048;
+const HISTORY_LIMIT: u64 = 1024 * 1024;
+const SESSION_LIMIT: usize = 100;
+const ID_LIMIT: usize = 64;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    session: String,
+    action: String,
+    id: String,
+}
+
+fn identifier(value: &str, limit: usize) -> bool {
+    (1..=limit).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn canonical_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+fn parse_request(bytes: &[u8]) -> Option<Submission> {
+    // Derived struct deserializers can also accept positional arrays.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    let input: Submission = serde_json::from_slice(bytes).ok()?;
+    if !identifier(&input.session, SESSION_LIMIT) {
+        return None;
+    }
+    match input.action.as_str() {
+        "contract-check" if identifier(&input.id, ID_LIMIT) && canonical_uuid(&input.id) => {
+            Some(input)
+        }
+        "history" if input.id.is_empty() => Some(input),
+        _ => None,
+    }
+}
+
+// The configured tree must be controlled by trusted local processes. Reject
+// symlinks at the directory and file boundaries used by the bridge.
+fn check_directory(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::from(io::ErrorKind::InvalidData))
+    }
+}
+
+fn publish(root: &Path, input: &Submission, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let inbox = root.join("inbox");
+    match fs::create_dir(&inbox) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    check_directory(&inbox)?;
+    let destination = inbox.join(format!("s-{}--{}.json", input.session, input.id));
+    for _ in 0..16 {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = inbox.join(format!(".engineering-{}-{serial}.tmp", std::process::id()));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        // Linking the finished inode, unlike renaming, never replaces a job.
+        let result = written.and_then(|()| fs::hard_link(&temp, &destination));
+        let _ = fs::remove_file(&temp);
+        return result;
+    }
+    Err(io::Error::other("no available staging file"))
+}
+
+fn history(root: &Path, session: &str) -> io::Result<Value> {
+    let events = root.join("events");
+    match check_directory(&events) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
+        result => result?,
+    }
+    let path = events.join(format!("s-{session}.json"));
+    let metadata = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
+        result => result?,
+    };
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if !metadata.is_file() || metadata.len() > HISTORY_LIMIT {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(HISTORY_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > HISTORY_LIMIT {
+        return Err(invalid());
+    }
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let rows = data.as_array().ok_or_else(invalid)?;
+    if rows
+        .iter()
+        .any(|row| row.get("session").and_then(Value::as_str) != Some(session))
+    {
+        return Err(invalid());
+    }
+    Ok(data)
+}
+
+fn error(status: StatusCode, message: &str) -> http::Response<super::DesktopBody> {
+    json_response(status, &json!({"error": message}))
+}
+
+pub(super) async fn handle(
+    req: http::Request<hyper::body::Incoming>,
+) -> http::Response<super::DesktopBody> {
+    if req.method() != http::Method::POST {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "POST required");
+    }
+    let Some(config) = option_env!("SYNOE_DAILY_ROOT") else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "bridge disabled");
+    };
+    let root = Path::new(config);
+    if !root.is_absolute() || check_directory(root).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "bridge unavailable");
+    }
+    let bytes = match Limited::new(req.into_body(), REQUEST_LIMIT).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+        }
+        Err(_) => return error(StatusCode::BAD_REQUEST, "unreadable request"),
+    };
+    let Some(input) = parse_request(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid request");
+    };
+    if input.action == "history" {
+        return match history(root, &input.session) {
+            Ok(rows) => json_response(StatusCode::OK, &rows),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable"),
+        };
+    }
+    match publish(root, &input, &bytes) {
+        Ok(()) => json_response(StatusCode::OK, &json!({"ok": true})),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            error(StatusCode::CONFLICT, "request already exists")
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "submission failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_boundaries() {
+        for limit in [SESSION_LIMIT, ID_LIMIT] {
+            assert!(!identifier("", limit));
+            assert!(identifier("x", limit));
+            assert!(identifier(&"a".repeat(limit), limit));
+            assert!(!identifier(&"a".repeat(limit + 1), limit));
+            assert!(identifier("Az09_-", limit));
+        }
+    }
+
+    #[test]
+    fn invalid_identifier_characters() {
+        for bad in [".", "../x", "x/y", "x\\y", "x:y", "a b", "a\n", "\0", "é"] {
+            assert!(!identifier(bad, SESSION_LIMIT));
+            assert!(!identifier(bad, ID_LIMIT));
+        }
+    }
+
+    #[test]
+    fn uuid_requires_exact_lowercase_groups() {
+        let valid = "01234567-89ab-cdef-0123-456789abcdef";
+        assert!(canonical_uuid(valid));
+        assert!(!canonical_uuid(&valid.to_uppercase()));
+        assert!(!canonical_uuid(&valid[..35]));
+        assert!(!canonical_uuid(&format!("{valid}0")));
+        assert!(!canonical_uuid(&valid.replace('a', "g")));
+        assert!(!canonical_uuid(&valid.replace('-', "_")));
+        assert!(!canonical_uuid("0123456-789ab-cdef-0123-456789abcdef"));
+    }
+
+    #[test]
+    fn strict_request_shape_and_actions() {
+        assert!(parse_request(br#"{"session":"a","action":"history","id":""}"#).is_some());
+        assert!(parse_request(br#"["a","history",""]"#).is_none());
+        assert!(parse_request(br#"{"session":"a","action":"history","id":"","x":0}"#).is_none());
+        assert!(parse_request(br#"{"session":"a","action":"history","id":"x"}"#).is_none());
+        assert!(parse_request(br#"{"session":"a","action":"contract-check","id":"x"}"#).is_none());
+    }
+}

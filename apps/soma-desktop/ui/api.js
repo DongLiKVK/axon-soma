@@ -116,6 +116,7 @@
   }
 
   window.SomaAPI = {
+    engineering: (payload)=>requestJson("POST","/desktop/engineering",payload),
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),

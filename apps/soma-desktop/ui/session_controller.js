@@ -79,6 +79,16 @@
       return;
     }
     try {
+      try {
+        if (window.SomaUI?.state?.engineeringSessions?.has(sessionId)) return;
+        if (typeof UI.API?.engineering !== 'function') return;
+        const history = await UI.API.engineering({session:sessionId, action:'history', id:''});
+        if (!Array.isArray(history) || history.length !== 0) return;
+        if (state.switchingSession || state.activeSessionId === sessionId || hasSavedDraft(sessionId)) return;
+        if (window.SomaUI?.state?.engineeringSessions?.has(sessionId)) return;
+      } catch {
+        return;
+      }
       await UI.API.deleteSession(sessionId);
       state.sessions = state.sessions.filter((s) => s && s.session_id !== sessionId);
       if (state.sessionMeta && typeof state.sessionMeta.delete === "function") {

@@ -1,3 +1,4 @@
+mod engineering;
 mod gateway_routes;
 mod lifecycle;
 mod native_desktop;
@@ -330,6 +331,7 @@ async fn route_desktop_request(
     }
 
     match (&method, path.as_str()) {
+        (&Method::POST, "/desktop/engineering") => engineering::handle(req).await,
         (&Method::GET, "/desktop/meta") => {
             let state_bg = Arc::clone(&state);
             match tokio::task::spawn_blocking(move || state_bg.meta()).await {

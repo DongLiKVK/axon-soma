@@ -51,7 +51,9 @@ const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
 const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
 const WORKSPACE_SWITCHER_JS: &str = include_str!("../ui/workspace_switcher.js");
 const SESSION_CONTROLLER_JS: &str = include_str!("../ui/session_controller.js");
+const INTENT_JS: &str = include_str!("../ui/intent.js");
 const APP_JS: &str = include_str!("../ui/app.js");
+const BIND_JS: &str = include_str!("../ui/bind.js");
 const FAVICON_SVG: &str = include_str!("../ui/favicon.svg");
 const TITLEBAR_BLANK_SVG: &str =
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16"/>"#;
@@ -166,7 +168,9 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/extension_slots.js",
     "/workspace_switcher.js",
     "/session_controller.js",
+    "/intent.js",
     "/app.js",
+    "/bind.js",
 ];
 
 /// Resolves an embedded static UI asset by request path.
@@ -248,6 +252,12 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             GATEWAY_DRAWER_JS.as_bytes(),
         )),
+        _ => asset_tail(path),
+    }
+}
+
+fn asset_tail(path: &str) -> Option<(&'static str, &'static [u8])> {
+    match path {
         "/events.js" => Some((
             "application/javascript; charset=utf-8",
             EVENTS_JS.as_bytes(),
@@ -308,7 +318,12 @@ pub fn lookup_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/javascript; charset=utf-8",
             SESSION_CONTROLLER_JS.as_bytes(),
         )),
+        "/intent.js" => Some((
+            "application/javascript; charset=utf-8",
+            INTENT_JS.as_bytes(),
+        )),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
+        "/bind.js" => Some(("application/javascript; charset=utf-8", BIND_JS.as_bytes())),
         "/favicon.svg" => Some(("image/svg+xml", FAVICON_SVG.as_bytes())),
         "/titlebar-blank.svg" => Some(("image/svg+xml", TITLEBAR_BLANK_SVG.as_bytes())),
         "/fonts/ibm-plex-sans-latin.woff2" => Some(("font/woff2", FONT_IBM_PLEX_SANS)),
