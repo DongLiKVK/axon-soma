@@ -60,8 +60,8 @@ impl SessionBridge {
             return Ok(false);
         }
 
+        self.clear_permission(session_id)?;
         sessions.remove(session_id);
-        drop(sessions);
 
         for file in [&session_path, &trace_path, &spine_path] {
             if file.exists() {

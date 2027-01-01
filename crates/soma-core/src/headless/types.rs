@@ -62,7 +62,7 @@ pub struct HeadlessRunArgs {
     #[arg(long)]
     pub session: Option<String>,
 
-    /// Permission mode (`plan_only`, `safe_auto`, `auto_edit`, `ask_all`).
+    /// Permission mode (`plan_only`, `safe_auto`, `auto_edit`, `full_auto`, `ask_all`).
     #[arg(long)]
     pub permission_mode: Option<String>,
 

@@ -10,6 +10,7 @@ mod memory_evolve;
 mod session_cleanup;
 mod session_meta;
 mod session_ops;
+mod session_permissions;
 mod swarm_engine;
 mod tool_routing;
 mod tools;
@@ -114,6 +115,7 @@ pub(super) struct ActiveSession {
     pub(super) cut_usage: CutUsageTracker,
     pub(super) view_mode: ViewMode,
     pub(super) permission_mode: PermissionMode,
+    saved_permission: Option<session_permissions::SavedPermission>,
     pub(super) model_tier: axon_gateway::ModelTier,
     pub(super) attached_clients: BTreeMap<String, AttachedClient>,
     pub(super) pending_approvals: BTreeMap<String, PendingToolApproval>,
@@ -159,6 +161,7 @@ impl ActiveSession {
             mode: snap.mode,
             view_mode: self.view_mode,
             permission_mode: self.permission_mode,
+            permission_customized: self.saved_permission.as_ref().is_some_and(|p| p.customized),
             model_tier: self.model_tier,
             last_seq: snap.last_seq,
             turn_count: self.turn_count(),
@@ -258,6 +261,7 @@ impl ActiveSession {
 pub struct SessionBridge {
     pub(super) config: BridgeConfig,
     pub(super) sessions_dir: PathBuf,
+    permission_dir: Option<PathBuf>,
     pub(super) traces_dir: PathBuf,
     pub(super) sessions: RwLock<BTreeMap<String, ActiveSession>>,
     pub(super) memory: RwLock<JsonlMemoryStore>,
@@ -562,6 +566,7 @@ impl SessionBridge {
         orchestrator.live_cut_policy.trigger_total_tokens = u64::MAX;
         let bridge = Self {
             config,
+            permission_dir: session_permissions::storage_dir(&sessions_dir),
             sessions_dir,
             traces_dir,
             sessions: RwLock::new(BTreeMap::new()),
@@ -801,6 +806,7 @@ impl SessionBridge {
                 managed.clone(),
             );
         }
+        self.refresh_scoped_permissions(&mut self.sessions.write(), false);
         if let Some(rounds) = config.max_auto_tool_rounds {
             self.set_max_auto_tool_rounds(rounds);
         }

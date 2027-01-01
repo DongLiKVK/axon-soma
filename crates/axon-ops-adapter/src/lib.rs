@@ -257,40 +257,8 @@ impl<T> OpsProvider for T where
 {
 }
 
-/// Session policy for approving mutating tool calls.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionMode {
-    PlanOnly,
-    #[default]
-    SafeAuto,
-    AutoEdit,
-    AskAll,
-}
-
-impl PermissionMode {
-    /// Accepts canonical names and short aliases.
-    #[must_use]
-    pub fn parse_str(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "plan_only" | "plan" => Some(Self::PlanOnly),
-            "safe_auto" | "safe" => Some(Self::SafeAuto),
-            "auto_edit" | "edit" => Some(Self::AutoEdit),
-            "ask_all" | "ask" => Some(Self::AskAll),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PlanOnly => "plan_only",
-            Self::SafeAuto => "safe_auto",
-            Self::AutoEdit => "auto_edit",
-            Self::AskAll => "ask_all",
-        }
-    }
-}
+mod permission_mode;
+pub use permission_mode::PermissionMode;
 
 /// Default command prefixes eligible for automatic approval in safe_auto mode.
 pub const DEFAULT_SAFE_COMMAND_PREFIXES: &[&str] = &[
@@ -965,14 +933,14 @@ impl RuleBasedExecutorPolicy {
         if mode == PermissionMode::AskAll {
             return prompt("ask_all mode requires user confirmation for mutating tools");
         }
-        if mode == PermissionMode::AutoEdit
+        if matches!(mode, PermissionMode::AutoEdit | PermissionMode::FullAuto)
             && matches!(
                 call.tool_name.as_str(),
                 "edit_file" | "write_file" | "multi_replace" | "remove_file"
             )
         {
             return ExecDecision::Allow {
-                reason: "file edit auto-approved under auto_edit mode".to_string(),
+                reason: format!("file edit auto-approved under {} mode", mode.as_str()),
             };
         }
         if !self.prompt_on_mutating {

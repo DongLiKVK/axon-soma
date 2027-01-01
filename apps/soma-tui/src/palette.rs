@@ -160,7 +160,7 @@ pub const fn builtin_slash_catalog() -> &'static [BuiltinSlashSpec] {
         },
         BuiltinSlashSpec {
             command: "/perm",
-            description: "Show or set <plan|safe|auto_edit|ask_all>",
+            description: "Show or set <plan|safe|auto_edit|full_auto|ask_all>",
             needs_arg: false,
         },
         BuiltinSlashSpec {

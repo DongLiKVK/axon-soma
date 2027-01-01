@@ -26,6 +26,16 @@ use crate::{
     SwitchViewModeRequest, WriteMemoryRequest,
 };
 
+// The optional mode is applied before publishing SessionCreated. Callers
+// without a desktop preference keep the normal SafeAuto default.
+#[derive(serde::Deserialize)]
+struct CreateSessionBody {
+    #[serde(flatten)]
+    request: CreateSessionRequest,
+    #[serde(default)]
+    initial_permission_mode: crate::PermissionMode,
+}
+
 /// Configuration for the loopback-only HTTP/1.1 + SSE bridge server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeServerConfig {
@@ -290,8 +300,10 @@ pub async fn route_bridge_request(
             Ok(list) => json_response(StatusCode::OK, &list),
             Err(err) => error_response(err),
         },
-        (Method::POST, ["v1", "sessions"]) => match read_json::<CreateSessionRequest>(req).await {
-            Ok(body) => match bridge.create_session(body) {
+        (Method::POST, ["v1", "sessions"]) => match read_json::<CreateSessionBody>(req).await {
+            Ok(body) => match bridge
+                .create_session_with_permission(body.request, body.initial_permission_mode)
+            {
                 Ok(summary) => json_response(StatusCode::CREATED, &summary),
                 Err(err) => error_response(err),
             },

@@ -56,6 +56,7 @@ const PANEL_SYSMETRICS_JS: &str = include_str!("../ui/panel_sysmetrics.js");
 const ONBOARDING_JS: &str = include_str!("../ui/onboarding.js");
 const EXTENSION_SLOTS_JS: &str = include_str!("../ui/extension_slots.js");
 const WORKSPACE_SWITCHER_JS: &str = include_str!("../ui/workspace_switcher.js");
+const SESSION_PERMISSIONS_JS: &str = include_str!("../ui/session_permissions.js");
 const SESSION_CONTROLLER_JS: &str = include_str!("../ui/session_controller.js");
 const SYNOE_BRAND_MOTION_JS: &str = include_str!("../ui/synoe_brand_motion.js");
 const INTENT_JS: &str = include_str!("../ui/intent.js");
@@ -176,6 +177,7 @@ pub const JS_ASSET_PATHS: &[&str] = &[
     "/onboarding.js",
     "/extension_slots.js",
     "/workspace_switcher.js",
+    "/session_permissions.js",
     "/session_controller.js",
     "/synoe_brand_motion.js",
     "/intent.js",
@@ -323,6 +325,10 @@ fn asset_tail(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/workspace_switcher.js" => Some((
             "application/javascript; charset=utf-8",
             WORKSPACE_SWITCHER_JS.as_bytes(),
+        )),
+        "/session_permissions.js" => Some((
+            "application/javascript; charset=utf-8",
+            SESSION_PERMISSIONS_JS.as_bytes(),
         )),
         "/session_controller.js" => Some((
             "application/javascript; charset=utf-8",

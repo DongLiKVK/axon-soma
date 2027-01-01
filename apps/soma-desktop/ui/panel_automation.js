@@ -24,7 +24,7 @@
     const map = {
       plan_only: "只读",
       safe_auto: "智能护栏",
-      auto_edit: "自动放行",
+      auto_edit: "自动编辑",
       ask_all: "每次确认",
       bypass: "免确认",
     };

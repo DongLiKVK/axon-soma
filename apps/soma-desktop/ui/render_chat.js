@@ -558,7 +558,8 @@
   const PERMISSION_LABELS_ZH = {
     plan_only: "只读",
     safe_auto: "智能护栏",
-    auto_edit: "自动放行",
+    auto_edit: "自动编辑",
+    full_auto: "沙箱全自动",
     ask_all: "每次确认",
   };
 
@@ -953,7 +954,7 @@
   function syncPermissionUi(mode) {
     const raw = String(mode || "safe_auto").trim();
     if (raw !== "plan_only") {
-      state.lastNonPlanPermissionMode = raw;
+      state.lastNonPlanPermissionMode = raw === "full_auto" ? "safe_auto" : raw;
     }
     const permZh = formatPermissionLabel(raw);
     const topPerm = $("topbar-permission-pill-label");
@@ -1375,7 +1376,6 @@
           const isPinned = pinnedSet.has(s.session_id);
           const isArchived = archivedSet.has(s.session_id);
           const meta = UI.getSessionMeta(s.session_id);
-          if (s.permission_mode) meta.permissionMode = s.permission_mode;
           const isRunning = Boolean(meta.running || (active && state.turnRunning));
           const pendingApprovals = active
             ? state.pendingApprovals.size
@@ -1544,9 +1544,7 @@
     installStudioLabelObservers();
     const s = detail.summary;
     const meta = UI.getSessionMeta(s.session_id);
-    if (s.permission_mode) meta.permissionMode = s.permission_mode;
-    const permText = String(s.permission_mode || meta.permissionMode || "safe_auto");
-    syncPermissionUi(permText);
+    UI.updateSessionPermission(s.session_id, s.permission_mode || meta.permissionMode || "safe_auto");
 
     $("pill-session-id").textContent = s.session_id;
     const stageSessionTitle = $("stage-session-title");

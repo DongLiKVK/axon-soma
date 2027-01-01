@@ -13,7 +13,7 @@
   const PERM_OPTIONS = [
     { id: "safe_auto", title: "智能护栏（推荐）", desc: "读取自动放行，修改文件与运行命令前先请你确认。" },
     { id: "plan_only", title: "只读规划", desc: "仅分析与制定方案，不修改文件或执行命令。" },
-    { id: "auto_edit", title: "自动编辑", desc: "文件修改自动执行，仅高风险命令需要确认。" },
+    { id: "auto_edit", title: "自动编辑", desc: "自动修改文件，复合命令仍需确认。" },
   ];
 
   const wizard = {

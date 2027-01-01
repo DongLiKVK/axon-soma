@@ -211,6 +211,9 @@ pub struct SessionSummary {
     pub view_mode: ViewMode,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    /// An explicit session selection protects even an empty chat from auto-cleanup.
+    #[serde(default)]
+    pub permission_customized: bool,
     #[serde(default = "default_model_tier")]
     pub model_tier: ModelTier,
     pub last_seq: u64,

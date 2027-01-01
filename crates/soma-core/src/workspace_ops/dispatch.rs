@@ -45,10 +45,35 @@ impl LocalWorkspaceOps {
         on_chunk: Option<&CommandChunkFn>,
         turn_deadline: Option<Instant>,
     ) -> Result<ToolExecutionOutput, SomaError> {
+        self.execute_bound_call(
+            call,
+            None,
+            inline_byte_budget,
+            cancel,
+            on_chunk,
+            turn_deadline,
+        )
+    }
+
+    /// Full-auto grants are scoped to the evaluated workspace, including after queueing.
+    pub(crate) fn execute_bound_call(
+        &self,
+        call: &ToolCallRequest,
+        auto_root: Option<&std::path::Path>,
+        inline_byte_budget: usize,
+        cancel: Option<&axon_gateway::CancelToken>,
+        on_chunk: Option<&CommandChunkFn>,
+        turn_deadline: Option<Instant>,
+    ) -> Result<ToolExecutionOutput, SomaError> {
         reject_legacy_ops_api(&call.tool_name)
             .map_err(|err| SomaError::InvalidRequest(err.to_string()))?;
         let started = Instant::now();
         let root = self.workspace_root();
+        if auto_root.is_some_and(|expected| expected != root) {
+            return Err(SomaError::InvalidRequest(
+                "full_auto workspace changed before execution".into(),
+            ));
+        }
 
         let (ok, raw_output, unified_diff, error, sandbox_probe) = match call.tool_name.as_str() {
             "list_files" => match exec_list_files(&root, &call.arguments) {
@@ -96,8 +121,22 @@ impl LocalWorkspaceOps {
                 Err(err) => (false, String::new(), None, Some(err.to_string()), None),
             },
             "run_command" => {
-                let profile = self.sandbox_profile();
-                let fail_closed = self.sandbox_fail_closed();
+                use crate::sandbox::SandboxProfile;
+                let (profile, fail_closed) = if auto_root.is_some() {
+                    // Standard may fall back to an ordinary shell on daemon/ACL failure.
+                    // Never take that path for a command granted by full_auto.
+                    match self.sandbox_profile() {
+                        SandboxProfile::Off => {
+                            return Err(SomaError::InvalidRequest(
+                                "full_auto requires an enabled kernel sandbox".into(),
+                            ));
+                        }
+                        SandboxProfile::ContainerStrict => (SandboxProfile::ContainerStrict, true),
+                        _ => (SandboxProfile::WorkspaceStrict, true),
+                    }
+                } else {
+                    (self.sandbox_profile(), self.sandbox_fail_closed())
+                };
                 let managed = self.managed_sandbox_config();
                 match exec_run_command(
                     &root,

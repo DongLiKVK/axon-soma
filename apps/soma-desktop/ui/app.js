@@ -225,6 +225,7 @@
   }
 
   function bindEvents() {
+    UI.bindDefaultPermissionDrawer();
     initNativeWindowChrome();
     const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
     UI.syncThemeControls(UI.currentThemeChoice(), osDark);
@@ -2109,6 +2110,7 @@
     if (paletteTrigger) paletteTrigger.addEventListener("click", () => UI.openCommandPalette(""));
     UI.bindCommandPaletteEvents();
 
+    // Full auto requires explicit selection, never a shortcut cycle.
     const PERM_CYCLE = ["plan_only", "safe_auto", "auto_edit", "ask_all"];
 
     window.addEventListener("keydown", (e) => {
@@ -2178,7 +2180,7 @@
           (state.activeSessionId && UI.getSessionMeta(state.activeSessionId).permissionMode) ||
           "safe_auto";
         const idx = PERM_CYCLE.indexOf(cur);
-        const next = PERM_CYCLE[(idx + 1) % PERM_CYCLE.length];
+        const next = idx < 0 ? "safe_auto" : PERM_CYCLE[(idx + 1) % PERM_CYCLE.length];
         e.preventDefault();
         UI.switchPermissionModeRemote(next);
         return;
@@ -2293,10 +2295,16 @@
       }
       const isArchived = (s) =>
         Boolean(s && typeof UI.isSessionArchived === "function" && UI.isSessionArchived(s.session_id));
+      // An empty chat from another project may regain a higher mode when its root is restored.
+      const currentRoot = state.workspaceRoot || (await API.getTools().catch(() => null))?.workspace_root;
       const isReusableEmpty = (s) =>
         Boolean(
           s &&
           !isArchived(s) &&
+          !s.permission_customized &&
+          (!s.workspace_root || (currentRoot &&
+            UI.normalizeWsPathKey(s.workspace_root) === UI.normalizeWsPathKey(currentRoot))) &&
+          (s.permission_mode || "safe_auto") === (state.defaultPermissionMode || "safe_auto") &&
           Number(s.turn_count || 0) === 0 &&
           !UI.hasSavedDraft(s.session_id)
         );

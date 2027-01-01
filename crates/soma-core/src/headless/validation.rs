@@ -267,7 +267,7 @@ pub(super) fn validate_headless_inputs(
                     session_id,
                     raw.to_string(),
                     format!(
-                        "invalid --permission-mode '{raw}': expected one of plan_only, safe_auto, auto_edit, ask_all"
+                        "invalid --permission-mode '{raw}': expected one of plan_only, safe_auto, auto_edit, full_auto, ask_all"
                     ),
                 ));
             }

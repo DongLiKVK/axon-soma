@@ -65,7 +65,7 @@ pub struct SomaCli {
     #[arg(long)]
     pub check: bool,
 
-    /// Headless permission mode (`plan_only`, `safe_auto`, `auto_edit`, `ask_all`).
+    /// Headless permission mode (`plan_only`, `safe_auto`, `auto_edit`, `full_auto`, `ask_all`).
     #[arg(long)]
     pub permission_mode: Option<String>,
 

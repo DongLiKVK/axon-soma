@@ -1383,7 +1383,7 @@ fn ensure_session(
             Err(err) => return Err(err),
         }
         let mode = parse_safe_permission_mode(permission_mode_raw);
-        let _ = bridge.set_permission_mode(session_id, mode);
+        let _ = bridge.set_runtime_permission_mode(session_id, mode);
     }
     Ok(())
 }
@@ -1393,7 +1393,9 @@ fn parse_safe_permission_mode(raw: &str) -> PermissionMode {
     if lower.contains("bypass") {
         return PermissionMode::SafeAuto;
     }
-    PermissionMode::parse_str(&lower).unwrap_or(PermissionMode::SafeAuto)
+    PermissionMode::parse_str(&lower)
+        .filter(|mode| *mode != PermissionMode::FullAuto)
+        .unwrap_or(PermissionMode::SafeAuto)
 }
 
 fn make_turn_request(content: String, dry_run: bool, timestamp_ms: u64) -> SubmitTurnRequest {

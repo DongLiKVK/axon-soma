@@ -9,6 +9,7 @@
   async function refreshSessions() {
     const reqSeq = ++sessionListReqSeq;
     const prevIds = (UI.state.sessions || []).map((x) => x && x.session_id).filter(Boolean);
+    const revision = UI.permissionRevision();
     const list = await UI.API.listSessions();
     if (reqSeq !== sessionListReqSeq) return;
     const nextIds = new Set((list || []).map((x) => x && x.session_id).filter(Boolean));
@@ -16,6 +17,7 @@
     for (const oldId of prevIds) {
       if (!nextIds.has(oldId) && oldId !== UI.state.activeSessionId) purgeSessionState(oldId);
     }
+    UI.reconcilePermissions(list, revision);
     UI.renderSessions();
   }
 
@@ -25,8 +27,10 @@
     if (!targetSession) return;
     const mySeq = state.selectionSeq;
     try {
+      const revision = UI.permissionRevision();
       const detail = await UI.API.resumeSession(targetSession);
       if (mySeq !== state.selectionSeq || state.activeSessionId !== targetSession) return;
+      UI.preserveNewerPermission(detail.summary, revision);
       state.activeDetail = detail;
       UI.renderHeaderAndRibbon(detail);
     } catch (err) {
@@ -51,7 +55,7 @@
   }
 
   function isEmptyQuickSessionSummary(summary) {
-    if (!summary || !summary.session_id) return false;
+    if (!summary || !summary.session_id || summary.permission_customized) return false;
     const id = String(summary.session_id);
     if (id === "default" || !id.startsWith("chat-")) return false;
     if (Number(summary.turn_count || 0) > 0) return false;
@@ -171,6 +175,7 @@
       if (typeof UI.renderSessions === "function") UI.renderSessions();
     }
 
+    const revision = UI.permissionRevision();
     let detail = null;
     try {
       detail = await API.attachClient(sessionId, {
@@ -218,6 +223,7 @@
     const savedTargetAnchor = state.chatReadingAnchors instanceof Map ? state.chatReadingAnchors.get(sessionId) : null;
     state.streamAutoScroll = savedTargetAnchor ? Boolean(savedTargetAnchor.atBottom) : true;
     state.streamHasUnread = false;
+    UI.preserveNewerPermission(detail.summary, revision);
     state.activeDetail = detail;
 
     if (prevSessionId !== sessionId) {
@@ -456,6 +462,7 @@
     if (
       cur &&
       isEmptyQuickSessionSummary(cur) &&
+      (cur.permission_mode || "safe_auto") === (state.defaultPermissionMode || "safe_auto") &&
       (!state.activeDetail ||
         !state.activeDetail.summary ||
         state.activeDetail.summary.session_id !== cur.session_id ||

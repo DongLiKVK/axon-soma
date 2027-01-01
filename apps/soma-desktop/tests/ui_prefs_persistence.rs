@@ -109,11 +109,13 @@ async fn ui_prefs_persist_across_port_restart() {
     assert_eq!(get_status, StatusCode::OK);
     assert_eq!(empty_body["ok"], true);
     assert!(empty_body["color_scheme"].is_null());
+    assert_eq!(empty_body["default_permission_mode"], "safe_auto");
     assert_eq!(empty_body["terminal_history"], json!([]));
     assert_eq!(empty_body["extension_settings"], json!({}));
 
     let patch = json!({
         "color_scheme": "dark",
+        "default_permission_mode": "full_auto",
         "terminal_history": ["cargo check", "git status"],
         "extension_settings": {
             "soma.sample-ext": {
@@ -172,6 +174,7 @@ async fn ui_prefs_persist_across_port_restart() {
     assert_eq!(clear_status, StatusCode::OK);
     assert_eq!(clear_body["ok"], true);
     assert!(clear_body["color_scheme"].is_null());
+    assert_eq!(clear_body["default_permission_mode"], "full_auto");
     assert_eq!(
         clear_body["terminal_history"],
         json!(["cargo check", "git status"])
@@ -204,6 +207,10 @@ async fn ui_prefs_rejects_invalid_and_oversized_payloads() {
     }
 
     let invalid_cases = vec![
+        (
+            "unknown default permission",
+            json!({"default_permission_mode":"unknown"}),
+        ),
         ("invalid color_scheme", json!({ "color_scheme": "sepia" })),
         (
             "history > 40",

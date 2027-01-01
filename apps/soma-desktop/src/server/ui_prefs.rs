@@ -36,8 +36,22 @@ const FORBIDDEN_XSS_PATTERNS: &[&str] = &[
 
 static PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+// Desktop preferences also work when built without the embedded bridge.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DefaultPermissionMode {
+    PlanOnly,
+    #[default]
+    SafeAuto,
+    AutoEdit,
+    AskAll,
+    FullAuto,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct UiPrefs {
+    #[serde(default)]
+    default_permission_mode: DefaultPermissionMode,
     #[serde(default)]
     pub(super) color_scheme: Option<String>,
     #[serde(default)]
@@ -48,6 +62,7 @@ pub(super) struct UiPrefs {
 
 #[derive(Debug, Serialize)]
 struct UiPrefsResponse {
+    default_permission_mode: DefaultPermissionMode,
     ok: bool,
     color_scheme: Option<String>,
     terminal_history: Vec<String>,
@@ -58,6 +73,7 @@ impl From<UiPrefs> for UiPrefsResponse {
     fn from(prefs: UiPrefs) -> Self {
         Self {
             ok: true,
+            default_permission_mode: prefs.default_permission_mode,
             color_scheme: prefs.color_scheme,
             terminal_history: prefs.terminal_history,
             extension_settings: prefs.extension_settings,
@@ -67,6 +83,7 @@ impl From<UiPrefs> for UiPrefsResponse {
 
 #[derive(Debug, Deserialize)]
 struct UiPrefsPatch {
+    default_permission_mode: Option<DefaultPermissionMode>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     color_scheme: Option<Option<String>>,
     #[serde(default)]
@@ -248,6 +265,9 @@ fn merge_extension_settings(
 }
 
 fn apply_patch(prefs: &mut UiPrefs, patch: UiPrefsPatch) -> Result<(), DesktopError> {
+    if let Some(mode) = patch.default_permission_mode {
+        prefs.default_permission_mode = mode;
+    }
     if let Some(color_scheme) = patch.color_scheme {
         validate_color_scheme(color_scheme.as_deref())?;
         prefs.color_scheme = color_scheme;

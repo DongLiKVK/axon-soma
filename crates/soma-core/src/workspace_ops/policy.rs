@@ -201,9 +201,11 @@ impl LocalWorkspaceOps {
             };
         }
 
-        if mode == Some(PermissionMode::AutoEdit) && call.access_mode == ToolAccessMode::Mutating {
+        if let Some(m @ (PermissionMode::AutoEdit | PermissionMode::FullAuto)) = mode
+            && call.access_mode == ToolAccessMode::Mutating
+        {
             return ExecDecision::Allow {
-                reason: "file edit auto-approved under auto_edit mode".to_string(),
+                reason: format!("file edit auto-approved under {} mode", m.as_str()),
             };
         }
 

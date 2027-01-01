@@ -390,6 +390,55 @@ async fn s14_harness_v3_parity_pure_dom_and_embedded_routes() {
 }
 
 #[tokio::test]
+async fn desktop_permission_is_applied_at_creation_only() {
+    let tmp = TempDir::new().expect("tempdir");
+    let handle = start_desktop_server(
+        DesktopBackend::Embedded(open_temp_bridge(&tmp)),
+        Arc::new(DryRunTuiSpawner),
+        DesktopServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            engine_url: None,
+            data_dir: tmp.path().to_path_buf(),
+        },
+    )
+    .await
+    .expect("start embedded desktop");
+    let addr = handle.addr();
+    for mode in [
+        "safe_auto",
+        "full_auto",
+        "plan_only",
+        "ask_all",
+        "auto_edit",
+        "invalid",
+    ] {
+        let body = serde_json::json!({
+            "session_id": format!("new-{mode}"), "model_id": "local", "provider_id": "local",
+            "timestamp_ms": 1, "initial_permission_mode": mode
+        });
+        let (status, _, bytes) = send_http(addr, Method::POST, "/v1/sessions", Some(body)).await;
+        if mode == "invalid" {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            continue;
+        }
+        assert_eq!(status, StatusCode::CREATED);
+        let summary: serde_json::Value = serde_json::from_slice(&bytes).expect("session");
+        assert_eq!(summary["permission_mode"], mode);
+    }
+    let (_, _, bytes) = send_http(addr, Method::GET, "/v1/sessions", None).await;
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).expect("sessions");
+    assert_eq!(rows.len(), 5);
+    for row in rows {
+        assert_eq!(
+            row["session_id"],
+            format!("new-{}", row["permission_mode"].as_str().unwrap())
+        );
+    }
+    handle.shutdown();
+}
+
+#[tokio::test]
 async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
     let tmp = TempDir::new().expect("tempdir");
     // Initialize a tiny git repo with one committed file and one local modification.
@@ -560,6 +609,26 @@ async fn w1b_review_workbench_timeline_palette_and_git_diff_route() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(String::from_utf8_lossy(&perm_bytes).contains("\"permission_mode\":\"auto_edit\""));
+
+    let (st, _, bytes) = send_http(
+        addr,
+        Method::POST,
+        "/v1/sessions/w1b-perm/permission-mode",
+        Some(serde_json::json!({ "permission_mode": "full_auto" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(summary["session_id"], "w1b-perm");
+    assert_eq!(summary["permission_mode"], "full_auto");
+    let (st, _, bytes) = send_http(addr, Method::GET, "/v1/sessions", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let sessions: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["session_id"] == "w1b-perm" && s["permission_mode"] == "full_auto")
+    );
 
     // 5. Verify Attached mode proxies GET /v1/workspace/diff -> upstream /v1/workspace/diff.
     let upstream = start_bridge_server(

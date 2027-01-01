@@ -896,7 +896,7 @@ where
     if let Some(raw_mode) = lookup_non_empty(env_lookup, "SOMA_PERMISSION_MODE") {
         let mode = PermissionMode::parse_str(&raw_mode).ok_or_else(|| {
             SomaError::InvalidRequest(format!(
-                "invalid SOMA_PERMISSION_MODE '{raw_mode}': expected one of plan_only, safe_auto, auto_edit, ask_all"
+                "invalid SOMA_PERMISSION_MODE '{raw_mode}': expected one of plan_only, safe_auto, auto_edit, full_auto, ask_all"
             ))
         })?;
         config.default_permission_mode = Some(mode);

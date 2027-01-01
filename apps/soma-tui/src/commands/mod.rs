@@ -234,7 +234,9 @@ pub(crate) async fn execute_perm_command(
             state.push_feed(
                 FeedKind::System,
                 "PERMISSION MODE",
-                format!("Current: {current} | Usage: /perm <plan|safe|auto_edit|ask_all>"),
+                format!(
+                    "Current: {current} | Usage: /perm <plan|safe|auto_edit|full_auto|ask_all>"
+                ),
             );
         }
         PermCommand::Set(mode) => match client.set_permission_mode(&session_id, mode).await {
@@ -255,7 +257,7 @@ pub(crate) async fn execute_perm_command(
                 FeedKind::Error,
                 "PERM ERROR",
                 format!(
-                    "Unknown permission mode '{raw}'. Usage: /perm <plan|safe|auto_edit|ask_all>"
+                    "Unknown permission mode '{raw}'. Usage: /perm <plan|safe|auto_edit|full_auto|ask_all>"
                 ),
             );
         }

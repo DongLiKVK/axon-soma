@@ -24,6 +24,8 @@ use crate::{
     WorkspaceCheckpointStore, WorkspaceConfigView, write_plan_markdown,
 };
 
+mod plan;
+
 impl SessionBridge {
     /// Returns the built-in and active MCP extension tool directory plus sandboxed workspace root.
     pub fn tools_overview(&self) -> Result<ToolsOverview, SomaError> {
@@ -63,7 +65,14 @@ impl SessionBridge {
 
     /// Updates the sandboxed workspace root directory.
     pub fn set_workspace_root(&self, path: PathBuf) -> Result<WorkspaceConfigView, SomaError> {
+        // Changing the shared workspace revokes session-scoped automatic execution.
+        let mut sessions = self.sessions.write();
+        let previous = self.ops.workspace_root();
         let canonical = self.ops.set_workspace_root(path)?;
+        if previous != canonical {
+            self.refresh_scoped_permissions(&mut sessions, true);
+        }
+        drop(sessions);
         self.lsp.set_workspace_root(canonical.clone());
         Ok(WorkspaceConfigView {
             workspace_root: canonical.display().to_string(),
@@ -187,7 +196,11 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         match self.prepare_tool_call(session_id, turn_index, call, false, timestamp_ms)? {
             PreparedToolCall::Pending(resp) => Ok(*resp),
-            PreparedToolCall::Execute { call, wrapper } => {
+            PreparedToolCall::Execute {
+                call,
+                wrapper,
+                auto_root,
+            } => {
                 if let Some(exec_res) =
                     self.execute_session_builtin_tool(session_id, &call, timestamp_ms)
                 {
@@ -213,6 +226,7 @@ impl SessionBridge {
                     self.ops.as_ref(),
                     self.mcp.as_ref(),
                     &call,
+                    auto_root.as_deref(),
                     budget,
                     None,
                     Some(&self.events),
@@ -245,12 +259,17 @@ impl SessionBridge {
     ) -> Result<InvokeToolResponse, SomaError> {
         match self.prepare_tool_call(session_id, turn_index, call, origin_from_llm, timestamp_ms)? {
             PreparedToolCall::Pending(resp) => Ok(*resp),
-            PreparedToolCall::Execute { call, wrapper } => {
+            PreparedToolCall::Execute {
+                call,
+                wrapper,
+                auto_root,
+            } => {
                 self.execute_and_record_tool_async_with_wrapper(
                     session_id,
                     turn_index,
                     call,
                     wrapper.as_deref(),
+                    auto_root,
                     timestamp_ms,
                     None,
                     None,
@@ -268,6 +287,7 @@ impl SessionBridge {
         turn_index: u64,
         call: ToolCallRequest,
         wrapper_tool_name: Option<&str>,
+        auto_root: Option<PathBuf>,
         timestamp_ms: u64,
         cancel: Option<&CancelToken>,
         turn_deadline: Option<Instant>,
@@ -310,7 +330,7 @@ impl SessionBridge {
             );
         }
         // Dispatch MCP extension tools (stdio + HTTP/SSE) asynchronously with fault isolation.
-        if self.mcp.lookup_tool(&call.tool_name).is_some() {
+        if auto_root.is_none() && self.mcp.lookup_tool(&call.tool_name).is_some() {
             let (exec, degraded) = match self
                 .mcp
                 .call_tool_async(&call.tool_name, &call.arguments, call.timeout_ms)
@@ -407,6 +427,7 @@ impl SessionBridge {
                 ops.as_ref(),
                 mcp.as_ref(),
                 &call_clone,
+                auto_root.as_deref(),
                 budget,
                 cancel_owned.as_ref(),
                 Some(&events_tx),
@@ -1042,195 +1063,6 @@ impl SessionBridge {
         })
     }
 
-    fn exec_enter_plan_mode(
-        &self,
-        session_id: &str,
-        args: &serde_json::Value,
-    ) -> Result<ToolExecutionOutput, SomaError> {
-        let requested_target = args
-            .get("target_permission_mode")
-            .and_then(serde_json::Value::as_str)
-            .and_then(PermissionMode::parse_str);
-        let reason = args
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let (mode_changed, target_mode) = {
-            let mut sessions = self.sessions.write();
-            let active = sessions
-                .get_mut(session_id)
-                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            let saved_target = requested_target.or_else(|| {
-                (active.permission_mode != PermissionMode::PlanOnly)
-                    .then_some(active.permission_mode)
-            });
-            let changed = active.permission_mode != PermissionMode::PlanOnly;
-            active.permission_mode = PermissionMode::PlanOnly;
-            active.plan_state = PlanSessionState::Drafting {
-                target_permission_mode: saved_target,
-                revision_feedback: None,
-                revision_count: 0,
-            };
-            (changed, saved_target)
-        };
-        if mode_changed {
-            self.emit(BridgeEvent::PermissionModeSwitched {
-                session_id: session_id.to_string(),
-                permission_mode: PermissionMode::PlanOnly,
-            });
-        }
-        Ok(ToolExecutionOutput {
-            ok: true,
-            output_preview: serde_json::to_string_pretty(&serde_json::json!({
-                "status": "drafting_plan",
-                "permission_mode": "plan_only",
-                "target_permission_mode": target_mode,
-                "reason": reason,
-            }))
-            .unwrap_or_default(),
-            offloaded_handle: None,
-            unified_diff: None,
-            error: None,
-            duration_ms: 0,
-            sandbox_probe: None,
-        })
-    }
-
-    fn exec_submit_plan(
-        &self,
-        session_id: &str,
-        args: &serde_json::Value,
-    ) -> Result<ToolExecutionOutput, SomaError> {
-        let summary = args
-            .get("summary")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                SomaError::InvalidRequest("submit_plan requires non-empty 'summary'".to_string())
-            })?
-            .to_string();
-        let markdown = args
-            .get("markdown")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                SomaError::InvalidRequest("submit_plan requires non-empty 'markdown'".to_string())
-            })?
-            .to_string();
-        let title = args
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Implementation Plan")
-            .trim()
-            .to_string();
-
-        let (turn_index, target_permission_mode) = {
-            let sessions = self.sessions.read();
-            let active = sessions
-                .get(session_id)
-                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            let turn = active.turn_count().max(1);
-            let target = match &active.plan_state {
-                PlanSessionState::Drafting {
-                    target_permission_mode,
-                    ..
-                }
-                | PlanSessionState::AwaitingApproval {
-                    target_permission_mode,
-                    ..
-                } => *target_permission_mode,
-                _ => (active.permission_mode != PermissionMode::PlanOnly)
-                    .then_some(active.permission_mode),
-            };
-            (turn, target)
-        };
-
-        let (rel_path, _abs_path) = write_plan_markdown(
-            &self.ops.workspace_root(),
-            session_id,
-            turn_index,
-            &title,
-            &summary,
-            &markdown,
-        )?;
-        let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let steps: Vec<String> = markdown
-            .lines()
-            .map(str::trim)
-            .filter(|line| {
-                line.starts_with("- ")
-                    || line.starts_with("* ")
-                    || line.chars().next().is_some_and(|c| c.is_ascii_digit())
-                        && line.contains(". ")
-            })
-            .take(12)
-            .map(str::to_string)
-            .collect();
-        let review_item = crate::PlanReviewItem {
-            plan_id: plan_id.clone(),
-            session_id: session_id.to_string(),
-            title: title.clone(),
-            summary: summary.clone(),
-            steps,
-            status: crate::PlanReviewStatus::Pending,
-            created_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
-            feedback: None,
-        };
-        let mode_changed = {
-            let mut sessions = self.sessions.write();
-            let active = sessions
-                .get_mut(session_id)
-                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            let changed = active.permission_mode != PermissionMode::PlanOnly;
-            active.permission_mode = PermissionMode::PlanOnly;
-            active.plan_state = PlanSessionState::AwaitingApproval {
-                plan_id: plan_id.clone(),
-                path: rel_path.clone(),
-                summary: summary.clone(),
-                target_permission_mode,
-            };
-            active.pending_plan_review = Some(review_item.clone());
-            changed
-        };
-        if mode_changed {
-            self.emit(BridgeEvent::PermissionModeSwitched {
-                session_id: session_id.to_string(),
-                permission_mode: PermissionMode::PlanOnly,
-            });
-        }
-        self.emit(BridgeEvent::PlanReviewProposed {
-            session_id: session_id.to_string(),
-            plan: review_item,
-        });
-        self.emit(BridgeEvent::PlanReadyForReview {
-            session_id: session_id.to_string(),
-            plan_id: plan_id.clone(),
-            path: rel_path.clone(),
-            summary: summary.clone(),
-        });
-        Ok(ToolExecutionOutput {
-            ok: true,
-            output_preview: serde_json::to_string_pretty(&serde_json::json!({
-                "status": "awaiting_approval",
-                "plan_id": plan_id,
-                "path": rel_path,
-                "summary": summary,
-            }))
-            .unwrap_or_default(),
-            offloaded_handle: None,
-            unified_diff: None,
-            error: None,
-            duration_ms: 0,
-            sandbox_probe: None,
-        })
-    }
-
     fn exec_plan_validate_dag(
         &self,
         args: &serde_json::Value,
@@ -1649,6 +1481,7 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
     ops: &LocalWorkspaceOps,
     mcp: &McpRuntime,
     call: &ToolCallRequest,
+    auto_root: Option<&std::path::Path>,
     inline_byte_budget: usize,
     cancel: Option<&CancelToken>,
     events: Option<&broadcast::Sender<BridgeEvent>>,
@@ -1673,8 +1506,9 @@ pub(super) fn execute_tool_call_blocking_with_hooks(
         });
         let on_chunk_ref: Option<&crate::CommandChunkFn> =
             on_chunk_cb.as_ref().map(|cb| cb as &crate::CommandChunkFn);
-        let out = ops.execute_single_approved_with_options(
+        let out = ops.execute_bound_call(
             call,
+            auto_root,
             inline_byte_budget,
             cancel,
             on_chunk_ref,

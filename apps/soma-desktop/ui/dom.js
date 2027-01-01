@@ -879,6 +879,7 @@
 
   function hydrateUiPrefs(prefs) {
     if (!prefs || typeof prefs !== "object") return;
+    if (UI.renderDefaultPermission) UI.renderDefaultPermission(prefs.default_permission_mode || "safe_auto");
     const osDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)").matches : true;
     if (prefs.color_scheme === "light" || prefs.color_scheme === "dark") {
       try { localStorage.setItem("color-scheme", prefs.color_scheme); } catch {}

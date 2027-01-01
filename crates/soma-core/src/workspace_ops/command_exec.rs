@@ -237,6 +237,53 @@ mod tests {
     }
 
     #[test]
+    fn full_auto_uses_strict_managed_execution_and_refuses_acl_fallback() {
+        let ws = tempfile::tempdir().unwrap();
+        let ops = crate::LocalWorkspaceOps::new(ws.path().into()).unwrap();
+        let root = ops.workspace_root();
+        let call = axon_protocol::ToolCallRequest {
+            tool_name: "run_command".into(),
+            call_id: "local".into(),
+            arguments: serde_json::json!({"command":"echo one && echo two > marker.txt"}),
+            access_mode: axon_protocol::ToolAccessMode::Mutating,
+            timeout_ms: None,
+        };
+        for (status, body) in [
+            (
+                200,
+                r#"{"ok":true,"exit_code":0,"stdout":"isolated","stderr":"","truncated":false,"timed_out":false,"cancelled":false,"killed_by_job":false,"acl_grant_ms":0,"cleanup_state":"clean","backend":"axon_lpac_job","limits_applied":{"active_processes":32,"memory_mib":1024,"cpu_percent":50},"duration_ms":2}"#,
+            ),
+            (
+                400,
+                r#"{"ok":false,"error_kind":"validation_error","error_code":"workspace_too_large_for_acl","error":"validation error: workspace exceeds 20000 entries; refuse broad ACL grant"}"#,
+            ),
+        ] {
+            let (ep, stop, handle) = spawn_mock_sandbox_daemon(status, body);
+            ops.configure_sandbox(
+                crate::SandboxProfile::WorkspaceStandard,
+                false,
+                mock_managed_cfg(ep),
+            );
+            let out = ops
+                .execute_bound_call(&call, Some(&root), 1024, None, None, None)
+                .unwrap();
+            stop.store(true, Ordering::Release);
+            handle.join().unwrap();
+            assert!(!root.join("marker.txt").exists());
+            if status == 200 {
+                assert!(out.ok, "{out:?}");
+                assert!(out.output_preview.contains("isolated"));
+                let probe = out.sandbox_probe.unwrap();
+                assert!(probe.is_kernel_enforced());
+                assert_eq!(probe.active, crate::SandboxProfile::WorkspaceStrict);
+            } else {
+                assert!(!out.ok);
+                assert!(out.error.unwrap().contains("workspace_too_large_for_acl"));
+            }
+        }
+    }
+
+    #[test]
     fn workspace_standard_degrades_on_acl_limit_and_reports_reason() {
         let ws = tempfile::tempdir().expect("ws");
         for body in [

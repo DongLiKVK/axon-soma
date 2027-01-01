@@ -14,12 +14,13 @@
       return false;
     }
     try {
-      await API.setPermissionMode(targetSid, mode);
-      if (state.activeSessionId !== targetSid) return false;
-      UI.getSessionMeta(targetSid).permissionMode = mode;
-      if (typeof UI.syncPermissionUi === "function") {
-        UI.syncPermissionUi(mode);
+      const summary = await API.setPermissionMode(targetSid, mode);
+      if (summary?.session_id !== targetSid || !summary.permission_mode) {
+        throw new Error("服务未返回当前会话的权限状态");
       }
+      mode = summary.permission_mode;
+      UI.updateSessionPermission(targetSid, mode, summary.permission_customized);
+      if (state.activeSessionId !== targetSid) return false;
       UI.renderSessions();
       await UI.refreshActiveDetail();
       if (state.activeSessionId !== targetSid) return false;
@@ -128,7 +129,8 @@
     const permModes = [
       ["plan_only", "仅规划（不修改文件）"],
       ["safe_auto", "安全自动（读自动 / 写审批）"],
-      ["auto_edit", "自动编辑（写自动 / 命令审批）"],
+      ["auto_edit", "自动编辑（复合命令需确认）"],
+      ["full_auto", "沙箱全自动（本会话自动编辑和执行前台命令，越界阻断）"],
       ["ask_all", "全部询问（严格逐项确认）"],
     ];
     for (const [mode, desc] of permModes) {

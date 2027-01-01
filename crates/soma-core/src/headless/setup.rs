@@ -344,7 +344,7 @@ where
         }
     }
 
-    if let Err(err) = bridge.set_permission_mode(&session_id, permission_mode) {
+    if let Err(err) = bridge.set_runtime_permission_mode(&session_id, permission_mode) {
         return Err(Box::new(build_error_report(
             EXIT_CONFIG_ERROR,
             session_id,

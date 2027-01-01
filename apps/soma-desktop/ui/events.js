@@ -1413,14 +1413,8 @@
           ev.permission_mode,
           ev.feedback
         );
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
-        }
-        if (ev.session_id === state.activeSessionId && ev.permission_mode) {
-          if (typeof UI.syncPermissionUi === "function") {
-            UI.syncPermissionUi(ev.permission_mode);
-          }
-        }
+        UI.updateSessionPermission(ev.session_id, ev.permission_mode);
+        scheduleRenderSessions();
         UI.refreshActiveDetail();
         break;
       }
@@ -1526,12 +1520,9 @@
         }
         break;
       case "permission_mode_switched": {
-        if (ev.session_id) {
-          UI.getSessionMeta(ev.session_id).permissionMode = ev.permission_mode;
-        }
-        if (ev.session_id === state.activeSessionId && typeof UI.syncPermissionUi === "function") {
-          UI.syncPermissionUi(ev.permission_mode);
-        }
+        UI.updateSessionPermission(ev.session_id, ev.permission_mode);
+        scheduleRenderSessions();
+        if (ev.session_id !== state.activeSessionId) break;
         UI.appendFeed(
           "system",
           "PERMISSION MODE SWITCHED",
@@ -1545,7 +1536,6 @@
             ? UI.formatPermissionLabel(ev.permission_mode)
             : String(ev.permission_mode);
         showToast(`权限模式已切换：${permLabel}`);
-        scheduleRenderSessions();
         UI.refreshActiveDetail();
         break;
       }

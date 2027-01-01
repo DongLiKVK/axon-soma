@@ -175,9 +175,29 @@
     return data;
   }
 
+  let pendingDefaultSave = null;
+
+  async function readDefaultPermission() {
+    if (pendingDefaultSave) await pendingDefaultSave;
+    const prefs = await window.SomaAPI.getUiPrefs();
+    return prefs.default_permission_mode || "safe_auto";
+  }
+
   window.SomaAPI = {
     engineering: (payload)=>requestJson("POST","/desktop/engineering",payload),
     requestTimeouts,
+    readDefaultPermission,
+    saveDefaultPermission: async mode => {
+      const save = window.SomaAPI.saveUiPrefs({ default_permission_mode: mode });
+      pendingDefaultSave = save;
+      try {
+        const prefs = await save;
+        if (prefs.default_permission_mode !== mode) throw new Error("桌面服务未确认保存");
+        return mode;
+      } finally {
+        if (pendingDefaultSave === save) pendingDefaultSave = null;
+      }
+    },
     getMeta: () => requestJson("GET", "/desktop/meta"),
     getEngineOverview: () => requestJson("GET", "/desktop/engine-overview"),
     getDiagnostics: () => requestJson("GET", "/desktop/diagnostics"),
@@ -301,7 +321,16 @@
       ),
 
     listSessions: () => requestJson("GET", "/v1/sessions"),
-    createSession: (payload) => requestJson("POST", "/v1/sessions", payload),
+    createSession: async (payload) => {
+      const mode = await readDefaultPermission();
+      const summary = await requestJson("POST", "/v1/sessions", {
+        ...payload, initial_permission_mode: mode,
+      });
+      if (summary.permission_mode !== mode) {
+        throw new Error("当前服务未应用默认权限，请检查服务版本和会话权限");
+      }
+      return summary;
+    },
     deleteSession: (sessionId) =>
       requestJson("DELETE", `/v1/sessions/${encodeURIComponent(sessionId)}`),
     resumeSession: (sessionId) =>

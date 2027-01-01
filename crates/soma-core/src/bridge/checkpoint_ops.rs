@@ -8,7 +8,9 @@ use axon_live_cut::{
     CompactionCircuitBreaker, CompactionLock, CutRuntimeState, DEFAULT_SHADOW_MAX_BYTES,
     ShadowVault,
 };
-use axon_observability::{CutUsageTracker, JsonlSpineDecisionsLog, JsonlTraceSink};
+use axon_observability::{
+    CutUsageTracker, JsonlSpineDecisionsLog, JsonlTraceSink, TraceEventKind, TraceLevel, TraceSink,
+};
 
 use super::session_ops::validate_session_id;
 use super::{ActiveSession, SessionBridge};
@@ -72,14 +74,15 @@ impl SessionBridge {
         let new_path = self
             .sessions_dir
             .join(format!("{}.jsonl", req.new_session_id));
-        if new_path.exists() || self.sessions.read().contains_key(&req.new_session_id) {
+        let mut sessions = self.sessions.write();
+        if new_path.exists() || sessions.contains_key(&req.new_session_id) {
             return Err(SomaError::SessionAlreadyExists(req.new_session_id));
         }
         let (forked_ledger, view_mode, permission_mode, model_id, activated_tools) = {
-            let sessions = self.sessions.read();
             let active = sessions
                 .get(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            self.clear_permission(&req.new_session_id)?;
             let forked =
                 active
                     .ledger
@@ -88,15 +91,27 @@ impl SessionBridge {
             (
                 forked,
                 active.view_mode,
-                active.permission_mode,
+                match active.permission_mode {
+                    crate::PermissionMode::FullAuto => crate::PermissionMode::SafeAuto,
+                    mode => mode,
+                },
                 model_id,
                 active.activated_tools.clone(),
             )
         };
-        let trace = JsonlTraceSink::create_new(
+        let mut trace = JsonlTraceSink::create_new(
             self.traces_dir
                 .join(format!("{}.jsonl", req.new_session_id)),
             req.new_session_id.clone(),
+        )?;
+        // Even a fork without a subsequent turn needs a replayable trace after restart.
+        trace.emit(
+            TraceLevel::Info,
+            req.timestamp_ms,
+            TraceEventKind::Custom {
+                name: "session.forked".into(),
+                fields: BTreeMap::new(),
+            },
         )?;
         let spine_log = JsonlSpineDecisionsLog::open_or_create(
             self.traces_dir
@@ -116,7 +131,7 @@ impl SessionBridge {
                 .set_hard_cost_usd_limit(Some(limit))
                 .map_err(|err| SomaError::Budget(err.to_string()))?;
         }
-        let active = ActiveSession {
+        let mut active = ActiveSession {
             ledger: forked_ledger,
             trace,
             budget,
@@ -126,6 +141,7 @@ impl SessionBridge {
             cut_usage: CutUsageTracker::new(),
             view_mode,
             permission_mode,
+            saved_permission: None,
             model_tier: axon_gateway::ModelTier::Executor,
             attached_clients: BTreeMap::new(),
             pending_approvals: BTreeMap::new(),
@@ -153,8 +169,12 @@ impl SessionBridge {
                 &self.ops.workspace_root(),
             )),
         };
+        if permission_mode != crate::PermissionMode::SafeAuto {
+            self.save_permission(&mut active, permission_mode, false)?;
+        }
         let summary = active.summary();
-        self.sessions.write().insert(req.new_session_id, active);
+        sessions.insert(req.new_session_id, active);
+        drop(sessions);
         self.emit(BridgeEvent::SessionCreated {
             summary: summary.clone(),
         });

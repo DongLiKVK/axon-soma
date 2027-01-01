@@ -890,7 +890,7 @@ impl SessionBridge {
         } else {
             PermissionMode::PlanOnly
         };
-        child.set_permission_mode(&child_session_id, child_perm)?;
+        child.set_runtime_permission_mode(&child_session_id, child_perm)?;
 
         let prompt_preview: String = prompt.chars().take(160).collect();
         let initial_job = TrackedSubagentJob {

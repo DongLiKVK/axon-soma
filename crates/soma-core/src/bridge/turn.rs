@@ -238,6 +238,7 @@ impl SessionBridge {
                 Execute {
                     call: ToolCallRequest,
                     wrapper: Option<String>,
+                    auto_root: Option<std::path::PathBuf>,
                 },
                 Denied {
                     call: ToolCallRequest,
@@ -259,8 +260,16 @@ impl SessionBridge {
                     Ok(PreparedToolCall::Pending(_)) => {
                         any_pending_approval = true;
                     }
-                    Ok(PreparedToolCall::Execute { call, wrapper }) => {
-                        round_items.push(PreparedRoundItem::Execute { call, wrapper });
+                    Ok(PreparedToolCall::Execute {
+                        call,
+                        wrapper,
+                        auto_root,
+                    }) => {
+                        round_items.push(PreparedRoundItem::Execute {
+                            call,
+                            wrapper,
+                            auto_root,
+                        });
                     }
                     Err(err) => {
                         let reason = match err {
@@ -296,7 +305,7 @@ impl SessionBridge {
 
                 let is_batchable_readonly = matches!(
                     &round_items[idx],
-                    PreparedRoundItem::Execute { call, .. }
+                    PreparedRoundItem::Execute { call, auto_root: None, .. }
                         if call.access_mode == ToolAccessMode::ReadOnly
                             && !is_session_builtin_tool(&call.tool_name)
                 );
@@ -305,7 +314,11 @@ impl SessionBridge {
                     let start = idx;
                     let mut batch: Vec<(ToolCallRequest, Option<String>)> = Vec::new();
                     while idx < round_items.len() {
-                        if let PreparedRoundItem::Execute { call, wrapper } = &round_items[idx]
+                        if let PreparedRoundItem::Execute {
+                            call,
+                            wrapper,
+                            auto_root: None,
+                        } = &round_items[idx]
                             && call.access_mode == ToolAccessMode::ReadOnly
                             && !is_session_builtin_tool(&call.tool_name)
                         {
@@ -328,6 +341,7 @@ impl SessionBridge {
                                 outcome.turn_index,
                                 call.clone(),
                                 wrapper.as_deref(),
+                                None,
                                 timestamp_ms,
                                 Some(cancel),
                                 turn_deadline,
@@ -358,6 +372,7 @@ impl SessionBridge {
                                         ops.as_ref(),
                                         mcp.as_ref(),
                                         &call_for_blocking,
+                                        None,
                                         budget,
                                         Some(&cancel_tok),
                                         Some(&events_tx),
@@ -415,7 +430,11 @@ impl SessionBridge {
                     }
                 } else {
                     match &round_items[idx] {
-                        PreparedRoundItem::Execute { call, wrapper } => {
+                        PreparedRoundItem::Execute {
+                            call,
+                            wrapper,
+                            auto_root,
+                        } => {
                             let call = call.clone();
                             let wrapper = wrapper.clone();
                             idx += 1;
@@ -430,6 +449,7 @@ impl SessionBridge {
                                     outcome.turn_index,
                                     call.clone(),
                                     wrapper.as_deref(),
+                                    auto_root.clone(),
                                     timestamp_ms,
                                     Some(cancel),
                                     turn_deadline,

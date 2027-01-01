@@ -25,6 +25,8 @@ pub(super) enum PreparedToolCall {
     Execute {
         call: ToolCallRequest,
         wrapper: Option<String>,
+        // Bound at policy evaluation, never from model-supplied arguments.
+        auto_root: Option<std::path::PathBuf>,
     },
 }
 
@@ -591,6 +593,7 @@ impl SessionBridge {
                 turn_index,
                 approval.call.clone(),
                 approval.wrapper_tool_name.as_deref(),
+                None,
                 req.timestamp_ms,
                 Some(&cancel),
                 None,
@@ -679,17 +682,16 @@ impl SessionBridge {
     ) -> Result<PreparedToolCall, SomaError> {
         let (mut call, wrapper_tool_name) = unwrap_invoke_tool_call(call)?;
         call.access_mode = self.lookup_tool_access_mode(&call.tool_name)?;
-        let (stored_mode, plan_restricts, session_grants) = {
+        let (stored_mode, plan_restricts, session_grants, ws_root) = {
             let sessions = self.sessions.read();
-            sessions.get(session_id).map_or(
-                (PermissionMode::SafeAuto, false, Vec::new()),
-                |active| {
-                    (
-                        active.permission_mode,
-                        active.plan_state.restricts_mutations(),
-                        active.session_grants.clone(),
-                    )
-                },
+            let active = sessions
+                .get(session_id)
+                .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
+            (
+                active.permission_mode,
+                active.plan_state.restricts_mutations(),
+                active.session_grants.clone(),
+                self.ops.workspace_root(),
             )
         };
         let permission_mode = if plan_restricts {
@@ -698,7 +700,6 @@ impl SessionBridge {
             stored_mode
         };
         let mut decision = self.ops.evaluate_with_mode(&call, permission_mode);
-        let ws_root = self.ops.workspace_root();
         // Hard owned_files boundary enforcement for local writer subagents:
         // cannot be bypassed even under PermissionMode::AutoEdit or session approvals.
         if !matches!(decision, ExecDecision::Deny { .. })
@@ -758,9 +759,43 @@ impl SessionBridge {
                 }
             }
         }
-        // Apply session grants ONLY after PreToolUse re-validation and ONLY when policy
-        // returned PromptUser (never overrides explicit Deny or PlanOnly restrictions).
         let mut rule_source: Option<&'static str> = None;
+        let auto_root = (permission_mode == PermissionMode::FullAuto
+            && matches!(
+                call.tool_name.as_str(),
+                "run_command" | "edit_file" | "write_file" | "multi_replace" | "remove_file"
+            ))
+        .then_some(ws_root);
+        // Only foreground workspace commands can use the strict execution path.
+        // Denies, plan restrictions, hook rewrites and owned_files checks win first.
+        if let Some(root) = &auto_root
+            && call.tool_name == "run_command"
+            && !matches!(decision, ExecDecision::Deny { .. })
+        {
+            let cmd = call
+                .arguments
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            decision = if self.owned_files_allowlist.read().is_some() {
+                ExecDecision::Deny {
+                    reason: "full_auto shell cannot enforce owned_files".into(),
+                }
+            } else if let Err(err) =
+                sandbox::validate_command_policy(root, cmd, SandboxProfile::WorkspaceStrict)
+            {
+                ExecDecision::Deny {
+                    reason: err.to_string(),
+                }
+            } else {
+                rule_source = Some("full_auto");
+                ExecDecision::Allow {
+                    reason: "full_auto requires strict kernel isolation [rule_source=full_auto]"
+                        .into(),
+                }
+            };
+        }
+        // A session grant never overrides a deny or plan restriction.
         match &mut decision {
             ExecDecision::PromptUser { .. } if !plan_restricts => {
                 if session_grants.iter().any(|grant| grant.matches(&call)) {
@@ -900,6 +935,7 @@ impl SessionBridge {
             ExecDecision::Allow { .. } => Ok(PreparedToolCall::Execute {
                 call,
                 wrapper: wrapper_tool_name,
+                auto_root,
             }),
         }
     }
@@ -1118,46 +1154,4 @@ fn check_owned_files_violation(
 }
 
 #[cfg(test)]
-mod rule_preview_tests {
-    use super::*;
-    use axon_protocol::ToolAccessMode;
-
-    fn make_cmd_call(command: &str) -> ToolCallRequest {
-        ToolCallRequest {
-            call_id: "call_test".to_string(),
-            tool_name: "run_command".to_string(),
-            arguments: serde_json::json!({ "command": command }),
-            access_mode: ToolAccessMode::Mutating,
-            timeout_ms: None,
-        }
-    }
-
-    #[test]
-    fn derive_safe_rule_blocks_chained_and_mutating_commands() {
-        let workspace = Path::new(".");
-        let rules = WorkspacePermissionRules::default();
-
-        let chained = make_cmd_call("git status --short | head -20; echo \"---\"");
-        let chained_err = derive_safe_rule(workspace, &chained, &rules)
-            .expect_err("chained command must not persist reusable rule");
-        assert!(
-            chained_err
-                .to_string()
-                .contains("chained or shell-interpolated command"),
-            "unexpected error: {chained_err}"
-        );
-
-        let safe = make_cmd_call("git status --short");
-        let safe_rule = derive_safe_rule(workspace, &safe, &rules)
-            .expect("simple git status command should produce rule");
-        assert_eq!(safe_rule.preview_label(), "git status");
-
-        let mutating = make_cmd_call("git push origin main");
-        let mutating_err = derive_safe_rule(workspace, &mutating, &rules)
-            .expect_err("git push must not persist reusable rule");
-        assert!(
-            mutating_err.to_string().contains("mutating git subcommand"),
-            "unexpected error: {mutating_err}"
-        );
-    }
-}
+mod rule_preview_tests;

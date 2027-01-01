@@ -1596,22 +1596,26 @@
 
     <!-- Lightweight Quick Permission Mode Switcher Popover -->
     <div id="permission-quick-popover" class="permission-quick-popover studio-only" popover="auto" aria-label="切换会话权限模式">
-      <div class="popover-group-label">权限模式（Shift+Tab 循环）</div>
+      <div class="popover-group-label">当前对话的权限模式</div>
       <button type="button" class="perm-option-item" data-perm-mode="plan_only">
         <span class="perm-option-name">只读</span>
         <span class="perm-option-desc">仅分析与规划，不修改文件或运行命令</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="safe_auto">
         <span class="perm-option-name">智能护栏</span>
-        <span class="perm-option-desc">读取自动放行，修改文件与命令前先确认</span>
+        <span class="perm-option-desc">读取和常用安全命令自动执行，修改需确认</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="auto_edit">
-        <span class="perm-option-name">自动放行</span>
-        <span class="perm-option-desc">文件修改自动执行，仅高风险命令确认</span>
+        <span class="perm-option-name">自动编辑</span>
+        <span class="perm-option-desc">自动修改文件，复合命令仍需确认</span>
       </button>
       <button type="button" class="perm-option-item" data-perm-mode="ask_all">
         <span class="perm-option-name">每次确认</span>
-        <span class="perm-option-desc">每一步读写与命令都先请你确认</span>
+        <span class="perm-option-desc">修改和命令需确认，显式允许规则除外</span>
+      </button>
+      <button type="button" class="perm-option-item" data-perm-mode="full_auto">
+        <span class="perm-option-name">沙箱全自动</span>
+        <span class="perm-option-desc">本会话自动编辑并执行前台命令。越界或内核隔离不可用时阻断，已有待审项保留。</span>
       </button>
     </div>
 
@@ -1779,6 +1783,23 @@
           <button type="button" class="tri-btn" data-theme-choice="dark" title="深色">深色</button>
         </div>
       </div>
+      <button type="button" class="popover-item" id="menu-default-permission" popovertarget="default-permission-drawer">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2 4 6v6c0 5 3.5 9.5 8 10 4.5-.5 8-5 8-10V6l-8-4Z"/><path d="m9 12 2 2 4-4"/>
+        </svg>
+        <span class="popover-item-label">默认权限模式</span>
+        <span class="menu-hint" id="default-permission-label">智能护栏</span>
+        <span class="menu-chevron" aria-hidden="true">›</span>
+      </button>
+      <section id="default-permission-drawer" popover="auto" aria-labelledby="default-permission-title">
+        <header>
+          <strong id="default-permission-title">默认权限模式</strong>
+          <button type="button" class="icon-btn" popovertarget="default-permission-drawer" popovertargetaction="hide" aria-label="关闭默认权限设置">×</button>
+        </header>
+        <p>对所有工作区的新对话生效，已有对话不变。</p>
+        <div id="default-permission-options" role="group" aria-label="新对话权限"></div>
+        <div id="default-permission-error" role="alert"></div>
+      </section>
       <label class="settings-notify-row" for="toggle-desktop-notify">
         <input type="checkbox" id="toggle-desktop-notify" checked>
         <span>后台完成 / 待审批时发送系统通知</span>
@@ -2165,6 +2186,7 @@
   <script src="/onboarding.js"></script>
   <script src="/extension_slots.js"></script>
   <script src="/workspace_switcher.js"></script>
+  <script src="/session_permissions.js"></script>
   <script src="/session_controller.js"></script>
   <script src="/synoe_brand_motion.js"></script>
   <script src="/intent.js"></script>

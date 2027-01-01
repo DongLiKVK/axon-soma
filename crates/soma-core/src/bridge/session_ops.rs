@@ -30,7 +30,30 @@ use crate::{
 impl SessionBridge {
     /// Creates a new persisted session in [`axon_protocol::SessionMode::ColdStart`].
     pub fn create_session(&self, req: CreateSessionRequest) -> Result<SessionSummary, SomaError> {
+        self.create_session_with_permission(req, PermissionMode::SafeAuto)
+    }
+
+    pub(super) fn validate_permission_sandbox(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<(), SomaError> {
+        if mode == PermissionMode::FullAuto
+            && self.ops.sandbox_profile() == crate::SandboxProfile::Off
+        {
+            return Err(SomaError::InvalidRequest(
+                "沙箱已关闭，无法启用沙箱全自动".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_session_with_permission(
+        &self,
+        req: CreateSessionRequest,
+        mode: PermissionMode,
+    ) -> Result<SessionSummary, SomaError> {
         validate_session_id(&req.session_id)?;
+        self.validate_permission_sandbox(mode)?;
         require_non_empty("model_id", &req.model_id)?;
         require_non_empty("provider_id", &req.provider_id)?;
 
@@ -41,6 +64,7 @@ impl SessionBridge {
             return Err(SomaError::SessionAlreadyExists(req.session_id));
         }
 
+        self.clear_permission(&req.session_id)?;
         let ledger = SessionLedger::create_new(
             &session_path,
             &req.session_id,
@@ -68,7 +92,7 @@ impl SessionBridge {
             },
         )?;
         let (budget, shadow, spine_log) = self.open_session_stores(&req.session_id)?;
-        let active = build_active_session(
+        let mut active = build_active_session(
             ledger,
             trace,
             budget,
@@ -81,6 +105,14 @@ impl SessionBridge {
                 &self.ops.workspace_root(),
             )),
         );
+        if mode != PermissionMode::SafeAuto
+            && let Err(err) = self.save_permission(&mut active, mode, false)
+        {
+            drop(active);
+            let _ = fs::remove_file(session_path);
+            let _ = fs::remove_file(trace_path);
+            return Err(err);
+        }
         let summary = active.summary();
         let model_id = summary.model_id.clone();
         sessions.insert(req.session_id.clone(), active);
@@ -136,6 +168,8 @@ impl SessionBridge {
                 .count() as u64;
             let (title, workspace_root) =
                 super::session_meta::extract_session_metadata(ledger.records());
+            let saved = self.read_permission(&ledger);
+            let workspace_root = workspace_root.or_else(|| saved.as_ref().map(|p| p.workspace()));
             map.insert(
                 snap.session_id.clone(),
                 SessionSummary {
@@ -144,7 +178,10 @@ impl SessionBridge {
                     provider_id: snap.provider_id.clone(),
                     mode: snap.mode,
                     view_mode: ViewMode::Studio,
-                    permission_mode: PermissionMode::SafeAuto,
+                    permission_mode: saved
+                        .as_ref()
+                        .map_or(PermissionMode::SafeAuto, |p| p.effective(self)),
+                    permission_customized: saved.as_ref().is_some_and(|p| p.customized),
                     model_tier: axon_gateway::ModelTier::Executor,
                     last_seq: snap.last_seq,
                     turn_count,
@@ -288,6 +325,24 @@ impl SessionBridge {
         session_id: &str,
         permission_mode: PermissionMode,
     ) -> Result<SessionSummary, SomaError> {
+        self.change_permission_mode(session_id, permission_mode, true)
+    }
+
+    /// A job, command-line invocation or child agent cannot set a user's saved choice.
+    pub(crate) fn set_runtime_permission_mode(
+        &self,
+        session_id: &str,
+        permission_mode: PermissionMode,
+    ) -> Result<SessionSummary, SomaError> {
+        self.change_permission_mode(session_id, permission_mode, false)
+    }
+
+    fn change_permission_mode(
+        &self,
+        session_id: &str,
+        permission_mode: PermissionMode,
+        persist: bool,
+    ) -> Result<SessionSummary, SomaError> {
         validate_session_id(session_id)?;
         let (_, _) = self.ensure_loaded(session_id)?;
 
@@ -296,7 +351,27 @@ impl SessionBridge {
             let active = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| SomaError::SessionNotFound(session_id.to_string()))?;
-            active.permission_mode = permission_mode;
+            if permission_mode == PermissionMode::FullAuto
+                && active.plan_state.restricts_mutations()
+            {
+                return Err(SomaError::InvalidRequest(
+                    "请先结束只读规划，再启用沙箱全自动".into(),
+                ));
+            }
+            if persist {
+                if active.plan_state.restricts_mutations()
+                    && permission_mode != PermissionMode::PlanOnly
+                {
+                    return Err(SomaError::InvalidRequest(
+                        "请先结束只读规划，再切换权限".into(),
+                    ));
+                }
+                self.save_permission(active, permission_mode, true)?;
+            } else {
+                self.validate_permission_sandbox(permission_mode)?;
+                active.saved_permission = None;
+                active.permission_mode = permission_mode;
+            }
             active.summary()
         };
         self.emit(BridgeEvent::PermissionModeSwitched {
@@ -577,7 +652,7 @@ impl SessionBridge {
             if req.approve {
                 let target_mode = req.switch_to_mode.unwrap_or(PermissionMode::SafeAuto);
                 if active.permission_mode != target_mode {
-                    active.permission_mode = target_mode;
+                    self.save_permission(active, target_mode, true)?;
                     switched = true;
                 }
                 if let PlanSessionState::AwaitingApproval { plan_id, path, .. } =
@@ -844,7 +919,8 @@ impl SessionBridge {
         if let Some(existing) = sessions.get(session_id) {
             return Ok((existing.detail(), false));
         }
-        let active = build_active_session(
+        let saved = self.read_permission(&ledger);
+        let mut active = build_active_session(
             ledger,
             trace,
             budget,
@@ -857,6 +933,11 @@ impl SessionBridge {
                 &self.ops.workspace_root(),
             )),
         );
+        if let Some(saved) = saved {
+            active.permission_mode = saved.effective(self);
+            active.workspace_root = Some(saved.workspace());
+            active.saved_permission = Some(saved);
+        }
         let detail = active.detail();
         sessions.insert(session_id.to_string(), active);
         Ok((detail, true))
@@ -1005,10 +1086,10 @@ impl SessionBridge {
                     };
                     let target_mode = req
                         .target_permission_mode
-                        .or(saved_target)
+                        .or(saved_target.filter(|mode| *mode != PermissionMode::FullAuto))
                         .unwrap_or(PermissionMode::SafeAuto);
                     let mode_changed = active.permission_mode != target_mode;
-                    active.permission_mode = target_mode;
+                    self.save_permission(active, target_mode, true)?;
                     let next_state = PlanSessionState::Approved {
                         plan_id: plan_id.clone(),
                         path: path.clone(),
@@ -1062,7 +1143,7 @@ impl SessionBridge {
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     let mode_changed = active.permission_mode != PermissionMode::PlanOnly;
-                    active.permission_mode = PermissionMode::PlanOnly;
+                    self.save_permission(active, PermissionMode::PlanOnly, true)?;
                     let next_state = PlanSessionState::Drafting {
                         target_permission_mode: req.target_permission_mode.or(saved_target),
                         revision_feedback: feedback.clone(),
@@ -1112,10 +1193,10 @@ impl SessionBridge {
                     };
                     let target_mode = req
                         .target_permission_mode
-                        .or(saved_target)
+                        .or(saved_target.filter(|mode| *mode != PermissionMode::FullAuto))
                         .unwrap_or(PermissionMode::SafeAuto);
                     let mode_changed = active.permission_mode != target_mode;
-                    active.permission_mode = target_mode;
+                    self.save_permission(active, target_mode, true)?;
                     active.plan_state = PlanSessionState::Idle;
                     let synced = if let Some(ref mut item) = active.pending_plan_review {
                         item.status = crate::PlanReviewStatus::Rejected;
@@ -1282,6 +1363,7 @@ fn build_active_session(
         cut_usage,
         view_mode: ViewMode::Studio,
         permission_mode: PermissionMode::SafeAuto,
+        saved_permission: None,
         model_tier: axon_gateway::ModelTier::Executor,
         attached_clients: BTreeMap::new(),
         pending_approvals: BTreeMap::new(),
