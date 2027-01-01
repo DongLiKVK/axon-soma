@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::Path;
@@ -56,22 +56,87 @@ fn elapsed_ms(root: &Path, session: &str, id: &str, name: &str, task: &str) -> O
     end.duration_since(start).ok()?.as_millis().try_into().ok()
 }
 
-fn trusted_model(root: &Path, session: &str, job: &str, task: &str) -> Option<Value> {
+fn enrich_inbox_fields(
+    root: &Path,
+    session: &str,
+    id: &str,
+    name: &str,
+    row: &mut Map<String, Value>,
+) {
+    let Some((record, _)) = read_json(&root.join("inbox").join(name)) else {
+        return;
+    };
+    if record["session"] != session || record["id"] != id {
+        return;
+    }
+    if !row.contains_key("action")
+        && let Some(action) = record.get("action").and_then(Value::as_str)
+        && matches!(action, "contract-check" | "cargo-check")
+    {
+        row.insert("action".into(), action.into());
+    }
+    if !row.contains_key("spec")
+        && let Some(spec) = record.get("spec").and_then(Value::as_str)
+        && !spec.trim().is_empty()
+    {
+        row.insert("spec".into(), spec.into());
+    }
+}
+
+fn enrich_trusted_fields(
+    root: &Path,
+    session: &str,
+    job: &str,
+    task: &str,
+    row: &mut Map<String, Value>,
+) {
     if !job.starts_with("job_")
         || job.len() != 20
         || !job[4..]
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
-        return None;
+        return;
     }
     let path = root.join("review/trusted").join(format!("{job}.json"));
-    let (mut record, _) = read_json(&path)?;
+    let Some((record, _)) = read_json(&path) else {
+        return;
+    };
     if record["session"] != session || record["job"] != job || record["task"] != task {
-        return None;
+        return;
     }
-    let model = record.get_mut("model")?.take();
-    (!model.as_str()?.trim().is_empty()).then_some(model)
+    if !row.contains_key("model")
+        && let Some(model) = record.get("model").and_then(Value::as_str)
+        && !model.trim().is_empty()
+    {
+        row.insert("model".into(), model.into());
+    }
+    if !row.contains_key("policy")
+        && let Some(policy) = record.get("policy").and_then(Value::as_str)
+        && matches!(policy, "mapping-v1" | "cargo-v1")
+    {
+        row.insert("policy".into(), policy.into());
+    }
+    if !row.contains_key("attempt")
+        && let Some(attempt) = record.get("attempt").and_then(Value::as_u64)
+        && (1..=3).contains(&attempt)
+    {
+        row.insert("attempt".into(), attempt.into());
+    }
+}
+
+fn latest_ortu_version(root: &Path, task: &str) -> Option<u64> {
+    let base = root.join("runs").join(task);
+    for prev in ["2", "1"] {
+        let path = base.join(prev).join("ortu_rework.json");
+        if let Some((record, _)) = read_json(&path)
+            && let Some(ver) = record.get("version_index").and_then(Value::as_u64)
+            && (1..=3).contains(&ver)
+        {
+            return Some(ver);
+        }
+    }
+    None
 }
 
 pub(super) fn enrich(root: &Path, session: &str, events: &mut Value) {
@@ -82,7 +147,12 @@ pub(super) fn enrich(root: &Path, session: &str, events: &mut Value) {
         if row.get("session").and_then(Value::as_str) != Some(session) {
             continue;
         }
-        let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| uuid(s)) else {
+        let Some(id) = row
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| uuid(s))
+            .map(str::to_owned)
+        else {
             continue;
         };
         let name = format!("s-{session}--{id}.json");
@@ -90,21 +160,24 @@ pub(super) fn enrich(root: &Path, session: &str, events: &mut Value) {
         let stage = row.get("stage").and_then(Value::as_str);
         if matches!(stage, Some("accepted" | "manual"))
             && !row.contains_key("elapsed_ms")
-            && let Some(ms) = elapsed_ms(root, session, id, &name, &task)
+            && let Some(ms) = elapsed_ms(root, session, &id, &name, &task)
         {
             row.insert("elapsed_ms".into(), ms.into());
         }
         if !row.contains_key("command")
             && let Some((command @ Value::String(_), _)) =
-                read_json(&root.join("commands").join(name))
+                read_json(&root.join("commands").join(&name))
         {
             row.insert("command".into(), command);
         }
-        if !row.contains_key("model")
-            && let Some(job) = row.get("job").and_then(Value::as_str)
-            && let Some(model) = trusted_model(root, session, job, &task)
+        enrich_inbox_fields(root, session, &id, &name, row);
+        if let Some(job) = row.get("job").and_then(Value::as_str).map(str::to_owned) {
+            enrich_trusted_fields(root, session, &job, &task, row);
+        }
+        if !row.contains_key("ortu_version")
+            && let Some(ver) = latest_ortu_version(root, &task)
         {
-            row.insert("model".into(), model);
+            row.insert("ortu_version".into(), ver.into());
         }
     }
 }

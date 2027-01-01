@@ -25,12 +25,15 @@ window.somaTaskCard = function (rows) {
   article.id = 'ec-' + rows[0].id;
 
   // Optional observations may be absent from a later status update.
-  let command, usage, elapsed, proof;
+  let command, usage, elapsed, proof, spec, ortuVersion = 0, maxAttempt = 1;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i];
     if (!command && typeof row.command === 'string' && row.command.trim()) {
       command = row.command;
     }
+    if (!spec && typeof row.spec === 'string' && row.spec.trim()) spec = row.spec.trim();
+    if (Number.isInteger(row.ortu_version) && row.ortu_version > ortuVersion) ortuVersion = row.ortu_version;
+    if (Number.isInteger(row.attempt) && row.attempt > maxAttempt) maxAttempt = row.attempt;
     if (elapsed == null && /^(?:\d+)(?:\.\d+)?$/.test(String(row.elapsed_ms)) &&
         Number.isFinite(Number(row.elapsed_ms))) {
       elapsed = Number(row.elapsed_ms);
@@ -51,17 +54,22 @@ window.somaTaskCard = function (rows) {
   card.style.borderRadius = '16px';
   article.appendChild(card);
   const head = element('div', 'ec-head');
-  head.appendChild(element('strong', null, '协议验证'));
+  const isCargo = rows.some(r => r.action === 'cargo-check' || r.policy === 'cargo-v1') || (typeof command === 'string' && /(?:检查代码|验证代码)/.test(command));
+  const titleText = isCargo ? (spec ? '代码验收 · ' + spec : '代码验收') : '协议验证';
+  head.appendChild(element('strong', null, titleText));
   const status = element('span', 'ec-status', label);
   status.setAttribute('data-stage', last.stage);
   head.appendChild(status);
   card.appendChild(head);
-  card.appendChild(element('p', 'ec-summary', writebackError ? '回写异常，需人工核对' : action));
+  const summaryText = writebackError ? '回写异常，需人工核对' : (isCargo && last.stage === 'returned' ? 'Lydi 已退回候选，Ortu 正在生成整改单并驱动自动返工。' : action);
+  card.appendChild(element('p', 'ec-summary', summaryText));
 
   const meta = ['执行方：Axon'];
   if (last.stage === 'accepted' || last.stage === 'returned') {
     meta.push('Lydi 独立判定：' + label);
   }
+  if (maxAttempt > 1) meta.push('轮次：第 ' + maxAttempt + ' 轮');
+  if (ortuVersion > 0) meta.push('Ortu 整改单：v' + ortuVersion);
   if (usage) meta.push('Token：' + usage);
   const model = rows.find(r=>r.model)?.model;
   if (model) meta.push(model);

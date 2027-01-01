@@ -13,6 +13,7 @@ const REQUEST_LIMIT: usize = 2048;
 const HISTORY_LIMIT: u64 = 1024 * 1024;
 const SESSION_LIMIT: usize = 100;
 const ID_LIMIT: usize = 64;
+const SPEC_LIMIT: usize = 64;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +22,7 @@ struct Submission {
     action: String,
     id: String,
     command: Option<String>,
+    spec: Option<String>,
 }
 
 fn identifier(value: &str, limit: usize) -> bool {
@@ -38,6 +40,21 @@ fn canonical_uuid(id: &str) -> bool {
         })
 }
 
+fn valid_cargo_command(command: &str, spec: Option<&str>) -> bool {
+    match spec {
+        None => matches!(
+            command,
+            "请让 Axon 验证代码并交给 Lydi 验收" | "/工程 检查代码" | "/工程 验证代码"
+        ),
+        Some(name) => {
+            let rest = command
+                .strip_prefix("/工程 检查代码 ")
+                .or_else(|| command.strip_prefix("/工程 验证代码 "));
+            rest.map(str::trim) == Some(name)
+        }
+    }
+}
+
 fn parse_request(bytes: &[u8]) -> Option<Submission> {
     // Derived struct deserializers can also accept positional arrays.
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -47,20 +64,43 @@ fn parse_request(bytes: &[u8]) -> Option<Submission> {
     if !identifier(&input.session, SESSION_LIMIT) {
         return None;
     }
-    if let Some(command) = input.command.as_deref()
-        && (input.action != "contract-check"
-            || !matches!(
-                command,
-                "请让 Axon 验证协议并交给 Lydi 验收" | "/工程 检查协议" | "/工程 验证协议"
-            ))
-    {
-        return None;
-    }
     match input.action.as_str() {
-        "contract-check" if identifier(&input.id, ID_LIMIT) && canonical_uuid(&input.id) => {
+        "contract-check" => {
+            if input.spec.is_some()
+                || !identifier(&input.id, ID_LIMIT)
+                || !canonical_uuid(&input.id)
+            {
+                return None;
+            }
+            if let Some(command) = input.command.as_deref()
+                && !matches!(
+                    command,
+                    "请让 Axon 验证协议并交给 Lydi 验收" | "/工程 检查协议" | "/工程 验证协议"
+                )
+            {
+                return None;
+            }
             Some(input)
         }
-        "history" if input.id.is_empty() => Some(input),
+        "cargo-check" => {
+            if !identifier(&input.id, ID_LIMIT) || !canonical_uuid(&input.id) {
+                return None;
+            }
+            if let Some(spec) = input.spec.as_deref()
+                && !identifier(spec, SPEC_LIMIT)
+            {
+                return None;
+            }
+            if let Some(command) = input.command.as_deref()
+                && !valid_cargo_command(command, input.spec.as_deref())
+            {
+                return None;
+            }
+            Some(input)
+        }
+        "history" if input.id.is_empty() && input.command.is_none() && input.spec.is_none() => {
+            Some(input)
+        }
         _ => None,
     }
 }
@@ -169,7 +209,7 @@ pub(super) async fn handle(
             Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "history unavailable"),
         };
     }
-    let bytes = match prepare(root, &input, &bytes) {
+    let bytes = match prepare(root, &input) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             return error(StatusCode::CONFLICT, "duplicate");
@@ -185,9 +225,17 @@ pub(super) async fn handle(
     }
 }
 
-fn prepare(root: &Path, input: &Submission, bytes: &[u8]) -> io::Result<Vec<u8>> {
+fn prepare(root: &Path, input: &Submission) -> io::Result<Vec<u8>> {
+    let mut payload = json!({
+        "session": input.session,
+        "action": input.action,
+        "id": input.id,
+    });
+    if let Some(spec) = &input.spec {
+        payload["spec"] = json!(spec);
+    }
     let Some(command) = &input.command else {
-        return Ok(bytes.to_vec());
+        return Ok(payload.to_string().into_bytes());
     };
 
     let name = format!("s-{}--{}.json", input.session, input.id);
@@ -212,13 +260,7 @@ fn prepare(root: &Path, input: &Submission, bytes: &[u8]) -> io::Result<Vec<u8>>
     file.write_all(json!(command).to_string().as_bytes())?;
     file.sync_all()?;
 
-    Ok(json!({
-        "session": input.session,
-        "action": input.action,
-        "id": input.id,
-    })
-    .to_string()
-    .into_bytes())
+    Ok(payload.to_string().into_bytes())
 }
 
 #[cfg(test)]
@@ -263,5 +305,59 @@ mod tests {
         assert!(parse_request(br#"{"session":"a","action":"history","id":"","x":0}"#).is_none());
         assert!(parse_request(br#"{"session":"a","action":"history","id":"x"}"#).is_none());
         assert!(parse_request(br#"{"session":"a","action":"contract-check","id":"x"}"#).is_none());
+        let uid = "01234567-89ab-cdef-0123-456789abcdef";
+        let ok = format!(
+            r#"{{"session":"a","action":"cargo-check","id":"{uid}","command":"/工程 检查代码 demo_v1","spec":"demo_v1"}}"#
+        );
+        assert!(parse_request(ok.as_bytes()).is_some());
+        let bad = format!(
+            r#"{{"session":"a","action":"cargo-check","id":"{uid}","command":"/工程 检查代码 foo","spec":"bar"}}"#
+        );
+        assert!(parse_request(bad.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn cargo_check_prepare_and_history_enrichment() {
+        let uid = "89abcdef-0123-4567-89ab-cdef01234567";
+        let dir = std::env::temp_dir().join(format!("soma-eng-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("events")).unwrap();
+        fs::create_dir_all(dir.join("review/trusted")).unwrap();
+        let task = format!("daily-{}", uid.replace('-', ""));
+        fs::create_dir_all(dir.join("runs").join(&task).join("1")).unwrap();
+        let raw = format!(
+            r#"{{"session":"s1","action":"cargo-check","id":"{uid}","command":"/工程 检查代码 demo_v1","spec":"demo_v1"}}"#
+        );
+        let parsed = parse_request(raw.as_bytes()).unwrap();
+        let inbox_bytes = prepare(&dir, &parsed).unwrap();
+        publish(&dir, &parsed, &inbox_bytes).unwrap();
+        let job = "job_0123456789abcdef";
+        fs::write(
+            dir.join("review/trusted").join(format!("{job}.json")),
+            format!(
+                r#"{{"session":"s1","job":"{job}","task":"{task}","model":"m1","policy":"cargo-v1","attempt":2}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("runs").join(&task).join("1/ortu_rework.json"),
+            r#"{"version_index":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("events/s-s1.json"),
+            format!(
+                r#"[{{"session":"s1","id":"{uid}","stage":"accepted","job":"{job}","detail":"ok","seq":1}}]"#
+            ),
+        )
+        .unwrap();
+        let rows = history(&dir, "s1").unwrap();
+        let row = &rows.as_array().unwrap()[0];
+        assert_eq!(row["action"], "cargo-check");
+        assert_eq!(row["spec"], "demo_v1");
+        assert_eq!(row["policy"], "cargo-v1");
+        assert_eq!(row["attempt"], 2);
+        assert_eq!(row["ortu_version"], 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

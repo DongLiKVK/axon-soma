@@ -1,6 +1,13 @@
 (() => {
   'use strict';
 
+  function parseCommand(text) {
+    if (text === '请让 Axon 验证协议并交给 Lydi 验收' || text === '/工程 验证协议' || text === '/工程 检查协议') return {action: 'contract-check'};
+    if (text === '请让 Axon 验证代码并交给 Lydi 验收' || text === '/工程 验证代码' || text === '/工程 检查代码') return {action: 'cargo-check'};
+    const m = /^\/工程\s+(?:检查代码|验证代码)\s+([A-Za-z0-9_-]{1,64})$/.exec(text);
+    return m ? {action: 'cargo-check', spec: m[1]} : null;
+  }
+
   function start() {
     const UI = window.SomaUI;
     const stream = document.getElementById('event-stream');
@@ -120,7 +127,6 @@
       }
     }, 3000);
 
-    const commands = new Set(['请让 Axon 验证协议并交给 Lydi 验收', '/工程 验证协议', '/工程 检查协议']);
     const attached = () => [UI.state.stagedAttachments, UI.state.stagedTextAttachments]
       .some(items => items && (items.length || items.size));
 
@@ -130,7 +136,8 @@
       if (input?.tagName !== 'TEXTAREA') return;
       const draft = input.value;
       const text = draft.trim();
-      if (!commands.has(text)) return;
+      const parsed = parseCommand(text);
+      if (!parsed) return;
       if (attached()) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -156,9 +163,9 @@
       UI.state.engineeringSessions.add(session);
       UI.renderSessions();
       try {
-        const result = await window.SomaAPI.engineering({
-          session, action: 'contract-check', id: crypto.randomUUID(), command: text
-        });
+        const payload = {session, action: parsed.action, id: crypto.randomUUID(), command: text};
+        if (parsed.spec) payload.spec = parsed.spec;
+        const result = await window.SomaAPI.engineering(payload);
         if (result === false || result?.ok === false || result?.error) throw new Error('工程请求未成功');
         if (!edited && view === generation && session === UI.state.activeSessionId &&
             input === document.getElementById('studio-input') && input.value === draft && !attached()) {
