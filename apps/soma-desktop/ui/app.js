@@ -1646,7 +1646,7 @@
         state.sessions.find((s) => isReusableEmpty(s) && s.session_id === "default") ||
         state.sessions.find((s) => isReusableEmpty(s));
       if (!preferred) {
-        const newSid = `chat-${String(Date.now()).slice(-6)}`;
+        const newSid = `chat-${window.crypto.randomUUID()}`;
         await API.createSession({
           session_id: newSid,
           model_id: "axon-default",
@@ -1677,7 +1677,7 @@
         await UI.selectSession(preferred.session_id, false, { adoptSessionMode: true });
       }
       if (staleEmpty.length) {
-        await Promise.allSettled(staleEmpty.map((s) => API.deleteSession(s.session_id)));
+        await Promise.allSettled(staleEmpty.map((s) => UI.discardEmptySessionIfUnused(s.session_id)));
         await UI.refreshSessions();
       }
     } catch (err) {

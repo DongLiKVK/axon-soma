@@ -77,7 +77,7 @@
         return;
       }
     }
-    const sid = `chat-${String(Date.now()).slice(-6)}`;
+    const sid = `chat-${window.crypto.randomUUID()}`;
     try {
       await API.createSession({
         session_id: sid,
