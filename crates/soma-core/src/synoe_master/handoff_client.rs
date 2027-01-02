@@ -1,7 +1,8 @@
 //! Single-line UTF-8 JSON subprocess client for Governance 01 `synoe_handoff` operations.
 //!
 //! `capabilities` and `inbox_since` send `{op, input}` without `binding`.
-//! `preview`, `commit`, `claim`, and `observe` ALWAYS include `binding`.
+//! `synoe_submit` (both `preview` and `commit`), `claim`, and `observe` ALWAYS include `binding`.
+//! Preserves original `status`/`errors` diagnostics when an error response has an empty `op`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
@@ -20,6 +21,17 @@ use crate::synoe_master::validation::{reject_unknown_fields, validate_binding_ma
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
+/// Negotiated capability flags returned by `governance_handoff` `capabilities`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandoffCapabilities {
+    pub inbox_since_schema: Option<String>,
+    pub legacy_inbox_compat: bool,
+    pub phase_ref_resolution: Option<String>,
+    pub observe_source_seq_min: u64,
+    pub local_queue_only: bool,
+    pub supported_ops: Vec<String>,
+}
+
 /// Parsed response envelope returned by `synoe_handoff`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandoffResponse {
@@ -34,12 +46,52 @@ pub struct HandoffResponse {
 pub struct GovernanceHandoffClient;
 
 impl GovernanceHandoffClient {
-    /// Queries supported handoff capabilities (`{op, input}`, no `binding`).
+    /// Queries and parses handoff capabilities (`{op, input}`, no `binding`).
     pub fn capabilities(
         &self,
         cfg: &LineJsonServiceConfig,
-    ) -> Result<HandoffResponse, MasterError> {
-        self.call_raw(cfg, "capabilities", None, json!({}))
+    ) -> Result<HandoffCapabilities, MasterError> {
+        let resp = self.call_raw(cfg, "capabilities", None, json!({}))?;
+        if resp.status != AdapterStatus::Ok {
+            return Err(MasterError::Blocked(format!(
+                "governance_handoff capabilities blocked: {:?}",
+                resp.errors
+            )));
+        }
+        let out = resp.output.unwrap_or(Value::Null);
+        Ok(HandoffCapabilities {
+            inbox_since_schema: out
+                .get("inbox_since_schema")
+                .and_then(Value::as_str)
+                .map(String::from),
+            legacy_inbox_compat: out
+                .get("legacy_inbox_compat")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            phase_ref_resolution: out
+                .get("phase_ref_resolution")
+                .and_then(Value::as_str)
+                .map(String::from),
+            observe_source_seq_min: out
+                .get("observe_source_seq_min")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .max(1),
+            local_queue_only: out
+                .get("local_queue_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            supported_ops: out
+                .get("supported_ops")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
     }
 
     /// Discovery-only bounded inbox query (`{op, input}`, no `binding`, limit `1..=50`).
@@ -57,27 +109,17 @@ impl GovernanceHandoffClient {
         )
     }
 
-    /// Controlled `preview` handoff returning authoritative `request_sha256` and `phase_ref`.
-    pub fn preview(
+    /// Controlled `synoe_submit` (`mode: "preview"` or `"commit"`, ALWAYS includes `binding`).
+    pub fn synoe_submit(
         &self,
         cfg: &LineJsonServiceConfig,
         binding: &RunBinding,
         input: Value,
     ) -> Result<HandoffResponse, MasterError> {
-        self.call_raw(cfg, "preview", Some(binding), input)
+        self.call_raw(cfg, "synoe_submit", Some(binding), input)
     }
 
-    /// Controlled `commit` handoff using approved `request_sha256`.
-    pub fn commit(
-        &self,
-        cfg: &LineJsonServiceConfig,
-        binding: &RunBinding,
-        input: Value,
-    ) -> Result<HandoffResponse, MasterError> {
-        self.call_raw(cfg, "commit", Some(binding), input)
-    }
-
-    /// Controlled `claim` handoff (ALWAYS includes `binding`).
+    /// Controlled `claim` handoff (ALWAYS includes `binding`, typically `submit_run_id`).
     pub fn claim(
         &self,
         cfg: &LineJsonServiceConfig,
@@ -87,7 +129,7 @@ impl GovernanceHandoffClient {
         self.call_raw(cfg, "claim", Some(binding), input)
     }
 
-    /// Publishes minimal redacted observation with `source_seq >= 1` (ALWAYS includes `binding`).
+    /// Publishes minimal observation with `source_seq >= 1` (ALWAYS includes `binding`).
     pub fn observe(
         &self,
         cfg: &LineJsonServiceConfig,
@@ -222,11 +264,38 @@ fn parse_handoff_response(
         &["op", "binding", "status", "output", "errors"],
         "handoff_response",
     )?;
+    let status_val = obj
+        .get("status")
+        .cloned()
+        .ok_or_else(|| MasterError::InvalidInput("handoff response missing status".into()))?;
+    let status: AdapterStatus = serde_json::from_value(status_val)
+        .map_err(|e| MasterError::InvalidInput(format!("handoff status invalid: {e}")))?;
     let op = obj
         .get("op")
         .and_then(Value::as_str)
-        .ok_or_else(|| MasterError::InvalidInput("handoff response missing op".into()))?
+        .unwrap_or("")
         .to_string();
+    let output = obj.get("output").cloned().filter(|v| !v.is_null());
+    let errors = obj
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Preserve original status & errors diagnostics when error response carries empty `op`.
+    if op.is_empty() && status != AdapterStatus::Ok {
+        return Ok(HandoffResponse {
+            op,
+            status,
+            output,
+            errors,
+        });
+    }
     if op != expected_op {
         return Err(MasterError::Conflict(format!(
             "handoff op mismatch: expected '{expected_op}', got '{op}'"
@@ -244,23 +313,6 @@ fn parse_handoff_response(
             ));
         }
     }
-    let status_val = obj
-        .get("status")
-        .cloned()
-        .ok_or_else(|| MasterError::InvalidInput("handoff response missing status".into()))?;
-    let status: AdapterStatus = serde_json::from_value(status_val)
-        .map_err(|e| MasterError::InvalidInput(format!("handoff status invalid: {e}")))?;
-    let output = obj.get("output").cloned().filter(|v| !v.is_null());
-    let errors = obj
-        .get("errors")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(HandoffResponse {
         op,
         status,

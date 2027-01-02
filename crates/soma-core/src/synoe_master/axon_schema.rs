@@ -1,6 +1,8 @@
-//! Real Axon protocol binding verification (`sessionBinding` with `rootFingerprint`),
-//! lossless `axon_phase` schema mapping, and `axon_job_status` terminal/usage parsing.
+//! `axon.checked.phase/1` status binding verification (canonical UTF-8 SHA-256 fingerprint),
+//! dynamic `oneOf` auto-plan branch negotiation, and lossless constraint mapping.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
 use axon_protocol::sha256_hex;
@@ -11,44 +13,67 @@ use crate::synoe_master::types::MasterError;
 /// Verified session binding and capability guarantees returned by empty-arg `axon_status`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AxonStatusBinding {
+    pub contract_version: String,
     pub project: String,
     pub root_fingerprint: String,
-    pub fingerprint_algorithm: String,
     pub current_head: String,
     pub writer_enabled: bool,
-    pub hard_token_cap_supported: Option<bool>,
-    pub worktree_isolation_enforced: Option<bool>,
-    pub recursion_forbidden: Option<bool>,
-    pub free_pool_enforced: Option<bool>,
+    pub worktree_only: bool,
+    pub allow_recursion: bool,
+    pub max_cost_tier: String,
+    pub hard_token_cap_guaranteed: Option<bool>,
+    pub async_phase_supported: Option<bool>,
+    pub sync_direct_return_supported: Option<bool>,
+    pub phase_field_map: BTreeMap<String, String>,
+    pub unsupported_fields: BTreeSet<String>,
 }
 
-/// Computes the normalized local path fingerprint using the backend-declared algorithm.
+/// Computes SHA-256 over raw UTF-8 bytes of a canonical path string (no case folding or rewriting).
+#[must_use]
+pub fn compute_canonical_utf8_sha256(canonical_utf8: &str) -> String {
+    sha256_hex(canonical_utf8.as_bytes())
+}
+
+/// Computes the canonical root fingerprint using `axon.checked.phase/1` raw UTF-8 canonicalize
+/// bytes when no algorithm is declared, or rejects unknown algorithms immediately.
 pub fn compute_root_fingerprint(
     expected_root: &Path,
-    algorithm: &str,
+    algorithm: Option<&str>,
 ) -> Result<String, MasterError> {
-    let norm = expected_root
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string();
-    #[cfg(windows)]
-    let canonical = norm.to_ascii_lowercase();
-    #[cfg(not(windows))]
-    let canonical = norm;
-
-    let algo_lower = algorithm.to_ascii_lowercase();
-    match algo_lower.as_str() {
-        "sha256" | "sha256_normalized_path" | "path_sha256" | "sha256-path-v1" => {
+    match algorithm {
+        None | Some("sha256_canonical_utf8") => {
+            let canon = fs::canonicalize(expected_root).map_err(|e| {
+                MasterError::Unauthorized(format!("canonicalize expected_root failed: {e}"))
+            })?;
+            let text = canon.to_str().ok_or_else(|| {
+                MasterError::Unauthorized("canonical expected_root is not valid UTF-8".into())
+            })?;
+            Ok(compute_canonical_utf8_sha256(text))
+        }
+        Some(algo)
+            if matches!(
+                algo.to_ascii_lowercase().as_str(),
+                "sha256" | "sha256_normalized_path" | "path_sha256" | "sha256-path-v1"
+            ) =>
+        {
+            let norm = expected_root
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_string();
+            #[cfg(windows)]
+            let canonical = norm.to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let canonical = norm;
             Ok(sha256_hex(canonical.as_bytes()))
         }
-        other => Err(MasterError::Unauthorized(format!(
+        Some(other) => Err(MasterError::Unauthorized(format!(
             "unsupported axon rootFingerprint algorithm '{other}'"
         ))),
     }
 }
 
-/// Validates an empty-arg `axon_status` payload strictly against locked project/root/baseline.
+/// Validates an empty-arg `axon_status` payload strictly under `axon.checked.phase/1`.
 pub fn verify_axon_status_binding(
     status_val: &Value,
     expected_project: &str,
@@ -61,6 +86,22 @@ pub fn verify_axon_status_binding(
         .ok_or_else(|| {
             MasterError::Unauthorized("axon_status missing sessionBinding object".into())
         })?;
+    let caps = status_val
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            MasterError::Unauthorized("axon_status missing capabilities object".into())
+        })?;
+
+    let contract_version = caps
+        .get("contractVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if contract_version != "axon.checked.phase/1" {
+        return Err(MasterError::Unauthorized(format!(
+            "unsupported axon contractVersion '{contract_version}' (expected 'axon.checked.phase/1')"
+        )));
+    }
 
     let project = sb.get("project").and_then(Value::as_str).unwrap_or("");
     if project != expected_project {
@@ -71,11 +112,8 @@ pub fn verify_axon_status_binding(
     let algo = sb
         .get("rootFingerprintAlgorithm")
         .or_else(|| sb.get("fingerprintAlgorithm"))
-        .or_else(|| status_val.get("rootFingerprintAlgorithm"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            MasterError::Unauthorized("axon sessionBinding missing rootFingerprintAlgorithm".into())
-        })?;
+        .or_else(|| caps.get("rootFingerprintAlgorithm"))
+        .and_then(Value::as_str);
     let reported_fp = sb
         .get("rootFingerprint")
         .and_then(Value::as_str)
@@ -105,151 +143,241 @@ pub fn verify_axon_status_binding(
             "axon sessionBinding.authExpired must be false".into(),
         ));
     }
-    let writer_enabled = sb
-        .get("writerEnabled")
-        .or_else(|| status_val.get("writerEnabled"))
-        .or_else(|| {
-            status_val
-                .get("pool")
-                .and_then(|p| p.get("summary"))
-                .and_then(|s| s.get("writerEnabled"))
-        })
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !writer_enabled {
-        return Err(MasterError::Blocked(
-            "axon writerEnabled is false; refusing phase dispatch".into(),
+    if sb.get("canonicalRootVerified").and_then(Value::as_bool) == Some(false) {
+        return Err(MasterError::Unauthorized(
+            "axon sessionBinding.canonicalRootVerified is false".into(),
+        ));
+    }
+    if sb.get("gitRootVerified").and_then(Value::as_bool) == Some(false) {
+        return Err(MasterError::Unauthorized(
+            "axon sessionBinding.gitRootVerified is false".into(),
+        ));
+    }
+    if sb.get("isUmbrellaRoot").and_then(Value::as_bool) == Some(true) {
+        return Err(MasterError::Unauthorized(
+            "axon sessionBinding.isUmbrellaRoot is true; single repo root required".into(),
         ));
     }
 
-    let caps = sb
-        .get("capabilities")
-        .or_else(|| status_val.get("capabilities"))
-        .unwrap_or(&Value::Null);
-    let hard_token_cap_supported = sb
-        .get("hardTokenCapSupported")
-        .or_else(|| caps.get("hardTokenCapSupported"))
-        .or_else(|| status_val.get("hardTokenCapSupported"))
-        .and_then(Value::as_bool);
-    let worktree_isolation_enforced = sb
-        .get("worktreeIsolationEnforced")
-        .or_else(|| caps.get("worktreeIsolationEnforced"))
+    let writer_enabled = sb
+        .get("writerEnabled")
         .and_then(Value::as_bool)
-        .or_else(|| {
-            sb.get("isolation")
-                .and_then(Value::as_str)
-                .map(|s| s == "worktree")
-        });
-    let recursion_forbidden = sb
-        .get("recursionForbidden")
-        .or_else(|| caps.get("recursionForbidden"))
-        .and_then(Value::as_bool);
-    let free_pool_enforced = sb
-        .get("freePoolEnforced")
-        .or_else(|| caps.get("freePoolEnforced"))
+        .unwrap_or(false);
+    let worktree_only = sb
+        .get("worktreeOnly")
         .and_then(Value::as_bool)
-        .or_else(|| {
-            sb.get("maxCostTier")
-                .and_then(Value::as_str)
-                .map(|s| s == "free_pool")
-        });
+        .unwrap_or(false);
+    let allow_recursion = sb
+        .get("allowRecursion")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_cost_tier = sb
+        .get("maxCostTier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let limits = caps.get("limits").and_then(Value::as_object);
+    let hard_token_cap_guaranteed = limits
+        .and_then(|l| l.get("hardTokenCapGuaranteed"))
+        .and_then(Value::as_bool);
+    let async_phase_supported = limits
+        .and_then(|l| l.get("asyncPhaseSupported"))
+        .and_then(Value::as_bool);
+    let sync_direct_return_supported = limits
+        .and_then(|l| l.get("syncDirectReturnSupported"))
+        .and_then(Value::as_bool);
+
+    let phase_field_map: BTreeMap<String, String> = caps
+        .get("phaseFieldMap")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let unsupported_fields: BTreeSet<String> = caps
+        .get("unsupportedFields")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(AxonStatusBinding {
+        contract_version: contract_version.to_string(),
         project: project.to_string(),
         root_fingerprint: reported_fp.to_ascii_lowercase(),
-        fingerprint_algorithm: algo.to_string(),
         current_head: current_head.to_string(),
         writer_enabled,
-        hard_token_cap_supported,
-        worktree_isolation_enforced,
-        recursion_forbidden,
-        free_pool_enforced,
+        worktree_only,
+        allow_recursion,
+        max_cost_tier,
+        hard_token_cap_guaranteed,
+        async_phase_supported,
+        sync_direct_return_supported,
+        phase_field_map,
+        unsupported_fields,
     })
 }
 
-/// Losslessly maps a validated master phase intent onto the negotiated `axon_phase` schema.
-/// Blocks before send if any required constraint cannot be represented or guaranteed.
+/// Dynamically selects the auto-plan branch from `axon_phase` `inputSchema.oneOf` (or root).
+pub fn select_auto_plan_schema(schema: &Value) -> Result<&Map<String, Value>, MasterError> {
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+        let mut matched = Vec::new();
+        for branch in branches {
+            let Some(b_obj) = branch.as_object() else {
+                continue;
+            };
+            let Some(props) = b_obj.get("properties").and_then(Value::as_object) else {
+                continue;
+            };
+            let req: Vec<&str> = b_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if req.contains(&"tasks") {
+                continue;
+            }
+            if !props.contains_key("goal") || !props.contains_key("acceptanceCriteria") {
+                continue;
+            }
+            if let Some(mode_enum) = props
+                .get("mode")
+                .and_then(|m| m.get("enum"))
+                .and_then(Value::as_array)
+            {
+                let has_plan = mode_enum.iter().any(|v| v.as_str() == Some("plan"));
+                if !has_plan {
+                    continue;
+                }
+            }
+            matched.push(b_obj);
+        }
+        return match matched.as_slice() {
+            [only] => Ok(only),
+            [] => Err(MasterError::Blocked(
+                "axon_phase oneOf has no matching auto-plan branch".into(),
+            )),
+            _ => Err(MasterError::Blocked(
+                "axon_phase oneOf has ambiguous auto-plan branches".into(),
+            )),
+        };
+    }
+    schema
+        .as_object()
+        .ok_or_else(|| MasterError::Blocked("axon_phase inputSchema must be object".into()))
+}
+
+/// Losslessly maps a validated phase intent onto the selected `axon_phase` branch schema.
+/// Blocks before send if writes lack `writerEnabled`, hard token cap is not guaranteed, or
+/// any required constraint lacks schema or `sessionBinding` invariant coverage.
 pub fn map_phase_intent_to_schema(
     validated_intent: &Value,
     axon_phase_schema: Option<&Value>,
-    status_binding: &AxonStatusBinding,
+    sb: &AxonStatusBinding,
 ) -> Result<Value, MasterError> {
     let intent = validated_intent
         .as_object()
         .ok_or_else(|| MasterError::Blocked("validated phase intent must be object".into()))?;
     let schema = axon_phase_schema
         .ok_or_else(|| MasterError::Blocked("missing negotiated axon_phase inputSchema".into()))?;
-    let props = schema
+    let branch = select_auto_plan_schema(schema)?;
+    let props = branch
         .get("properties")
         .and_then(Value::as_object)
         .ok_or_else(|| {
-            MasterError::Blocked("axon_phase inputSchema missing properties map".into())
+            MasterError::Blocked("selected axon_phase branch missing properties".into())
         })?;
-    let additional_allowed = schema
+    let additional_allowed = branch
         .get("additionalProperties")
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let mut out = Map::new();
-    let mut unmapped = Vec::new();
-
-    // Direct / invariant-backed fields.
-    for (field, invariant_ok) in [
-        ("mode", false),
-        ("goal", false),
-        ("acceptanceCriteria", false),
-        ("contextFiles", false),
-        ("writableFiles", false),
-        (
-            "stopConditions",
-            status_binding.hard_token_cap_supported == Some(true),
-        ),
-        (
-            "maxCostTier",
-            status_binding.free_pool_enforced == Some(true),
-        ),
-        (
-            "isolation",
-            status_binding.worktree_isolation_enforced == Some(true),
-        ),
-        (
-            "forbidRecursion",
-            status_binding.recursion_forbidden == Some(true),
-        ),
-    ] {
-        if props.contains_key(field) {
-            if let Some(v) = intent.get(field) {
-                out.insert(field.to_string(), v.clone());
-            }
-        } else if !invariant_ok {
-            unmapped.push(field.to_string());
-        }
+    let wants_write = intent
+        .get("writableFiles")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if wants_write && !sb.writer_enabled {
+        return Err(MasterError::Blocked(
+            "axon sessionBinding.writerEnabled=false; refusing mutating phase dispatch".into(),
+        ));
     }
 
-    // Hard token cap lossless mapping (prefer top-level maxTotalTokens / requireHardTokenCap).
     let max_tok = intent
         .get("hardBudget")
         .and_then(|b| b.get("maxTotalTokens"))
         .and_then(Value::as_u64)
         .ok_or_else(|| MasterError::Blocked("intent missing hardBudget.maxTotalTokens".into()))?;
-    if props.contains_key("maxTotalTokens") || props.contains_key("requireHardTokenCap") {
-        if status_binding.hard_token_cap_supported == Some(false) {
-            return Err(MasterError::Blocked(
-                "axon backend reports hardTokenCapSupported=false".into(),
-            ));
+    if sb.hard_token_cap_guaranteed != Some(true) {
+        return Err(MasterError::Blocked(
+            "axon capabilities.limits.hardTokenCapGuaranteed is not true; stopping before send"
+                .into(),
+        ));
+    }
+
+    let mut out = Map::new();
+    let mut unmapped = Vec::new();
+    for (src_key, invariant_ok) in [
+        ("mode", false),
+        ("goal", false),
+        ("acceptanceCriteria", false),
+        ("contextFiles", false),
+        ("writableFiles", false),
+        ("stopConditions", false),
+        ("maxCostTier", sb.max_cost_tier == "free_pool"),
+        ("isolation", sb.worktree_only),
+        ("forbidRecursion", !sb.allow_recursion),
+        ("maxRetries", true),
+        ("project", true),
+        ("goalId", true),
+        ("runId", true),
+        ("attemptId", true),
+        ("epoch", true),
+        ("expectedHead", true),
+        ("idempotencyKey", true),
+        ("expiresAt", true),
+        ("async", true),
+        ("executionSource", true),
+    ] {
+        let Some(val) = intent.get(src_key) else {
+            if !invariant_ok {
+                unmapped.push(src_key.to_string());
+            }
+            continue;
+        };
+        let target_key = sb
+            .phase_field_map
+            .get(src_key)
+            .map(String::as_str)
+            .unwrap_or(src_key);
+        if sb.unsupported_fields.contains(target_key) {
+            if !invariant_ok {
+                unmapped.push(target_key.to_string());
+            }
+            continue;
         }
-        if props.contains_key("maxTotalTokens") {
-            out.insert("maxTotalTokens".into(), Value::Number(max_tok.into()));
-        } else {
-            unmapped.push("maxTotalTokens".into());
+        if props.contains_key(target_key) {
+            out.insert(target_key.to_string(), val.clone());
+        } else if !invariant_ok {
+            unmapped.push(target_key.to_string());
         }
+    }
+
+    if props.contains_key("maxTotalTokens") {
+        out.insert("maxTotalTokens".into(), Value::Number(max_tok.into()));
         if props.contains_key("requireHardTokenCap") {
             out.insert("requireHardTokenCap".into(), Value::Bool(true));
         }
     } else if props.contains_key("hardBudget") {
         out.insert("hardBudget".into(), intent["hardBudget"].clone());
     } else {
-        unmapped.push("hardBudget.maxTotalTokens|maxTotalTokens".into());
+        unmapped.push("maxTotalTokens|hardBudget".into());
     }
 
     if !unmapped.is_empty() {
@@ -268,32 +396,4 @@ pub fn map_phase_intent_to_schema(
         }
     }
     Ok(Value::Object(out))
-}
-
-/// Parses `axon_job_status` supporting both real nested `job.{status, usage}` and flat fields.
-/// Returns `(is_terminal, tokens_used, usage_explicitly_unknown)`.
-#[must_use]
-pub fn parse_axon_job_terminal(status_val: &Value) -> (bool, Option<u64>, bool) {
-    if let Some(job) = status_val.get("job").and_then(Value::as_object) {
-        let st = job.get("status").and_then(Value::as_str).unwrap_or("");
-        let terminal = matches!(st, "completed" | "failed" | "cancelled");
-        let usage = job.get("usage").and_then(Value::as_object);
-        let usage_known = usage
-            .and_then(|u| u.get("usageKnown"))
-            .and_then(Value::as_bool);
-        let tokens = usage
-            .and_then(|u| u.get("totalTokens"))
-            .and_then(Value::as_u64);
-        let explicitly_unknown = usage_known == Some(false) || (terminal && tokens.is_none());
-        let known_tokens = if usage_known == Some(false) {
-            None
-        } else {
-            tokens
-        };
-        return (terminal, known_tokens, explicitly_unknown);
-    }
-    let terminal = status_val.get("terminal").and_then(Value::as_bool) == Some(true)
-        || status_val.get("status").and_then(Value::as_str) == Some("terminal");
-    let tokens = status_val.get("tokens_used").and_then(Value::as_u64);
-    (terminal, tokens, terminal && tokens.is_none())
 }

@@ -1,5 +1,5 @@
-//! S2 plan preview routing strictly through `governance_handoff` (single path, zero write).
-//! Saves the authoritative `request_sha256` and approved `phase_ref` returned by Governance.
+//! S2 plan preview routing strictly through `governance_handoff` (`op: "synoe_submit"`,
+//! `mode: "preview"`). Saves authoritative `request_sha256` without requiring `phase_ref` yet.
 
 use serde_json::{Value, json};
 
@@ -121,7 +121,15 @@ pub fn run_preview_plan(
     let handoff_cfg = registry
         .handoff_for_project(&run.binding.project)
         .ok_or_else(|| MasterError::Blocked("missing integration: governance_handoff".into()))?;
-    let preview_resp = handoff_client.preview(handoff_cfg, &run.binding, submit_preview.clone())?;
+    let caps = handoff_client.capabilities(handoff_cfg)?;
+    if !caps.supported_ops.is_empty() && !caps.supported_ops.iter().any(|o| o == "synoe_submit") {
+        return Err(MasterError::Blocked(
+            "governance_handoff does not advertise synoe_submit capability".into(),
+        ));
+    }
+
+    let preview_resp =
+        handoff_client.synoe_submit(handoff_cfg, &run.binding, submit_preview.clone())?;
     if preview_resp.status != AdapterStatus::Ok {
         return Err(MasterError::Blocked(format!(
             "governance_handoff preview blocked: {:?}",
@@ -131,7 +139,9 @@ pub fn run_preview_plan(
     let preview_out = preview_resp.output.ok_or_else(|| {
         MasterError::Blocked("governance_handoff preview returned empty output".into())
     })?;
-    if preview_out.get("queued").and_then(Value::as_bool) == Some(true) {
+    if preview_out.get("queued").and_then(Value::as_bool) == Some(true)
+        || preview_out.get("state").and_then(Value::as_str) == Some("queued_local")
+    {
         return Err(MasterError::Conflict(
             "governance_handoff preview must never queue work".into(),
         ));
@@ -144,6 +154,8 @@ pub fn run_preview_plan(
         })?
         .to_string();
     validate_sha256_hex(&auth_sha)?;
+
+    // Preview does NOT assume `phase_ref` exists yet; it is returned by `claim`.
     let phase_ref = preview_out
         .get("phase_ref")
         .and_then(Value::as_str)

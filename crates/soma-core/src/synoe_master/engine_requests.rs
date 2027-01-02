@@ -83,6 +83,7 @@ impl IntakeGoalRequest {
             budget: self.budget,
             idempotency_key: None,
             request_sha256: None,
+            submit_run_id: None,
             claim_ref: None,
             phase_ref: None,
             approved_plan_summary: None,

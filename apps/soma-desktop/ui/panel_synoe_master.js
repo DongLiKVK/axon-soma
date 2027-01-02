@@ -478,18 +478,25 @@
       refs.notifsWrap.appendChild(el("div", { className: "empty-hint", text: "暂无通知记录。" }));
       return;
     }
+    const stageMap = {
+      received: ["已收件", "badge-subtle"],
+      needs_evidence: ["待补证", "badge-rose"],
+      checked: ["已核查", "badge-cyan"],
+      awaiting_independent_review: ["待独验", "badge-amber"],
+      independent_verdict_present: ["有独立凭据", "badge-emerald"],
+    };
     for (const n of deduped) {
       const nRunId = n.run_id || (n.binding && n.binding.run_id) || "—";
-      const stageBadge = n.review_stage === "checked" ? el("span", { className: "badge badge-cyan", text: "已核查" })
-        : (n.review_stage === "awaiting_independent_review" ? el("span", { className: "badge badge-amber", text: "待独验" }) : null);
+      const s = n.review_stage && Object.prototype.hasOwnProperty.call(stageMap, n.review_stage) ? stageMap[n.review_stage] : ["待核实", "badge-subtle"];
+      const gaps = Array.isArray(n.evidence_gaps) && n.evidence_gaps.length > 0 ? n.evidence_gaps : n.missing_evidence;
       const refText = n.review_ref ? ` · 复核引用: ${n.review_ref}` : "";
       refs.notifsWrap.appendChild(el("div", { className: "synoe-master-notif-row" }, [
         el("div", { className: "synoe-task-top" }, [
           el("span", { className: "synoe-task-title", text: n.title || n.kind || "主控通知" }),
-          el("div", { className: "synoe-master-badges" }, [...(stageBadge ? [stageBadge] : []), el("span", { className: "badge badge-subtle", text: nRunId })]),
+          el("div", { className: "synoe-master-badges" }, [el("span", { className: `badge ${s[1]}`, text: s[0] }), el("span", { className: "badge badge-subtle", text: nRunId })]),
         ]),
         el("div", { className: "synoe-digest-line", text: `候选: ${fmtSha(n.candidate_sha256)} · 差异: ${n.diff_summary || "暂无"}${refText}` }),
-        el("div", { text: `缺失证据: ${fmtList(n.missing_evidence, "无")} · 下一步: ${n.next_step || "待人工核验"}` }),
+        el("div", { text: `缺失证据: ${fmtList(gaps, "无")} · 下一步: ${n.next_step || "待人工核验"}` }),
       ]));
     }
   }

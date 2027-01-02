@@ -1,7 +1,6 @@
 //! Synoe Master Host orchestration facade delegating preview, dispatch, polling,
 //! remediation, independent credential verification, and atomic late-receipt reconciliation.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,10 +16,14 @@ pub use crate::synoe_master::engine_requests::{
 use crate::synoe_master::handoff_client::GovernanceHandoffClient;
 use crate::synoe_master::line_client::LocalLineJsonClient;
 pub use crate::synoe_master::polling::InboxPollResult;
-use crate::synoe_master::polling::{run_poll_inbox_for_project, run_poll_run};
+use crate::synoe_master::polling::{
+    run_catch_up_inbox_once, run_poll_inbox_for_project, run_poll_run,
+    run_reinspect_quarantined_inbox,
+};
 use crate::synoe_master::preview::run_preview_plan;
 use crate::synoe_master::reconciliation::{
-    run_inspect_review_evidence, run_reconcile_late_receipt,
+    build_host_status, run_inspect_review_evidence, run_reconcile_late_receipt,
+    run_revoke_authorization,
 };
 use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::remediation::{
@@ -28,8 +31,8 @@ use crate::synoe_master::remediation::{
 };
 use crate::synoe_master::store::MasterStore;
 use crate::synoe_master::types::{
-    ControlState, DecisionState, ExecutionState, IndependentVerdict, MasterError, MasterHostStatus,
-    MasterRunRecord, NotificationRecord, RunEventRecord,
+    IndependentVerdict, MasterError, MasterHostStatus, MasterRunRecord, NotificationRecord,
+    RunEventRecord,
 };
 use crate::synoe_master::verdict::{
     BindCandidateRequest, bind_candidate, record_independent_verdict,
@@ -68,44 +71,22 @@ impl SynoeMasterHost {
     /// Returns host delivery mode, reopen lock status, per-project cursors, and missing services.
     #[must_use]
     pub fn status(&self) -> MasterHostStatus {
-        let snap = self.store.snapshot();
-        let active_run_count = snap
-            .runs
-            .values()
-            .filter(|r| r.control_state.is_active())
-            .count();
-        let mut missing = self.registry.missing_integrations();
+        let mut extra = Vec::new();
         if let Some(gov) = self.gov_client.lock().as_ref() {
-            missing.extend(
+            extra.extend(
                 gov.missing_capabilities()
                     .into_iter()
                     .map(|c| format!("governance_mcp:{c}")),
             );
         }
         if let Some(axon) = self.axon_client.lock().as_ref() {
-            missing.extend(
+            extra.extend(
                 axon.missing_capabilities()
                     .into_iter()
                     .map(|c| format!("axon_mcp:{c}")),
             );
         }
-        let mut extra_diagnostics = BTreeMap::new();
-        extra_diagnostics.insert("auto_merge".into(), "disabled".into());
-        MasterHostStatus {
-            delivery_mode: "catch_up_on_open".into(),
-            offline_push_supported: false,
-            realtime_notifications_supported: false,
-            reopen_readonly: snap.reopen_readonly,
-            reopen_reason: snap.reopen_reason,
-            missing_integrations: missing,
-            active_run_count,
-            total_run_count: snap.runs.len(),
-            pending_notifications: snap.notifications.len(),
-            inbox_cursor: snap.inbox_cursor,
-            inbox_cursors: snap.inbox_cursors,
-            quarantined_inbox_count: snap.quarantined_inbox_items.len(),
-            extra_diagnostics,
-        }
+        build_host_status(&self.store, &self.registry, extra)
     }
 
     /// Lists all persisted runs.
@@ -244,6 +225,34 @@ impl SynoeMasterHost {
         )
     }
 
+    /// Safely reinspects quarantined inbox items (preserving audit records, promoting valid ones).
+    pub fn reinspect_quarantined_inbox(
+        &self,
+        project: Option<&str>,
+        now_sec: u64,
+    ) -> Result<usize, MasterError> {
+        run_reinspect_quarantined_inbox(&self.store, &self.registry, project, now_sec)
+    }
+
+    /// Safe single catch-up read from an explicit cursor without resetting stored cursors.
+    pub fn catch_up_inbox_once(
+        &self,
+        project: Option<&str>,
+        from_cursor: u64,
+        limit: u64,
+        now_sec: u64,
+    ) -> Result<InboxPollResult, MasterError> {
+        run_catch_up_inbox_once(
+            &self.store,
+            &self.registry,
+            &self.handoff_client,
+            project,
+            from_cursor,
+            limit,
+            now_sec,
+        )
+    }
+
     /// Read-only `synoe_review` query distinguishing checked vs awaiting independent review.
     pub fn inspect_review_evidence(
         &self,
@@ -313,26 +322,7 @@ impl SynoeMasterHost {
         reason: &str,
         now_sec: u64,
     ) -> Result<MasterRunRecord, MasterError> {
-        let updated = self.store.update_run(run_id, |r| {
-            r.revoked = true;
-            r.revocation_reason = Some(reason.to_string());
-            r.control_state = ControlState::Stopped;
-            r.execution_state = ExecutionState::Stopped;
-            r.decision_state = DecisionState::UserStopped;
-            r.blocked_reason = Some(format!("revoked: {reason}"));
-            r.updated_at_sec = now_sec;
-            Ok(())
-        })?;
-        self.store.record_event(
-            run_id,
-            &format!("ev_revoked_{run_id}_{now_sec}"),
-            0,
-            updated.binding.clone(),
-            "authorization.revoked",
-            json!({ "reason": reason }),
-            now_sec,
-        )?;
-        Ok(updated)
+        run_revoke_authorization(&self.store, run_id, reason, now_sec)
     }
 
     /// Atomically deduplicates and reconciles late cost receipts (never resurrects terminal state).

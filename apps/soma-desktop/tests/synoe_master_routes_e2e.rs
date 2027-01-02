@@ -197,8 +197,13 @@ fn static_ui_master_checks_and_line_limits() {
         "inbox_cursors",
         "quarantined_inbox_count",
         "review_stage",
+        "已收件",
+        "待补证",
         "已核查",
         "待独验",
+        "有独立凭据",
+        "待核实",
+        "evidence_gaps",
         "review_ref",
     ] {
         assert!(

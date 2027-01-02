@@ -1,7 +1,7 @@
-//! Stdio MCP JSON-RPC 2.0 client for Axon checked phase execution with runtime schema negotiation.
+//! Stdio MCP JSON-RPC 2.0 client for Axon checked phase execution (`axon.checked.phase/1`).
 //!
-//! Calls `axon_status` with empty arguments `{}` (verifying `sessionBinding` rootFingerprint/HEAD/
-//! writerEnabled without requiring plaintext `repoRoot`) and `axon_job_status` with `{"jobId": ...}`.
+//! Calls `axon_status` with empty arguments `{}`, `axon_job_status` with `{"jobId": ...}`,
+//! and returns raw JSON payloads from `axon_phase` for `axon.handoff/1` parsing.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,12 +18,11 @@ use crate::synoe_master::types::MasterError;
 
 const AXON_CAPABILITIES: &[&str] = &["axon_phase", "axon_job_status", "axon_status"];
 
-/// Outcome of dispatching a single `axon_phase` request.
+/// Low-level transport outcome of calling `axon_phase`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxonDispatchResult {
-    SyncTerminal { output: Value },
-    AsyncAccepted { job_id: String, receipt: Value },
-    DispatchUnknown { diagnostic: String },
+    Receipt(Value),
+    TransportUnknown { diagnostic: String },
 }
 
 /// Stdio MCP JSON-RPC 2.0 client for Axon checked phase execution with runtime schema negotiation.
@@ -100,7 +99,7 @@ impl AxonPhaseClient {
         verify_axon_status_binding(&val, expected_project, expected_root, expected_baseline)
     }
 
-    /// Submits a mapped `axon_phase` request, distinguishing sync terminal, async accepted, and unknown.
+    /// Submits a mapped `axon_phase` payload and returns its raw receipt or transport-unknown.
     pub fn submit_phase(&self, mapped_payload: &Value) -> Result<AxonDispatchResult, MasterError> {
         let ns = self.discovered.get("axon_phase").ok_or_else(|| {
             MasterError::Blocked("axon capability missing: axon_phase".to_string())
@@ -108,7 +107,7 @@ impl AxonPhaseClient {
         let out = match self.runtime.call_tool(ns, mapped_payload, None) {
             Ok(v) => v,
             Err(McpCallError::Degraded { diagnostic, .. }) => {
-                return Ok(AxonDispatchResult::DispatchUnknown { diagnostic });
+                return Ok(AxonDispatchResult::TransportUnknown { diagnostic });
             }
             Err(McpCallError::NotFound(n)) => {
                 return Err(MasterError::Blocked(format!("axon tool unavailable: {n}")));
@@ -121,35 +120,11 @@ impl AxonPhaseClient {
             ));
         }
         let Ok(val) = parse_strict_json(&out.output_text) else {
-            return Ok(AxonDispatchResult::DispatchUnknown {
+            return Ok(AxonDispatchResult::TransportUnknown {
                 diagnostic: "unparseable axon_phase receipt".to_string(),
             });
         };
-        if let Some(job_id) = val
-            .get("jobId")
-            .or_else(|| val.get("job_id"))
-            .or_else(|| val.get("job").and_then(|j| j.get("jobId")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            return Ok(AxonDispatchResult::AsyncAccepted {
-                job_id: job_id.to_string(),
-                receipt: val,
-            });
-        }
-        if val.get("terminal").and_then(Value::as_bool) == Some(true)
-            || val.get("status").and_then(Value::as_str) == Some("terminal")
-            || val
-                .get("job")
-                .and_then(|j| j.get("status"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| matches!(s, "completed" | "failed" | "cancelled"))
-        {
-            return Ok(AxonDispatchResult::SyncTerminal { output: val });
-        }
-        Ok(AxonDispatchResult::DispatchUnknown {
-            diagnostic: "axon_phase response lacked both real jobId and terminal marker".into(),
-        })
+        Ok(AxonDispatchResult::Receipt(val))
     }
 
     /// Polls `axon_job_status` sending camelCase `{"jobId": job_id}`.

@@ -1,5 +1,5 @@
-//! Strict inbox item validation, quarantine isolation, `review_ref` normalization,
-//! and Governance flat `synoe_watch` event parsing.
+//! Strict `synoe.inbox-since/2` validation, quarantine isolation, `rev:<snap>:<sha256>`
+//! normalization, 5-stage review classification, and Governance flat `synoe_watch` event parsing.
 
 use axon_protocol::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -7,19 +7,31 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::synoe_master::registry::TrustedServiceRegistry;
-use crate::synoe_master::types::{MasterError, NotificationRecord, RunBinding};
+use crate::synoe_master::review_ref::validate_review_ref;
+use crate::synoe_master::types::{NotificationRecord, RunBinding};
 use crate::synoe_master::validation::{
     validate_attempt_id, validate_goal_id, validate_ref_id, validate_run_id, validate_sha256_hex,
 };
+pub use crate::synoe_master::watch_parse::parse_watch_event;
 
-/// Quarantine record for a missing-field, conflicting, unauthorized, or unparseable inbox item.
+/// Quarantine record for host-rejected or upstream `isolated_items` inbox entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuarantinedInboxItem {
     pub project: Option<String>,
     pub event_id: Option<String>,
     pub reason: String,
+    #[serde(default = "default_host_source")]
+    pub source: String,
     pub raw_item: Value,
     pub quarantined_at_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinspected_at_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_notification_id: Option<String>,
+}
+
+fn default_host_source() -> String {
+    "host_validation".into()
 }
 
 /// Result of parsing a single `inbox_since` response page without letting bad items block valid ones.
@@ -31,16 +43,23 @@ pub struct ParsedInboxPage {
     pub has_more: bool,
 }
 
-/// Parses an `inbox_since` output object, isolating invalid items into `quarantined`.
+/// Parses an `inbox_since` output object, capturing upstream `isolated_items` and isolating bad items.
 pub fn parse_inbox_page(
     payload: &Value,
     after_cursor: u64,
     registry: &TrustedServiceRegistry,
     target_project: Option<&str>,
+    inbox_schema: Option<&str>,
+    legacy_compat: bool,
     now_sec: u64,
 ) -> ParsedInboxPage {
     let items_val = payload
         .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let upstream_isolated = payload
+        .get("isolated_items")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -55,22 +74,60 @@ pub fn parse_inbox_page(
 
     let mut notifications = Vec::new();
     let mut quarantined = Vec::new();
+
+    for iso in upstream_isolated {
+        let reason = iso
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream_isolated")
+            .to_string();
+        quarantined.push(QuarantinedInboxItem {
+            project: iso
+                .get("project")
+                .or_else(|| iso.get("binding").and_then(|b| b.get("project")))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| target_project.map(String::from)),
+            event_id: iso
+                .get("event_id")
+                .and_then(Value::as_str)
+                .map(String::from),
+            reason,
+            source: "upstream_isolated".into(),
+            raw_item: iso,
+            quarantined_at_sec: now_sec,
+            reinspected_at_sec: None,
+            promoted_notification_id: None,
+        });
+    }
+
     for raw in items_val {
-        match parse_single_item(&raw, registry, target_project, now_sec) {
+        match parse_single_inbox_item(
+            &raw,
+            registry,
+            target_project,
+            inbox_schema,
+            legacy_compat,
+            now_sec,
+        ) {
             Ok(notif) => notifications.push(notif),
             Err(reason) => quarantined.push(QuarantinedInboxItem {
                 project: raw
                     .get("binding")
                     .and_then(|b| b.get("project"))
                     .and_then(Value::as_str)
-                    .map(String::from),
+                    .map(String::from)
+                    .or_else(|| target_project.map(String::from)),
                 event_id: raw
                     .get("event_id")
                     .and_then(Value::as_str)
                     .map(String::from),
                 reason,
+                source: "host_validation".into(),
                 raw_item: raw,
                 quarantined_at_sec: now_sec,
+                reinspected_at_sec: None,
+                promoted_notification_id: None,
             }),
         }
     }
@@ -82,10 +139,13 @@ pub fn parse_inbox_page(
     }
 }
 
-fn parse_single_item(
+/// Validates and converts a single inbox item into a `NotificationRecord` (used by parser & reinspect).
+pub fn parse_single_inbox_item(
     raw: &Value,
     registry: &TrustedServiceRegistry,
     target_project: Option<&str>,
+    inbox_schema: Option<&str>,
+    legacy_compat: bool,
     now_sec: u64,
 ) -> Result<NotificationRecord, String> {
     let obj = raw
@@ -113,9 +173,13 @@ fn parse_single_item(
             binding.project
         ));
     }
-    if !registry.authorized_projects.contains_key(&binding.project) {
+    let auth = registry
+        .authorized_projects
+        .get(&binding.project)
+        .ok_or_else(|| format!("inbox item for unauthorized project '{}'", binding.project))?;
+    if binding.baseline_commit != auth.baseline_commit {
         return Err(format!(
-            "inbox item for unauthorized project '{}'",
+            "inbox item baseline_commit mismatch for '{}'",
             binding.project
         ));
     }
@@ -147,11 +211,67 @@ fn parse_single_item(
         Some(_) => return Err("manifest_sha256 must be string or null".into()),
     };
 
-    let (review_ref, raw_review_index) = parse_review_ref(obj.get("review_ref"))?;
+    let (review_ref, raw_review_index) =
+        parse_review_ref(obj.get("review_ref"), inbox_schema, legacy_compat)?;
+
+    // Candidate-bearing events strictly require manifest_sha256, candidate_sha256, and review_ref.
+    let is_diagnostic = matches!(
+        kind.as_str(),
+        "diagnostic" | "blocked_received" | "external.diagnostic"
+    );
+    if !is_diagnostic
+        && (manifest_sha256.is_none() || binding.candidate_sha256.is_none() || review_ref.is_none())
+    {
+        return Err(format!(
+            "candidate-bearing event '{kind}' missing manifest_sha256, candidate_sha256, or review_ref"
+        ));
+    }
+
+    let notification_category = obj
+        .get("notification_category")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let evidence_gaps: Vec<String> = obj
+        .get("evidence_gaps")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let advisories: Vec<String> = obj
+        .get("advisories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let received_at = obj
+        .get("received_at")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let cursor = obj.get("cursor").and_then(Value::as_u64);
+
+    let review_stage = classify_review_stage(
+        state,
+        notification_category.as_deref(),
+        &evidence_gaps,
+        is_diagnostic,
+    );
     let digest = manifest_sha256
         .clone()
         .unwrap_or_else(|| sha256_hex(format!("{event_id}|{}", binding.run_id).as_bytes()));
-    let review_stage = classify_review_stage(state, &kind);
+    let next_step = match review_stage {
+        "awaiting_independent_review" => "await_independent_review",
+        "needs_evidence" => "collect_missing_evidence",
+        "checked" => "prepare_independent_review",
+        _ => "inspect_external_package",
+    };
 
     Ok(NotificationRecord {
         notification_id: format!("ntf_{}", &Uuid::new_v4().simple().to_string()[..12]),
@@ -164,33 +284,36 @@ fn parse_single_item(
         review_ref,
         raw_review_index,
         review_stage: Some(review_stage.into()),
+        notification_category,
+        missing_evidence: evidence_gaps.clone(),
+        evidence_gaps,
+        advisories,
+        received_at,
+        cursor,
         diff_summary: None,
-        missing_evidence: if review_stage == "checked" {
-            vec!["independent_verdict".into()]
-        } else {
-            vec!["preaccept".into(), "independent_verdict".into()]
-        },
-        next_step: if review_stage == "checked" {
-            "await_independent_review".into()
-        } else {
-            "inspect_external_package".into()
-        },
+        next_step: next_step.into(),
         delivery_mode: "catch_up_on_open".into(),
         created_at_sec: now_sec,
     })
 }
 
-fn parse_review_ref(val: Option<&Value>) -> Result<(Option<String>, Option<Value>), String> {
+fn parse_review_ref(
+    val: Option<&Value>,
+    inbox_schema: Option<&str>,
+    legacy_compat: bool,
+) -> Result<(Option<String>, Option<Value>), String> {
     match val {
         None | Some(Value::Null) => Ok((None, None)),
         Some(Value::String(s)) => {
-            validate_ref_id(s).map_err(|e| format!("invalid review_ref string: {e}"))?;
+            validate_review_ref(s, inbox_schema, legacy_compat)
+                .map_err(|e| format!("invalid review_ref string: {e}"))?;
             Ok((Some(s.clone()), None))
         }
         Some(obj @ Value::Object(map)) => {
             for key in ["review_ref", "ref", "ref_id", "id", "digest"] {
                 if let Some(s) = map.get(key).and_then(Value::as_str)
-                    && validate_ref_id(s).is_ok()
+                    && (validate_review_ref(s, inbox_schema, legacy_compat).is_ok()
+                        || validate_ref_id(s).is_ok())
                 {
                     return Ok((Some(s.to_string()), Some(obj.clone())));
                 }
@@ -201,89 +324,40 @@ fn parse_review_ref(val: Option<&Value>) -> Result<(Option<String>, Option<Value
     }
 }
 
-fn classify_review_stage(state: &str, kind: &str) -> &'static str {
-    let lower_state = state.to_ascii_lowercase();
-    let lower_kind = kind.to_ascii_lowercase();
-    if lower_state.contains("awaiting_independent")
-        || lower_state.contains("ready_for_independent")
-        || lower_kind.contains("independent_review")
-    {
-        "awaiting_independent_review"
-    } else {
-        "checked"
-    }
-}
-
-/// Parses a `synoe_watch` event supporting both nested `binding` and flat Governance events.
-pub fn parse_watch_event(
-    ev: &Value,
-    fallback: &RunBinding,
-) -> Result<(RunBinding, String, u64, String), MasterError> {
-    let src_seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let ev_type = ev
-        .get("event_type")
-        .or_else(|| ev.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("watch.event")
-        .to_string();
-    let binding = if let Some(b_val) = ev.get("binding") {
-        serde_json::from_value(b_val.clone())
-            .map_err(|e| MasterError::InvalidInput(format!("watch nested binding invalid: {e}")))?
-    } else {
-        let project = ev
-            .get("project")
-            .and_then(Value::as_str)
-            .ok_or_else(|| MasterError::InvalidInput("watch event missing project".into()))?;
-        let goal_id = ev
-            .get("goal_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&fallback.goal_id);
-        let run_id = ev
-            .get("run_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&fallback.run_id);
-        let attempt_id = ev
-            .get("attempt_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&fallback.attempt_id);
-        let epoch = ev
-            .get("epoch")
-            .and_then(Value::as_u64)
-            .unwrap_or(fallback.epoch);
-        let baseline_commit = ev
-            .get("baseline_commit")
-            .and_then(Value::as_str)
-            .unwrap_or(&fallback.baseline_commit);
-        let candidate_sha256 = match ev.get("candidate_sha256") {
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(Value::Null) => None,
-            None => fallback.candidate_sha256.clone(),
-            Some(_) => {
-                return Err(MasterError::InvalidInput(
-                    "watch event candidate_sha256 invalid".into(),
-                ));
-            }
+/// Classifies inbox receipt into distinct stages (NEVER promotes inbox receipt to independent verdict!).
+fn classify_review_stage(
+    state: &str,
+    category: Option<&str>,
+    evidence_gaps: &[String],
+    is_diagnostic: bool,
+) -> &'static str {
+    let ls = state.to_ascii_lowercase();
+    let lc = category.unwrap_or("").to_ascii_lowercase();
+    if is_diagnostic {
+        return if ls.contains("needs_evidence") || !evidence_gaps.is_empty() {
+            "needs_evidence"
+        } else {
+            "received"
         };
-        RunBinding {
-            project: project.to_string(),
-            goal_id: goal_id.to_string(),
-            run_id: run_id.to_string(),
-            attempt_id: attempt_id.to_string(),
-            epoch,
-            baseline_commit: baseline_commit.to_string(),
-            candidate_sha256,
-        }
-    };
-    let event_id = ev
-        .get("event_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            format!(
-                "watch_{}_{}_{}_{src_seq}",
-                binding.project, binding.run_id, binding.attempt_id
-            )
-        });
-    Ok((binding, event_id, src_seq, ev_type))
+    }
+    let only_independent_gap =
+        evidence_gaps.len() == 1 && evidence_gaps[0] == "independent_review_missing";
+    if ls == "needs_evidence"
+        || lc == "needs_evidence"
+        || (!evidence_gaps.is_empty() && !only_independent_gap)
+    {
+        return "needs_evidence";
+    }
+    if matches!(
+        ls.as_str(),
+        "ready_for_review" | "awaiting_independent_review" | "ready_for_independent_review"
+    ) || lc == "awaiting_review"
+        || only_independent_gap
+    {
+        return "awaiting_independent_review";
+    }
+    if ls == "checked" && evidence_gaps.is_empty() {
+        return "checked";
+    }
+    "received"
 }

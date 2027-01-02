@@ -1,11 +1,16 @@
-//! Controlled single-path `governance_handoff` commit, claim (with binding), lossless
-//! `axon_phase` schema mapping, empty-arg `axon_status` verification, dispatch, and
-//! monotonic `source_seq >= 1` `observe` reporting.
+//! Controlled `governance_handoff` commit (`preview_request_sha256`), `submit_run_id` mapping,
+//! `claim`, immutable `handoff.json` verification, `axon.checked.phase/1` mapping,
+//! `axon.handoff/1` 6-state parsing, and artifact-backed `observe` (`source_seq >= 1`).
 
 use serde_json::{Value, json};
 
 use crate::synoe_master::axon_client::{AxonDispatchResult, AxonPhaseClient};
-use crate::synoe_master::axon_schema::{map_phase_intent_to_schema, parse_axon_job_terminal};
+use crate::synoe_master::axon_receipt::parse_axon_handoff_receipt;
+use crate::synoe_master::axon_schema::map_phase_intent_to_schema;
+pub use crate::synoe_master::dispatch_outcome::{apply_handoff_outcome, apply_receipt_meta};
+use crate::synoe_master::handoff_artifact::{
+    persist_observation_artifact, verify_immutable_handoff,
+};
 use crate::synoe_master::handoff_client::GovernanceHandoffClient;
 use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::store::MasterStore;
@@ -16,8 +21,8 @@ use crate::synoe_master::validation::{
     validate_axon_phase_intent, validate_ref_id, validate_synoe_submit_whitelist,
 };
 
-/// Commits via `governance_handoff` using approved `request_sha256`, claims with `binding`,
-/// verifies empty-arg `axon_status`, maps `axon_phase` losslessly, dispatches, and observes.
+/// Commits via `synoe_submit(mode=commit)`, claims using `submit_run_id`, verifies immutable
+/// `handoff.json`, dispatches `axon_phase`, and persists/publishes `synoe.observation/1`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_commit_and_dispatch<A>(
     store: &MasterStore,
@@ -88,23 +93,18 @@ where
         .map_err(MasterError::Budget)?;
 
     let validated_phase = validate_axon_phase_intent(axon_phase_intent)?;
-    if let Some(summary) = &run.approved_plan_summary
-        && let Some(approved_goal) = summary.get("goal").and_then(Value::as_str)
-        && validated_phase.get("goal").and_then(Value::as_str) != Some(approved_goal)
-    {
-        return Err(MasterError::Conflict(
-            "axon_phase goal does not match approved preview intent".into(),
-        ));
-    }
-
     let handoff_cfg = registry
         .handoff_for_project(&run.binding.project)
         .ok_or_else(|| MasterError::Blocked("missing integration: governance_handoff".into()))?;
+
     let mut commit_input = submit_commit.clone();
     if let Some(obj) = commit_input.as_object_mut() {
-        obj.insert("request_sha256".into(), Value::String(approved_sha.clone()));
+        obj.insert(
+            "preview_request_sha256".into(),
+            Value::String(approved_sha.clone()),
+        );
     }
-    let commit_resp = handoff_client.commit(handoff_cfg, &run.binding, commit_input)?;
+    let commit_resp = handoff_client.synoe_submit(handoff_cfg, &run.binding, commit_input)?;
     if commit_resp.status != AdapterStatus::Ok {
         return Err(MasterError::Blocked(format!(
             "governance_handoff commit blocked: {:?}",
@@ -116,19 +116,20 @@ where
         && returned_sha != approved_sha
     {
         return Err(MasterError::Conflict(
-            "commit request_sha256 differs from approved preview digest".into(),
+            "commit request_sha256 differs from preview digest".into(),
         ));
     }
-    let gov_run_id = commit_out
-        .get("run_id")
+    let submit_run_id = commit_out
+        .get("submit_run_id")
+        .or_else(|| commit_out.get("run_id"))
         .and_then(Value::as_str)
-        .unwrap_or(run_id);
-    if gov_run_id != run_id {
-        store.map_external_run_id(gov_run_id, run_id)?;
-    }
+        .unwrap_or(run_id)
+        .to_string();
+    store.map_external_run_id(&submit_run_id, run_id)?;
 
     store.update_run(run_id, |r| {
         r.idempotency_key = Some(idem_key.clone());
+        r.submit_run_id = Some(submit_run_id.clone());
         r.budget.reserved_tokens = r.budget.reserved_tokens.saturating_add(estimated_tokens);
         r.control_state = ControlState::QueuedLocal;
         r.execution_state = ExecutionState::QueuedLocal;
@@ -136,14 +137,12 @@ where
         Ok(())
     })?;
 
+    let mut submit_binding = run.binding.clone();
+    submit_binding.run_id = submit_run_id.clone();
     let claim_resp = handoff_client.claim(
         handoff_cfg,
-        &run.binding,
-        json!({
-            "request_sha256": approved_sha,
-            "owner_id": registry.owner_id,
-            "policy_ref": policy_ref,
-        }),
+        &submit_binding,
+        json!({ "request_sha256": approved_sha, "owner_id": registry.owner_id, "policy_ref": policy_ref }),
     )?;
     if claim_resp.status != AdapterStatus::Ok {
         return Err(MasterError::Blocked(format!(
@@ -160,19 +159,22 @@ where
     let phase_ref = claim_out
         .get("phase_ref")
         .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| run.phase_ref.clone())
-        .ok_or_else(|| MasterError::Blocked("claim response missing phase_ref".into()))?;
-    if let Some(prev_phase) = &run.phase_ref
-        && prev_phase != &phase_ref
-    {
-        return Err(MasterError::Conflict(
-            "claim phase_ref does not match approved preview phase_ref".into(),
-        ));
-    }
+        .ok_or_else(|| MasterError::Blocked("claim response missing phase_ref".into()))?
+        .to_string();
+
+    // Verify immutable handoff.json SHA-256 and read-only guard before dispatching to Axon.
+    let _handoff_verified = verify_immutable_handoff(
+        registry,
+        &run,
+        &submit_run_id,
+        &approved_sha,
+        &phase_ref,
+        &validated_phase,
+    )?;
+
     store.update_run(run_id, |r| {
         r.claim_ref = Some(claim_ref.clone());
-        r.phase_ref = Some(phase_ref);
+        r.phase_ref = Some(phase_ref.clone());
         r.control_state = ControlState::Claimed;
         r.updated_at_sec = now_sec;
         Ok(())
@@ -186,47 +188,18 @@ where
     let proj = run.binding.project.clone();
     let baseline = run.binding.baseline_commit.clone();
 
+    let verified_fp = parking_lot::Mutex::new(String::new());
     let dispatch_res = with_axon(&|a| {
         let sb = a.verify_session_binding(&proj, &expected_root, &baseline)?;
+        *verified_fp.lock() = sb.root_fingerprint.clone();
         let mapped =
             map_phase_intent_to_schema(&validated_phase, a.tool_schema("axon_phase"), &sb)?;
         a.submit_phase(&mapped)
     })?;
+    let verified_fp = verified_fp.into_inner();
 
-    let (mut updated, obs_ref) = match dispatch_res {
-        AxonDispatchResult::SyncTerminal { output } => {
-            let u = store.update_run(run_id, |r| {
-                r.control_state = ControlState::CompletedUnverified;
-                r.execution_state = ExecutionState::ExecutionTerminal;
-                r.budget.reserved_tokens = 0;
-                r.executor_id = output
-                    .get("executor_id")
-                    .or_else(|| output.get("executorId"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                let (_term, tok_opt, unknown) = parse_axon_job_terminal(&output);
-                record_terminal_usage_opt(r, tok_opt, unknown, "axon_sync_terminal");
-                r.updated_at_sec = now_sec;
-                Ok(())
-            })?;
-            (u, "obs_sync_terminal")
-        }
-        AxonDispatchResult::AsyncAccepted { job_id, receipt } => {
-            let u = store.update_run(run_id, |r| {
-                r.external_job_id = Some(job_id);
-                r.executor_id = receipt
-                    .get("executor_id")
-                    .or_else(|| receipt.get("executorId"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
-                r.control_state = ControlState::Running;
-                r.execution_state = ExecutionState::Running;
-                r.updated_at_sec = now_sec;
-                Ok(())
-            })?;
-            (u, "obs_async_accepted")
-        }
-        AxonDispatchResult::DispatchUnknown { diagnostic } => {
+    let (obs_state, job_ids, known_tokens, updated) = match dispatch_res {
+        AxonDispatchResult::TransportUnknown { diagnostic } => {
             let u = store.update_run(run_id, |r| {
                 r.control_state = ControlState::PausedReconciliation;
                 r.execution_state = ExecutionState::DispatchUnknown;
@@ -237,46 +210,58 @@ where
                 r.updated_at_sec = now_sec;
                 Ok(())
             })?;
-            (u, "obs_dispatch_unknown")
+            ("dispatch_unknown", vec![], u.budget.spent_tokens, u)
+        }
+        AxonDispatchResult::Receipt(raw_val) => {
+            let parsed = parse_axon_handoff_receipt(&raw_val, &run.binding, Some(&verified_fp))?;
+            apply_handoff_outcome(store, run_id, parsed, now_sec)?
         }
     };
 
     let obs_seq = updated.next_observe_seq.max(1);
+    let (obs_ref, _obs_path) = persist_observation_artifact(
+        store.root_dir(),
+        registry,
+        &run.binding.project,
+        &submit_run_id,
+        obs_seq,
+        obs_state,
+        &job_ids,
+        known_tokens,
+    )?;
     let ev_id = format!("ev_obs_{run_id}_{obs_seq}");
-    let obs_res = handoff_client.observe(
+    let obs_resp = handoff_client.observe(
         handoff_cfg,
-        &updated.binding,
+        &submit_binding,
         &claim_ref,
         &ev_id,
         obs_seq,
-        obs_ref,
-    );
-    match obs_res {
-        Ok(r) if r.status == AdapterStatus::Ok => {
-            updated = store.update_run(run_id, |rec| {
-                rec.next_observe_seq = obs_seq.saturating_add(1);
-                Ok(())
-            })?;
-        }
-        Ok(r) => {
-            let msg = format!("observe rejected: {:?}", r.errors);
-            let _ = store.update_run(run_id, |rec| {
-                rec.observation_gaps = rec.observation_gaps.saturating_add(1);
-                rec.blocked_reason = Some(msg.clone());
-                Ok(())
-            });
-            return Err(MasterError::Blocked(msg));
-        }
-        Err(err) => {
-            let _ = store.update_run(run_id, |rec| {
-                rec.observation_gaps = rec.observation_gaps.saturating_add(1);
-                rec.blocked_reason = Some(format!("observe transport error: {err}"));
-                Ok(())
-            });
-            return Err(err);
-        }
+        &obs_ref,
+    )?;
+    if obs_resp.status != AdapterStatus::Ok {
+        let msg = format!("observe rejected: {:?}", obs_resp.errors);
+        let _ = store.update_run(run_id, |rec| {
+            rec.observation_gaps = rec.observation_gaps.saturating_add(1);
+            rec.blocked_reason = Some(msg.clone());
+            Ok(())
+        });
+        return Err(MasterError::Blocked(msg));
     }
-    Ok(updated)
+    let obs_out = obs_resp.output.unwrap_or(Value::Null);
+    if obs_out.get("stored").and_then(Value::as_bool) != Some(true) {
+        return Err(MasterError::Blocked(
+            "observe response did not confirm stored=true".into(),
+        ));
+    }
+    let next_seq = obs_out
+        .get("next_expected_source_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(obs_seq.saturating_add(1))
+        .max(obs_seq.saturating_add(1));
+    store.update_run(run_id, |rec| {
+        rec.next_observe_seq = next_seq;
+        Ok(())
+    })
 }
 
 /// Checks that a run is not revoked, terminal, or expired.
@@ -340,27 +325,4 @@ pub fn validate_submit_matches_auth(
         }
     }
     Ok(())
-}
-
-/// Records terminal token usage or explicitly marks cost unknown if absent/unmeasured.
-pub fn record_terminal_usage_opt(
-    run: &mut MasterRunRecord,
-    tokens: Option<u64>,
-    explicitly_unknown: bool,
-    source_tag: &str,
-) {
-    if let Some(tok) = tokens
-        && !explicitly_unknown
-    {
-        run.budget.spent_tokens = run.budget.spent_tokens.saturating_add(tok);
-    } else {
-        run.budget.unknown_cost_present = true;
-        let item = format!(
-            "{source_tag}_tokens_unknown:{}:{}",
-            run.binding.run_id, run.binding.attempt_id
-        );
-        if !run.budget.unknown_items.contains(&item) {
-            run.budget.unknown_items.push(item);
-        }
-    }
 }

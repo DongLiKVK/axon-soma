@@ -5,22 +5,27 @@
 //! executes commands declared inside delivery manifests.
 
 pub mod axon_client;
+pub mod axon_receipt;
 pub mod axon_schema;
 pub mod clients;
 pub mod credential_verify;
 pub mod dispatch;
+pub mod dispatch_outcome;
 pub mod engine;
 pub mod engine_requests;
 pub mod errors;
 pub mod event_log;
+pub mod handoff_artifact;
 pub mod handoff_client;
 pub mod inbox_parse;
 pub mod line_client;
 pub mod polling;
 pub mod preview;
+pub mod receipt_verify;
 pub mod reconciliation;
 pub mod registry;
 pub mod remediation;
+pub mod review_ref;
 pub mod store;
 pub mod store_reconcile;
 pub mod store_state;
@@ -28,11 +33,13 @@ pub mod strict_json;
 pub mod types;
 pub mod validation;
 pub mod verdict;
+pub mod watch_parse;
 
 pub use axon_client::{AxonDispatchResult, AxonPhaseClient};
+pub use axon_receipt::{AxonHandoffOutcome, AxonReceiptMeta, parse_axon_handoff_receipt};
 pub use axon_schema::{
-    AxonStatusBinding, compute_root_fingerprint, map_phase_intent_to_schema,
-    parse_axon_job_terminal, verify_axon_status_binding,
+    AxonStatusBinding, compute_canonical_utf8_sha256, compute_root_fingerprint,
+    map_phase_intent_to_schema, select_auto_plan_schema, verify_axon_status_binding,
 };
 pub use clients::GovernanceMcpClient;
 pub use credential_verify::{
@@ -44,13 +51,21 @@ pub use engine_requests::{
 };
 pub use errors::MasterError;
 pub use event_log::{EventIngestOutcome, RunEventLog};
-pub use handoff_client::{GovernanceHandoffClient, HandoffResponse};
-pub use inbox_parse::{ParsedInboxPage, QuarantinedInboxItem, parse_inbox_page, parse_watch_event};
+pub use handoff_artifact::{
+    VerifiedHandoffPayload, persist_observation_artifact, verify_immutable_handoff,
+};
+pub use handoff_client::{GovernanceHandoffClient, HandoffCapabilities, HandoffResponse};
+pub use inbox_parse::{
+    ParsedInboxPage, QuarantinedInboxItem, parse_inbox_page, parse_single_inbox_item,
+    parse_watch_event,
+};
 pub use line_client::LocalLineJsonClient;
+pub use receipt_verify::{VerifiedReconciliation, verify_late_receipt_evidence};
 pub use registry::{
     LineJsonServiceConfig, ProjectAuthBinding, ServiceEndpointConfig, TrustedServiceRegistry,
 };
 pub use remediation::{PreacceptActionResult, PreacceptRequest};
+pub use review_ref::validate_review_ref;
 pub use store::MasterStore;
 pub use store_reconcile::LateReceiptOutcome;
 pub use store_state::{

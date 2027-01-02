@@ -63,6 +63,10 @@ pub struct ProjectAuthBinding {
     pub has_return_channel: bool,
     #[serde(default)]
     pub governance_handoff: Option<LineJsonServiceConfig>,
+    #[serde(default)]
+    pub handoff_watch_root: Option<PathBuf>,
+    #[serde(default)]
+    pub observation_dir: Option<PathBuf>,
 }
 
 /// Registry of host-trusted local service mappings and project authorizations.
@@ -90,6 +94,8 @@ pub struct TrustedServiceRegistry {
     pub ref_catalog: BTreeMap<String, String>,
     #[serde(default)]
     pub independent_review_signers: BTreeSet<String>,
+    #[serde(default)]
+    pub trusted_meter_sources: BTreeSet<String>,
 }
 
 impl Default for TrustedServiceRegistry {
@@ -106,6 +112,7 @@ impl Default for TrustedServiceRegistry {
             authorized_projects: BTreeMap::new(),
             ref_catalog: BTreeMap::new(),
             independent_review_signers: BTreeSet::new(),
+            trusted_meter_sources: BTreeSet::new(),
         }
     }
 }

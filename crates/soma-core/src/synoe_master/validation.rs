@@ -30,6 +30,7 @@ pub const ALLOWED_SYNOE_SUBMIT_FIELDS: &[&str] = &[
     "max_total_tokens",
     "max_retries",
     "expected_head",
+    "preview_request_sha256",
 ];
 
 /// Rejects any field name in `obj` not listed in `allowed`.
@@ -211,6 +212,17 @@ pub fn validate_synoe_submit_whitelist(payload: &Value) -> Result<String, Master
         return Err(MasterError::InvalidInput(format!(
             "synoe_submit invalid mode '{mode}'"
         )));
+    }
+    if mode == "preview" && obj.contains_key("preview_request_sha256") {
+        return Err(MasterError::InvalidInput(
+            "preview_request_sha256 is only allowed when mode == 'commit'".into(),
+        ));
+    }
+    if let Some(prev_sha) = obj.get("preview_request_sha256") {
+        let s = prev_sha.as_str().ok_or_else(|| {
+            MasterError::InvalidInput("preview_request_sha256 must be string".into())
+        })?;
+        validate_sha256_hex(s)?;
     }
     for req in [
         "project",

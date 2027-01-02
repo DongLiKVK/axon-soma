@@ -244,6 +244,16 @@ pub struct NotificationRecord {
     pub raw_review_index: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_category: Option<String>,
+    #[serde(default)]
+    pub evidence_gaps: Vec<String>,
+    #[serde(default)]
+    pub advisories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
     pub diff_summary: Option<String>,
     pub missing_evidence: Vec<String>,
     pub next_step: String,
@@ -327,6 +337,8 @@ pub struct MasterRunRecord {
     pub budget: HardBudgetSpec,
     pub idempotency_key: Option<String>,
     pub request_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_run_id: Option<String>,
     pub claim_ref: Option<String>,
     pub phase_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
