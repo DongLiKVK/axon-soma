@@ -9,7 +9,7 @@ use crate::synoe_master::engine_requests::LateReceiptRequest;
 use crate::synoe_master::inbox_parse::QuarantinedInboxItem;
 use crate::synoe_master::store::MasterStore;
 use crate::synoe_master::store_state::{MasterPersistedState, ReconciledReceiptEntry};
-use crate::synoe_master::types::{MasterError, MasterRunRecord, NotificationRecord};
+use crate::synoe_master::types::{ControlState, MasterError, MasterRunRecord, NotificationRecord};
 
 impl MasterStore {
     /// Advances `inbox_cursor` monotonically after all real notifications are durably persisted.
@@ -223,6 +223,18 @@ pub fn apply_late_receipt_atomic(
         .runs
         .get_mut(run_id)
         .ok_or_else(|| MasterError::NotFound(format!("run not found: {run_id}")))?;
+    // Defense-in-depth: revoked/stopped runs allow only pure accounting (no evidence/unfreeze).
+    if (rec.revoked || rec.control_state == ControlState::Stopped)
+        && (req.evidence_ref.is_some()
+            || !req.resolved_unknown_items.is_empty()
+            || !verified_resolved_items.is_empty()
+            || reconciliation_complete)
+    {
+        return Err(MasterError::Blocked(
+            "revoked or stopped run cannot apply reconciliation evidence or clear unknown items"
+                .into(),
+        ));
+    }
     // Strictly preserve control_state / execution_state / decision_state (no resurrection).
     rec.budget.spent_tokens = rec.budget.spent_tokens.saturating_add(req.tokens_delta);
     rec.budget.spent_cost_micros = rec

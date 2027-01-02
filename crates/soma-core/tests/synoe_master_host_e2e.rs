@@ -239,6 +239,8 @@ fn write_recon_file(
             "run_id": binding.run_id,
             "attempt_id": binding.attempt_id,
             "epoch": binding.epoch,
+            "baseline_commit": binding.baseline_commit,
+            "candidate_sha256": binding.candidate_sha256,
         },
         "event_id": event_id,
         "tokens_delta": tokens,
