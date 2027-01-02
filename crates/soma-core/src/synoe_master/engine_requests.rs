@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::types::{
-    ControlState, DecisionState, ExecutionState, HardBudgetSpec, MasterRunRecord, ReviewState,
-    RunBinding, RunSource,
+    ControlState, DecisionState, ExecutionState, HardBudgetSpec, MasterError, MasterRunRecord,
+    ReviewState, RunBinding, RunSource,
 };
+use crate::synoe_master::validation::{validate_goal_id, validate_run_id};
 
 /// Request to register a new run (`S1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +27,35 @@ pub struct IntakeGoalRequest {
 }
 
 impl IntakeGoalRequest {
+    /// Validates identifiers, project authorization, baseline, and budget expiration.
+    pub fn validate(
+        &self,
+        registry: &TrustedServiceRegistry,
+        now_sec: u64,
+    ) -> Result<(), MasterError> {
+        validate_goal_id(&self.goal_id)?;
+        validate_run_id(&self.run_id)?;
+        let Some(auth) = registry.authorized_projects.get(&self.project) else {
+            return Err(MasterError::Unauthorized(format!(
+                "project '{}' not authorized",
+                self.project
+            )));
+        };
+        if self.baseline_commit != auth.baseline_commit {
+            return Err(MasterError::Conflict(format!(
+                "baseline_commit mismatch for '{}'",
+                self.project
+            )));
+        }
+        if self.budget.is_expired(now_sec) {
+            return Err(MasterError::Expired(format!(
+                "budget already expired at {}",
+                self.budget.expires_at_sec
+            )));
+        }
+        Ok(())
+    }
+
     /// Builds an initial `Accepted` run record pinned to `attempt_id = "att_01"` and `epoch = 1`.
     #[must_use]
     pub fn into_accepted_record(
@@ -54,7 +85,12 @@ impl IntakeGoalRequest {
             request_sha256: None,
             claim_ref: None,
             phase_ref: None,
+            approved_plan_summary: None,
             external_job_id: None,
+            executor_id: None,
+            candidate_bound_at_sec: None,
+            verified_credential_sha256: None,
+            next_observe_seq: 1,
             worktree_isolated: self.worktree_isolated,
             diff_summary: None,
             main_repo_clean: true,
@@ -117,4 +153,6 @@ pub struct LateReceiptRequest {
     pub cost_micros_delta: u64,
     #[serde(default)]
     pub resolved_unknown_items: Vec<String>,
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
 }

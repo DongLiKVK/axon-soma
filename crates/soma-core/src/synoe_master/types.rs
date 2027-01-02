@@ -1,11 +1,12 @@
-//! Core data types, four-column state machine enums, budget specs, and error types
+//! Core data types, four-column state machine enums, and budget specs
 //! for the Synoe Master Host. Intentionally contains NO merge-completion state variant.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use thiserror::Error;
+
+pub use crate::synoe_master::errors::MasterError;
 
 /// Provenance classification separating external intake, test fixtures, and live autonomous runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -138,6 +139,10 @@ const fn default_true() -> bool {
     true
 }
 
+pub(crate) const fn default_one_u64() -> u64 {
+    1
+}
+
 impl HardBudgetSpec {
     /// Returns `true` when expiration deadline has been reached (`now >= expires_at_sec`).
     #[must_use]
@@ -162,7 +167,7 @@ impl HardBudgetSpec {
             ));
         }
         if !self.free_pool_only {
-            return Err("non-free_pool tier is forbidden in this host".to_string());
+            return Err("non-free_pool tier is forbidden in this host".into());
         }
         if self.has_unknown_budget() {
             return Err(format!(
@@ -223,19 +228,8 @@ pub struct ServiceAdapterResponse {
     pub errors: Vec<String>,
 }
 
-/// Index item returned by Governance `inbox_since` discovery queries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GovernanceInboxItem {
-    pub binding: RunBinding,
-    pub event_id: String,
-    pub kind: String,
-    pub manifest_sha256: Option<String>,
-    pub review_ref: Option<String>,
-    pub state: String,
-}
-
 /// Deduplicated catch-up notification persisted prior to advancing inbox cursor.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub notification_id: String,
     pub dedup_key: String,
@@ -244,6 +238,12 @@ pub struct NotificationRecord {
     pub digest: String,
     pub kind: String,
     pub candidate_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_review_index: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_stage: Option<String>,
     pub diff_summary: Option<String>,
     pub missing_evidence: Vec<String>,
     pub next_step: String,
@@ -267,13 +267,15 @@ pub struct RunEventRecord {
     pub timestamp_sec: u64,
 }
 
-/// Structured independent review verdict bound strictly to the current candidate & epoch.
+/// Structured independent review verdict bound strictly to current candidate, epoch, and artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndependentVerdict {
     pub binding: RunBinding,
     pub reviewer_id: String,
     pub credential_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_sha256: Option<String>,
     pub approved: bool,
     #[serde(default)]
     pub observation_gaps: u64,
@@ -292,6 +294,8 @@ pub struct MasterDecisionPacket {
     pub known_cost_tokens: u64,
     pub known_cost_micros: u64,
     pub unknown_cost_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_credential_sha256: Option<String>,
     pub enra_advisory: Option<Value>,
     pub cote_advisory: Option<Value>,
     pub missing_integrations: Vec<String>,
@@ -326,7 +330,17 @@ pub struct MasterRunRecord {
     pub claim_ref: Option<String>,
     pub phase_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_plan_summary: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_bound_at_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_credential_sha256: Option<String>,
+    #[serde(default = "default_one_u64")]
+    pub next_observe_seq: u64,
     pub worktree_isolated: bool,
     pub diff_summary: Option<String>,
     pub main_repo_clean: bool,
@@ -357,6 +371,8 @@ pub struct MasterRunRecord {
 pub struct MasterHostStatus {
     pub delivery_mode: String,
     pub offline_push_supported: bool,
+    #[serde(default)]
+    pub realtime_notifications_supported: bool,
     pub reopen_readonly: bool,
     pub reopen_reason: Option<String>,
     pub missing_integrations: Vec<String>,
@@ -364,32 +380,9 @@ pub struct MasterHostStatus {
     pub total_run_count: usize,
     pub pending_notifications: usize,
     pub inbox_cursor: u64,
+    #[serde(default)]
+    pub inbox_cursors: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub quarantined_inbox_count: usize,
     pub extra_diagnostics: BTreeMap<String, String>,
-}
-
-/// Errors produced by the Synoe Master Host.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum MasterError {
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("blocked: {0}")]
-    Blocked(String),
-    #[error("reopen read-only mode active: {0}")]
-    ReopenReadonly(String),
-    #[error("budget violation: {0}")]
-    Budget(String),
-    #[error("authorization expired: {0}")]
-    Expired(String),
-    #[error("transport error: {0}")]
-    Transport(String),
-    #[error("serialization error: {0}")]
-    Serialization(String),
-    #[error("io error: {0}")]
-    Io(String),
 }

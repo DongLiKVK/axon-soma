@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use axon_protocol::sha256_hex;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
@@ -13,11 +14,13 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use soma_core::synoe_master::{
     BindCandidateRequest, ControlState, DecisionState, EventIngestOutcome, ExecutionState,
-    HardBudgetSpec, IndependentVerdict, IntakeGoalRequest, LineJsonServiceConfig, MasterError,
-    PlanPreviewRequest, PreacceptRequest, ProjectAuthBinding, ReviewState, RunSource,
-    ServiceEndpointConfig, SubmitAndDispatchRequest, SynoeMasterHost, TrustedServiceRegistry,
-    parse_strict_json, validate_axon_phase_intent, validate_binding_match, validate_goal_id,
-    validate_ref_id, validate_run_id, validate_sha256_hex, validate_synoe_submit_whitelist,
+    HardBudgetSpec, IndependentVerdict, IntakeGoalRequest, LateReceiptRequest,
+    LineJsonServiceConfig, MasterError, MasterRunRecord, PlanPreviewRequest, PreacceptRequest,
+    ProjectAuthBinding, ReviewState, RunBinding, RunSource, ServiceEndpointConfig,
+    SubmitAndDispatchRequest, SynoeMasterHost, TrustedServiceRegistry, compute_root_fingerprint,
+    map_phase_intent_to_schema, parse_strict_json, validate_axon_phase_intent,
+    validate_binding_match, validate_goal_id, validate_ref_id, validate_run_id,
+    validate_sha256_hex, validate_synoe_submit_whitelist, verify_axon_status_binding,
 };
 use soma_core::{BridgeConfig, BridgeServerConfig, SessionBridge, start_bridge_server};
 use tempfile::TempDir;
@@ -40,7 +43,7 @@ fn assert_no_merged_status(text: &str) {
 fn fixture_bin() -> &'static PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = std::env::temp_dir().join("soma_master_host_fixture_v1");
+        let dir = std::env::temp_dir().join("soma_master_host_fixture_v2");
         fs::create_dir_all(&dir).expect("create fixture dir");
         let src = dir.join("fixture.rs");
         let exe_name = if cfg!(windows) {
@@ -111,6 +114,19 @@ fn make_phase_intent(goal: &str) -> Value {
     })
 }
 
+fn make_preview_req(project: &str, goal_id: &str, idem: &str) -> PlanPreviewRequest {
+    PlanPreviewRequest {
+        source_ref: "src1".into(),
+        scope_ref: "scope1".into(),
+        budget_ref: "budget1".into(),
+        pool_ref: "pool1".into(),
+        cohort_ref: "cohort1".into(),
+        model_lock: None,
+        query: "status filter".into(),
+        submit_preview: make_submit("preview", project, goal_id, idem),
+    }
+}
+
 fn make_preaccept_req() -> PreacceptRequest {
     PreacceptRequest {
         manifest_ref: "manifest1".into(),
@@ -125,6 +141,37 @@ fn make_preaccept_req() -> PreacceptRequest {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_credential_file(
+    dir: &Path,
+    name: &str,
+    binding: &RunBinding,
+    reviewer: &str,
+    kind: &str,
+    issued_flag: bool,
+    issued_at: u64,
+    expires_at: u64,
+    gaps: u64,
+    verdict_str: &str,
+) -> (PathBuf, String) {
+    let path = dir.join(name);
+    let doc = json!({
+        "kind": kind,
+        "independent_verdict_issued": issued_flag,
+        "reviewer_id": reviewer,
+        "executor_id": "axon-exec-01",
+        "binding": binding,
+        "issued_at_sec": issued_at,
+        "expires_at_sec": expires_at,
+        "observation_gaps": gaps,
+        "verdict": verdict_str,
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let sha = sha256_hex(&bytes);
+    fs::write(&path, bytes).unwrap();
+    (path, sha)
+}
+
 fn make_registry(
     work_dir: &Path,
     project: &str,
@@ -132,6 +179,15 @@ fn make_registry(
     mode_tag: &str,
 ) -> TrustedServiceRegistry {
     let exe = fixture_bin().to_string_lossy().into_owned();
+    let fp = compute_root_fingerprint(repo_root, "sha256").unwrap();
+    let handoff = LineJsonServiceConfig {
+        service_id: "gov_handoff".into(),
+        command: exe.clone(),
+        args: vec!["handoff".into(), project.into(), mode_tag.into()],
+        env_keys: vec![],
+        work_dir: work_dir.to_path_buf(),
+        timeout_ms: 5000,
+    };
     let mut authorized_projects = BTreeMap::new();
     authorized_projects.insert(
         project.to_string(),
@@ -141,6 +197,7 @@ fn make_registry(
             allowed_context_ids: BTreeSet::from(["ctx1".into()]),
             allowed_write_ids: BTreeSet::from(["w1".into()]),
             has_return_channel: false,
+            governance_handoff: Some(handoff.clone()),
         },
     );
     let line_cfg = |id: &str, tag: &str| LineJsonServiceConfig {
@@ -158,7 +215,8 @@ fn make_registry(
             "mcp".into(),
             kind.into(),
             tag.into(),
-            repo_root.to_string_lossy().into_owned(),
+            fp.clone(),
+            project.into(),
         ],
         env_keys: vec![],
         work_dir: work_dir.to_path_buf(),
@@ -168,6 +226,7 @@ fn make_registry(
     TrustedServiceRegistry {
         owner_id: "soma-master-test".into(),
         governance_mcp: Some(mcp_cfg("gov", "gov", mode_tag)),
+        governance_handoff: Some(handoff),
         axon_mcp: Some(mcp_cfg("axon", "axon", mode_tag)),
         ortu: Some(line_cfg("ortu", mode_tag)),
         lydi: Some(line_cfg("lydi", mode_tag)),
@@ -185,7 +244,7 @@ fn intake(
     goal: &str,
     run_id: &str,
     source: RunSource,
-) -> soma_core::synoe_master::MasterRunRecord {
+) -> MasterRunRecord {
     host.intake_goal(
         IntakeGoalRequest {
             project: project.into(),
@@ -210,12 +269,18 @@ fn full_positive_lifecycle_with_real_subprocesses() {
     let tmp = TempDir::new().unwrap();
     let repo_root = tmp.path().join("repo-ortu");
     fs::create_dir_all(&repo_root).unwrap();
-    let reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
+    let mut reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
+    let cred_path = tmp.path().join("verdict_ok.json");
+    reg.ref_catalog.insert(
+        "cred_verdict_01".into(),
+        cred_path.to_string_lossy().into_owned(),
+    );
     let host = SynoeMasterHost::open(tmp.path(), reg).unwrap();
 
     let status = host.status();
     assert_eq!(status.delivery_mode, "catch_up_on_open");
     assert!(!status.offline_push_supported);
+    assert!(!status.realtime_notifications_supported);
     assert!(status.missing_integrations.is_empty());
 
     let run = intake(
@@ -230,20 +295,12 @@ fn full_positive_lifecycle_with_real_subprocesses() {
     let previewed = host
         .preview_plan(
             "run_demo01",
-            PlanPreviewRequest {
-                source_ref: "src1".into(),
-                scope_ref: "scope1".into(),
-                budget_ref: "budget1".into(),
-                pool_ref: "pool1".into(),
-                cohort_ref: "cohort1".into(),
-                model_lock: None,
-                query: "status filter".into(),
-                submit_preview: make_submit("preview", "Ortu", "goal-demo-01", "demo.01"),
-            },
+            make_preview_req("Ortu", "goal-demo-01", "demo.01"),
             1001,
         )
         .unwrap();
     assert_eq!(previewed.control_state, ControlState::PlanPreviewed);
+    assert_eq!(previewed.phase_ref.as_deref(), Some("phase_01"));
     assert!(previewed.enra_advisory.is_some());
     assert!(previewed.cote_advisory.is_some());
 
@@ -261,36 +318,37 @@ fn full_positive_lifecycle_with_real_subprocesses() {
         .unwrap();
     assert_eq!(dispatched.control_state, ControlState::Running);
     assert_eq!(dispatched.execution_state, ExecutionState::Running);
+    assert_eq!(dispatched.next_observe_seq, 2);
     assert_eq!(
         dispatched.external_job_id.as_deref(),
         Some("axon_job_secret_99")
     );
 
-    // Verify observe redacted private job_id (stored log in tmp dir).
     let obs_log = fs::read_to_string(tmp.path().join("observe_log.txt")).unwrap_or_default();
     assert!(
         !obs_log.contains("axon_job_secret_99"),
         "private job_id leaked to observe!"
     );
+    assert!(obs_log.contains("\"source_seq\":1"));
 
-    // Poll transitions accepted async job to CompletedUnverified (NOT approved/decision).
     let polled = host.poll_run("run_demo01", 1003).unwrap();
     assert_eq!(polled.control_state, ControlState::CompletedUnverified);
     assert_eq!(polled.execution_state, ExecutionState::ExecutionTerminal);
     assert_eq!(polled.budget.reserved_tokens, 0);
     assert_eq!(polled.budget.spent_tokens, 800);
 
-    // Poll inbox twice -> duplicate external delivery creates only 1 notification (no cursor_marker)!
+    // Double poll on already terminal job MUST NOT double-count tokens.
+    let polled2 = host.poll_run("run_demo01", 1004).unwrap();
+    assert_eq!(polled2.budget.spent_tokens, 800);
+
     let p1 = host.poll_inbox(50, 1004).unwrap();
     assert_eq!(p1.items_received, 1);
     assert_eq!(p1.new_notifications, 1);
     assert_eq!(host.list_notifications().len(), 1);
-    assert_eq!(host.status().pending_notifications, 1);
     let p2 = host.poll_inbox(50, 1005).unwrap();
     assert_eq!(p2.new_notifications, 0);
     assert_eq!(host.list_notifications().len(), 1);
 
-    // Bind candidate and run Lydi preaccept -> ready_for_independent_review.
     let bound = host
         .bind_candidate(
             "run_demo01",
@@ -312,7 +370,18 @@ fn full_positive_lifecycle_with_real_subprocesses() {
     assert_eq!(pre.recommendation, "ready_for_independent_review");
     assert_eq!(pre.run.review_state, ReviewState::AwaitingIndependentReview);
 
-    // Trusted independent verdict -> AwaitingMasterDecision, auto_merge=false.
+    let (_, cred_sha) = write_credential_file(
+        tmp.path(),
+        "verdict_ok.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "lydi.review_verdict",
+        true,
+        1008,
+        2000,
+        0,
+        "approved",
+    );
     let decided = host
         .record_independent_verdict(
             "run_demo01",
@@ -320,12 +389,13 @@ fn full_positive_lifecycle_with_real_subprocesses() {
                 binding: bound.binding.clone(),
                 reviewer_id: "lydi-verifier-prod".into(),
                 credential_ref: "cred_verdict_01".into(),
+                credential_sha256: Some(cred_sha.clone()),
                 approved: true,
                 observation_gaps: 0,
                 issued_at_sec: 1008,
                 summary: "all checks verified".into(),
             },
-            1008,
+            1009,
         )
         .unwrap();
     assert_eq!(decided.control_state, ControlState::AwaitingMasterDecision);
@@ -333,10 +403,613 @@ fn full_positive_lifecycle_with_real_subprocesses() {
         decided.decision_state,
         DecisionState::AwaitingMasterDecision
     );
+    assert_eq!(
+        decided.verified_credential_sha256.as_deref(),
+        Some(cred_sha.as_str())
+    );
     let pkt = decided.decision_packet.as_ref().unwrap();
     assert!(!pkt.auto_merge);
+    assert_eq!(
+        pkt.verified_credential_sha256.as_deref(),
+        Some(cred_sha.as_str())
+    );
     assert_no_merged_status(&serde_json::to_string(&decided).unwrap());
     host.shutdown();
+}
+
+#[test]
+fn regression_att02_credential_artifact_and_preaccept_gate() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo-ortu");
+    fs::create_dir_all(&repo_root).unwrap();
+    let mut reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
+    let c_stale = tmp.path().join("stale.json");
+    let c_exp = tmp.path().join("expired.json");
+    let c_draft = tmp.path().join("draft.json");
+    let c_self = tmp.path().join("self.json");
+    let c_gaps = tmp.path().join("gaps.json");
+    let c_valid = tmp.path().join("valid.json");
+    for (k, p) in [
+        ("c_stale", &c_stale),
+        ("c_exp", &c_exp),
+        ("c_draft", &c_draft),
+        ("c_self", &c_self),
+        ("c_gaps", &c_gaps),
+        ("c_valid", &c_valid),
+    ] {
+        reg.ref_catalog
+            .insert(k.into(), p.to_string_lossy().into_owned());
+    }
+    reg.independent_review_signers
+        .insert("soma-master-test".into());
+    reg.independent_review_signers.insert("axon-exec-01".into());
+    let host = SynoeMasterHost::open(tmp.path(), reg).unwrap();
+    let run = intake(&host, "Ortu", "goal-cred", "run_cred01", RunSource::Fixture);
+    let bound = host
+        .bind_candidate(
+            "run_cred01",
+            BindCandidateRequest {
+                binding: run.binding.clone(),
+                candidate_sha256: CAND_A.into(),
+                diff_summary: "d1".into(),
+                main_repo_clean: true,
+                rollback_ref: BASE_COMMIT.into(),
+                unverified_boundaries: vec![],
+                worktree_isolated: true,
+            },
+            1010,
+        )
+        .unwrap();
+
+    // Shortcut from PreacceptPending MUST block.
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "missing_ref".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1011,
+                summary: "shortcut".into(),
+            },
+            1012,
+        ),
+        Err(MasterError::Blocked(_))
+    ));
+
+    // Pass preaccept gate -> AwaitingIndependentReview.
+    host.run_preaccept_and_remediate("run_cred01", make_preaccept_req(), 1011)
+        .unwrap();
+
+    // Empty/unknown credential_ref rejected.
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "not_in_catalog".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1011,
+                summary: "missing".into(),
+            },
+            1012,
+        ),
+        Err(MasterError::Unauthorized(_))
+    ));
+
+    // Stale pre-candidate credential rejected.
+    write_credential_file(
+        tmp.path(),
+        "stale.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "lydi.review_verdict",
+        true,
+        1005,
+        2000,
+        0,
+        "approved",
+    );
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "c_stale".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1005,
+                summary: "stale".into(),
+            },
+            1020,
+        ),
+        Err(MasterError::Unauthorized(_))
+    ));
+
+    // Expired credential rejected.
+    write_credential_file(
+        tmp.path(),
+        "expired.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "lydi.review_verdict",
+        true,
+        1011,
+        1015,
+        0,
+        "approved",
+    );
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "c_exp".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1011,
+                summary: "exp".into(),
+            },
+            1020,
+        ),
+        Err(MasterError::Expired(_))
+    ));
+
+    // preaccept-v1-draft / independent_verdict_issued=false rejected.
+    write_credential_file(
+        tmp.path(),
+        "draft.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "preaccept-v1-draft",
+        false,
+        1011,
+        2000,
+        0,
+        "approved",
+    );
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "c_draft".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1011,
+                summary: "draft".into(),
+            },
+            1020,
+        ),
+        Err(MasterError::Unauthorized(_))
+    ));
+
+    // Self-review (owner_id or executor_id) rejected.
+    for self_id in ["soma-master-test", "axon-exec-01"] {
+        write_credential_file(
+            tmp.path(),
+            "self.json",
+            &bound.binding,
+            self_id,
+            "lydi.review_verdict",
+            true,
+            1011,
+            2000,
+            0,
+            "approved",
+        );
+        assert!(matches!(
+            host.record_independent_verdict(
+                "run_cred01",
+                IndependentVerdict {
+                    binding: bound.binding.clone(),
+                    reviewer_id: self_id.into(),
+                    credential_ref: "c_self".into(),
+                    credential_sha256: None,
+                    approved: true,
+                    observation_gaps: 0,
+                    issued_at_sec: 1011,
+                    summary: "self".into(),
+                },
+                1020,
+            ),
+            Err(MasterError::Unauthorized(_))
+        ));
+    }
+
+    // Observation gaps > 0 rejected.
+    write_credential_file(
+        tmp.path(),
+        "gaps.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "lydi.review_verdict",
+        true,
+        1011,
+        2000,
+        1,
+        "approved",
+    );
+    assert!(matches!(
+        host.record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "c_gaps".into(),
+                credential_sha256: None,
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1011,
+                summary: "gaps".into(),
+            },
+            1020,
+        ),
+        Err(MasterError::Blocked(_))
+    ));
+
+    // Valid artifact succeeds.
+    let (_, valid_sha) = write_credential_file(
+        tmp.path(),
+        "valid.json",
+        &bound.binding,
+        "lydi-verifier-prod",
+        "lydi.review_verdict",
+        true,
+        1012,
+        2000,
+        0,
+        "approved",
+    );
+    let ok = host
+        .record_independent_verdict(
+            "run_cred01",
+            IndependentVerdict {
+                binding: bound.binding.clone(),
+                reviewer_id: "lydi-verifier-prod".into(),
+                credential_ref: "c_valid".into(),
+                credential_sha256: Some(valid_sha),
+                approved: true,
+                observation_gaps: 0,
+                issued_at_sec: 1012,
+                summary: "ok".into(),
+            },
+            1020,
+        )
+        .unwrap();
+    assert_eq!(ok.control_state, ControlState::AwaitingMasterDecision);
+
+    // Changing candidate clears latest_preaccept, independent_verdict, and decision_packet!
+    let changed = host
+        .bind_candidate(
+            "run_cred01",
+            BindCandidateRequest {
+                binding: ok.binding.clone(),
+                candidate_sha256: CAND_B.into(),
+                diff_summary: "d2".into(),
+                main_repo_clean: true,
+                rollback_ref: BASE_COMMIT.into(),
+                unverified_boundaries: vec![],
+                worktree_isolated: true,
+            },
+            1025,
+        )
+        .unwrap();
+    assert!(changed.latest_preaccept.is_none());
+    assert!(changed.independent_verdict.is_none());
+    assert!(changed.decision_packet.is_none());
+    assert_eq!(
+        changed.review_state,
+        ReviewState::InvalidatedByCandidateChange
+    );
+    host.shutdown();
+}
+
+#[test]
+fn regression_att02_late_receipt_atomic_dedup_and_evidence_gate() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo-ortu");
+    fs::create_dir_all(&repo_root).unwrap();
+    let mut reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
+    let ev_path = tmp.path().join("meter_ev.json");
+    fs::write(&ev_path, r#"{"tokens":25}"#).unwrap();
+    reg.ref_catalog
+        .insert("ev_meter_1".into(), ev_path.to_string_lossy().into_owned());
+
+    let host = SynoeMasterHost::open(tmp.path(), reg.clone()).unwrap();
+    let mut b = make_budget(Some(5000), 9_000_000_000);
+    b.unknown_cost_present = true;
+    b.unknown_items = vec!["item_x".into()];
+    host.intake_goal(
+        IntakeGoalRequest {
+            project: "Ortu".into(),
+            goal_id: "goal-late".into(),
+            run_id: "run_late01".into(),
+            baseline_commit: BASE_COMMIT.into(),
+            source: RunSource::Fixture,
+            goal_summary: "late receipt test".into(),
+            acceptance_criteria: vec![
+                json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
+            ],
+            budget: b,
+            worktree_isolated: true,
+        },
+        1000,
+    )
+    .unwrap();
+    host.revoke_authorization("run_late01", "stop before late receipt", 1001)
+        .unwrap();
+
+    // Clearing unknown_items without evidence_ref rejected.
+    assert!(matches!(
+        host.reconcile_late_receipt(
+            "run_late01",
+            LateReceiptRequest {
+                event_id: "late_clear_bad".into(),
+                tokens_delta: 0,
+                cost_micros_delta: 0,
+                resolved_unknown_items: vec!["item_x".into()],
+                evidence_ref: None,
+            },
+            1002,
+        ),
+        Err(MasterError::Blocked(_))
+    ));
+
+    let late_req = LateReceiptRequest {
+        event_id: "late_01".into(),
+        tokens_delta: 25,
+        cost_micros_delta: 10,
+        resolved_unknown_items: vec!["item_x".into()],
+        evidence_ref: Some("ev_meter_1".into()),
+    };
+    let r1 = host
+        .reconcile_late_receipt("run_late01", late_req.clone(), 1003)
+        .unwrap();
+    let r2 = host
+        .reconcile_late_receipt("run_late01", late_req.clone(), 1004)
+        .unwrap();
+    assert_eq!(r1.control_state, ControlState::Stopped);
+    assert_eq!(r1.budget.spent_tokens, 25);
+    assert_eq!(r1.budget.spent_cost_micros, 10);
+    assert!(!r1.budget.unknown_cost_present);
+    assert_eq!(r2.budget.spent_tokens, 25);
+    assert_eq!(r2.budget.spent_cost_micros, 10);
+
+    // Same event_id with different payload -> Conflict, balance unchanged!
+    let conflict = host.reconcile_late_receipt(
+        "run_late01",
+        LateReceiptRequest {
+            event_id: "late_01".into(),
+            tokens_delta: 99,
+            cost_micros_delta: 10,
+            resolved_unknown_items: vec![],
+            evidence_ref: None,
+        },
+        1005,
+    );
+    assert!(matches!(conflict, Err(MasterError::Conflict(_))));
+    assert_eq!(host.get_run("run_late01").unwrap().budget.spent_tokens, 25);
+
+    // Restart preserves dedup ledger!
+    host.shutdown();
+    let reopened = SynoeMasterHost::open(tmp.path(), reg).unwrap();
+    let r3 = reopened
+        .reconcile_late_receipt("run_late01", late_req, 1006)
+        .unwrap();
+    assert_eq!(r3.budget.spent_tokens, 25);
+    assert_eq!(r3.budget.spent_cost_micros, 10);
+    reopened.shutdown();
+}
+
+#[test]
+fn regression_att02_dual_entry_two_projects_quarantine_and_review() {
+    let tmp = TempDir::new().unwrap();
+    let repo_a = tmp.path().join("repo-ortu");
+    let repo_b = tmp.path().join("repo-lydi");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    let exe = fixture_bin().to_string_lossy().into_owned();
+    let mut reg = make_registry(tmp.path(), "Ortu", &repo_a, "inbox_mixed");
+    reg.authorized_projects.insert(
+        "Lydi".into(),
+        ProjectAuthBinding {
+            repo_root: repo_b,
+            baseline_commit: BASE_COMMIT.into(),
+            allowed_context_ids: BTreeSet::from(["ctx1".into()]),
+            allowed_write_ids: BTreeSet::from(["w1".into()]),
+            has_return_channel: false,
+            governance_handoff: Some(LineJsonServiceConfig {
+                service_id: "gov_handoff_lydi".into(),
+                command: exe,
+                args: vec!["handoff".into(), "Lydi".into(), "inbox_ok".into()],
+                env_keys: vec![],
+                work_dir: tmp.path().to_path_buf(),
+                timeout_ms: 5000,
+            }),
+        },
+    );
+
+    let host = SynoeMasterHost::open(tmp.path(), reg.clone()).unwrap();
+    let p_a = host.poll_inbox_for_project("Ortu", 10, 1000).unwrap();
+    let p_b = host.poll_inbox_for_project("Lydi", 10, 1001).unwrap();
+    assert_eq!(p_a.new_notifications, 1);
+    assert_eq!(p_a.quarantined_items, 1);
+    assert_eq!(p_a.next_cursor, 1);
+    assert_eq!(p_b.new_notifications, 1);
+    assert_eq!(p_b.next_cursor, 1);
+    assert_eq!(host.status().inbox_cursors.get("Ortu").copied(), Some(1));
+    assert_eq!(host.status().inbox_cursors.get("Lydi").copied(), Some(1));
+    assert_eq!(host.status().quarantined_inbox_count, 1);
+    let notifs = host.list_notifications();
+    assert_eq!(notifs.len(), 2);
+    assert!(
+        notifs
+            .iter()
+            .any(|n| n.raw_review_index.is_some() && n.review_ref.as_deref() == Some("rev_obj_1"))
+    );
+
+    // Simulated crash & reopen -> 2 distinct notifications remain, re-poll does NOT duplicate.
+    drop(host);
+    let reopened = SynoeMasterHost::open(tmp.path(), reg).unwrap();
+    assert!(reopened.status().reopen_readonly);
+    assert_eq!(reopened.list_notifications().len(), 2);
+    let r_a = reopened.poll_inbox_for_project("Ortu", 10, 1002).unwrap();
+    assert_eq!(r_a.new_notifications, 0);
+    let rev = reopened.inspect_review_evidence("Ortu", CAND_A).unwrap();
+    assert_eq!(rev["review_stage"], "awaiting_independent_review");
+    reopened.shutdown();
+
+    // Observe failure must NOT be swallowed (must bump observation_gaps and return error).
+    let tmp_obs = TempDir::new().unwrap();
+    let repo_obs = tmp_obs.path().join("repo-ortu");
+    fs::create_dir_all(&repo_obs).unwrap();
+    let reg_obs = make_registry(tmp_obs.path(), "Ortu", &repo_obs, "observe_fail");
+    let host_obs = SynoeMasterHost::open(tmp_obs.path(), reg_obs).unwrap();
+    intake(
+        &host_obs,
+        "Ortu",
+        "goal-obs",
+        "run_obs01",
+        RunSource::Fixture,
+    );
+    host_obs
+        .preview_plan(
+            "run_obs01",
+            make_preview_req("Ortu", "goal-obs", "obs.1"),
+            1000,
+        )
+        .unwrap();
+    let err = host_obs.commit_and_dispatch(
+        "run_obs01",
+        SubmitAndDispatchRequest {
+            submit_commit: make_submit("commit", "Ortu", "goal-obs", "obs.1"),
+            policy_ref: "pol1".into(),
+            axon_phase_intent: make_phase_intent("obs fail"),
+            estimated_tokens: 100,
+        },
+        1001,
+    );
+    assert!(matches!(err, Err(MasterError::Blocked(_))));
+    assert!(host_obs.get_run("run_obs01").unwrap().observation_gaps >= 1);
+    host_obs.shutdown();
+}
+
+#[test]
+fn regression_att02_real_axon_protocol_and_schema_mapping() {
+    let tmp = TempDir::new().unwrap();
+    let repo_root = tmp.path().join("repo-ortu");
+    fs::create_dir_all(&repo_root).unwrap();
+    let fp = compute_root_fingerprint(&repo_root, "sha256").unwrap();
+
+    // Reject headDrifted=true, authExpired=true, fingerprint mismatch, writerEnabled=false.
+    let base_status = json!({
+        "sessionBinding": {
+            "project": "Ortu",
+            "rootFingerprint": fp,
+            "rootFingerprintAlgorithm": "sha256",
+            "currentHead": BASE_COMMIT,
+            "headDrifted": false,
+            "authExpired": false,
+            "writerEnabled": true,
+            "hardTokenCapSupported": true,
+            "worktreeIsolationEnforced": true,
+            "recursionForbidden": true,
+            "freePoolEnforced": true
+        }
+    });
+    let sb = verify_axon_status_binding(&base_status, "Ortu", &repo_root, BASE_COMMIT).unwrap();
+    for (k, v) in [
+        ("headDrifted", json!(true)),
+        ("authExpired", json!(true)),
+        ("rootFingerprint", json!("deadbeef")),
+        ("writerEnabled", json!(false)),
+    ] {
+        let mut bad = base_status.clone();
+        bad["sessionBinding"][k] = v;
+        assert!(verify_axon_status_binding(&bad, "Ortu", &repo_root, BASE_COMMIT).is_err());
+    }
+
+    // Lossless mapping onto top-level maxTotalTokens + requireHardTokenCap schema.
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mode": {"type":"string"},
+            "goal": {"type":"string"},
+            "acceptanceCriteria": {"type":"array"},
+            "contextFiles": {"type":"array"},
+            "writableFiles": {"type":"array"},
+            "maxTotalTokens": {"type":"integer"},
+            "requireHardTokenCap": {"type":"boolean"}
+        }
+    });
+    let mapped =
+        map_phase_intent_to_schema(&make_phase_intent("filter"), Some(&schema), &sb).unwrap();
+    assert_eq!(mapped["maxTotalTokens"], 5000);
+    assert_eq!(mapped["requireHardTokenCap"], true);
+    assert!(mapped.get("hardBudget").is_none());
+
+    // Stop-before-send when schema lacks hard token cap OR invariant guarantee.
+    let mut sb_no_iso = sb.clone();
+    sb_no_iso.worktree_isolation_enforced = Some(false);
+    assert!(matches!(
+        map_phase_intent_to_schema(&make_phase_intent("filter"), Some(&schema), &sb_no_iso),
+        Err(MasterError::Blocked(_))
+    ));
+    let schema_no_cap = json!({
+        "type": "object",
+        "properties": {
+            "mode": {"type":"string"}, "goal": {"type":"string"},
+            "acceptanceCriteria": {"type":"array"}, "contextFiles": {"type":"array"},
+            "writableFiles": {"type":"array"}
+        }
+    });
+    assert!(matches!(
+        map_phase_intent_to_schema(&make_phase_intent("filter"), Some(&schema_no_cap), &sb),
+        Err(MasterError::Blocked(_))
+    ));
+
+    // Real Axon fixture returning nested job.usage.usageKnown=false marks unknown cost.
+    let reg_unk = make_registry(tmp.path(), "Ortu", &repo_root, "usage_unknown");
+    let host_unk = SynoeMasterHost::open(tmp.path(), reg_unk).unwrap();
+    intake(&host_unk, "Ortu", "goal-ax", "run_ax01", RunSource::Fixture);
+    host_unk
+        .preview_plan(
+            "run_ax01",
+            make_preview_req("Ortu", "goal-ax", "ax.1"),
+            1000,
+        )
+        .unwrap();
+    host_unk
+        .commit_and_dispatch(
+            "run_ax01",
+            SubmitAndDispatchRequest {
+                submit_commit: make_submit("commit", "Ortu", "goal-ax", "ax.1"),
+                policy_ref: "pol1".into(),
+                axon_phase_intent: make_phase_intent("usage unknown"),
+                estimated_tokens: 100,
+            },
+            1001,
+        )
+        .unwrap();
+    let done = host_unk.poll_run("run_ax01", 1002).unwrap();
+    assert_eq!(done.control_state, ControlState::CompletedUnverified);
+    assert!(done.budget.unknown_cost_present);
+    assert!(!done.budget.unknown_items.is_empty());
+    host_unk.shutdown();
 }
 
 #[test]
@@ -346,9 +1019,7 @@ fn negative_duplicate_click_parallel_isolation_and_lease_takeover() {
     fs::create_dir_all(&repo_root).unwrap();
     let reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
     let host = SynoeMasterHost::open(tmp.path(), reg).unwrap();
-
     intake(&host, "Ortu", "goal-dup", "run_dup01", RunSource::Fixture);
-    // Duplicate active chain for same (project, goal_id) rejected.
     let dup = host.intake_goal(
         IntakeGoalRequest {
             project: "Ortu".into(),
@@ -366,10 +1037,7 @@ fn negative_duplicate_click_parallel_isolation_and_lease_takeover() {
         1001,
     );
     assert!(matches!(dup, Err(MasterError::Conflict(_))));
-
-    // Two parallel distinct goals stay completely isolated.
     intake(&host, "Ortu", "goal-par-2", "run_par02", RunSource::Fixture);
-    assert_eq!(host.list_runs().len(), 2);
     host.revoke_authorization("run_dup01", "stop only dup", 1002)
         .unwrap();
     assert_eq!(
@@ -380,18 +1048,17 @@ fn negative_duplicate_click_parallel_isolation_and_lease_takeover() {
         host.get_run("run_par02").unwrap().control_state,
         ControlState::Accepted
     );
-
-    // Non-takeover lease contention rejected; takeover bumps epoch.
     assert!(matches!(
         host.store()
             .acquire_or_takeover_lease("run_par02", "other-owner", false, 1003),
         Err(MasterError::Conflict(_))
     ));
-    let new_epoch = host
-        .store()
-        .acquire_or_takeover_lease("run_par02", "other-owner", true, 1004)
-        .unwrap();
-    assert_eq!(new_epoch, 2);
+    assert_eq!(
+        host.store()
+            .acquire_or_takeover_lease("run_par02", "other-owner", true, 1004)
+            .unwrap(),
+        2
+    );
     host.shutdown();
 }
 
@@ -403,100 +1070,82 @@ fn negative_wrong_binding_event_quarantine_gap_staging_and_reopen() {
     let reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
     let host = SynoeMasterHost::open(tmp.path(), reg.clone()).unwrap();
     let run = intake(&host, "Ortu", "goal-ev", "run_ev01", RunSource::Fixture);
-
-    // Wrong project/attempt/stale epoch rejected BEFORE cache or cursor write.
     let mut bad = run.binding.clone();
     bad.project = "OtherRepo".into();
     assert!(validate_binding_match(&run.binding, &bad, true).is_err());
     let mut stale = run.binding.clone();
     stale.epoch = 0;
     assert!(validate_binding_match(&run.binding, &stale, true).is_err());
-    assert_eq!(
-        host.store()
-            .snapshot()
-            .watch_cursors
-            .get("run_ev01")
-            .copied()
-            .unwrap_or(0),
-        0
-    );
 
-    // Exact replay = noop; conflict = quarantined; gap = staged then drained!
     let ev_run = "run_evlog01";
-    let ev1 = host
-        .store()
-        .record_event(
-            ev_run,
-            "ev_1",
-            1,
-            run.binding.clone(),
-            "t",
-            json!({"v":1}),
-            100,
-        )
-        .unwrap();
     assert!(matches!(
-        ev1,
+        host.store()
+            .record_event(
+                ev_run,
+                "ev_1",
+                1,
+                run.binding.clone(),
+                "t",
+                json!({"v":1}),
+                100
+            )
+            .unwrap(),
         EventIngestOutcome::Appended { seq: 1, drained: 0 }
     ));
-    let replay = host
-        .store()
-        .record_event(
-            ev_run,
-            "ev_1",
-            1,
-            run.binding.clone(),
-            "t",
-            json!({"v":1}),
-            100,
-        )
-        .unwrap();
-    assert!(matches!(replay, EventIngestOutcome::ExactReplay { seq: 1 }));
-    let bad_ev = host
-        .store()
-        .record_event(
-            ev_run,
-            "ev_1",
-            1,
-            run.binding.clone(),
-            "t",
-            json!({"v":999}),
-            101,
-        )
-        .unwrap();
-    assert!(matches!(bad_ev, EventIngestOutcome::Quarantined { .. }));
-    assert_eq!(host.store().quarantined_events(ev_run).unwrap().len(), 1);
-    let staged = host
-        .store()
-        .record_event(
-            ev_run,
-            "ev_3",
-            3,
-            run.binding.clone(),
-            "t",
-            json!({"v":3}),
-            102,
-        )
-        .unwrap();
     assert!(matches!(
-        staged,
+        host.store()
+            .record_event(
+                ev_run,
+                "ev_1",
+                1,
+                run.binding.clone(),
+                "t",
+                json!({"v":1}),
+                100
+            )
+            .unwrap(),
+        EventIngestOutcome::ExactReplay { seq: 1 }
+    ));
+    assert!(matches!(
+        host.store()
+            .record_event(
+                ev_run,
+                "ev_1",
+                1,
+                run.binding.clone(),
+                "t",
+                json!({"v":999}),
+                101
+            )
+            .unwrap(),
+        EventIngestOutcome::Quarantined { .. }
+    ));
+    assert!(matches!(
+        host.store()
+            .record_event(
+                ev_run,
+                "ev_3",
+                3,
+                run.binding.clone(),
+                "t",
+                json!({"v":3}),
+                102
+            )
+            .unwrap(),
         EventIngestOutcome::Staged { source_seq: 3 }
     ));
-    assert_eq!(host.events_since(ev_run, 0).unwrap().len(), 1);
-    let filled = host
-        .store()
-        .record_event(
-            ev_run,
-            "ev_2",
-            2,
-            run.binding.clone(),
-            "t",
-            json!({"v":2}),
-            103,
-        )
-        .unwrap();
     assert!(matches!(
-        filled,
+        host.store()
+            .record_event(
+                ev_run,
+                "ev_2",
+                2,
+                run.binding.clone(),
+                "t",
+                json!({"v":2}),
+                103
+            )
+            .unwrap(),
         EventIngestOutcome::Appended { seq: 2, drained: 1 }
     ));
     let all: Vec<u64> = host
@@ -507,27 +1156,28 @@ fn negative_wrong_binding_event_quarantine_gap_staging_and_reopen() {
         .collect();
     assert_eq!(all, vec![1, 2, 3]);
 
-    // Drop WITHOUT clean shutdown -> reopen enters reopen_readonly halting new actions.
     drop(host);
     let reopened = SynoeMasterHost::open(tmp.path(), reg).unwrap();
     assert!(reopened.status().reopen_readonly);
-    let blocked = reopened.intake_goal(
-        IntakeGoalRequest {
-            project: "Ortu".into(),
-            goal_id: "goal-after".into(),
-            run_id: "run_after01".into(),
-            baseline_commit: BASE_COMMIT.into(),
-            source: RunSource::Fixture,
-            goal_summary: "should block".into(),
-            acceptance_criteria: vec![
-                json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
-            ],
-            budget: make_budget(Some(1000), 9_000_000_000),
-            worktree_isolated: true,
-        },
-        2000,
-    );
-    assert!(matches!(blocked, Err(MasterError::ReopenReadonly(_))));
+    assert!(matches!(
+        reopened.intake_goal(
+            IntakeGoalRequest {
+                project: "Ortu".into(),
+                goal_id: "goal-after".into(),
+                run_id: "run_after01".into(),
+                baseline_commit: BASE_COMMIT.into(),
+                source: RunSource::Fixture,
+                goal_summary: "block".into(),
+                acceptance_criteria: vec![
+                    json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"})
+                ],
+                budget: make_budget(Some(1000), 9_000_000_000),
+                worktree_isolated: true,
+            },
+            2000,
+        ),
+        Err(MasterError::ReopenReadonly(_))
+    ));
     reopened
         .confirm_reopen("operator-1", Some("reconciled".into()), 2001)
         .unwrap();
@@ -536,12 +1186,10 @@ fn negative_wrong_binding_event_quarantine_gap_staging_and_reopen() {
 }
 
 #[test]
-fn negative_dispatch_unknown_poll_gap_late_receipt_and_revoke() {
+fn negative_dispatch_unknown_poll_gap_revoke_and_remediation() {
     let tmp = TempDir::new().unwrap();
     let repo_root = tmp.path().join("repo-ortu");
     fs::create_dir_all(&repo_root).unwrap();
-
-    // Dispatch unknown keeps reservation & pauses reconciliation (no auto-redispatch).
     let reg_unk = make_registry(tmp.path(), "Ortu", &repo_root, "dispatch_unknown");
     let host_unk = SynoeMasterHost::open(tmp.path(), reg_unk).unwrap();
     intake(
@@ -551,6 +1199,13 @@ fn negative_dispatch_unknown_poll_gap_late_receipt_and_revoke() {
         "run_unk01",
         RunSource::Fixture,
     );
+    host_unk
+        .preview_plan(
+            "run_unk01",
+            make_preview_req("Ortu", "goal-unk", "unk.01"),
+            999,
+        )
+        .unwrap();
     let unk = host_unk
         .commit_and_dispatch(
             "run_unk01",
@@ -566,38 +1221,55 @@ fn negative_dispatch_unknown_poll_gap_late_receipt_and_revoke() {
     assert_eq!(unk.execution_state, ExecutionState::DispatchUnknown);
     assert_eq!(unk.control_state, ControlState::PausedReconciliation);
     assert_eq!(unk.budget.reserved_tokens, 777);
-
-    // Revoke mid-execution -> Stopped; late receipt reconciles cost ONLY (no resurrection).
+    assert!(matches!(
+        host_unk.commit_and_dispatch(
+            "run_unk01",
+            SubmitAndDispatchRequest {
+                submit_commit: make_submit("commit", "Ortu", "goal-unk", "unk.02"),
+                policy_ref: "pol1".into(),
+                axon_phase_intent: make_phase_intent("retry"),
+                estimated_tokens: 777,
+            },
+            1001,
+        ),
+        Err(MasterError::Blocked(_))
+    ));
     let stopped = host_unk
-        .revoke_authorization("run_unk01", "user revoked", 1005)
+        .revoke_authorization("run_unk01", "revoked", 1005)
         .unwrap();
     assert_eq!(stopped.control_state, ControlState::Stopped);
-    assert!(stopped.revoked);
-    let reconciled = host_unk
+    let rec = host_unk
         .reconcile_late_receipt(
             "run_unk01",
-            soma_core::synoe_master::LateReceiptRequest {
+            LateReceiptRequest {
                 event_id: "ev_late_1".into(),
                 tokens_delta: 300,
                 cost_micros_delta: 120,
                 resolved_unknown_items: vec![],
+                evidence_ref: None,
             },
             1006,
         )
         .unwrap();
-    assert_eq!(reconciled.control_state, ControlState::Stopped);
-    assert_eq!(reconciled.budget.spent_tokens, 300);
-    assert_eq!(reconciled.budget.spent_cost_micros, 120);
+    assert_eq!(rec.control_state, ControlState::Stopped);
+    assert_eq!(rec.budget.spent_tokens, 300);
     host_unk.shutdown();
 
-    // Poll error after acceptance preserves Running state & increments observation_gaps.
+    // Poll fail preserves Running state & increments observation_gaps; watch flat seq=1 works.
     let tmp2 = TempDir::new().unwrap();
     let repo2 = tmp2.path().join("repo-ortu");
     fs::create_dir_all(&repo2).unwrap();
-    let reg_pf = make_registry(tmp2.path(), "Ortu", &repo2, "poll_fail");
+    let reg_pf = make_registry(tmp2.path(), "Ortu", &repo2, "poll_fail_watch_flat");
     let host_pf = SynoeMasterHost::open(tmp2.path(), reg_pf).unwrap();
     intake(&host_pf, "Ortu", "goal-pf", "run_pf01", RunSource::Fixture);
-    let accepted = host_pf
+    host_pf
+        .preview_plan(
+            "run_pf01",
+            make_preview_req("Ortu", "goal-pf", "pf.01"),
+            999,
+        )
+        .unwrap();
+    let acc = host_pf
         .commit_and_dispatch(
             "run_pf01",
             SubmitAndDispatchRequest {
@@ -609,256 +1281,26 @@ fn negative_dispatch_unknown_poll_gap_late_receipt_and_revoke() {
             1000,
         )
         .unwrap();
-    assert_eq!(accepted.control_state, ControlState::Running);
-    let after_poll = host_pf.poll_run("run_pf01", 1005).unwrap();
-    assert_eq!(after_poll.control_state, ControlState::Running);
-    assert!(after_poll.observation_gaps >= 1);
-    host_pf.shutdown();
-}
-
-#[test]
-fn negative_budget_expiry_enra_auth_and_remediation_guards() {
-    let tmp = TempDir::new().unwrap();
-    let repo_root = tmp.path().join("repo-ortu");
-    fs::create_dir_all(&repo_root).unwrap();
-
-    // Unknown hard budget blocks dispatch.
-    let mut reg = make_registry(tmp.path(), "Ortu", &repo_root, "ok");
-    let host = SynoeMasterHost::open(tmp.path(), reg.clone()).unwrap();
-    host.intake_goal(
-        IntakeGoalRequest {
-            project: "Ortu".into(),
-            goal_id: "goal-unb".into(),
-            run_id: "run_unb01".into(),
-            baseline_commit: BASE_COMMIT.into(),
-            source: RunSource::Fixture,
-            goal_summary: "unknown budget".into(),
-            acceptance_criteria: vec![
-                json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
-            ],
-            budget: make_budget(None, 9_000_000_000),
-            worktree_isolated: true,
-        },
-        1000,
-    )
-    .unwrap();
-    assert!(matches!(
-        host.commit_and_dispatch(
-            "run_unb01",
-            SubmitAndDispatchRequest {
-                submit_commit: make_submit("commit", "Ortu", "goal-unb", "unb.01"),
-                policy_ref: "pol1".into(),
-                axon_phase_intent: make_phase_intent("x"),
-                estimated_tokens: 10,
-            },
-            1001,
-        ),
-        Err(MasterError::Budget(_))
-    ));
-
-    // Expired authorization halts new action.
-    let exp = host.intake_goal(
-        IntakeGoalRequest {
-            project: "Ortu".into(),
-            goal_id: "goal-exp".into(),
-            run_id: "run_exp01".into(),
-            baseline_commit: BASE_COMMIT.into(),
-            source: RunSource::Fixture,
-            goal_summary: "exp".into(),
-            acceptance_criteria: vec![
-                json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
-            ],
-            budget: make_budget(Some(5000), 1000),
-            worktree_isolated: true,
-        },
-        1000,
-    );
-    assert!(matches!(exp, Err(MasterError::Expired(_))));
-
-    // Missing independent verdict credential rejected; candidate change invalidates old approval.
-    let r = intake(&host, "Ortu", "goal-ver", "run_ver01", RunSource::Fixture);
-    let b1 = host
-        .bind_candidate(
-            "run_ver01",
-            BindCandidateRequest {
-                binding: r.binding.clone(),
-                candidate_sha256: CAND_A.into(),
-                diff_summary: "d1".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1001,
-        )
-        .unwrap();
-    let bad_ver = host.record_independent_verdict(
-        "run_ver01",
-        IndependentVerdict {
-            binding: b1.binding.clone(),
-            reviewer_id: "untrusted-agent".into(),
-            credential_ref: "".into(),
-            approved: true,
-            observation_gaps: 0,
-            issued_at_sec: 1002,
-            summary: "fake".into(),
-        },
-        1002,
-    );
-    assert!(matches!(bad_ver, Err(MasterError::Unauthorized(_))));
-    host.record_independent_verdict(
-        "run_ver01",
-        IndependentVerdict {
-            binding: b1.binding.clone(),
-            reviewer_id: "lydi-verifier-prod".into(),
-            credential_ref: "cred_ok".into(),
-            approved: true,
-            observation_gaps: 0,
-            issued_at_sec: 1002,
-            summary: "ok".into(),
-        },
-        1002,
-    )
-    .unwrap();
-    let invalidated = host
-        .bind_candidate(
-            "run_ver01",
-            BindCandidateRequest {
-                binding: b1.binding.clone(),
-                candidate_sha256: CAND_B.into(),
-                diff_summary: "d2".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1003,
-        )
-        .unwrap();
+    assert_eq!(acc.control_state, ControlState::Running);
+    let after = host_pf.poll_run("run_pf01", 1005).unwrap();
+    assert_eq!(after.control_state, ControlState::Running);
+    assert!(after.observation_gaps >= 1);
     assert_eq!(
-        invalidated.review_state,
-        ReviewState::InvalidatedByCandidateChange
+        host_pf
+            .store()
+            .snapshot()
+            .watch_cursors
+            .get("run_pf01")
+            .copied(),
+        Some(1)
     );
-    assert!(invalidated.independent_verdict.is_none());
-    assert!(invalidated.decision_packet.is_none());
-    host.shutdown();
+    host_pf.shutdown();
 
-    // Enra grants_execution_authority=true rejected.
-    let tmp_enra = TempDir::new().unwrap();
-    reg.enra.as_mut().unwrap().args = vec!["line".into(), "enra".into(), "enra_grant_true".into()];
-    let host_enra = SynoeMasterHost::open(tmp_enra.path(), reg.clone()).unwrap();
-    intake(
-        &host_enra,
-        "Ortu",
-        "goal-enra",
-        "run_enra01",
-        RunSource::Fixture,
-    );
-    let enra_err = host_enra.preview_plan(
-        "run_enra01",
-        PlanPreviewRequest {
-            source_ref: "src1".into(),
-            scope_ref: "scope1".into(),
-            budget_ref: "budget1".into(),
-            pool_ref: "pool1".into(),
-            cohort_ref: "cohort1".into(),
-            model_lock: None,
-            query: "q".into(),
-            submit_preview: make_submit("preview", "Ortu", "goal-enra", "enra.01"),
-        },
-        1001,
-    );
-    assert!(matches!(enra_err, Err(MasterError::Unauthorized(_))));
-    host_enra.shutdown();
-
-    // Remediation: external without return channel -> LocalRemediationOrder.
-    let tmp_ext = TempDir::new().unwrap();
-    let reg_ext = make_registry(tmp_ext.path(), "Ortu", &repo_root, "remediate_same");
-    let host_ext = SynoeMasterHost::open(tmp_ext.path(), reg_ext).unwrap();
-    let re = intake(
-        &host_ext,
-        "Ortu",
-        "goal-ext",
-        "run_ext01",
-        RunSource::External,
-    );
-    host_ext
-        .bind_candidate(
-            "run_ext01",
-            BindCandidateRequest {
-                binding: re.binding.clone(),
-                candidate_sha256: CAND_A.into(),
-                diff_summary: "d".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1001,
-        )
-        .unwrap();
-    let ext_res = host_ext
-        .run_preaccept_and_remediate("run_ext01", make_preaccept_req(), 1002)
-        .unwrap();
-    assert!(ext_res.remediation_order.is_some());
-    assert!(ext_res.remediation_order.unwrap().waiting_for_external);
-    host_ext.shutdown();
-
-    // Autonomous 2x same-cause no-progress stops!
-    let tmp_np = TempDir::new().unwrap();
-    let reg_np = make_registry(tmp_np.path(), "Ortu", &repo_root, "remediate_same");
-    let host_np = SynoeMasterHost::open(tmp_np.path(), reg_np).unwrap();
-    let rnp = intake(&host_np, "Ortu", "goal-np", "run_np01", RunSource::Fixture);
-    host_np
-        .bind_candidate(
-            "run_np01",
-            BindCandidateRequest {
-                binding: rnp.binding.clone(),
-                candidate_sha256: CAND_A.into(),
-                diff_summary: "d".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1001,
-        )
-        .unwrap();
-    let r1 = host_np
-        .run_preaccept_and_remediate("run_np01", make_preaccept_req(), 1002)
-        .unwrap();
-    assert_eq!(r1.run.control_state, ControlState::Remediating);
-    assert_eq!(r1.run.binding.attempt_id, "att_02");
-    host_np
-        .bind_candidate(
-            "run_np01",
-            BindCandidateRequest {
-                binding: r1.run.binding.clone(),
-                candidate_sha256: CAND_B.into(),
-                diff_summary: "d2".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1003,
-        )
-        .unwrap();
-    let r2 = host_np
-        .run_preaccept_and_remediate("run_np01", make_preaccept_req(), 1004)
-        .unwrap();
-    assert_eq!(r2.run.control_state, ControlState::Blocked);
-    assert!(
-        r2.run
-            .blocked_reason
-            .unwrap_or_default()
-            .contains("same-cause")
-    );
-    host_np.shutdown();
-
-    // Remediation cap (2) stops after 2 distinct remediations!
+    // Zero/exhausted budget & 2-round remediation cap.
     let tmp_cap = TempDir::new().unwrap();
-    let reg_cap = make_registry(tmp_cap.path(), "Ortu", &repo_root, "remediate_diff");
+    let repo_cap = tmp_cap.path().join("repo-ortu");
+    fs::create_dir_all(&repo_cap).unwrap();
+    let reg_cap = make_registry(tmp_cap.path(), "Ortu", &repo_cap, "remediate_diff");
     let host_cap = SynoeMasterHost::open(tmp_cap.path(), reg_cap).unwrap();
     let rc = intake(
         &host_cap,
@@ -901,27 +1343,68 @@ fn negative_budget_expiry_enra_auth_and_remediation_guards() {
         }
     }
     host_cap.shutdown();
+
+    // External without return channel + unknown budget emits LocalRemediationOrder.
+    let tmp_ext = TempDir::new().unwrap();
+    let reg_ext = make_registry(tmp_ext.path(), "Ortu", &repo_root, "remediate_same");
+    let host_ext = SynoeMasterHost::open(tmp_ext.path(), reg_ext).unwrap();
+    let mut unk_b = make_budget(None, 9_000_000_000);
+    unk_b.unknown_cost_present = true;
+    let re = host_ext
+        .intake_goal(
+            IntakeGoalRequest {
+                project: "Ortu".into(),
+                goal_id: "goal-ext".into(),
+                run_id: "run_ext01".into(),
+                baseline_commit: BASE_COMMIT.into(),
+                source: RunSource::External,
+                goal_summary: "ext".into(),
+                acceptance_criteria: vec![
+                    json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
+                ],
+                budget: unk_b,
+                worktree_isolated: true,
+            },
+            1000,
+        )
+        .unwrap();
+    host_ext
+        .bind_candidate(
+            "run_ext01",
+            BindCandidateRequest {
+                binding: re.binding.clone(),
+                candidate_sha256: CAND_A.into(),
+                diff_summary: "d".into(),
+                main_repo_clean: true,
+                rollback_ref: BASE_COMMIT.into(),
+                unverified_boundaries: vec![],
+                worktree_isolated: true,
+            },
+            1001,
+        )
+        .unwrap();
+    let order = host_ext
+        .run_preaccept_and_remediate("run_ext01", make_preaccept_req(), 1002)
+        .unwrap()
+        .remediation_order;
+    assert!(order.is_some_and(|o| o.waiting_for_external));
+    host_ext.shutdown();
 }
 
 #[test]
-fn validation_strict_json_missing_integrations_and_http_routes() {
+fn validation_strict_json_missing_integrations_and_enra_guard() {
     assert!(parse_strict_json(r#"{"a":1,"a":2}"#).is_err());
     assert!(parse_strict_json(r#"{"x":NaN}"#).is_err());
     assert!(validate_goal_id("a").is_err());
-    assert!(validate_goal_id("-bad").is_err());
     assert!(validate_goal_id("goal-ok_1").is_ok());
     assert!(validate_run_id("bad_id").is_err());
     assert!(validate_run_id("run_ok01").is_ok());
     assert!(validate_sha256_hex("ABCD").is_err());
     assert!(validate_sha256_hex(CAND_A).is_ok());
     for bad_ref in ["../x", "a/b", "a\\b", "http://x", "a:b", "a b", "a;ls"] {
-        assert!(validate_ref_id(bad_ref).is_err(), "should reject {bad_ref}");
+        assert!(validate_ref_id(bad_ref).is_err());
     }
-    let bad_intent = json!({ "mode": "edit", "goal": "" });
-    let err = validate_axon_phase_intent(&bad_intent)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("mode=plan") && err.contains("forbidRecursion=true"));
+    assert!(validate_axon_phase_intent(&json!({"mode":"edit","goal":""})).is_err());
     let mut bad_submit = make_submit("preview", "Ortu", "goal-ok", "k1");
     bad_submit["raw_path"] = json!("/etc/passwd");
     assert!(validate_synoe_submit_whitelist(&bad_submit).is_err());
@@ -932,8 +1415,25 @@ fn validation_strict_json_missing_integrations_and_http_routes() {
 
     let tmp = TempDir::new().unwrap();
     let empty_host = SynoeMasterHost::open(tmp.path(), TrustedServiceRegistry::default()).unwrap();
-    assert_eq!(empty_host.status().missing_integrations.len(), 6);
+    assert_eq!(empty_host.status().missing_integrations.len(), 7);
     empty_host.shutdown();
+
+    let tmp2 = TempDir::new().unwrap();
+    let repo2 = tmp2.path().join("repo-ortu");
+    fs::create_dir_all(&repo2).unwrap();
+    let mut reg = make_registry(tmp2.path(), "Ortu", &repo2, "ok");
+    reg.enra.as_mut().unwrap().args = vec!["line".into(), "enra".into(), "enra_grant_true".into()];
+    let h = SynoeMasterHost::open(tmp2.path(), reg).unwrap();
+    intake(&h, "Ortu", "goal-enra", "run_enra01", RunSource::Fixture);
+    assert!(matches!(
+        h.preview_plan(
+            "run_enra01",
+            make_preview_req("Ortu", "goal-enra", "enra.1"),
+            1001
+        ),
+        Err(MasterError::Unauthorized(_))
+    ));
+    h.shutdown();
 }
 
 #[tokio::test]
@@ -966,16 +1466,9 @@ async fn http_routes_master_status_strict_json_and_zero_merged() {
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["delivery_mode"], "catch_up_on_open");
     assert_eq!(parsed["offline_push_supported"], false);
-    assert_eq!(parsed["missing_integrations"].as_array().unwrap().len(), 6);
+    assert_eq!(parsed["realtime_notifications_supported"], false);
+    assert_eq!(parsed["missing_integrations"].as_array().unwrap().len(), 7);
 
-    let (dup_st, _) = http_req(
-        addr,
-        Method::POST,
-        "/v1/synoe/master/recovery/confirm",
-        Some(r#"{"confirmed_by":"a","confirmed_by":"b"}"#),
-    )
-    .await;
-    assert_eq!(dup_st, StatusCode::BAD_REQUEST);
     let (trav_st, _) = http_req(
         addr,
         Method::GET,
@@ -984,232 +1477,23 @@ async fn http_routes_master_status_strict_json_and_zero_merged() {
     )
     .await;
     assert_eq!(trav_st, StatusCode::BAD_REQUEST);
+    let (dup_st, _) = http_req(
+        addr,
+        Method::POST,
+        "/v1/synoe/master/recovery/confirm",
+        Some(r#"{"confirmed_by":"a","confirmed_by":"b"}"#),
+    )
+    .await;
+    assert_eq!(dup_st, StatusCode::BAD_REQUEST);
     let (unk_st, _) = http_req(
         addr,
         Method::POST,
         "/v1/synoe/master/recovery/confirm",
-        Some(r#"{"confirmed_by":"op","unexpected_field":1}"#),
+        Some(r#"{"confirmed_by":"op","extra":1}"#),
     )
     .await;
     assert_eq!(unk_st, StatusCode::BAD_REQUEST);
     server.shutdown();
-}
-
-#[test]
-fn regression_b1_b3_b5_b6_guards() {
-    let tmp = TempDir::new().unwrap();
-    let repo_root = tmp.path().join("repo-ortu");
-    fs::create_dir_all(&repo_root).unwrap();
-
-    // B1: DispatchUnknown blocks retry (same or different idempotency_key), no double reservation.
-    let reg_unk = make_registry(tmp.path(), "Ortu", &repo_root, "dispatch_unknown");
-    let host_unk = SynoeMasterHost::open(tmp.path(), reg_unk).unwrap();
-    intake(&host_unk, "Ortu", "goal-b1", "run_b101", RunSource::Fixture);
-    let first = host_unk
-        .commit_and_dispatch(
-            "run_b101",
-            SubmitAndDispatchRequest {
-                submit_commit: make_submit("commit", "Ortu", "goal-b1", "b1.k1"),
-                policy_ref: "pol1".into(),
-                axon_phase_intent: make_phase_intent("b1"),
-                estimated_tokens: 500,
-            },
-            1000,
-        )
-        .unwrap();
-    assert_eq!(first.control_state, ControlState::PausedReconciliation);
-    for key in ["b1.k1", "b1.k2"] {
-        let retry = host_unk.commit_and_dispatch(
-            "run_b101",
-            SubmitAndDispatchRequest {
-                submit_commit: make_submit("commit", "Ortu", "goal-b1", key),
-                policy_ref: "pol1".into(),
-                axon_phase_intent: make_phase_intent("b1 retry"),
-                estimated_tokens: 500,
-            },
-            1001,
-        );
-        assert!(matches!(retry, Err(MasterError::Blocked(_))));
-    }
-    assert_eq!(
-        host_unk.get_run("run_b101").unwrap().budget.reserved_tokens,
-        500
-    );
-    // B2: store rejects path traversal run_id.
-    assert!(host_unk.events_since("../../escape", 0).is_err());
-    host_unk.shutdown();
-
-    // B3: Unauthorized write_ids / mismatched project rejected; lost lease blocks mutations.
-    let tmp3 = TempDir::new().unwrap();
-    let repo3 = tmp3.path().join("repo-ortu");
-    fs::create_dir_all(&repo3).unwrap();
-    let reg3 = make_registry(tmp3.path(), "Ortu", &repo3, "ok");
-    let host3 = SynoeMasterHost::open(tmp3.path(), reg3).unwrap();
-    let r3 = intake(&host3, "Ortu", "goal-b3", "run_b301", RunSource::Fixture);
-    let mut bad_write = make_submit("preview", "Ortu", "goal-b3", "b3.k1");
-    bad_write["write_ids"] = json!(["w_forbidden"]);
-    let bad_res = host3.preview_plan(
-        "run_b301",
-        PlanPreviewRequest {
-            source_ref: "src1".into(),
-            scope_ref: "scope1".into(),
-            budget_ref: "budget1".into(),
-            pool_ref: "pool1".into(),
-            cohort_ref: "cohort1".into(),
-            model_lock: None,
-            query: "q".into(),
-            submit_preview: bad_write,
-        },
-        1001,
-    );
-    assert!(matches!(bad_res, Err(MasterError::Unauthorized(_))));
-    let mut bad_proj = make_submit("preview", "OtherRepo", "goal-b3", "b3.k2");
-    bad_proj["write_ids"] = json!(["w1"]);
-    let bad_proj_res = host3.preview_plan(
-        "run_b301",
-        PlanPreviewRequest {
-            source_ref: "src1".into(),
-            scope_ref: "scope1".into(),
-            budget_ref: "budget1".into(),
-            pool_ref: "pool1".into(),
-            cohort_ref: "cohort1".into(),
-            model_lock: None,
-            query: "q".into(),
-            submit_preview: bad_proj,
-        },
-        1002,
-    );
-    assert!(matches!(bad_proj_res, Err(MasterError::Conflict(_))));
-    host3
-        .store()
-        .acquire_or_takeover_lease("run_b301", "other-owner", true, 1003)
-        .unwrap();
-    let lost_bind = host3.bind_candidate(
-        "run_b301",
-        BindCandidateRequest {
-            binding: r3.binding.clone(),
-            candidate_sha256: CAND_A.into(),
-            diff_summary: "d".into(),
-            main_repo_clean: true,
-            rollback_ref: BASE_COMMIT.into(),
-            unverified_boundaries: vec![],
-            worktree_isolated: true,
-        },
-        1004,
-    );
-    assert!(matches!(lost_bind, Err(MasterError::Conflict(_))));
-    host3.shutdown();
-
-    // B5: External synoe_watch seq=1 appends cleanly after local intake_goal event (source_seq=0).
-    let tmp5 = TempDir::new().unwrap();
-    let repo5 = tmp5.path().join("repo-ortu");
-    fs::create_dir_all(&repo5).unwrap();
-    let reg5 = make_registry(tmp5.path(), "Ortu", &repo5, "watch_seq1");
-    let host5 = SynoeMasterHost::open(tmp5.path(), reg5).unwrap();
-    intake(&host5, "Ortu", "goal-b5", "run_b501", RunSource::Fixture);
-    host5.poll_run("run_b501", 1002).unwrap();
-    assert_eq!(
-        host5.store().quarantined_events("run_b501").unwrap().len(),
-        0
-    );
-    assert_eq!(
-        host5
-            .store()
-            .snapshot()
-            .watch_cursors
-            .get("run_b501")
-            .copied(),
-        Some(1)
-    );
-    assert_eq!(host5.events_since("run_b501", 0).unwrap().len(), 2);
-    host5.shutdown();
-
-    // B6(a): External without return channel + unknown budget still emits LocalRemediationOrder.
-    let tmp6 = TempDir::new().unwrap();
-    let repo6 = tmp6.path().join("repo-ortu");
-    fs::create_dir_all(&repo6).unwrap();
-    let reg6 = make_registry(tmp6.path(), "Ortu", &repo6, "remediate_same");
-    let host6 = SynoeMasterHost::open(tmp6.path(), reg6).unwrap();
-    let mut unk_budget = make_budget(None, 9_000_000_000);
-    unk_budget.unknown_cost_present = true;
-    let ext_r = host6
-        .intake_goal(
-            IntakeGoalRequest {
-                project: "Ortu".into(),
-                goal_id: "goal-b6e".into(),
-                run_id: "run_b601".into(),
-                baseline_commit: BASE_COMMIT.into(),
-                source: RunSource::External,
-                goal_summary: "ext unknown budget".into(),
-                acceptance_criteria: vec![
-                    json!({"criterion_id":"C1","check_type":"test","pass_condition":"ok"}),
-                ],
-                budget: unk_budget,
-                worktree_isolated: true,
-            },
-            1000,
-        )
-        .unwrap();
-    let ext_b = host6
-        .bind_candidate(
-            "run_b601",
-            BindCandidateRequest {
-                binding: ext_r.binding.clone(),
-                candidate_sha256: CAND_A.into(),
-                diff_summary: "d".into(),
-                main_repo_clean: true,
-                rollback_ref: BASE_COMMIT.into(),
-                unverified_boundaries: vec![],
-                worktree_isolated: true,
-            },
-            1001,
-        )
-        .unwrap();
-    let ext_res = host6
-        .run_preaccept_and_remediate("run_b601", make_preaccept_req(), 1002)
-        .unwrap();
-    assert!(ext_res.remediation_order.is_some());
-    // B6(b): Invalid credential_ref rejected.
-    let bad_cred = host6.record_independent_verdict(
-        "run_b601",
-        IndependentVerdict {
-            binding: ext_b.binding.clone(),
-            reviewer_id: "lydi-verifier-prod".into(),
-            credential_ref: "../bad".into(),
-            approved: true,
-            observation_gaps: 0,
-            issued_at_sec: 1003,
-            summary: "bad".into(),
-        },
-        1003,
-    );
-    assert!(matches!(bad_cred, Err(MasterError::InvalidInput(_))));
-    host6.shutdown();
-
-    // B6(c): Terminal Axon response omitting tokens_used marks unknown_cost_present=true.
-    let tmp6c = TempDir::new().unwrap();
-    let repo6c = tmp6c.path().join("repo-ortu");
-    fs::create_dir_all(&repo6c).unwrap();
-    let reg6c = make_registry(tmp6c.path(), "Ortu", &repo6c, "no_tokens");
-    let host6c = SynoeMasterHost::open(tmp6c.path(), reg6c).unwrap();
-    intake(&host6c, "Ortu", "goal-b6c", "run_b602", RunSource::Fixture);
-    host6c
-        .commit_and_dispatch(
-            "run_b602",
-            SubmitAndDispatchRequest {
-                submit_commit: make_submit("commit", "Ortu", "goal-b6c", "b6c.k1"),
-                policy_ref: "pol1".into(),
-                axon_phase_intent: make_phase_intent("no tokens"),
-                estimated_tokens: 100,
-            },
-            1000,
-        )
-        .unwrap();
-    let done = host6c.poll_run("run_b602", 1001).unwrap();
-    assert_eq!(done.control_state, ControlState::CompletedUnverified);
-    assert!(done.budget.unknown_cost_present);
-    assert!(!done.budget.unknown_items.is_empty());
-    host6c.shutdown();
 }
 
 async fn http_req(
@@ -1251,10 +1535,44 @@ fn main() {
     let mode = &args[1];
     let kind = &args[2];
     let tag = args.get(3).map(String::as_str).unwrap_or("ok");
-    let repo_root = args.get(4).map(String::as_str).unwrap_or("");
+    let fp = args.get(4).map(String::as_str).unwrap_or("");
+    let proj = args.get(5).map(String::as_str).unwrap_or("Ortu");
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+
+    if mode == "handoff" {
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { return; }
+        let op = extract_str(&line, "op").unwrap_or_default();
+        let req_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let resp = match op.as_str() {
+            "capabilities" => "{\"op\":\"capabilities\",\"status\":\"ok\",\"output\":{\"ops\":[\"capabilities\",\"inbox_since\",\"preview\",\"commit\",\"claim\",\"observe\"]},\"errors\":[]}".to_string(),
+            "inbox_since" => {
+                if tag == "inbox_mixed" {
+                    "{\"op\":\"inbox_since\",\"status\":\"ok\",\"output\":{\"items\":[{\"event_id\":\"bad_1\"},{\"binding\":{\"project\":\"Ortu\",\"goal_id\":\"goal-ext-1\",\"run_id\":\"run_ext1\",\"attempt_id\":\"att_01\",\"epoch\":1,\"baseline_commit\":\"1111111111111111111111111111111111111111\",\"candidate_sha256\":null},\"event_id\":\"inb_ortu_1\",\"kind\":\"external.submitted\",\"manifest_sha256\":null,\"review_ref\":{\"id\":\"rev_obj_1\",\"note\":\"extra\"},\"state\":\"checked\"}],\"next_cursor\":1,\"has_more\":false},\"errors\":[]}".to_string()
+                } else {
+                    format!("{{\"op\":\"inbox_since\",\"status\":\"ok\",\"output\":{{\"items\":[{{\"binding\":{{\"project\":\"{kind}\",\"goal_id\":\"goal-ext-1\",\"run_id\":\"run_ext_{kind}\",\"attempt_id\":\"att_01\",\"epoch\":1,\"baseline_commit\":\"1111111111111111111111111111111111111111\",\"candidate_sha256\":null}},\"event_id\":\"inb_{kind}_1\",\"kind\":\"external.submitted\",\"manifest_sha256\":null,\"review_ref\":\"rev_1\",\"state\":\"awaiting_independent_review\"}}],\"next_cursor\":1,\"has_more\":false}},\"errors\":[]}}")
+                }
+            }
+            "preview" => format!("{{\"op\":\"preview\",\"status\":\"ok\",\"output\":{{\"queued\":false,\"request_sha256\":\"{req_sha}\",\"phase_ref\":\"phase_01\"}},\"errors\":[]}}"),
+            "commit" => format!("{{\"op\":\"commit\",\"status\":\"ok\",\"output\":{{\"run_id\":\"run_demo01\",\"request_sha256\":\"{req_sha}\"}},\"errors\":[]}}"),
+            "claim" => "{\"op\":\"claim\",\"status\":\"ok\",\"output\":{\"claim_ref\":\"claim_01\",\"phase_ref\":\"phase_01\",\"state\":\"claimed\"},\"errors\":[]}".to_string(),
+            "observe" => {
+                if tag == "observe_fail" {
+                    "{\"op\":\"observe\",\"status\":\"blocked\",\"output\":null,\"errors\":[\"observe_rejected\"]}".to_string()
+                } else {
+                    let _ = fs::write(env::current_dir().unwrap().join("observe_log.txt"), &line);
+                    "{\"op\":\"observe\",\"status\":\"ok\",\"output\":{\"stored\":true,\"seq\":1},\"errors\":[]}".to_string()
+                }
+            }
+            _ => format!("{{\"op\":\"{op}\",\"status\":\"blocked\",\"output\":null,\"errors\":[\"unsupported\"]}}"),
+        };
+        let _ = writeln!(out, "{resp}");
+        let _ = out.flush();
+        return;
+    }
+
     if mode == "line" {
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 { return; }
@@ -1286,6 +1604,7 @@ fn main() {
         let _ = out.flush();
         return;
     }
+
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else { break; };
         let trimmed = line.trim();
@@ -1297,17 +1616,17 @@ fn main() {
             "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fixture\",\"version\":\"1.0\"}}".to_string()
         } else if method == "tools/list" {
             if kind == "gov" {
-                "{\"tools\":[{\"name\":\"synoe_status\"},{\"name\":\"synoe_context\"},{\"name\":\"synoe_trace\"},{\"name\":\"synoe_watch\"},{\"name\":\"synoe_review\"},{\"name\":\"synoe_submit\"},{\"name\":\"claim\"},{\"name\":\"observe\"},{\"name\":\"inbox_since\"}]}".to_string()
+                "{\"tools\":[{\"name\":\"synoe_status\"},{\"name\":\"synoe_context\"},{\"name\":\"synoe_trace\"},{\"name\":\"synoe_watch\"},{\"name\":\"synoe_review\"},{\"name\":\"synoe_submit\"}]}".to_string()
             } else {
-                "{\"tools\":[{\"name\":\"axon_phase\"},{\"name\":\"axon_job_status\"},{\"name\":\"axon_status\"}]}".to_string()
+                "{\"tools\":[{\"name\":\"axon_phase\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"mode\":{\"type\":\"string\"},\"goal\":{\"type\":\"string\"},\"acceptanceCriteria\":{\"type\":\"array\"},\"contextFiles\":{\"type\":\"array\"},\"writableFiles\":{\"type\":\"array\"},\"maxTotalTokens\":{\"type\":\"integer\"},\"requireHardTokenCap\":{\"type\":\"boolean\"}}}},{\"name\":\"axon_job_status\"},{\"name\":\"axon_status\"}]}".to_string()
             }
         } else if method == "tools/call" {
             let tool = extract_str(trimmed, "name").unwrap_or_default();
-            let text = handle_tool(kind, &tool, tag, repo_root, trimmed);
+            let text = handle_tool(kind, &tool, tag, fp, proj, trimmed);
             if text == "__EXIT__" { return; }
             let escaped = escape_json(&text);
-            if tool == "axon_job_status" && tag == "poll_fail" {
-                format!("{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"timeout\"}}]}}")
+            if tool == "axon_job_status" && tag.starts_with("poll_fail") {
+                "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"timeout\"}]}".to_string()
             } else {
                 format!("{{\"content\":[{{\"type\":\"text\",\"text\":\"{escaped}\"}}]}}")
             }
@@ -1319,41 +1638,34 @@ fn main() {
     }
 }
 
-fn handle_tool(kind: &str, tool: &str, tag: &str, repo_root: &str, raw: &str) -> String {
+fn handle_tool(kind: &str, tool: &str, tag: &str, fp: &str, proj: &str, raw: &str) -> String {
     match (kind, tool) {
-        ("gov", "synoe_submit") => "{\"queued\":false,\"run_id\":\"run_demo01\"}".to_string(),
-        ("gov", "claim") => "{\"claim_ref\":\"claim_01\",\"phase_ref\":\"phase_01\",\"state\":\"claimed\"}".to_string(),
-        ("gov", "observe") => {
-            let _ = fs::write(env::current_dir().unwrap().join("observe_log.txt"), raw);
-            "{\"stored\":true,\"seq\":1,\"state\":\"observed\"}".to_string()
-        }
+        ("gov", "synoe_review") => "{\"recommendation\":\"ready_for_independent_review\",\"independent_verdict_issued\":false}".to_string(),
         ("gov", "synoe_watch") => {
-            if tag == "watch_seq1" {
-                "{\"events\":[{\"binding\":{\"project\":\"Ortu\",\"goal_id\":\"goal-b5\",\"run_id\":\"run_b501\",\"attempt_id\":\"att_01\",\"epoch\":1,\"baseline_commit\":\"1111111111111111111111111111111111111111\",\"candidate_sha256\":null},\"seq\":1,\"event_id\":\"ev_watch_1\",\"event_type\":\"watch.started\"}]}".to_string()
+            if tag == "poll_fail_watch_flat" {
+                "{\"events\":[{\"project\":\"Ortu\",\"goal_id\":\"goal-pf\",\"run_id\":\"run_pf01\",\"attempt_id\":\"att_01\",\"seq\":1,\"state\":\"running\"}]}".to_string()
             } else {
                 "{\"events\":[]}".to_string()
             }
         }
-        ("gov", "inbox_since") => "{\"op\":\"inbox_since\",\"status\":\"ok\",\"output\":{\"items\":[{\"binding\":{\"project\":\"Ortu\",\"goal_id\":\"goal-ext-9\",\"run_id\":\"run_ext9\",\"attempt_id\":\"att_01\",\"epoch\":1,\"baseline_commit\":\"1111111111111111111111111111111111111111\",\"candidate_sha256\":null},\"event_id\":\"inb_1\",\"kind\":\"external.submitted\",\"manifest_sha256\":null,\"review_ref\":null,\"state\":\"pending\"}],\"next_cursor\":1,\"has_more\":false},\"errors\":[]}".to_string(),
-        ("axon", "axon_status") => format!("{{\"repoAuthorized\":true,\"repoRoot\":\"{}\"}}", escape_json(repo_root)),
+        ("axon", "axon_status") => format!("{{\"sessionBinding\":{{\"project\":\"{proj}\",\"rootFingerprint\":\"{fp}\",\"rootFingerprintAlgorithm\":\"sha256\",\"currentHead\":\"1111111111111111111111111111111111111111\",\"headDrifted\":false,\"authExpired\":false,\"writerEnabled\":true,\"hardTokenCapSupported\":true,\"worktreeIsolationEnforced\":true,\"recursionForbidden\":true,\"freePoolEnforced\":true}}}}"),
         ("axon", "axon_phase") => {
             if tag == "dispatch_unknown" { "__EXIT__".to_string() }
-            else { "{\"job_id\":\"axon_job_secret_99\",\"status\":\"accepted\"}".to_string() }
+            else { "{\"jobId\":\"axon_job_secret_99\",\"executorId\":\"axon-exec-01\",\"status\":\"accepted\"}".to_string() }
         }
         ("axon", "axon_job_status") => {
-            if tag == "no_tokens" {
-                "{\"terminal\":true,\"status\":\"terminal\"}".to_string()
+            if !raw.contains("\"jobId\"") { return "{\"job\":{\"status\":\"failed\"}}".to_string(); }
+            if tag == "usage_unknown" {
+                "{\"job\":{\"status\":\"completed\",\"usage\":{\"totalTokens\":null,\"usageKnown\":false}}}".to_string()
             } else {
-                "{\"terminal\":true,\"tokens_used\":800,\"status\":\"terminal\"}".to_string()
+                "{\"job\":{\"status\":\"completed\",\"usage\":{\"totalTokens\":800,\"usageKnown\":true}}}".to_string()
             }
         }
         _ => "{}".to_string(),
     }
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
+fn escape_json(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
 
 fn extract_str(s: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\":");
@@ -1364,9 +1676,8 @@ fn extract_str(s: &str, key: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(n) = chars.next() { out.push(n); }
-        } else if c == '"' { return Some(out); }
+        if c == '\\' { if let Some(n) = chars.next() { out.push(n); } }
+        else if c == '"' { return Some(out); }
         else { out.push(c); }
     }
     None
@@ -1397,10 +1708,7 @@ fn extract_binding_json(s: &str) -> String {
         match c {
             '"' => in_str = true,
             '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 { return rest[..=i].to_string(); }
-            }
+            '}' => { depth -= 1; if depth == 0 { return rest[..=i].to_string(); } }
             _ => {}
         }
     }

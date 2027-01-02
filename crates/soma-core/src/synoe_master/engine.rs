@@ -1,20 +1,27 @@
-//! Synoe Master Host orchestration facade delegating dispatch, polling, remediation, and verdicts.
+//! Synoe Master Host orchestration facade delegating preview, dispatch, polling,
+//! remediation, independent credential verification, and atomic late-receipt reconciliation.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::synoe_master::clients::{AxonPhaseClient, GovernanceMcpClient};
-use crate::synoe_master::dispatch::{run_commit_and_dispatch, run_preview_plan};
+use crate::synoe_master::axon_client::AxonPhaseClient;
+use crate::synoe_master::clients::GovernanceMcpClient;
+use crate::synoe_master::dispatch::run_commit_and_dispatch;
 pub use crate::synoe_master::engine_requests::{
     IntakeGoalRequest, LateReceiptRequest, PlanPreviewRequest, SubmitAndDispatchRequest,
 };
+use crate::synoe_master::handoff_client::GovernanceHandoffClient;
 use crate::synoe_master::line_client::LocalLineJsonClient;
 pub use crate::synoe_master::polling::InboxPollResult;
-use crate::synoe_master::polling::{run_poll_inbox, run_poll_run};
+use crate::synoe_master::polling::{run_poll_inbox_for_project, run_poll_run};
+use crate::synoe_master::preview::run_preview_plan;
+use crate::synoe_master::reconciliation::{
+    run_inspect_review_evidence, run_reconcile_late_receipt,
+};
 use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::remediation::{
     PreacceptActionResult, PreacceptRequest, run_preaccept_and_remediate,
@@ -24,7 +31,6 @@ use crate::synoe_master::types::{
     ControlState, DecisionState, ExecutionState, IndependentVerdict, MasterError, MasterHostStatus,
     MasterRunRecord, NotificationRecord, RunEventRecord,
 };
-use crate::synoe_master::validation::{validate_goal_id, validate_run_id};
 use crate::synoe_master::verdict::{
     BindCandidateRequest, bind_candidate, record_independent_verdict,
 };
@@ -36,6 +42,7 @@ pub struct SynoeMasterHost {
     registry: TrustedServiceRegistry,
     gov_client: Mutex<Option<GovernanceMcpClient>>,
     axon_client: Mutex<Option<AxonPhaseClient>>,
+    handoff_client: GovernanceHandoffClient,
     line_client: LocalLineJsonClient,
 }
 
@@ -47,6 +54,7 @@ impl SynoeMasterHost {
             registry,
             gov_client: Mutex::new(None),
             axon_client: Mutex::new(None),
+            handoff_client: GovernanceHandoffClient,
             line_client: LocalLineJsonClient,
         })
     }
@@ -57,7 +65,7 @@ impl SynoeMasterHost {
         &self.store
     }
 
-    /// Returns host delivery mode, reopen lock status, and missing integrations.
+    /// Returns host delivery mode, reopen lock status, per-project cursors, and missing services.
     #[must_use]
     pub fn status(&self) -> MasterHostStatus {
         let snap = self.store.snapshot();
@@ -86,6 +94,7 @@ impl SynoeMasterHost {
         MasterHostStatus {
             delivery_mode: "catch_up_on_open".into(),
             offline_push_supported: false,
+            realtime_notifications_supported: false,
             reopen_readonly: snap.reopen_readonly,
             reopen_reason: snap.reopen_reason,
             missing_integrations: missing,
@@ -93,6 +102,8 @@ impl SynoeMasterHost {
             total_run_count: snap.runs.len(),
             pending_notifications: snap.notifications.len(),
             inbox_cursor: snap.inbox_cursor,
+            inbox_cursors: snap.inbox_cursors,
+            quarantined_inbox_count: snap.quarantined_inbox_items.len(),
             extra_diagnostics,
         }
     }
@@ -141,31 +152,12 @@ impl SynoeMasterHost {
         now_sec: u64,
     ) -> Result<MasterRunRecord, MasterError> {
         self.store.ensure_writable()?;
-        validate_goal_id(&req.goal_id)?;
-        validate_run_id(&req.run_id)?;
-        let Some(auth) = self.registry.authorized_projects.get(&req.project) else {
-            return Err(MasterError::Unauthorized(format!(
-                "project '{}' not authorized",
-                req.project
-            )));
-        };
-        if req.baseline_commit != auth.baseline_commit {
-            return Err(MasterError::Conflict(format!(
-                "baseline_commit mismatch for '{}'",
-                req.project
-            )));
-        }
-        if req.budget.is_expired(now_sec) {
-            return Err(MasterError::Expired(format!(
-                "budget already expired at {}",
-                req.budget.expires_at_sec
-            )));
-        }
+        req.validate(&self.registry, now_sec)?;
         let run_id = req.run_id.clone();
         let record = req.into_accepted_record(self.registry.missing_integrations(), now_sec);
         self.store
             .insert_new_run(record.clone(), &self.registry.owner_id, now_sec)?;
-        let _ = self.store.record_event(
+        self.store.record_event(
             &run_id,
             &format!("ev_goal_accepted_{run_id}"),
             0,
@@ -173,11 +165,11 @@ impl SynoeMasterHost {
             "goal.accepted",
             json!({ "source": record.source }),
             now_sec,
-        );
+        )?;
         Ok(record)
     }
 
-    /// Executes S2 plan preview without queuing execution.
+    /// Executes S2 plan preview via `governance_handoff` without queuing execution.
     pub fn preview_plan(
         &self,
         run_id: &str,
@@ -188,6 +180,7 @@ impl SynoeMasterHost {
             &self.store,
             &self.registry,
             &self.line_client,
+            &self.handoff_client,
             run_id,
             &req.source_ref,
             &req.scope_ref,
@@ -198,11 +191,10 @@ impl SynoeMasterHost {
             &req.query,
             &req.submit_preview,
             now_sec,
-            |f| self.with_gov(f),
         )
     }
 
-    /// Commits via `synoe_submit`, claims, validates `axon_phase`, verifies repo root, and dispatches.
+    /// Commits via `governance_handoff`, claims with `binding`, validates & dispatches `axon_phase`.
     pub fn commit_and_dispatch(
         &self,
         run_id: &str,
@@ -212,25 +204,58 @@ impl SynoeMasterHost {
         run_commit_and_dispatch(
             &self.store,
             &self.registry,
+            &self.handoff_client,
             run_id,
             &req.submit_commit,
             &req.policy_ref,
             &req.axon_phase_intent,
             req.estimated_tokens,
             now_sec,
-            |f| self.with_gov(f),
             |f| self.with_axon(f),
         )
     }
 
-    /// Bounded `inbox_since` poll persisting notifications before cursor advancement.
+    /// Bounded global `inbox_since` poll via `governance_handoff`.
     pub fn poll_inbox(&self, limit: u64, now_sec: u64) -> Result<InboxPollResult, MasterError> {
-        run_poll_inbox(&self.store, &self.registry, limit, now_sec, |f| {
+        run_poll_inbox_for_project(
+            &self.store,
+            &self.registry,
+            &self.handoff_client,
+            None,
+            limit,
+            now_sec,
+        )
+    }
+
+    /// Bounded per-project `inbox_since` poll with independent cursor tracking.
+    pub fn poll_inbox_for_project(
+        &self,
+        project: &str,
+        limit: u64,
+        now_sec: u64,
+    ) -> Result<InboxPollResult, MasterError> {
+        run_poll_inbox_for_project(
+            &self.store,
+            &self.registry,
+            &self.handoff_client,
+            Some(project),
+            limit,
+            now_sec,
+        )
+    }
+
+    /// Read-only `synoe_review` query distinguishing checked vs awaiting independent review.
+    pub fn inspect_review_evidence(
+        &self,
+        project: &str,
+        candidate_sha256: &str,
+    ) -> Result<Value, MasterError> {
+        run_inspect_review_evidence(&self.registry, project, candidate_sha256, |f| {
             self.with_gov(f)
         })
     }
 
-    /// Polls `synoe_watch` and (if accepted) `axon_job_status`.
+    /// Polls `synoe_watch` and (if non-terminal) `axon_job_status`.
     pub fn poll_run(&self, run_id: &str, now_sec: u64) -> Result<MasterRunRecord, MasterError> {
         run_poll_run(
             &self.store,
@@ -242,7 +267,7 @@ impl SynoeMasterHost {
         )
     }
 
-    /// Binds a candidate SHA-256 on a run (invalidating old approvals on change).
+    /// Binds a candidate SHA-256 on a run (invalidating old preaccept & approvals on change).
     pub fn bind_candidate(
         &self,
         run_id: &str,
@@ -271,7 +296,7 @@ impl SynoeMasterHost {
         )
     }
 
-    /// Records a verified independent review verdict (`S5`).
+    /// Records a verified independent review verdict backed by a host-locked credential file.
     pub fn record_independent_verdict(
         &self,
         run_id: &str,
@@ -298,7 +323,7 @@ impl SynoeMasterHost {
             r.updated_at_sec = now_sec;
             Ok(())
         })?;
-        let _ = self.store.record_event(
+        self.store.record_event(
             run_id,
             &format!("ev_revoked_{run_id}_{now_sec}"),
             0,
@@ -306,42 +331,18 @@ impl SynoeMasterHost {
             "authorization.revoked",
             json!({ "reason": reason }),
             now_sec,
-        );
+        )?;
         Ok(updated)
     }
 
-    /// Reconciles late usage/cost receipts ONLY; never resurrects a terminal/stopped run.
+    /// Atomically deduplicates and reconciles late cost receipts (never resurrects terminal state).
     pub fn reconcile_late_receipt(
         &self,
         run_id: &str,
         req: LateReceiptRequest,
         now_sec: u64,
     ) -> Result<MasterRunRecord, MasterError> {
-        let updated = self.store.update_run(run_id, |r| {
-            r.budget.spent_tokens = r.budget.spent_tokens.saturating_add(req.tokens_delta);
-            r.budget.spent_cost_micros = r
-                .budget
-                .spent_cost_micros
-                .saturating_add(req.cost_micros_delta);
-            for item in &req.resolved_unknown_items {
-                r.budget.unknown_items.retain(|u| u != item);
-            }
-            if r.budget.unknown_items.is_empty() {
-                r.budget.unknown_cost_present = false;
-            }
-            r.updated_at_sec = now_sec;
-            Ok(())
-        })?;
-        let _ = self.store.record_event(
-            run_id,
-            &req.event_id,
-            0,
-            updated.binding.clone(),
-            "receipt.late_reconciled",
-            json!({ "tokens_delta": req.tokens_delta, "cost_micros_delta": req.cost_micros_delta }),
-            now_sec,
-        );
-        Ok(updated)
+        run_reconcile_late_receipt(&self.store, &self.registry, run_id, req, now_sec)
     }
 
     /// Gracefully shuts down active MCP clients and marks store cleanly shut down.

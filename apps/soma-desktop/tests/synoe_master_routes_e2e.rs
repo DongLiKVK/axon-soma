@@ -192,6 +192,14 @@ fn static_ui_master_checks_and_line_limits() {
         "buildPlanPreviewPayload",
         "buildSubmitAndDispatchPayload",
         "buildPreacceptPayload",
+        "realtime_notifications_supported",
+        "不支持实时通知/离线推送",
+        "inbox_cursors",
+        "quarantined_inbox_count",
+        "review_stage",
+        "已核查",
+        "待独验",
+        "review_ref",
     ] {
         assert!(
             master_js.contains(required),

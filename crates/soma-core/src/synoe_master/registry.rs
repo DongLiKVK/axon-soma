@@ -61,6 +61,8 @@ pub struct ProjectAuthBinding {
     pub allowed_write_ids: BTreeSet<String>,
     #[serde(default)]
     pub has_return_channel: bool,
+    #[serde(default)]
+    pub governance_handoff: Option<LineJsonServiceConfig>,
 }
 
 /// Registry of host-trusted local service mappings and project authorizations.
@@ -70,6 +72,8 @@ pub struct TrustedServiceRegistry {
     pub owner_id: String,
     #[serde(default)]
     pub governance_mcp: Option<ServiceEndpointConfig>,
+    #[serde(default)]
+    pub governance_handoff: Option<LineJsonServiceConfig>,
     #[serde(default)]
     pub axon_mcp: Option<ServiceEndpointConfig>,
     #[serde(default)]
@@ -93,6 +97,7 @@ impl Default for TrustedServiceRegistry {
         Self {
             owner_id: "soma-master-local".to_string(),
             governance_mcp: None,
+            governance_handoff: None,
             axon_mcp: None,
             ortu: None,
             lydi: None,
@@ -136,8 +141,14 @@ impl TrustedServiceRegistry {
     #[must_use]
     pub fn missing_integrations(&self) -> Vec<String> {
         let mut missing = Vec::new();
+        let has_handoff = self.governance_handoff.is_some()
+            || self
+                .authorized_projects
+                .values()
+                .any(|p| p.governance_handoff.is_some());
         for (name, present) in [
             ("governance_mcp", self.governance_mcp.is_some()),
+            ("governance_handoff", has_handoff),
             ("axon_mcp", self.axon_mcp.is_some()),
             ("ortu", self.ortu.is_some()),
             ("lydi", self.lydi.is_some()),
@@ -149,6 +160,15 @@ impl TrustedServiceRegistry {
             }
         }
         missing
+    }
+
+    /// Resolves the `governance_handoff` subprocess config for a specific project (or global).
+    #[must_use]
+    pub fn handoff_for_project(&self, project: &str) -> Option<&LineJsonServiceConfig> {
+        self.authorized_projects
+            .get(project)
+            .and_then(|p| p.governance_handoff.as_ref())
+            .or(self.governance_handoff.as_ref())
     }
 
     /// Resolves a host-locked reference ID after rejecting path/URL/command characters.

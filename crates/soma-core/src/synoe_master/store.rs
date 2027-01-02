@@ -13,8 +13,9 @@ use crate::goal_loop::atomic_write_json;
 use crate::synoe_master::event_log::{
     EventIngestOutcome, ingest_event, read_events_since, read_quarantined,
 };
+pub use crate::synoe_master::store_reconcile::LateReceiptOutcome;
 pub use crate::synoe_master::store_state::{
-    MasterPersistedState, RunLease, SubmitIdempotencyEntry, goal_chain_key,
+    MasterPersistedState, ReconciledReceiptEntry, RunLease, SubmitIdempotencyEntry, goal_chain_key,
 };
 use crate::synoe_master::types::{
     ControlState, MasterError, MasterRunRecord, NotificationRecord, RunBinding, RunEventRecord,
@@ -28,9 +29,9 @@ const EVENTS_DIR: &str = "events";
 #[derive(Debug)]
 pub struct MasterStore {
     root_dir: PathBuf,
-    state_path: PathBuf,
+    pub(super) state_path: PathBuf,
     events_dir: PathBuf,
-    inner: Mutex<MasterPersistedState>,
+    pub(super) inner: Mutex<MasterPersistedState>,
 }
 
 impl MasterStore {
@@ -241,17 +242,6 @@ impl MasterStore {
                 "run '{run_id}' has no active lease"
             ))),
         }
-    }
-
-    /// Advances `inbox_cursor` monotonically after all real notifications are durably persisted.
-    pub fn advance_inbox_cursor(&self, next_cursor: u64) -> Result<(), MasterError> {
-        let mut guard = self.inner.lock();
-        if next_cursor > guard.inbox_cursor {
-            guard.inbox_cursor = next_cursor;
-            atomic_write_json(&self.state_path, &*guard)
-                .map_err(|e| MasterError::Io(e.to_string()))?;
-        }
-        Ok(())
     }
 
     /// Records a 1:1 mapping from an external run identifier to internal `run_id`.

@@ -1,9 +1,13 @@
-//! Candidate binding with approval invalidation, independent verdict verification,
+//! Candidate binding with approval invalidation, independent verdict credential verification,
 //! and Master decision packet construction (`auto_merge` is unconditionally `false`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::synoe_master::credential_verify::{
+    verify_independent_credential, verify_preaccept_gate,
+};
+use crate::synoe_master::dispatch::ensure_active_auth;
 use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::store::MasterStore;
 use crate::synoe_master::types::{
@@ -28,7 +32,7 @@ pub struct BindCandidateRequest {
     pub worktree_isolated: bool,
 }
 
-/// Binds a candidate SHA-256. Any change immediately invalidates prior approvals and packets.
+/// Binds a candidate SHA-256. Any change immediately invalidates prior preaccept & approvals.
 pub fn bind_candidate(
     store: &MasterStore,
     run_id: &str,
@@ -38,12 +42,8 @@ pub fn bind_candidate(
     store.ensure_writable()?;
     validate_sha256_hex(&req.candidate_sha256)?;
     let existing = store.get_run(run_id)?;
+    ensure_active_auth(&existing, now_sec)?;
     validate_binding_match(&existing.binding, &req.binding, true)?;
-    if existing.control_state.is_terminal() {
-        return Err(MasterError::Conflict(
-            "cannot bind candidate on a terminal run".into(),
-        ));
-    }
 
     let mut invalidated = false;
     let updated = store.update_run(run_id, |run| {
@@ -51,8 +51,10 @@ pub fn bind_candidate(
             && prev != &req.candidate_sha256
         {
             invalidated = true;
+            run.latest_preaccept = None;
             run.independent_verdict = None;
             run.decision_packet = None;
+            run.verified_credential_sha256 = None;
             run.review_state = ReviewState::InvalidatedByCandidateChange;
             run.decision_state = DecisionState::Pending;
             run.control_state = ControlState::CandidatePendingCheck;
@@ -61,6 +63,7 @@ pub fn bind_candidate(
             run.control_state = ControlState::AwaitingPreaccept;
         }
         run.binding.candidate_sha256 = Some(req.candidate_sha256.clone());
+        run.candidate_bound_at_sec = Some(now_sec);
         run.diff_summary = Some(req.diff_summary);
         run.main_repo_clean = req.main_repo_clean;
         run.rollback_ref = Some(req.rollback_ref);
@@ -87,7 +90,8 @@ pub fn bind_candidate(
     Ok(updated)
 }
 
-/// Verifies an independent review verdict credential against current binding and zero gaps.
+/// Verifies preaccept gate AND real host-locked independent review credential artifact before
+/// transitioning to `AwaitingMasterDecision`.
 pub fn record_independent_verdict(
     store: &MasterStore,
     registry: &TrustedServiceRegistry,
@@ -98,9 +102,9 @@ pub fn record_independent_verdict(
     store.ensure_writable()?;
     store.ensure_lease_owner(run_id, &registry.owner_id)?;
     let run = store.get_run(run_id)?;
-    if run.control_state.is_terminal() {
-        return Err(MasterError::Conflict("run is already terminal".into()));
-    }
+    ensure_active_auth(&run, now_sec)?;
+    verify_preaccept_gate(&run)?;
+
     if verdict.credential_ref.trim().is_empty()
         || !registry
             .independent_review_signers
@@ -111,27 +115,18 @@ pub fn record_independent_verdict(
         ));
     }
     validate_ref_id(&verdict.credential_ref)?;
-    if run.binding.candidate_sha256.is_none() {
-        return Err(MasterError::Blocked(
-            "cannot record verdict without bound candidate_sha256".into(),
-        ));
-    }
     validate_binding_match(&run.binding, &verdict.binding, false)?;
     if verdict.binding.epoch != run.binding.epoch {
         return Err(MasterError::Conflict(
             "verdict epoch must exactly match current run epoch".into(),
         ));
     }
-    if verdict.observation_gaps > 0 || run.observation_gaps > 0 {
-        return Err(MasterError::Blocked(format!(
-            "observation gaps block awaiting_master_decision (run={}, verdict={})",
-            run.observation_gaps, verdict.observation_gaps
-        )));
-    }
+    let cred_sha = verify_independent_credential(registry, &run, &verdict, now_sec)?;
 
     let approved = verdict.approved;
-    let packet = approved.then(|| build_decision_packet(&run, registry));
+    let packet = approved.then(|| build_decision_packet(&run, registry, Some(cred_sha.clone())));
     store.update_run(run_id, |r| {
+        r.verified_credential_sha256 = Some(cred_sha);
         r.independent_verdict = Some(verdict);
         r.decision_packet = packet;
         if approved {
@@ -155,6 +150,7 @@ pub fn record_independent_verdict(
 pub fn build_decision_packet(
     run: &MasterRunRecord,
     registry: &TrustedServiceRegistry,
+    verified_credential_sha256: Option<String>,
 ) -> MasterDecisionPacket {
     MasterDecisionPacket {
         binding: run.binding.clone(),
@@ -171,6 +167,7 @@ pub fn build_decision_packet(
         known_cost_tokens: run.budget.spent_tokens,
         known_cost_micros: run.budget.spent_cost_micros,
         unknown_cost_items: run.budget.unknown_items.clone(),
+        verified_credential_sha256,
         enra_advisory: run.enra_advisory.clone(),
         cote_advisory: run.cote_advisory.clone(),
         missing_integrations: registry.missing_integrations(),

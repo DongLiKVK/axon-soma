@@ -1,10 +1,12 @@
-//! Plan preview (`S2`), controlled submit (`local_queue`), claim, `axon_phase` validation,
-//! single-repo root check, dispatch (sync terminal / async accepted / unknown), and redacted observe.
+//! Controlled single-path `governance_handoff` commit, claim (with binding), lossless
+//! `axon_phase` schema mapping, empty-arg `axon_status` verification, dispatch, and
+//! monotonic `source_seq >= 1` `observe` reporting.
 
 use serde_json::{Value, json};
 
-use crate::synoe_master::clients::{AxonDispatchResult, AxonPhaseClient, GovernanceMcpClient};
-use crate::synoe_master::line_client::LocalLineJsonClient;
+use crate::synoe_master::axon_client::{AxonDispatchResult, AxonPhaseClient};
+use crate::synoe_master::axon_schema::{map_phase_intent_to_schema, parse_axon_job_terminal};
+use crate::synoe_master::handoff_client::GovernanceHandoffClient;
 use crate::synoe_master::registry::TrustedServiceRegistry;
 use crate::synoe_master::store::MasterStore;
 use crate::synoe_master::types::{
@@ -14,157 +16,22 @@ use crate::synoe_master::validation::{
     validate_axon_phase_intent, validate_ref_id, validate_synoe_submit_whitelist,
 };
 
-/// Executes S2 plan preview without queuing any execution.
+/// Commits via `governance_handoff` using approved `request_sha256`, claims with `binding`,
+/// verifies empty-arg `axon_status`, maps `axon_phase` losslessly, dispatches, and observes.
 #[allow(clippy::too_many_arguments)]
-pub fn run_preview_plan<G>(
+pub fn run_commit_and_dispatch<A>(
     store: &MasterStore,
     registry: &TrustedServiceRegistry,
-    line_client: &LocalLineJsonClient,
-    run_id: &str,
-    source_ref: &str,
-    scope_ref: &str,
-    budget_ref: &str,
-    pool_ref: &str,
-    cohort_ref: &str,
-    model_lock: Option<&str>,
-    query: &str,
-    submit_preview: &Value,
-    now_sec: u64,
-    with_gov: G,
-) -> Result<MasterRunRecord, MasterError>
-where
-    G: FnOnce(
-        &dyn Fn(&GovernanceMcpClient) -> Result<Value, MasterError>,
-    ) -> Result<Value, MasterError>,
-{
-    store.ensure_writable()?;
-    store.ensure_lease_owner(run_id, &registry.owner_id)?;
-    let run = store.get_run(run_id)?;
-    ensure_active_auth(&run, now_sec)?;
-    for r in [source_ref, scope_ref, budget_ref, pool_ref, cohort_ref] {
-        validate_ref_id(r)?;
-    }
-    if let Some(mode) = submit_preview.get("mode").and_then(Value::as_str)
-        && mode != "preview"
-    {
-        return Err(MasterError::InvalidInput(
-            "preview_plan requires submit_preview.mode == 'preview'".into(),
-        ));
-    }
-    let preview_sha = validate_synoe_submit_whitelist(submit_preview)?;
-    validate_submit_matches_auth(&run, registry, submit_preview)?;
-
-    let mut enra_advisory = None;
-    if let Some(enra_cfg) = &registry.enra {
-        let resp = line_client.call(
-            enra_cfg,
-            "recall",
-            &run.binding,
-            json!({
-                "query_scope": { "project": run.binding.project, "baseline_commit": run.binding.baseline_commit },
-                "query": query,
-                "as_of_sec": now_sec,
-            }),
-        )?;
-        let out = resp.output.unwrap_or(Value::Null);
-        if out
-            .get("grants_execution_authority")
-            .and_then(Value::as_bool)
-            != Some(false)
-        {
-            return Err(MasterError::Unauthorized(
-                "enra recall MUST return grants_execution_authority=false".into(),
-            ));
-        }
-        enra_advisory = Some(out);
-    }
-
-    let mut cote_advisory = None;
-    if let Some(cote_cfg) = &registry.cote {
-        let resp = line_client.call(
-            cote_cfg,
-            "select",
-            &run.binding,
-            json!({ "pool_ref": pool_ref, "cohort_ref": cohort_ref, "model_lock": model_lock }),
-        )?;
-        cote_advisory = resp.output;
-    }
-
-    let ortu_cfg = registry
-        .ortu
-        .as_ref()
-        .ok_or_else(|| MasterError::Blocked("missing integration: ortu".into()))?;
-    let ortu_resp = line_client.call(
-        ortu_cfg,
-        "plan",
-        &run.binding,
-        json!({
-            "goal_summary": run.goal_summary,
-            "source_ref": source_ref,
-            "scope_ref": scope_ref,
-            "criteria": run.acceptance_criteria,
-            "budget_ref": budget_ref,
-        }),
-    )?;
-    if ortu_resp.status != AdapterStatus::Ok {
-        return Err(MasterError::Blocked(format!(
-            "ortu plan blocked: {:?}",
-            ortu_resp.errors
-        )));
-    }
-    let plan_out = ortu_resp.output.unwrap_or(Value::Null);
-    let open_questions = plan_out
-        .get("open_questions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if registry.governance_mcp.is_some() {
-        let preview_clone = submit_preview.clone();
-        let gov_preview = with_gov(&|g| g.synoe_submit(preview_clone.clone()))?;
-        if gov_preview.get("queued").and_then(Value::as_bool) == Some(true) {
-            return Err(MasterError::Conflict(
-                "governance synoe_submit preview must never queue work".into(),
-            ));
-        }
-    }
-
-    store.update_run(run_id, |r| {
-        r.enra_advisory = enra_advisory;
-        r.cote_advisory = cote_advisory;
-        r.latest_plan = Some(plan_out);
-        r.open_questions = open_questions;
-        r.request_sha256 = Some(preview_sha);
-        r.control_state = ControlState::PlanPreviewed;
-        r.missing_integrations = registry.missing_integrations();
-        r.updated_at_sec = now_sec;
-        Ok(())
-    })
-}
-
-/// Commits via `synoe_submit`, claims handoff, verifies single-repo root binding, and dispatches.
-#[allow(clippy::too_many_arguments)]
-pub fn run_commit_and_dispatch<G, A>(
-    store: &MasterStore,
-    registry: &TrustedServiceRegistry,
+    handoff_client: &GovernanceHandoffClient,
     run_id: &str,
     submit_commit: &Value,
     policy_ref: &str,
     axon_phase_intent: &Value,
     estimated_tokens: u64,
     now_sec: u64,
-    mut with_gov: G,
     mut with_axon: A,
 ) -> Result<MasterRunRecord, MasterError>
 where
-    G: FnMut(
-        &dyn Fn(&GovernanceMcpClient) -> Result<Value, MasterError>,
-    ) -> Result<Value, MasterError>,
     A: FnMut(
         &dyn Fn(&AxonPhaseClient) -> Result<AxonDispatchResult, MasterError>,
     ) -> Result<AxonDispatchResult, MasterError>,
@@ -188,8 +55,11 @@ where
             "commit_and_dispatch requires mode == 'commit'".into(),
         ));
     }
-    let req_sha = validate_synoe_submit_whitelist(submit_commit)?;
+    let _ = validate_synoe_submit_whitelist(submit_commit)?;
     validate_submit_matches_auth(&run, registry, submit_commit)?;
+    let approved_sha = run.request_sha256.clone().ok_or_else(|| {
+        MasterError::Blocked("commit requires authoritative request_sha256 from preview".into())
+    })?;
     let idem_key = submit_commit["idempotency_key"]
         .as_str()
         .unwrap_or("")
@@ -199,7 +69,7 @@ where
         ControlState::QueuedLocal | ControlState::Claimed | ControlState::Running
     );
     if let Some(existing_run) =
-        store.check_or_record_submit_idempotency(&idem_key, &req_sha, run_id)?
+        store.check_or_record_submit_idempotency(&idem_key, &approved_sha, run_id)?
     {
         if existing_run == run_id && in_flight {
             return Ok(run);
@@ -218,8 +88,37 @@ where
         .map_err(MasterError::Budget)?;
 
     let validated_phase = validate_axon_phase_intent(axon_phase_intent)?;
-    let commit_clone = submit_commit.clone();
-    let commit_out = with_gov(&|g| g.synoe_submit(commit_clone.clone()))?;
+    if let Some(summary) = &run.approved_plan_summary
+        && let Some(approved_goal) = summary.get("goal").and_then(Value::as_str)
+        && validated_phase.get("goal").and_then(Value::as_str) != Some(approved_goal)
+    {
+        return Err(MasterError::Conflict(
+            "axon_phase goal does not match approved preview intent".into(),
+        ));
+    }
+
+    let handoff_cfg = registry
+        .handoff_for_project(&run.binding.project)
+        .ok_or_else(|| MasterError::Blocked("missing integration: governance_handoff".into()))?;
+    let mut commit_input = submit_commit.clone();
+    if let Some(obj) = commit_input.as_object_mut() {
+        obj.insert("request_sha256".into(), Value::String(approved_sha.clone()));
+    }
+    let commit_resp = handoff_client.commit(handoff_cfg, &run.binding, commit_input)?;
+    if commit_resp.status != AdapterStatus::Ok {
+        return Err(MasterError::Blocked(format!(
+            "governance_handoff commit blocked: {:?}",
+            commit_resp.errors
+        )));
+    }
+    let commit_out = commit_resp.output.unwrap_or(Value::Null);
+    if let Some(returned_sha) = commit_out.get("request_sha256").and_then(Value::as_str)
+        && returned_sha != approved_sha
+    {
+        return Err(MasterError::Conflict(
+            "commit request_sha256 differs from approved preview digest".into(),
+        ));
+    }
     let gov_run_id = commit_out
         .get("run_id")
         .and_then(Value::as_str)
@@ -230,7 +129,6 @@ where
 
     store.update_run(run_id, |r| {
         r.idempotency_key = Some(idem_key.clone());
-        r.request_sha256 = Some(req_sha.clone());
         r.budget.reserved_tokens = r.budget.reserved_tokens.saturating_add(estimated_tokens);
         r.control_state = ControlState::QueuedLocal;
         r.execution_state = ExecutionState::QueuedLocal;
@@ -238,8 +136,22 @@ where
         Ok(())
     })?;
 
-    let owner = registry.owner_id.clone();
-    let claim_out = with_gov(&|g| g.claim(&req_sha, &owner, policy_ref))?;
+    let claim_resp = handoff_client.claim(
+        handoff_cfg,
+        &run.binding,
+        json!({
+            "request_sha256": approved_sha,
+            "owner_id": registry.owner_id,
+            "policy_ref": policy_ref,
+        }),
+    )?;
+    if claim_resp.status != AdapterStatus::Ok {
+        return Err(MasterError::Blocked(format!(
+            "governance_handoff claim blocked: {:?}",
+            claim_resp.errors
+        )));
+    }
+    let claim_out = claim_resp.output.unwrap_or(Value::Null);
     let claim_ref = claim_out
         .get("claim_ref")
         .and_then(Value::as_str)
@@ -248,8 +160,16 @@ where
     let phase_ref = claim_out
         .get("phase_ref")
         .and_then(Value::as_str)
-        .unwrap_or("phase_locked")
-        .to_string();
+        .map(String::from)
+        .or_else(|| run.phase_ref.clone())
+        .ok_or_else(|| MasterError::Blocked("claim response missing phase_ref".into()))?;
+    if let Some(prev_phase) = &run.phase_ref
+        && prev_phase != &phase_ref
+    {
+        return Err(MasterError::Conflict(
+            "claim phase_ref does not match approved preview phase_ref".into(),
+        ));
+    }
     store.update_run(run_id, |r| {
         r.claim_ref = Some(claim_ref.clone());
         r.phase_ref = Some(phase_ref);
@@ -264,30 +184,41 @@ where
         .map(|p| p.repo_root.clone())
         .ok_or_else(|| MasterError::Unauthorized("missing project auth binding".into()))?;
     let proj = run.binding.project.clone();
-    let auth_check = with_axon(&|a| {
-        a.verify_single_repo_binding(&proj, &expected_root)?;
-        Ok(AxonDispatchResult::SyncTerminal {
-            output: Value::Null,
-        })
-    });
-    auth_check?;
+    let baseline = run.binding.baseline_commit.clone();
 
-    let dispatch_res = with_axon(&|a| a.submit_phase(&validated_phase))?;
-    let (updated, obs_ref) = match dispatch_res {
+    let dispatch_res = with_axon(&|a| {
+        let sb = a.verify_session_binding(&proj, &expected_root, &baseline)?;
+        let mapped =
+            map_phase_intent_to_schema(&validated_phase, a.tool_schema("axon_phase"), &sb)?;
+        a.submit_phase(&mapped)
+    })?;
+
+    let (mut updated, obs_ref) = match dispatch_res {
         AxonDispatchResult::SyncTerminal { output } => {
             let u = store.update_run(run_id, |r| {
                 r.control_state = ControlState::CompletedUnverified;
                 r.execution_state = ExecutionState::ExecutionTerminal;
                 r.budget.reserved_tokens = 0;
-                record_terminal_usage(r, &output, "axon_sync_terminal");
+                r.executor_id = output
+                    .get("executor_id")
+                    .or_else(|| output.get("executorId"))
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let (_term, tok_opt, unknown) = parse_axon_job_terminal(&output);
+                record_terminal_usage_opt(r, tok_opt, unknown, "axon_sync_terminal");
                 r.updated_at_sec = now_sec;
                 Ok(())
             })?;
             (u, "obs_sync_terminal")
         }
-        AxonDispatchResult::AsyncAccepted { job_id, .. } => {
+        AxonDispatchResult::AsyncAccepted { job_id, receipt } => {
             let u = store.update_run(run_id, |r| {
                 r.external_job_id = Some(job_id);
+                r.executor_id = receipt
+                    .get("executor_id")
+                    .or_else(|| receipt.get("executorId"))
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 r.control_state = ControlState::Running;
                 r.execution_state = ExecutionState::Running;
                 r.updated_at_sec = now_sec;
@@ -310,9 +241,41 @@ where
         }
     };
 
-    let binding = updated.binding.clone();
-    let ev_id = format!("ev_obs_{run_id}_{now_sec}");
-    let _ = with_gov(&|g| g.observe(&binding, &claim_ref, &ev_id, 0, obs_ref));
+    let obs_seq = updated.next_observe_seq.max(1);
+    let ev_id = format!("ev_obs_{run_id}_{obs_seq}");
+    let obs_res = handoff_client.observe(
+        handoff_cfg,
+        &updated.binding,
+        &claim_ref,
+        &ev_id,
+        obs_seq,
+        obs_ref,
+    );
+    match obs_res {
+        Ok(r) if r.status == AdapterStatus::Ok => {
+            updated = store.update_run(run_id, |rec| {
+                rec.next_observe_seq = obs_seq.saturating_add(1);
+                Ok(())
+            })?;
+        }
+        Ok(r) => {
+            let msg = format!("observe rejected: {:?}", r.errors);
+            let _ = store.update_run(run_id, |rec| {
+                rec.observation_gaps = rec.observation_gaps.saturating_add(1);
+                rec.blocked_reason = Some(msg.clone());
+                Ok(())
+            });
+            return Err(MasterError::Blocked(msg));
+        }
+        Err(err) => {
+            let _ = store.update_run(run_id, |rec| {
+                rec.observation_gaps = rec.observation_gaps.saturating_add(1);
+                rec.blocked_reason = Some(format!("observe transport error: {err}"));
+                Ok(())
+            });
+            return Err(err);
+        }
+    }
     Ok(updated)
 }
 
@@ -379,14 +342,21 @@ pub fn validate_submit_matches_auth(
     Ok(())
 }
 
-/// Records terminal token usage or explicitly marks cost unknown if `tokens_used` is absent.
-pub fn record_terminal_usage(run: &mut MasterRunRecord, output: &Value, source_tag: &str) {
-    if let Some(tok) = output.get("tokens_used").and_then(Value::as_u64) {
+/// Records terminal token usage or explicitly marks cost unknown if absent/unmeasured.
+pub fn record_terminal_usage_opt(
+    run: &mut MasterRunRecord,
+    tokens: Option<u64>,
+    explicitly_unknown: bool,
+    source_tag: &str,
+) {
+    if let Some(tok) = tokens
+        && !explicitly_unknown
+    {
         run.budget.spent_tokens = run.budget.spent_tokens.saturating_add(tok);
     } else {
         run.budget.unknown_cost_present = true;
         let item = format!(
-            "{source_tag}_tokens_missing:{}:{}",
+            "{source_tag}_tokens_unknown:{}:{}",
             run.binding.run_id, run.binding.attempt_id
         );
         if !run.budget.unknown_items.contains(&item) {

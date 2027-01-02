@@ -1,4 +1,7 @@
 //! Stdio MCP JSON-RPC 2.0 client for Axon checked phase execution with runtime schema negotiation.
+//!
+//! Calls `axon_status` with empty arguments `{}` (verifying `sessionBinding` rootFingerprint/HEAD/
+//! writerEnabled without requiring plaintext `repoRoot`) and `axon_job_status` with `{"jobId": ...}`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -7,6 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::mcp_runtime::{McpCallError, McpRuntime};
+use crate::synoe_master::axon_schema::{AxonStatusBinding, verify_axon_status_binding};
 use crate::synoe_master::clients::{discover_remote_tools, missing_caps, to_ext_server};
 use crate::synoe_master::registry::ServiceEndpointConfig;
 use crate::synoe_master::strict_json::parse_strict_json;
@@ -72,18 +76,19 @@ impl AxonPhaseClient {
         self.schemas.get(tool_name)
     }
 
-    /// Verifies explicit single-repository root binding via `axon_status`.
-    pub fn verify_single_repo_binding(
+    /// Queries `axon_status` with EMPTY object `{}` and verifies `sessionBinding`.
+    pub fn verify_session_binding(
         &self,
-        project: &str,
+        expected_project: &str,
         expected_root: &Path,
-    ) -> Result<(), MasterError> {
+        expected_baseline: &str,
+    ) -> Result<AxonStatusBinding, MasterError> {
         let ns = self.discovered.get("axon_status").ok_or_else(|| {
             MasterError::Blocked("axon capability missing: axon_status".to_string())
         })?;
         let out = self
             .runtime
-            .call_tool(ns, &json!({ "project": project }), None)
+            .call_tool(ns, &json!({}), None)
             .map_err(|e| MasterError::Transport(format!("axon_status failed: {e:?}")))?;
         if !out.ok {
             return Err(MasterError::Blocked(
@@ -92,28 +97,15 @@ impl AxonPhaseClient {
             ));
         }
         let val = parse_strict_json(&out.output_text)?;
-        let authorized = val.get("repoAuthorized").and_then(Value::as_bool) == Some(true);
-        let reported_root = val.get("repoRoot").and_then(Value::as_str).unwrap_or("");
-        if !authorized
-            || reported_root.is_empty()
-            || normalize_path(Path::new(reported_root)) != normalize_path(expected_root)
-        {
-            return Err(MasterError::Unauthorized(format!(
-                "axon single-repo binding rejected for '{project}': authorized={authorized}, reported_root='{reported_root}'"
-            )));
-        }
-        Ok(())
+        verify_axon_status_binding(&val, expected_project, expected_root, expected_baseline)
     }
 
-    /// Submits a validated `axon_phase` request, distinguishing sync terminal, async accepted, and unknown.
-    pub fn submit_phase(
-        &self,
-        validated_intent: &Value,
-    ) -> Result<AxonDispatchResult, MasterError> {
+    /// Submits a mapped `axon_phase` request, distinguishing sync terminal, async accepted, and unknown.
+    pub fn submit_phase(&self, mapped_payload: &Value) -> Result<AxonDispatchResult, MasterError> {
         let ns = self.discovered.get("axon_phase").ok_or_else(|| {
             MasterError::Blocked("axon capability missing: axon_phase".to_string())
         })?;
-        let out = match self.runtime.call_tool(ns, validated_intent, None) {
+        let out = match self.runtime.call_tool(ns, mapped_payload, None) {
             Ok(v) => v,
             Err(McpCallError::Degraded { diagnostic, .. }) => {
                 return Ok(AxonDispatchResult::DispatchUnknown { diagnostic });
@@ -134,8 +126,9 @@ impl AxonPhaseClient {
             });
         };
         if let Some(job_id) = val
-            .get("job_id")
-            .or_else(|| val.get("jobId"))
+            .get("jobId")
+            .or_else(|| val.get("job_id"))
+            .or_else(|| val.get("job").and_then(|j| j.get("jobId")))
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
@@ -146,23 +139,27 @@ impl AxonPhaseClient {
         }
         if val.get("terminal").and_then(Value::as_bool) == Some(true)
             || val.get("status").and_then(Value::as_str) == Some("terminal")
+            || val
+                .get("job")
+                .and_then(|j| j.get("status"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches!(s, "completed" | "failed" | "cancelled"))
         {
             return Ok(AxonDispatchResult::SyncTerminal { output: val });
         }
         Ok(AxonDispatchResult::DispatchUnknown {
-            diagnostic: "axon_phase response lacked both real job_id and terminal marker"
-                .to_string(),
+            diagnostic: "axon_phase response lacked both real jobId and terminal marker".into(),
         })
     }
 
-    /// Polls `axon_job_status` for an accepted asynchronous job.
+    /// Polls `axon_job_status` sending camelCase `{"jobId": job_id}`.
     pub fn poll_job_status(&self, job_id: &str) -> Result<Value, MasterError> {
         let ns = self.discovered.get("axon_job_status").ok_or_else(|| {
             MasterError::Blocked("axon capability missing: axon_job_status".to_string())
         })?;
         let out = self
             .runtime
-            .call_tool(ns, &json!({ "job_id": job_id }), None)
+            .call_tool(ns, &json!({ "jobId": job_id }), None)
             .map_err(|e| {
                 MasterError::Transport(format!("axon_job_status transport error: {e:?}"))
             })?;
@@ -177,18 +174,5 @@ impl AxonPhaseClient {
     /// Shuts down the Axon stdio MCP subprocess cleanly.
     pub fn shutdown(&self) {
         self.runtime.shutdown_extension(&self.ext_id);
-    }
-}
-
-fn normalize_path(path: &Path) -> String {
-    let norm = path.to_string_lossy().replace('\\', "/");
-    let trimmed = norm.trim_end_matches('/');
-    #[cfg(windows)]
-    {
-        trimmed.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        trimmed.to_string()
     }
 }

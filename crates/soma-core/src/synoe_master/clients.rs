@@ -1,4 +1,8 @@
 //! Out-of-process stdio MCP client (`GovernanceMcpClient`) reusing `crate::mcp_runtime::McpRuntime`.
+//!
+//! Exposes ONLY the 6 real Governance MCP tools (`synoe_status`, `synoe_context`, `synoe_trace`,
+//! `synoe_watch`, `synoe_review`, `synoe_submit`). Handoff operations (`capabilities`,
+//! `inbox_since`, `preview`, `commit`, `claim`, `observe`) live on `GovernanceHandoffClient`.
 
 use std::collections::BTreeMap;
 
@@ -10,21 +14,18 @@ use crate::mcp_runtime::{McpCallError, McpRuntime};
 pub use crate::synoe_master::axon_client::{AxonDispatchResult, AxonPhaseClient};
 use crate::synoe_master::registry::ServiceEndpointConfig;
 use crate::synoe_master::strict_json::parse_strict_json;
-use crate::synoe_master::types::{MasterError, RunBinding};
+use crate::synoe_master::types::MasterError;
 
-const GOVERNANCE_CAPABILITIES: &[&str] = &[
+const GOVERNANCE_MCP_CAPABILITIES: &[&str] = &[
     "synoe_status",
     "synoe_context",
     "synoe_trace",
     "synoe_watch",
     "synoe_review",
     "synoe_submit",
-    "claim",
-    "observe",
-    "inbox_since",
 ];
 
-/// Stdio MCP JSON-RPC 2.0 client for Governance tools with explicit capability discovery.
+/// Stdio MCP JSON-RPC 2.0 client for the 6 real Governance MCP tools.
 #[derive(Debug)]
 pub struct GovernanceMcpClient {
     runtime: McpRuntime,
@@ -54,10 +55,10 @@ impl GovernanceMcpClient {
         })
     }
 
-    /// Returns Governance tools missing from `tools/list` discovery.
+    /// Returns Governance MCP tools missing from `tools/list` discovery.
     #[must_use]
     pub fn missing_capabilities(&self) -> Vec<String> {
-        missing_caps(GOVERNANCE_CAPABILITIES, &self.discovered)
+        missing_caps(GOVERNANCE_MCP_CAPABILITIES, &self.discovered)
     }
 
     /// Calls a discovered Governance MCP tool and strictly parses the JSON text payload.
@@ -87,20 +88,14 @@ impl GovernanceMcpClient {
         self.call_tool("synoe_status", json!({ "project": project }))
     }
 
-    /// Calls read-only `synoe_context`.
-    pub fn context(&self, project: &str, run_id: &str) -> Result<Value, MasterError> {
-        self.call_tool(
-            "synoe_context",
-            json!({ "project": project, "run_id": run_id }),
-        )
+    /// Calls read-only `synoe_context` (`{"project": project}`).
+    pub fn context(&self, project: &str) -> Result<Value, MasterError> {
+        self.call_tool("synoe_context", json!({ "project": project }))
     }
 
-    /// Calls read-only `synoe_trace`.
-    pub fn trace(&self, project: &str, run_id: &str) -> Result<Value, MasterError> {
-        self.call_tool(
-            "synoe_trace",
-            json!({ "project": project, "run_id": run_id }),
-        )
+    /// Calls read-only `synoe_trace` (`{"project": project, "goal": goal}`).
+    pub fn trace(&self, project: &str, goal: &str) -> Result<Value, MasterError> {
+        self.call_tool("synoe_trace", json!({ "project": project, "goal": goal }))
     }
 
     /// Calls read-only `synoe_watch`.
@@ -123,65 +118,17 @@ impl GovernanceMcpClient {
         )
     }
 
-    /// Calls read-only `synoe_review`.
-    pub fn review(&self, project: &str, digest: &str) -> Result<Value, MasterError> {
+    /// Calls read-only `synoe_review` (`{"project": project, "candidate_sha256": sha}`).
+    pub fn review(&self, project: &str, candidate_sha256: &str) -> Result<Value, MasterError> {
         self.call_tool(
             "synoe_review",
-            json!({ "project": project, "digest": digest }),
+            json!({ "project": project, "candidate_sha256": candidate_sha256 }),
         )
     }
 
     /// Calls controlled `synoe_submit` (`preview` or `commit`).
     pub fn synoe_submit(&self, payload: Value) -> Result<Value, MasterError> {
         self.call_tool("synoe_submit", payload)
-    }
-
-    /// Calls local `claim` handoff operation.
-    pub fn claim(
-        &self,
-        request_sha256: &str,
-        owner_id: &str,
-        policy_ref: &str,
-    ) -> Result<Value, MasterError> {
-        self.call_tool(
-            "claim",
-            json!({
-                "op": "claim",
-                "input": { "request_sha256": request_sha256, "owner_id": owner_id, "policy_ref": policy_ref }
-            }),
-        )
-    }
-
-    /// Calls local `observe` with minimal redacted reference (never raw private `job_id`).
-    pub fn observe(
-        &self,
-        binding: &RunBinding,
-        claim_ref: &str,
-        event_id: &str,
-        source_seq: u64,
-        observation_ref: &str,
-    ) -> Result<Value, MasterError> {
-        self.call_tool(
-            "observe",
-            json!({
-                "op": "observe",
-                "binding": binding,
-                "input": {
-                    "claim_ref": claim_ref,
-                    "event_id": event_id,
-                    "source_seq": source_seq,
-                    "observation_ref": observation_ref,
-                }
-            }),
-        )
-    }
-
-    /// Calls discovery-only `inbox_since` (bounded page size 1..=50).
-    pub fn inbox_since(&self, after_cursor: u64, limit: u64) -> Result<Value, MasterError> {
-        self.call_tool(
-            "inbox_since",
-            json!({ "op": "inbox_since", "input": { "after_cursor": after_cursor, "limit": limit.clamp(1, 50) } }),
-        )
     }
 
     /// Shuts down the Governance stdio MCP subprocess cleanly.

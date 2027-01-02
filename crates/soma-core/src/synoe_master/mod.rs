@@ -5,16 +5,24 @@
 //! executes commands declared inside delivery manifests.
 
 pub mod axon_client;
+pub mod axon_schema;
 pub mod clients;
+pub mod credential_verify;
 pub mod dispatch;
 pub mod engine;
 pub mod engine_requests;
+pub mod errors;
 pub mod event_log;
+pub mod handoff_client;
+pub mod inbox_parse;
 pub mod line_client;
 pub mod polling;
+pub mod preview;
+pub mod reconciliation;
 pub mod registry;
 pub mod remediation;
 pub mod store;
+pub mod store_reconcile;
 pub mod store_state;
 pub mod strict_json;
 pub mod types;
@@ -22,19 +30,32 @@ pub mod validation;
 pub mod verdict;
 
 pub use axon_client::{AxonDispatchResult, AxonPhaseClient};
+pub use axon_schema::{
+    AxonStatusBinding, compute_root_fingerprint, map_phase_intent_to_schema,
+    parse_axon_job_terminal, verify_axon_status_binding,
+};
 pub use clients::GovernanceMcpClient;
+pub use credential_verify::{
+    read_host_locked_regular_file, verify_independent_credential, verify_preaccept_gate,
+};
 pub use engine::{InboxPollResult, SynoeMasterHost};
 pub use engine_requests::{
     IntakeGoalRequest, LateReceiptRequest, PlanPreviewRequest, SubmitAndDispatchRequest,
 };
+pub use errors::MasterError;
 pub use event_log::{EventIngestOutcome, RunEventLog};
+pub use handoff_client::{GovernanceHandoffClient, HandoffResponse};
+pub use inbox_parse::{ParsedInboxPage, QuarantinedInboxItem, parse_inbox_page, parse_watch_event};
 pub use line_client::LocalLineJsonClient;
 pub use registry::{
     LineJsonServiceConfig, ProjectAuthBinding, ServiceEndpointConfig, TrustedServiceRegistry,
 };
 pub use remediation::{PreacceptActionResult, PreacceptRequest};
 pub use store::MasterStore;
-pub use store_state::{MasterPersistedState, RunLease, SubmitIdempotencyEntry};
+pub use store_reconcile::LateReceiptOutcome;
+pub use store_state::{
+    MasterPersistedState, ReconciledReceiptEntry, RunLease, SubmitIdempotencyEntry,
+};
 pub use strict_json::parse_strict_json;
 pub use types::*;
 pub use validation::{

@@ -50,6 +50,8 @@ fn host_for(bridge: &SessionBridge) -> Result<Arc<SynoeMasterHost>, MasterError>
 struct InboxPollBody {
     #[serde(default = "default_inbox_limit")]
     limit: u64,
+    #[serde(default)]
+    project: Option<String>,
 }
 
 const fn default_inbox_limit() -> u64 {
@@ -173,8 +175,26 @@ pub(crate) async fn try_route(
                 Ok(v) => v,
                 Err((st, msg)) => return Some(error_response(st, &msg)),
             };
-            Some(match host.poll_inbox(body.limit, now_sec()) {
-                Ok(res) => json_response(StatusCode::OK, &res),
+            let res = match body.project.as_deref() {
+                Some(proj) => host.poll_inbox_for_project(proj, body.limit, now_sec()),
+                None => host.poll_inbox(body.limit, now_sec()),
+            };
+            Some(match res {
+                Ok(r) => json_response(StatusCode::OK, &r),
+                Err(err) => master_error_response(err),
+            })
+        }
+        (&Method::GET, ["v1", "synoe", "master", "review"]) => {
+            let project = parse_query_param(query, "project").unwrap_or_default();
+            let sha = parse_query_param(query, "candidate_sha256").unwrap_or_default();
+            if project.is_empty() || sha.is_empty() {
+                return Some(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing required query parameters 'project' and 'candidate_sha256'",
+                ));
+            }
+            Some(match host.inspect_review_evidence(&project, &sha) {
+                Ok(v) => json_response(StatusCode::OK, &v),
                 Err(err) => master_error_response(err),
             })
         }

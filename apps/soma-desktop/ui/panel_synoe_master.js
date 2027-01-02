@@ -100,23 +100,19 @@
   function renderHeader() {
     clearNode(refs.headerWrap);
     const st = state.status || {};
-    const pushNote = st.offline_push_supported ? "已报告支持推送" : "不支持离线推送";
-    refs.headerWrap.appendChild(
-      el("div", { className: "synoe-master-head" }, [
-        el("div", { className: "synoe-master-head-left" }, [
-          el("h2", { text: "Synoe 05 主控宿主" }),
-          el("span", {
-            id: "synoe-master-delivery-badge",
-            className: "badge badge-amber",
-            text: `投递模式: 下次打开补读 · ${pushNote}`,
-          }),
-        ]),
-        el("div", { className: "synoe-master-head-actions" }, [
-          mkBtn("拉取外部收件", "btn-secondary", handlePollInbox, "btn-synoe-master-poll-inbox", state.busy),
-          mkBtn("刷新主控", "btn-secondary", () => refreshSynoeMaster(), "btn-synoe-master-refresh", state.busy),
-        ]),
-      ])
-    );
+    const rtNote = st.realtime_notifications_supported === true ? "已报告支持实时通知" : "不支持实时通知/离线推送";
+    const badges = [
+      el("span", { id: "synoe-master-delivery-badge", className: "badge badge-amber", text: `补读模式（下次打开补读）· ${rtNote}` }),
+    ];
+    const qCount = Number(st.quarantined_inbox_count || 0);
+    if (qCount > 0) badges.push(el("span", { id: "synoe-master-quarantine-badge", className: "badge badge-rose", text: `隔离收件: ${qCount}` }));
+    refs.headerWrap.appendChild(el("div", { className: "synoe-master-head" }, [
+      el("div", { className: "synoe-master-head-left" }, [el("h2", { text: "Synoe 05 主控宿主" }), ...badges]),
+      el("div", { className: "synoe-master-head-actions" }, [
+        mkBtn("拉取外部收件", "btn-secondary", handlePollInbox, "btn-synoe-master-poll-inbox", state.busy),
+        mkBtn("刷新主控", "btn-secondary", () => refreshSynoeMaster(), "btn-synoe-master-refresh", state.busy),
+      ]),
+    ]));
   }
 
   function renderRecoveryBanner() {
@@ -171,12 +167,10 @@
   function renderCapabilities() {
     clearNode(refs.capsWrap);
     const st = state.status || {};
-    const connected = Array.isArray(st.connected_services) ? st.connected_services
-      : Array.isArray(st.services) ? st.services : [];
-    const missing = Array.isArray(st.missing_integrations) ? st.missing_integrations
-      : Array.isArray(st.missing_services) ? st.missing_services : [];
-
-    if (connected.length === 0 && missing.length === 0) {
+    const connected = Array.isArray(st.connected_services) ? st.connected_services : (Array.isArray(st.services) ? st.services : []);
+    const missing = Array.isArray(st.missing_integrations) ? st.missing_integrations : (Array.isArray(st.missing_services) ? st.missing_services : []);
+    const cursors = st.inbox_cursors && typeof st.inbox_cursors === "object" && !Array.isArray(st.inbox_cursors) ? Object.entries(st.inbox_cursors) : [];
+    if (connected.length === 0 && missing.length === 0 && cursors.length === 0) {
       refs.capsWrap.appendChild(el("span", { className: "synoe-master-cap-chip", text: "服务能力: 待后端回报" }));
       return;
     }
@@ -188,6 +182,9 @@
       const label = typeof miss === "string" ? miss : ((miss && (miss.service || miss.capability || miss.name)) || "unknown");
       const reason = miss && typeof miss === "object" && miss.reason ? ` (${miss.reason})` : "";
       refs.capsWrap.appendChild(el("span", { className: "synoe-master-cap-chip is-missing", text: `缺失: ${label}${reason}` }));
+    }
+    for (const [proj, cur] of cursors) {
+      refs.capsWrap.appendChild(el("span", { className: "synoe-master-cap-chip", text: `游标 ${proj}: ${cur}` }));
     }
   }
 
@@ -483,12 +480,15 @@
     }
     for (const n of deduped) {
       const nRunId = n.run_id || (n.binding && n.binding.run_id) || "—";
+      const stageBadge = n.review_stage === "checked" ? el("span", { className: "badge badge-cyan", text: "已核查" })
+        : (n.review_stage === "awaiting_independent_review" ? el("span", { className: "badge badge-amber", text: "待独验" }) : null);
+      const refText = n.review_ref ? ` · 复核引用: ${n.review_ref}` : "";
       refs.notifsWrap.appendChild(el("div", { className: "synoe-master-notif-row" }, [
         el("div", { className: "synoe-task-top" }, [
           el("span", { className: "synoe-task-title", text: n.title || n.kind || "主控通知" }),
-          el("span", { className: "badge badge-subtle", text: nRunId }),
+          el("div", { className: "synoe-master-badges" }, [...(stageBadge ? [stageBadge] : []), el("span", { className: "badge badge-subtle", text: nRunId })]),
         ]),
-        el("div", { className: "synoe-digest-line", text: `候选: ${fmtSha(n.candidate_sha256)} · 差异: ${n.diff_summary || "暂无"}` }),
+        el("div", { className: "synoe-digest-line", text: `候选: ${fmtSha(n.candidate_sha256)} · 差异: ${n.diff_summary || "暂无"}${refText}` }),
         el("div", { text: `缺失证据: ${fmtList(n.missing_evidence, "无")} · 下一步: ${n.next_step || "待人工核验"}` }),
       ]));
     }
