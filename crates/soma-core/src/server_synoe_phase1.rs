@@ -60,6 +60,9 @@ pub(crate) async fn try_route(
     query: &str,
     req: Request<Incoming>,
 ) -> Option<Response<BridgeBody>> {
+    if matches!(segments, ["v1", "synoe", "master", ..]) {
+        return crate::server_synoe_master::try_route(bridge, method, segments, query, req).await;
+    }
     match (method, segments) {
         (&Method::GET, ["v1", "synoe", "overview"]) => {
             let orch = orchestrator_for(bridge);

@@ -543,6 +543,26 @@
     confirmSynoeRecovery: (payload) =>
       requestJson("POST", "/v1/synoe/recovery/confirm", payload),
     getSynoeAcceptance: () => requestJson("GET", "/v1/synoe/acceptance"),
+    getSynoeMasterStatus: () => requestJson("GET", "/v1/synoe/master/status"),
+    listSynoeMasterRuns: () => requestJson("GET", "/v1/synoe/master/runs"),
+    intakeSynoeMasterGoal: (payload) => requestJson("POST", "/v1/synoe/master/runs/intake", payload),
+    getSynoeMasterRun: (runId) => requestJson("GET", `/v1/synoe/master/runs/${encodeURIComponent(runId)}`),
+    previewSynoeMasterPlan: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/plan-preview`, payload || {}),
+    submitSynoeMasterRun: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/submit`, payload || {}),
+    pollSynoeMasterRun: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/poll`, payload || {}),
+    preacceptSynoeMasterRun: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/preaccept`, payload || {}),
+    recordSynoeMasterVerdict: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/verdict`, payload || {}),
+    revokeSynoeMasterRun: (runId, payload) => requestJson("POST", `/v1/synoe/master/runs/${encodeURIComponent(runId)}/revoke`, payload || {}),
+    pollSynoeMasterInbox: (payload) => requestJson("POST", "/v1/synoe/master/inbox/poll", payload || {}),
+    listSynoeMasterNotifications: () => requestJson("GET", "/v1/synoe/master/notifications"),
+    confirmSynoeMasterRecovery: (payload) => requestJson("POST", "/v1/synoe/master/recovery/confirm", payload || {}),
+    getSynoeMasterEvents: (runId, sinceSeq) => {
+      const qs = new URLSearchParams();
+      if (runId) qs.set("run_id", String(runId));
+      const n = Number(sinceSeq || 0);
+      qs.set("since_seq", String(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0));
+      return requestJson("GET", `/v1/synoe/master/events?${qs.toString()}`);
+    },
 
     connectSessionEvents: (sessionId, handlers) => {
       const cursor = handlers && Number(handlers.lastEventId || 0);

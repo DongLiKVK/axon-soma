@@ -880,6 +880,9 @@
       setError("");
       renderAll();
       await catchUpSynoeEvents();
+      if (typeof UI.refreshSynoeMaster === "function") {
+        await UI.refreshSynoeMaster();
+      }
     } catch (err) {
       synoeState.syncStatus = "disconnected";
       renderSyncPill();
@@ -1062,10 +1065,17 @@
       refs.eventsLog,
     ]);
 
+    const masterSection = el("section", {
+      id: "synoe-master-host-section",
+      className: "synoe-section synoe-master-host-section",
+      "aria-label": "Synoe 主控宿主",
+    });
+
     const body = el("div", { className: "synoe-dialog-body" }, [
       refs.errorBar,
       refs.recoveryBanner,
       refs.kpiStrip,
+      masterSection,
       el("div", { className: "synoe-grid" }, [
         el("div", { className: "synoe-col" }, [
           dagSection,
