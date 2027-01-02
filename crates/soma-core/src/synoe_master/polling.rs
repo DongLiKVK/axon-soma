@@ -181,7 +181,7 @@ pub fn run_reinspect_quarantined_inbox(
             registry,
             project,
             Some("synoe.inbox-since/2"),
-            true,
+            false,
             now_sec,
         );
         if let Ok(notif) = parsed {
